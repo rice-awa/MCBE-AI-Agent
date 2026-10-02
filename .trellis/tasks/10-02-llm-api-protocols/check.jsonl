@@ -1,0 +1,5 @@
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"离线 pytest、错误/取消/生命周期覆盖和验收要求"}
+{"file":".trellis/spec/backend/configuration-and-secrets.md","reason":"新版配置条件必填和敏感输出审查；按 PRD 验证旧 provider 配置被拒绝，不要求向下兼容"}
+{"file":".trellis/spec/backend/session-and-identity.md","reason":"跨协议模型切换的玩家隔离回归"}
+{"file":".trellis/spec/backend/logging-and-observability.md","reason":"鉴权头、URL、SDK 错误与 raw streaming 脱敏"}
+{"file":".trellis/tasks/10-02-llm-api-protocols/research/pydantic-ai-protocols.md","reason":"防止把 main/1.97 文档假设误用到 1.94.x"}
