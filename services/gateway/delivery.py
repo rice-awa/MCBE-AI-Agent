@@ -1,0 +1,208 @@
+"""Map Agent events onto DDUI stream items and in-game tellraw.
+
+``TextDelivery`` is the ``EventSink`` handed to ``AgentApplication.submit``.
+It performs two independent jobs:
+
+* publish compact dictionaries on the connection's :class:`ConnectionEventBus`
+  for the DDUI ``host.events`` stream;
+* stream the same answer to the requesting player as tellraw.
+
+Tellraw flushes at sentence boundaries (or roughly every 80 characters) so a
+long answer starts appearing before the model finishes, while the completion
+event carries the merged text exactly once.  No keys, secrets or full usage
+dictionaries are published.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from mcbe_ws_sdk import FlowControlSettings
+from mcbe_ws_sdk.gateway.connection import ConnectionState
+
+from config.logging import get_logger
+from services.agent.events import (
+    AgentEvent,
+    RunCompleted,
+    RunFailed,
+    TextDelta,
+    ToolStatus,
+)
+from services.gateway.events import ConnectionEventBus
+from services.gateway.sink import build_outbound_delivery
+
+logger = get_logger(__name__)
+
+TellrawSender = Callable[[str, str], Awaitable[None]]
+
+_SENTENCE_BOUNDARIES = frozenset("。！？!?\n")
+_FLUSH_THRESHOLD = 80
+_TOOL_OBSERVE_NOTICE = "正在读取你的世界状态…"
+_DEFAULT_ERROR_COLOR = "§c"
+_INFO_COLOR = "§b"
+_TOOL_COLOR = "§7"
+
+
+def _compact_usage(usage: Any) -> dict[str, int]:
+    """Reduce a usage dict to ``{"i": input, "o": output}``."""
+    if not isinstance(usage, dict):
+        return {"i": 0, "o": 0}
+    input_tokens = usage.get("input_tokens")
+    if input_tokens is None:
+        input_tokens = usage.get("request_tokens", usage.get("i"))
+    output_tokens = usage.get("output_tokens")
+    if output_tokens is None:
+        output_tokens = usage.get("response_tokens", usage.get("o"))
+    return {"i": int(input_tokens or 0), "o": int(output_tokens or 0)}
+
+
+def make_tellraw_sender(
+    state: ConnectionState | None,
+    flow: FlowControlSettings,
+    *,
+    target: str,
+    log_raw: bool = False,
+) -> TellrawSender:
+    """Build an async ``(text, color)`` tellraw sender for one player."""
+
+    async def send(text: str, color: str = "") -> None:
+        if state is None:
+            return
+        delivery = build_outbound_delivery(state, flow, log_raw=log_raw)
+        if delivery is None:
+            return
+        try:
+            await delivery.send_tellraw(
+                text,
+                color=color,
+                source="agent",
+                target=target,
+            )
+        except Exception as exc:  # noqa: BLE001 - delivery is best effort
+            logger.warning(
+                "agent_tellraw_failed",
+                connection_id=str(state.id),
+                error_type=type(exc).__name__,
+            )
+
+    return send
+
+
+class TextDelivery:
+    """Translate one Agent run's events into stream items and tellraw."""
+
+    def __init__(
+        self,
+        *,
+        player_name: str,
+        conversation_id: str,
+        bus: ConnectionEventBus | None = None,
+        tellraw: TellrawSender | None = None,
+    ) -> None:
+        self._player_name = player_name
+        self._conversation_id = conversation_id
+        self._bus = bus
+        self._tellraw = tellraw
+        self._pending = ""
+        self._full = ""
+
+    async def __call__(self, event: AgentEvent) -> None:
+        await self.handle(event)
+
+    async def handle(self, event: AgentEvent) -> None:
+        if isinstance(event, TextDelta):
+            await self._on_delta(event)
+        elif isinstance(event, ToolStatus):
+            await self._on_tool(event)
+        elif isinstance(event, RunCompleted):
+            await self._on_completed(event)
+        elif isinstance(event, RunFailed):
+            await self._on_failed(event)
+
+    async def _on_delta(self, event: TextDelta) -> None:
+        self._full += event.text
+        self._pending += event.text
+        self._publish(
+            {
+                "type": "text.delta",
+                "player_name": event.player_name,
+                "conversation_id": event.conversation_id,
+                "response_id": event.response_id,
+                "text": event.text,
+            }
+        )
+        if self._should_flush(event.text):
+            await self._flush()
+
+    async def _on_tool(self, event: ToolStatus) -> None:
+        self._publish(
+            {
+                "type": "tool.status",
+                "player_name": event.player_name,
+                "conversation_id": event.conversation_id,
+                "response_id": event.response_id,
+                "tool_name": event.tool_name,
+                "state": event.state,
+                "detail": event.detail,
+            }
+        )
+        if event.state == "started" and event.tool_name == "get_player_snapshot":
+            await self._send_tellraw(_TOOL_OBSERVE_NOTICE, _TOOL_COLOR)
+
+    async def _on_completed(self, event: RunCompleted) -> None:
+        await self._flush()
+        if not self._full and event.text:
+            # Some non-streaming paths only surface the text on the final
+            # result; make sure the in-game answer is not lost.
+            await self._send_tellraw(event.text, "")
+        merged = self._full or event.text
+        self._publish(
+            {
+                "type": "text.done",
+                "player_name": event.player_name,
+                "conversation_id": event.conversation_id,
+                "response_id": event.response_id,
+                "text": merged,
+                "usage": _compact_usage(event.usage),
+            }
+        )
+
+    async def _on_failed(self, event: RunFailed) -> None:
+        await self._flush()
+        self._publish(
+            {
+                "type": "text.failed",
+                "player_name": event.player_name,
+                "conversation_id": event.conversation_id,
+                "response_id": event.response_id,
+                "code": event.code,
+                "message": event.message,
+            }
+        )
+        await self._send_tellraw(
+            f"{event.message}（{event.code}）", _DEFAULT_ERROR_COLOR
+        )
+
+    def _should_flush(self, latest: str) -> bool:
+        if any(char in _SENTENCE_BOUNDARIES for char in latest):
+            return True
+        return len(self._pending) >= _FLUSH_THRESHOLD
+
+    async def _flush(self) -> None:
+        if not self._pending:
+            return
+        text, self._pending = self._pending, ""
+        await self._send_tellraw(text, "")
+
+    async def _send_tellraw(self, text: str, color: str) -> None:
+        if self._tellraw is None:
+            return
+        await self._tellraw(text, color)
+
+    def _publish(self, item: dict[str, object]) -> None:
+        if self._bus is not None:
+            self._bus.publish(item)
+
+
+__all__ = ["TextDelivery", "make_tellraw_sender"]

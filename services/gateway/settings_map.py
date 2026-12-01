@@ -1,59 +1,45 @@
-"""Map host ``Settings`` onto mcbe-ws-sdk gateway configuration types."""
+"""Map host ``Settings`` onto mcbe-ws-sdk gateway configuration types.
+
+MCBEWS/2 owns the wire protocol, negotiation, chunking and delivery.  This
+module only translates the host's plain configuration values into the SDK's
+frozen value objects; it never imports V1 profiles or addon bridge types.
+"""
 
 from __future__ import annotations
 
 from mcbe_ws_sdk import (
-    AddonBridgeSettings,
     CommandRegistry,
+    DispatchSettings,
     FlowControlSettings,
     GatewaySettings,
-    McbewsV1Profile,
     MessageSurfaceConfig,
-    MinecraftProtocolHandler,
+    SendSchedulerSettings,
     WebsocketTransportConfig,
 )
 
 from config.settings import Settings
 
+_DELAY_KINDS = frozenset({"tellraw", "scriptevent"})
 
-def _text_resp_delay(settings: Settings) -> float:
+
+def _chunk_delays(settings: Settings) -> dict[str, float]:
+    """Keep only the delay kinds MCBEWS/2 delivery understands."""
     delays = settings.flow_control.chunk_delays
-    value = getattr(delays, "text_resp", None)
-    if value is None:
-        value = getattr(delays, "ai_resp", 0.15)
-    return float(value)
-
-
-def _text_resp_prelude_delay(settings: Settings) -> float:
-    delays = settings.flow_control.chunk_delays
-    value = getattr(delays, "text_resp_prelude", None)
-    if value is None:
-        value = getattr(delays, "ai_resp_prelude", 0.5)
-    return float(value)
+    return {
+        kind: float(delay)
+        for kind, delay in delays.items()
+        if kind in _DELAY_KINDS
+    }
 
 
 def build_gateway_settings(settings: Settings) -> GatewaySettings:
-    """Build SDK ``GatewaySettings`` from host application settings.
-
-    Protocol names always come from ``McbewsV1Profile`` defaults (mcbews v1).
-    Host ``addon.protocol`` is documentation/compat only and is not copied into
-    the profile, so old mcbeai namespaces cannot override runtime wire IDs.
-    """
-    text_resp = _text_resp_delay(settings)
-    delays = {
-        "tellraw": float(settings.flow_control.chunk_delays.tellraw),
-        "scriptevent": float(settings.flow_control.chunk_delays.scriptevent),
-        "text_resp": text_resp,
-    }
+    """Build SDK ``GatewaySettings`` from host application settings."""
+    flow_control = settings.flow_control
     flow = FlowControlSettings(
-        command_line_byte_budget=settings.flow_control.command_line_byte_budget,
-        max_chunk_content_length=settings.max_chunk_content_length,
-        chunk_sentence_mode=settings.chunk_sentence_mode,
-        chunk_delays=delays,
-    )
-    profile = McbewsV1Profile(
-        response_chunk_delay=text_resp,
-        response_prelude_delay=_text_resp_prelude_delay(settings),
+        command_line_byte_budget=flow_control.command_line_byte_budget,
+        max_chunk_content_length=flow_control.max_chunk_content_length,
+        chunk_sentence_mode=flow_control.chunk_sentence_mode,
+        chunk_delays=_chunk_delays(settings),
     )
     websocket = WebsocketTransportConfig(
         host=settings.host,
@@ -64,16 +50,21 @@ def build_gateway_settings(settings: Settings) -> GatewaySettings:
         max_size=settings.websocket.max_size,
         max_queue=settings.websocket.max_queue,
     )
-    addon = AddonBridgeSettings(profile=profile)
-    return GatewaySettings(flow=flow, addon=addon, websocket=websocket)
+    return GatewaySettings(
+        flow=flow,
+        websocket=websocket,
+        dispatch=DispatchSettings(),
+        send=SendSchedulerSettings(),
+    )
 
 
 def build_command_registry(settings: Settings) -> CommandRegistry:
-    """Construct SDK ``CommandRegistry`` from ``settings.minecraft.commands``."""
-    return CommandRegistry(commands_config=settings.minecraft.commands)
+    """Construct the SDK ``CommandRegistry`` from ``settings.minecraft.commands``."""
+    return CommandRegistry(commands_config=settings.minecraft.command_registry_config())
+
 
 def build_message_surface(settings: Settings) -> MessageSurfaceConfig:
-    """Map host ``settings.minecraft`` presentation strings onto SDK surface."""
+    """Map host presentation strings onto the SDK message surface."""
     mc = settings.minecraft
     return MessageSurfaceConfig(
         welcome_message_template=mc.welcome_message_template,
@@ -86,14 +77,8 @@ def build_message_surface(settings: Settings) -> MessageSurfaceConfig:
     )
 
 
-def build_protocol_handler(
-    settings: Settings,
-    *,
-    registry: CommandRegistry | None = None,
-) -> MinecraftProtocolHandler:
-    """Build SDK ``MinecraftProtocolHandler`` for welcome/status tellraw rendering."""
-    return MinecraftProtocolHandler(
-        registry if registry is not None else build_command_registry(settings),
-        build_message_surface(settings),
-    )
-
+__all__ = [
+    "build_command_registry",
+    "build_gateway_settings",
+    "build_message_surface",
+]

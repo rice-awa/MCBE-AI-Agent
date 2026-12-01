@@ -1,110 +1,144 @@
-"""Host gateway server: wires SDK McbeServerFacade with host brokers and hooks."""
+"""Host gateway server assembled on the MCBEWS/2 SDK entry point.
+
+``HostGatewayServer`` owns the host-side collaborators (sessions, event buses,
+business capabilities, command handlers and the connection hook) and starts
+:class:`mcbe_ws_sdk.McbeServer`.  It has no broker, no V1 profile and no addon
+bridge service: business flows through ``server.v2`` and the SDK's delivery.
+"""
 
 from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from typing import Any
 
-from mcbe_ws_sdk import AddonBridgeService, McbeServerFacade
+from mcbe_ws_sdk import McbeServer, V2Bridge
 
 from config.logging import get_logger
 from config.settings import Settings
-from core.queue import MessageBroker
+from services.agent.contracts import SnapshotBinding
 from services.auth.jwt_handler import JWTHandler
-from services.gateway.broker_bridge import BrokerResponseBridge
-from services.gateway.command_handlers import CommandHandlers
+from services.gateway.agent_gateway import V2SnapshotGateway
+from services.gateway.business import HostBusiness
+from services.gateway.command_handlers import HostCommandHandlers
+from services.gateway.events import EventBusRegistry
 from services.gateway.hook import HostConnectionHook
 from services.gateway.session_store import HostSessionStore
 from services.gateway.settings_map import (
     build_command_registry,
     build_gateway_settings,
-    build_protocol_handler,
+    build_message_surface,
 )
 from services.gateway.sink import HostResponseSink
-from services.gateway.ws_command_runner import WsCommandRunner
 
 logger = get_logger(__name__)
 
 
 class HostGatewayServer:
-    """Host-owned facade over ``McbeServerFacade`` with the same start/stop surface
-    as the legacy ``WebSocketServer``.
-    """
+    """Own the MCBEWS/2 server plus host application collaborators."""
 
     def __init__(
         self,
-        broker: MessageBroker,
         settings: Settings,
         jwt_handler: JWTHandler,
+        agent_app: Any,
+        snapshot_binding: SnapshotBinding,
     ) -> None:
-        self._broker = broker
         self._settings = settings
         self._jwt = jwt_handler
+        self._agent_app = agent_app
 
         self._gateway_settings = build_gateway_settings(settings)
-        self._addon = AddonBridgeService(self._gateway_settings.addon)
-        self._ws_commands = WsCommandRunner(
-            self._gateway_settings.flow,
-            timeout=settings.run_command_timeout,
-        )
-        self._sessions = HostSessionStore()
-        self._bridge = BrokerResponseBridge(
-            broker,
-            self._gateway_settings.flow,
-            self._ws_commands,
-            profile=self._gateway_settings.addon.profile,
-            log_raw=settings.enable_ws_raw_log,
-        )
+        self._flow = self._gateway_settings.flow
+        self._log_raw = settings.logging.enable_ws_raw_log
+
+        self._sessions = HostSessionStore(dev_mode=settings.dev_mode)
+        self._buses = EventBusRegistry()
+        self._v2 = V2Bridge()
+        self._snapshots = V2SnapshotGateway(self._v2)
+        # AgentApplication is constructed before the SDK server exists, so it
+        # receives a lazy SnapshotBinding that we resolve here.
+        snapshot_binding.bind(self._snapshots)
+
         self._registry = build_command_registry(settings)
-        self._protocol = build_protocol_handler(settings, registry=self._registry)
-        self._handlers = CommandHandlers(
-            broker,
-            settings,
-            jwt_handler,
-            self._sessions,
-            self._ws_commands,
-            self._addon,
-            self._protocol,
-            self._gateway_settings.flow,
-            log_raw=settings.enable_ws_raw_log,
+        self._surface = build_message_surface(settings)
+
+        self._handlers = HostCommandHandlers(
+            settings=settings,
+            jwt_handler=jwt_handler,
+            sessions=self._sessions,
+            buses=self._buses,
+            agent_app=agent_app,
+            flow=self._flow,
+            log_raw=self._log_raw,
         )
         self._hook = HostConnectionHook(
-            broker=broker,
             settings=settings,
             sessions=self._sessions,
-            bridge=self._bridge,
-            ws_commands=self._ws_commands,
-            addon=self._addon,
+            buses=self._buses,
             handlers=self._handlers,
-            protocol=self._protocol,
-            flow=self._gateway_settings.flow,
-            profile=self._gateway_settings.addon.profile,
-            log_raw=settings.enable_ws_raw_log,
+            agent_app=agent_app,
+            snapshots=self._snapshots,
+            flow=self._flow,
+            log_raw=self._log_raw,
         )
-        self._sink = HostResponseSink(
-            self._gateway_settings.flow,
-            log_raw_payloads=settings.enable_ws_raw_log,
-        )
-        self._facade = McbeServerFacade(
+        self._sink = HostResponseSink(self._flow, log_raw=self._log_raw)
+
+        self._server = McbeServer(
             settings=self._gateway_settings,
             hook=self._hook,
             sink=self._sink,
-            addon=self._addon,
             registry=self._registry,
+            surface=self._surface,
+            v2=self._v2,
         )
+        self._business = HostBusiness(
+            registry=self._v2.registry,
+            streams=self._v2.streams,
+            manager=self._server.manager,
+            sessions=self._sessions,
+            buses=self._buses,
+            agent_app=agent_app,
+            settings=settings,
+            flow=self._flow,
+            log_raw=self._log_raw,
+        )
+        self._business.register()
+
         self._task: asyncio.Task[None] | None = None
 
+    # -- read-only collaborators (tests / wiring) ------------------------------
+
     @property
-    def addon(self) -> AddonBridgeService:
-        return self._addon
+    def server(self) -> McbeServer:
+        return self._server
 
     @property
     def sessions(self) -> HostSessionStore:
         return self._sessions
 
     @property
-    def facade(self) -> McbeServerFacade:
-        return self._facade
+    def buses(self) -> EventBusRegistry:
+        return self._buses
+
+    @property
+    def handlers(self) -> HostCommandHandlers:
+        return self._handlers
+
+    @property
+    def business(self) -> HostBusiness:
+        return self._business
+
+    @property
+    def snapshots(self) -> V2SnapshotGateway:
+        return self._snapshots
+
+    @property
+    def snapshot_gateway(self) -> V2SnapshotGateway:
+        """The gateway bound into the Agent application's ``SnapshotBinding``."""
+        return self._snapshots
+
+    # -- lifetime -------------------------------------------------------------
 
     async def start(self) -> None:
         if self._settings.dev_mode:
@@ -115,9 +149,11 @@ class HostGatewayServer:
         if self._task is not None and not self._task.done():
             logger.warning("host_gateway_already_running")
             return
+        # ``Application.start()`` owns ``agent_app.start()``; the gateway only
+        # starts the SDK server so the application lifecycle has one owner.
         self._task = asyncio.create_task(
-            self._facade.run_lifetime(),
-            name="mcbe-facade",
+            self._server.run_lifetime(),
+            name="mcbe-server",
         )
         logger.info(
             "host_gateway_started",
@@ -128,7 +164,7 @@ class HostGatewayServer:
 
     async def stop(self) -> None:
         logger.info("stopping_host_gateway")
-        await self._facade.stop()
+        await self._server.stop()
         if self._task is not None:
             if not self._task.done():
                 self._task.cancel()
@@ -136,17 +172,15 @@ class HostGatewayServer:
                 await self._task
             self._task = None
 
-        # Best-effort cleanup of any lingering sessions if stop raced connections.
-        for session in list(self._sessions._sessions.values()):
-            cid = session.connection_id
+        for connection_id in self._sessions.ids():
             with suppress(Exception):
-                await self._bridge.stop(cid)
-            with suppress(Exception):
-                self._ws_commands.close_connection(cid)
-            with suppress(Exception):
-                self._addon.close_connection(cid)
-            with suppress(Exception):
-                self._broker.unregister_connection(cid)
-            self._sessions.remove(cid)
+                await self._agent_app.cancel_connection(connection_id)
+            self._buses.close(connection_id)
+            self._sessions.remove(connection_id)
+        with suppress(Exception):
+            await self._agent_app.shutdown()
 
         logger.info("host_gateway_stopped")
+
+
+__all__ = ["HostGatewayServer"]
