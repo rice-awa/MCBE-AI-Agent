@@ -3,12 +3,11 @@
 import hashlib
 import json
 import time
-from typing import Optional
 
 import jwt
 
-from config.settings import Settings
 from config.logging import get_logger
+from config.settings import Settings
 
 logger = get_logger(__name__)
 
@@ -29,7 +28,7 @@ class JWTHandler:
         """从文件加载令牌"""
         if self.token_file.exists():
             try:
-                with open(self.token_file, "r", encoding="utf-8") as f:
+                with open(self.token_file, encoding="utf-8") as f:
                     self.tokens = json.load(f)
                 logger.info("tokens_loaded", count=len(self.tokens))
             except Exception as e:
@@ -122,7 +121,7 @@ class JWTHandler:
         self._save_tokens()
         logger.info("token_saved", connection_uuid=connection_uuid)
 
-    def get_stored_token(self, connection_uuid: str) -> Optional[str]:
+    def get_stored_token(self, connection_uuid: str) -> str | None:
         """
         获取存储的令牌
 

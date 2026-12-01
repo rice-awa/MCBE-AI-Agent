@@ -1,30 +1,15 @@
-"""消息模型模块"""
+"""Minecraft 协议消息模型。"""
 
-from .messages import (
-    BaseMessage,
-    ChatRequest,
-    ChatResponse,
-    StreamChunk,
-    SystemNotification,
-    ErrorMessage,
-)
-from .minecraft import (
+from models.constants import DEFAULT_PLAYER_DISPLAY_NAME
+from models.minecraft import (
     MinecraftCommand,
     MinecraftMessage,
     PlayerMessageEvent,
 )
-from .agent import AgentDependencies, AgentResponse
 
 __all__ = [
-    "BaseMessage",
-    "ChatRequest",
-    "ChatResponse",
-    "StreamChunk",
-    "SystemNotification",
-    "ErrorMessage",
+    "DEFAULT_PLAYER_DISPLAY_NAME",
     "MinecraftCommand",
     "MinecraftMessage",
     "PlayerMessageEvent",
-    "AgentDependencies",
-    "AgentResponse",
 ]

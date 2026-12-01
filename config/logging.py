@@ -4,13 +4,14 @@ import logging
 import sys
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
+from typing import Any, cast
 
 import structlog
 
 from config.settings import Settings, get_settings
 
 
-def _build_shared_processors() -> list:
+def _build_shared_processors() -> list[Any]:
     return [
         structlog.contextvars.merge_contextvars,
         structlog.stdlib.add_logger_name,
@@ -23,11 +24,18 @@ def _build_shared_processors() -> list:
 
 
 def _build_renderer(colors: bool) -> structlog.types.Processor:
-    return structlog.dev.ConsoleRenderer(
-        colors=colors,
-        pad_level=False,
-        pad_event=False,
-    )
+    try:
+        return structlog.dev.ConsoleRenderer(
+            colors=colors,
+            pad_level=False,
+            pad_event_to=0,
+        )
+    except TypeError:  # pragma: no cover - older structlog
+        return structlog.dev.ConsoleRenderer(
+            colors=colors,
+            pad_level=False,
+            pad_event=False,
+        )
 
 
 def _create_daily_file_handler(
@@ -89,15 +97,16 @@ def setup_logging(
             兼容 cli.py 旧调用方式），未提供时回退到 settings 顶层扁平字段。
     """
     settings = settings or get_settings()
-    level_name = log_level if log_level is not None else settings.log_level
+    log_cfg = settings.logging
+    level_name = log_level if log_level is not None else log_cfg.level
     file_logging = (
-        enable_file_logging if enable_file_logging is not None else settings.enable_file_logging
+        enable_file_logging if enable_file_logging is not None else log_cfg.enable_file_logging
     )
     ws_raw_enabled = (
-        enable_ws_raw_log if enable_ws_raw_log is not None else settings.enable_ws_raw_log
+        enable_ws_raw_log if enable_ws_raw_log is not None else log_cfg.enable_ws_raw_log
     )
     llm_raw_enabled = (
-        enable_llm_raw_log if enable_llm_raw_log is not None else settings.enable_llm_raw_log
+        enable_llm_raw_log if enable_llm_raw_log is not None else log_cfg.enable_llm_raw_log
     )
 
     level = getattr(logging, level_name)
@@ -136,7 +145,6 @@ def setup_logging(
 
     # 文件日志 - 与控制台风格一致（去除颜色）
     if file_logging:
-        log_cfg = settings.logging
         log_dir = Path(log_cfg.log_dir)
         log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -201,4 +209,4 @@ def setup_logging(
 
 def get_logger(name: str | None = None) -> structlog.BoundLogger:
     """获取日志记录器"""
-    return structlog.get_logger(name)
+    return cast(structlog.BoundLogger, structlog.get_logger(name))
