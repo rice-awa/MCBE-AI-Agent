@@ -34,7 +34,7 @@
 | `python -m mypy --explicit-package-bases cli.py config core models services` | **Success: no issues found in 33 source files** |
 | `python tools/check_sdk_wheel.py --wheel mcbe_ws_sdk-0.3.1-py3-none-any.whl` | **passed**（wheel metadata、MCBEWS/2 manifest、V1 符号已删除、import 非 nested checkout） |
 | `cd MCBE-AI-Agent-addon && node scripts/check-sdk.mjs` | **passed**（同 tag SDK TS 源可用） |
-| `cd MCBE-AI-Agent-addon && pnpm test` | **83 passed**（9 test files） |
+| `cd MCBE-AI-Agent-addon && pnpm test` | **86 passed**（9 test files，最终 HEAD 复跑） |
 | `cd MCBE-AI-Agent-addon && pnpm build` | **通过**（tsc + bundle） |
 | `python cli.py --help` / `serve --help` | 正常 |
 

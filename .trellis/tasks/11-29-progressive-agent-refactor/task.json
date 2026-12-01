@@ -35,7 +35,7 @@
     "config/settings.py",
     "MCBE-AI-Agent-addon/scripts"
   ],
-  "notes": "2026-12-01 路线修订：撤销 10-02 四协议计划（提交 d390778，revert 8c7c9e6），四协议设计并入本任务。用户确认：MCBEWS/2 不向后兼容；不做独立解耦阶段；提交文档与现有改动后在 dev 开 refactor/agent-core；最小 Agent 保留连续对话、上下文管理和一个本人快照工具；多供应商按 Pydantic AI 原生 Model/Provider 覆盖四种协议；旧 history 不读取。\n2026-12-02 完成：MCBEWS/2 + 最小 Agent 全部落盘（未 push）。阶段 1 基线 9476278；依赖提交 5bbe1e5 / 25d1254 / 67413d4 / 9f39a0c / 9476278 / 8638495。Python 65 passed、ruff/mypy 通过、SDK wheel 契约通过；Addon 83 passed + build 通过。真实 MCBE / 真实 provider 未实机验证，详见 milestone-report.md。",
+  "notes": "2026-12-01 路线修订：撤销 10-02 四协议计划（提交 d390778，revert 8c7c9e6），四协议设计并入本任务。用户确认：MCBEWS/2 不向后兼容；不做独立解耦阶段；提交文档与现有改动后在 dev 开 refactor/agent-core；最小 Agent 保留连续对话、上下文管理和一个本人快照工具；多供应商按 Pydantic AI 原生 Model/Provider 覆盖四种协议；旧 history 不读取。\n2026-12-02 完成：MCBEWS/2 + 最小 Agent 全部落盘（未 push）。阶段 1 基线 9476278；依赖提交 5bbe1e5 / 25d1254 / 67413d4 / 9f39a0c / 9476278 / 8638495。Python 65 passed、ruff/mypy 通过、SDK wheel 契约通过；Addon 86 passed + build 通过。真实 MCBE / 真实 provider 未实机验证，详见 milestone-report.md。",
   "meta": {
     "route_revision": "2026-12-01",
     "superseded_commit": "d390778",
