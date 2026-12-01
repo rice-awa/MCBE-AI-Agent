@@ -1,0 +1,142 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { __resetMinecraftServerMock } from "@minecraft/server";
+
+import { isReady, resetHostClientForTests } from "../../scripts/bridge/hostClient";
+
+const mocks = vi.hoisted(() => ({
+  registrations: new Map<string, { handler: (...args: unknown[]) => unknown; options?: { replace?: boolean } }>(),
+}));
+
+vi.mock("../../scripts/bridge/sdk", () => ({
+  registerCapability: (name: string, handler: (...args: unknown[]) => unknown, options?: { replace?: boolean }) => {
+    mocks.registrations.set(name, { handler, options });
+    return { name };
+  },
+}));
+
+import { configureProduct } from "../../scripts/bootstrap";
+
+type FakeStream = {
+  cancelled: boolean;
+  cancel(): void;
+  [Symbol.asyncIterator](): FakeStream;
+  next(): Promise<IteratorResult<unknown>>;
+};
+
+function createOpenStream(): FakeStream {
+  let finish: ((result: IteratorResult<unknown>) => void) | null = null;
+  const stream: FakeStream = {
+    cancelled: false,
+    cancel() {
+      this.cancelled = true;
+      finish?.({ done: true, value: undefined });
+      finish = null;
+    },
+    [Symbol.asyncIterator]() {
+      return this;
+    },
+    next() {
+      return new Promise<IteratorResult<unknown>>((resolve) => {
+        finish = resolve;
+      });
+    },
+  };
+  return stream;
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+describe("product bootstrap", () => {
+  beforeEach(() => {
+    mocks.registrations.clear();
+    resetHostClientForTests();
+    __resetMinecraftServerMock();
+  });
+
+  it("registers host.ready and rejects write-world/inventory capabilities", () => {
+    configureProduct();
+
+    expect([...mocks.registrations.keys()].sort()).toEqual(
+      ["get_inventory_snapshot", "host.ready", "run_world_command"].sort()
+    );
+    expect(mocks.registrations.get("host.ready")?.options?.replace).toBe(true);
+    expect(mocks.registrations.get("run_world_command")?.options?.replace).toBe(true);
+    expect(mocks.registrations.get("get_inventory_snapshot")?.options?.replace).toBe(true);
+
+    const rejected = mocks.registrations.get("run_world_command")?.handler("run_world_command", {}, {});
+    expect(rejected).toMatchObject({ ok: false, error: { code: "UNSUPPORTED_CAPABILITY" } });
+  });
+
+  it("binds the endpoint and opens host.events on host.ready, rebinding on reconnect", async () => {
+    configureProduct();
+    const first = createOpenStream();
+    const second = createOpenStream();
+    const streams = [first, second];
+    let index = 0;
+    const client = {
+      request: async () => ({}),
+      stream: async () => streams[Math.min(index++, streams.length - 1)],
+    };
+
+    const ready = mocks.registrations.get("host.ready")?.handler;
+    expect(ready).toBeTypeOf("function");
+
+    expect(await Promise.resolve(ready!("host.ready", {}, { client }))).toEqual({ ok: true });
+    expect(isReady()).toBe(true);
+    await flush();
+    expect(first.cancelled).toBe(false);
+
+    expect(await Promise.resolve(ready!("host.ready", {}, { client }))).toEqual({ ok: true });
+    await flush();
+    expect(first.cancelled).toBe(true);
+  });
+
+  it("rejects host.ready without an endpoint client", async () => {
+    configureProduct();
+    const ready = mocks.registrations.get("host.ready")?.handler;
+    expect(await Promise.resolve(ready!("host.ready", {}, {}))).toMatchObject({ ok: false });
+  });
+
+  it("unbinds the endpoint when opening the event stream fails", async () => {
+    configureProduct();
+    const client = {
+      request: async () => ({}),
+      stream: async () => {
+        throw new Error("host.events unavailable");
+      },
+    };
+    const ready = mocks.registrations.get("host.ready")?.handler;
+
+    // Binding is synchronous; the stream-open rejection is delivered on a later
+    // microtask. Assert both moments explicitly instead of relying on await order.
+    expect(ready!("host.ready", {}, { client })).toEqual({ ok: true });
+    expect(isReady()).toBe(true);
+
+    await flush();
+
+    expect(isReady()).toBe(false);
+  });
+
+  it("unbinds the endpoint when the event stream ends", async () => {
+    configureProduct();
+    const client = {
+      request: async () => ({}),
+      stream: async () => ({
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+        next: async () => ({ done: true, value: undefined }),
+      }),
+    };
+    const ready = mocks.registrations.get("host.ready")?.handler;
+
+    // The stream ends asynchronously; binding happens before the first read.
+    expect(ready!("host.ready", {}, { client })).toEqual({ ok: true });
+    expect(isReady()).toBe(true);
+
+    await flush();
+
+    expect(isReady()).toBe(false);
+  });
+});

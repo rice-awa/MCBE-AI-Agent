@@ -13,13 +13,17 @@ import { showSessionFilesPanel } from "./panels/sessionFilesPanel";
 import { loadAgentUiState, saveAgentUiState } from "./storage";
 import type { AgentUiStateV2 } from "./state";
 import { recordUiOpened } from "./stats";
-import { setActiveUiState, clearActiveUiState } from "../bridge/responseSync";
+import { isReady } from "../bridge/hostClient";
+import { setActiveUiState, clearActiveUiState } from "../bridge/hostSync";
 
 const OPEN_COOLDOWN_TICKS = 20;
 const lastOpenedTicks = new Map<string, number>();
 const openPanels = new Set<string>();
+let isUiEntryRegistered = false;
 
 export function registerUiEntry(): void {
+  if (isUiEntryRegistered) return;
+  isUiEntryRegistered = true;
   world.afterEvents.itemUse.subscribe((event) => {
     if (!isUiTriggerItem(event.itemStack.typeId)) {
       return;
@@ -48,6 +52,11 @@ export function registerUiEntry(): void {
 export async function openAgentUi(player: Player): Promise<void> {
   if (openPanels.has(player.id)) {
     player.sendMessage("MCBE AI Agent: 面板已打开。");
+    return;
+  }
+
+  if (!isReady()) {
+    player.sendMessage("MCBE AI Agent: 尚未连接 AI 服务，请等待连接就绪后再试。");
     return;
   }
 

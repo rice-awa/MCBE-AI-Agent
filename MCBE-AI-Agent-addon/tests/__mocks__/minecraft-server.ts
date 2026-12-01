@@ -31,10 +31,13 @@ export const system = {
   runInterval: () => {},
   runTimeout: (callback: () => void, ticks: number) => {
     const id = nextTimerId++;
-    const timer = setTimeout(() => {
-      timers.delete(id);
-      callback();
-    }, Math.max(0, ticks) * 1);
+    const timer = setTimeout(
+      () => {
+        timers.delete(id);
+        callback();
+      },
+      Math.max(0, ticks) * 1
+    );
     timers.set(id, timer);
     return id;
   },
@@ -265,7 +268,7 @@ const players: Array<{
 
 /**
  * Reset player list, block store and scriptevent subscribers between tests
- * (DDUI panel tests and responseSync tests).
+ * (DDUI panel tests and host event sync tests).
  */
 export function __resetMinecraftServerMock(): void {
   players.length = 0;
@@ -346,6 +349,10 @@ function createDimension(id: string) {
 export const world = {
   afterEvents: {
     itemUse: {
+      subscribe: () => {},
+      unsubscribe: () => {},
+    },
+    playerLeave: {
       subscribe: () => {},
       unsubscribe: () => {},
     },

@@ -2,27 +2,27 @@
 
 MCBE AI Agent 的 Minecraft Bedrock 侧组件：提供脚本桥接（Script Bridge）与游戏内聊天 UI，通过 WebSocket 与 Python 服务端（`/wsserver`）通信。
 
-完整的系统说明、安装与使用文档见仓库根目录 [README](../README.md) 与 [docs/addon-bridge-protocol.md](../docs/addon-bridge-protocol.md)。
+完整的系统说明、安装与使用文档见仓库根目录 [README](../README.md) 与
+[docs/development.md](../docs/development.md)。
 
 ## 功能
 
-- **脚本桥接**：游戏内 `AGENT` 命令与 Python 服务端之间的双向消息桥（线协议 `mcbews v1`：`mcbews:bridge_req` / `mcbews:text_resp` / `MCBEWS|*`）
-- **游戏内 UI**：聊天面板、DDUi 消息展示与命令输入
+- **脚本桥接**：在 MCBEWS/2（`mcbews:negotiate_v2` / `mcbews:packet_v2`）上与 Python 服务端双向通信
+- **游戏内 UI**：聊天面板、会话列表/切换、已保存会话、统计与流式文本展示
 
-## MCBEWS/1 契约
+## MCBEWS/2 契约
 
-协议资产由 SDK `0.2.1` wheel 提供；本 Addon 的 `scripts/bridge/protocol.generated.ts`
-是同步后的投影。兼容线为 `MCBEWS/1`，另有四个独立的 schema/persistence 轴：capability
-request schema `2`、session schema `1`、text response framing `1`、DDUI persistence `2`。其中 persistence `2` 是玩家
-DynamicProperty 的 per-conversation 状态格式，不宣称当前运行时已提供官方 DDUI API。
+本 Addon 不内置线协议实现。它直接引用同一 tag 的 SDK addon TypeScript 源
+（`mcbe-ws-sdk/addon/scripts/**`）获得 `startAddon`、`registerCapability`、
+`getV2Endpoint` 与 `registerV2Stream`；编解码、分片、重组和协议协商都由 SDK 拥有。
+`scripts/check-sdk.mjs`（`pnpm protocol:check`）只校验该源码可用，不同步协议资产。
 
-UI Chat 始终携带真实 `player_name` 与当前 `cid`；text response 的 `cid`/标题在同一响应中保持
-一致，token usage `{i,o}` 只在完成帧出现。Session response 是单帧原子 JSON，超出实测
-`461` 字节命令预算时返回结构化 `SESSION_RESPONSE_TOO_LARGE`，不会等待碎 JSON。
+连接必须完成协商进入 `READY_V2` 后业务才执行；旧 MCBEWS/1 路由会被拒绝且无业务副作用。
+产品只暴露宿主业务方法（聊天提交、会话管理、文本事件流）与 SDK 默认的
+`get_player_snapshot`；`run_world_command`、`get_inventory_snapshot` 等写世界/背包能力
+被显式拒绝。DDUI 状态是玩家 DynamicProperty 的 per-conversation 格式，版本为 `2`。
 
-能力广告中的 `multiblock_placement=command_fallback` 只表示宿主可以在安全策略与审批允许时
-走原生命令回退；它不是 Addon 直接成功完成多格方块的声明。配置里的 `addon.protocol.*`
-是 deprecated/ignored 镜像，运行时 wire 值由 SDK manifest 决定。
+`host.events` 流按连接消费，面板关闭后仍写入历史；重连时重新绑定并重开流，不重放旧请求。
 
 ## 构建与部署
 
@@ -43,12 +43,13 @@ pnpm local-deploy
 
 `local-deploy` 支持 `--watch` 模式监听变更自动编译部署。
 
-发布顺序：先在 SDK 仓库合并并发布 `v0.2.1`，验证 PyPI wheel artifact 与 wheel-installed
-contract，再合并/发布 Host 和产品 Addon。本仓库不在此处宣称 SDK 已发布。
+发布顺序：Host、Python SDK wheel、本 Addon 与它引用的 TS SDK 源必须来自同一发布版本；
+先验证 SDK 产物，再合并/发布 Host 和产品 Addon。本仓库不在此处宣称 SDK 已发布。
 
-发布前真实 MCBE smoke 需覆盖：`sender`/ScriptEvent source、可信 `MCBEWS_BRIDGE` 与业务
-owner 分离、CJK+emoji 与 `461` 字节预算、长 session 的单帧/超限错误、approval owner/批次
-以及断线 task cleanup。详见 [根协议文档](../docs/addon-bridge-protocol.md)。
+发布前真实 MCBE smoke 需覆盖：`READY_V2` 后业务才执行、共享连接下的两名玩家、
+CJK+emoji 分片、`get_player_snapshot` 往返、断线重连不重放，以及旧 Addon/无 Addon 被拒绝。
+自动化测试不等于实机通过。协议细节以 `mcbe-ws-sdk` 的 MCBEWS/2 文档和本仓库
+`docs/development.md` 为准。
 
 ## 版本
 

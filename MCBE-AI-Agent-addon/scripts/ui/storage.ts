@@ -1,6 +1,5 @@
-import type { AgentUiSettingsV2, AgentUiStateV2, ApprovalInfo, BridgeStatus, ConversationBucket } from "./state";
-import { createAgentUiStateV2 } from "./state";
-import { DDUI_PERSISTENCE_VERSION } from "../bridge/protocol";
+import type { AgentUiSettingsV2, AgentUiStateV2, BridgeStatus, ConversationBucket } from "./state";
+import { createAgentUiStateV2, DDUI_PERSISTENCE_VERSION } from "./state";
 import type { HistoryItem } from "./history";
 import type { AgentUiStats } from "./stats";
 
@@ -17,13 +16,11 @@ type DynamicPropertyOwner = {
   setDynamicProperty(identifier: string, value?: string): void;
 };
 
-/** v1 persisted format (legacy) — used its own full settings type */
+/** v1 persisted format (legacy) — read-only; extra fields are ignored. */
 type PersistedAgentUiSettingsV1 = {
-  autoSaveHistory?: boolean;
   maxHistoryItems?: number;
   showToolEvents?: boolean;
   responsePreviewLength?: number;
-  defaultDelivery?: string;
 };
 
 type PersistedAgentUiStateV1 = {
@@ -37,7 +34,9 @@ type PersistedAgentUiStateV1 = {
 /** v2 persisted format — per-conversation buckets */
 type PersistedConversationBucketV2 = {
   id: string;
-  shortId: number;
+  /** Older builds persisted a numeric `shortId`; still tolerated on read. */
+  shortId?: number;
+  shortLabel?: string;
   title: string;
   history: HistoryItem[];
   lastActiveAt: number;
@@ -51,7 +50,6 @@ type PersistedAgentUiStateV2 = {
   settings: Partial<AgentUiSettingsV2>;
   stats?: Partial<AgentUiStats>;
   bridgeStatus?: BridgeStatus;
-  pendingApprovals?: ApprovalInfo[];
 };
 
 export type SaveAgentUiStateResult = { ok: true } | { ok: false; error: unknown };
@@ -80,14 +78,14 @@ export function loadAgentUiState(owner: DynamicPropertyOwner): AgentUiStateV2 {
     for (const bucket of v2.conversations ?? []) {
       conversations[bucket.id] = {
         id: bucket.id,
-        shortId: bucket.shortId ?? 0,
+        shortLabel: normalizeShortLabel(bucket.shortLabel, bucket.shortId),
         title: bucket.title ?? "",
         history: normalizeHistory(bucket.history),
         lastActiveAt: bucket.lastActiveAt ?? Date.now(),
       };
     }
     if (!conversations.default) {
-      conversations.default = { id: "default", shortId: 0, title: "", history: [], lastActiveAt: Date.now() };
+      conversations.default = { id: "default", shortLabel: "", title: "", history: [], lastActiveAt: Date.now() };
     }
 
     const order = v2.conversationOrder?.length ? v2.conversationOrder : ["default"];
@@ -104,13 +102,12 @@ export function loadAgentUiState(owner: DynamicPropertyOwner): AgentUiStateV2 {
     const rawStats = normalizeStatsV2(v2.stats);
     state.stats = {
       ...state.stats,
-      ...rawStats,
+      ...definedStats(rawStats),
       localHistoryCount: Math.min(
         normalizeNonNegativeNumber(rawStats.localHistoryCount) ?? activeHistoryLen,
         activeHistoryLen
       ),
     };
-    state.pendingApprovals = normalizeApprovals(v2.pendingApprovals);
 
     return state;
   } catch {
@@ -126,7 +123,7 @@ function migrateV1ToV2(v1: PersistedAgentUiStateV1): AgentUiStateV2 {
   const history = normalizeHistory(v1.history);
   state.conversations.default = {
     id: "default",
-    shortId: 0,
+    shortLabel: "",
     title: "",
     history,
     lastActiveAt: Date.now(),
@@ -137,7 +134,7 @@ function migrateV1ToV2(v1: PersistedAgentUiStateV1): AgentUiStateV2 {
   const rawStats = normalizeStatsV2(v1.stats);
   state.stats = {
     ...state.stats,
-    ...rawStats,
+    ...definedStats(rawStats),
     localHistoryCount: Math.min(
       normalizeNonNegativeNumber(rawStats.localHistoryCount) ?? history.length,
       history.length
@@ -159,37 +156,13 @@ function normalizeBridgeStatus(status: unknown): BridgeStatus | undefined {
     : undefined;
 }
 
-/**
- * Normalize persisted pending approvals (array) into a Map keyed by approval_id.
- */
-function normalizeApprovals(value: unknown): Map<string, ApprovalInfo> {
-  const map = new Map<string, ApprovalInfo>();
-  if (!Array.isArray(value)) return map;
-  for (const entry of value) {
-    if (entry === null || typeof entry !== "object") continue;
-    const candidate = entry as Partial<ApprovalInfo>;
-    if (typeof candidate.approval_id !== "string" || !candidate.approval_id.trim()) continue;
-    map.set(candidate.approval_id, candidate as ApprovalInfo);
-  }
-  return map;
-}
-
+/** Unknown/legacy settings objects are tolerated; only `showToolEvents` survives. */
 function normalizeSettingsV2(settings: Partial<AgentUiSettingsV2> | undefined): AgentUiSettingsV2 {
   if (settings === undefined || typeof settings !== "object") {
-    return {
-      autoSaveHistory: true,
-      showToolEvents: false,
-      defaultDelivery: "tellraw",
-    };
+    return { showToolEvents: false };
   }
-
   return {
-    autoSaveHistory: typeof settings.autoSaveHistory === "boolean" ? settings.autoSaveHistory : true,
     showToolEvents: typeof settings.showToolEvents === "boolean" ? settings.showToolEvents : false,
-    defaultDelivery:
-      settings.defaultDelivery === "tellraw" || settings.defaultDelivery === "scriptevent"
-        ? settings.defaultDelivery
-        : "tellraw",
   };
 }
 
@@ -238,7 +211,25 @@ function normalizeStatsV2(stats: Partial<AgentUiStats> | undefined): Partial<Age
     roundInputTokens: normalizeNonNegativeNumber(stats.roundInputTokens),
     roundOutputTokens: normalizeNonNegativeNumber(stats.roundOutputTokens),
     roundTokensCombined: normalizeNonNegativeNumber(stats.roundTokensCombined),
+    totalMessages: normalizeNonNegativeNumber(stats.totalMessages),
   };
+}
+
+/**
+ * Normalize the persisted short conversation label.
+ *
+ * Current builds persist `shortLabel` as the host's opaque string; older
+ * builds persisted a numeric `shortId`, which is kept as its decimal string.
+ */
+function normalizeShortLabel(label: unknown, legacyShortId: unknown): string {
+  if (typeof label === "string") return label;
+  if (typeof legacyShortId === "number" && Number.isFinite(legacyShortId)) return String(legacyShortId);
+  return "";
+}
+
+/** Drop normalized fields that were absent so they do not clobber defaults. */
+function definedStats(stats: Partial<AgentUiStats>): Partial<AgentUiStats> {
+  return Object.fromEntries(Object.entries(stats).filter(([, value]) => value !== undefined)) as Partial<AgentUiStats>;
 }
 
 function isHistoryRole(value: unknown): value is HistoryItem["role"] {
@@ -270,7 +261,7 @@ export function saveAgentUiState(owner: DynamicPropertyOwner, state: AgentUiStat
       if (!bucket) continue;
       buckets.push({
         id: bucket.id,
-        shortId: bucket.shortId,
+        shortLabel: bucket.shortLabel,
         title: bucket.title,
         history: bucket.history.slice(-PERSISTED_HISTORY_LIMIT),
         lastActiveAt: bucket.lastActiveAt,
@@ -288,7 +279,6 @@ export function saveAgentUiState(owner: DynamicPropertyOwner, state: AgentUiStat
       settings: state.settings,
       stats: state.stats,
       bridgeStatus: state.bridgeStatus.getData(),
-      pendingApprovals: Array.from(state.pendingApprovals.values()),
     };
 
     owner.setDynamicProperty(AGENT_UI_STATE_PROPERTY_KEY, JSON.stringify(persisted));

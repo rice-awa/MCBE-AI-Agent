@@ -3,18 +3,37 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { __resetMinecraftServerMock, __setMockPlayers } from "@minecraft/server";
 import { __getLastCustomForm, __resetDduiMock, __setNextCustomFormInteraction } from "@minecraft/server-ui";
 
-import { TOOL_PLAYER_NAME } from "../../scripts/bridge/constants";
+import { bind, resetHostClientForTests } from "../../scripts/bridge/hostClient";
 import { showAgentConsole } from "../../scripts/ui/panels/agentConsole";
 import { CLOSE_ROUTE } from "../../scripts/ui/panels/routes";
 import { createAgentUiStateV2 } from "../../scripts/ui/state";
 import type { AgentUiStateV2 } from "../../scripts/ui/state";
 import { AGENT_UI_STATE_PROPERTY_KEY } from "../../scripts/ui/storage";
 
+function envelope(result: Record<string, unknown>): Record<string, unknown> {
+  return { v: "MCBEWS/2", kind: "response", id: "p.epoch.1", result };
+}
+
+function bindAcceptingClient() {
+  bind({
+    request: async () => envelope({ ok: true, accepted: true, reason: "ACCEPTED", response_id: "resp-1" }),
+    stream: async () => ({
+      [Symbol.asyncIterator]() {
+        return {
+          next: async () => ({ done: true, value: undefined }),
+        };
+      },
+    }),
+  });
+}
+
 describe("agent console panel", () => {
   beforeEach(() => {
     __resetDduiMock();
     __resetMinecraftServerMock();
-    __setMockPlayers([createToolPlayer()]);
+    __setMockPlayers([]);
+    resetHostClientForTests();
+    bindAcceptingClient();
   });
 
   it("sends a message from the main panel without closing it", async () => {
@@ -44,6 +63,28 @@ describe("agent console panel", () => {
     expect(player.messages).toContain("MCBE AI Agent: 消息已发送至 AI 服务。");
   });
 
+  it("does not echo the user line when the host rejects the submit", async () => {
+    resetHostClientForTests();
+    bind({
+      request: async () => envelope({ ok: true, accepted: false, reason: "BUSY", response_id: null }),
+      stream: async () => ({
+        [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+      }),
+    });
+    __setNextCustomFormInteraction({ clickButtonLabel: "发送", fieldValues: { 消息内容: "你好" } });
+
+    const player = createFakePlayer();
+    const uiState = createAgentUiStateV2();
+    await showAgentConsole(player, uiState);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(uiState.conversations.default.history).toHaveLength(0);
+    expect(uiState.bridgeStatus.getData()).toBe("error");
+    expect(player.messages.join("\n")).toContain("AI 正忙");
+    // The text is restored for retry.
+    expect(__getLastCustomForm()?.getFieldData("消息内容")).toBe("你好");
+  });
+
   it("shows all expected buttons on the main panel", async () => {
     await showAgentConsole(createFakePlayer(), createAgentUiStateV2());
 
@@ -51,15 +92,7 @@ describe("agent console panel", () => {
       ?.getComponents()
       .filter((component) => component.startsWith("button:"));
 
-    expect(buttons).toEqual([
-      "button:切换",
-      "button:发送",
-      "button:新会话",
-      "button:全部对话",
-      "button:更多",
-      "button:同意",
-      "button:拒绝",
-    ]);
+    expect(buttons).toEqual(["button:切换", "button:发送", "button:新会话", "button:全部对话", "button:更多"]);
   });
 
   it("routes to the conversation list from the 切换 button", async () => {
@@ -170,12 +203,5 @@ function createFakePlayer(initialProperties: Record<string, unknown> = {}) {
     sendMessage(message: string) {
       messages.push(message);
     },
-  };
-}
-
-function createToolPlayer() {
-  return {
-    name: TOOL_PLAYER_NAME,
-    runCommand: () => ({ successCount: 1 }),
   };
 }

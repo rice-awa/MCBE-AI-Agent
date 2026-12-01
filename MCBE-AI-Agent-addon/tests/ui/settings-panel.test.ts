@@ -11,45 +11,41 @@ describe("settings panel", () => {
     __resetDduiMock();
   });
 
-  it("saves updated settings through the DDUI save action", async () => {
+  it("only exposes the tool-event preference", async () => {
+    await showSettingsPanel(createFakePlayer(), createAgentUiStateV2());
+
+    const form = __getLastCustomForm();
+    const toggles = form?.getComponents().filter((component) => component === "toggle") ?? [];
+    expect(toggles).toHaveLength(1);
+    expect(form?.getComponents().some((component) => component === "dropdown")).toBe(false);
+  });
+
+  it("saves the tool-event preference through the DDUI save action", async () => {
     __setNextCustomFormInteraction({
       clickButtonLabel: "保存",
       autoCloseAfterButtonClick: true,
       fieldValues: {
-        自动保存历史: false,
-        显示工具事件: false,
-        默认响应方式: 1,
+        显示工具事件: true,
       },
     });
 
     const player = createFakePlayer();
     const uiState = createAgentUiStateV2();
-    uiState.conversations.default.history = Array.from({ length: 5 }, (_, index) => ({
-      id: `history-${index}`,
-      role: "user" as const,
-      content: `message-${index}`,
-      createdAt: index,
-      source: "ui" as const,
-    }));
-    uiState.stats.localHistoryCount = uiState.conversations.default.history.length;
+    expect(uiState.settings.showToolEvents).toBe(false);
 
     const route = await showSettingsPanel(player, uiState);
 
     expect(route).toEqual({ panel: "main" });
-    expect(uiState.settings).toMatchObject({
-      autoSaveHistory: false,
-      showToolEvents: false,
-      defaultDelivery: "scriptevent",
-    });
+    expect(uiState.settings.showToolEvents).toBe(true);
     expect(player.messages).toContain("MCBE AI Agent: 设置已保存。");
 
     const persisted = JSON.parse(String(player.getDynamicProperty(AGENT_UI_STATE_PROPERTY_KEY)));
-    expect(persisted.settings.defaultDelivery).toBe("scriptevent");
+    expect(persisted.settings).toEqual({ showToolEvents: true });
   });
 
-  it("clears local history from settings", async () => {
+  it("clears the local display history from settings", async () => {
     __setNextCustomFormInteraction({
-      clickButtonLabel: "清空历史",
+      clickButtonLabel: "清空本地显示记录",
       autoCloseAfterButtonClick: true,
     });
 
@@ -65,7 +61,6 @@ describe("settings panel", () => {
       },
     ];
     uiState.stats.localHistoryCount = 1;
-    uiState.lastPrompt.setData("hello");
     uiState.lastResponsePreview.setData("world");
 
     const route = await showSettingsPanel(player, uiState);
@@ -74,7 +69,7 @@ describe("settings panel", () => {
     expect(uiState.conversations.default.history).toEqual([]);
     expect(uiState.stats.localHistoryCount).toBe(0);
     expect(uiState.lastResponsePreview.getData()).toBe("");
-    expect(player.messages).toContain("MCBE AI Agent: 本地聊天记录已清空。");
+    expect(player.messages).toContain("MCBE AI Agent: 本地聊天显示记录已清空。");
 
     const persisted = JSON.parse(String(player.getDynamicProperty(AGENT_UI_STATE_PROPERTY_KEY)));
     expect(persisted.conversations[0].history).toEqual([]);
@@ -82,27 +77,15 @@ describe("settings panel", () => {
   });
 
   it("returns to the main panel when the player dismisses settings", async () => {
-    __setNextCustomFormInteraction({
-      closeReason: "UserClose",
-    });
+    __setNextCustomFormInteraction({ closeReason: "UserClose" });
 
     const route = await showSettingsPanel(createFakePlayer(), createAgentUiStateV2());
 
     expect(route).toEqual({ panel: "main" });
   });
 
-  it("adds spacing between setting groups", async () => {
-    await showSettingsPanel(createFakePlayer(), createAgentUiStateV2());
-
-    const form = __getLastCustomForm();
-
-    expect(form?.getComponents().filter((component) => component === "spacer").length).toBeGreaterThanOrEqual(4);
-  });
-
   it("closes cleanly when the DDUI beta api is unavailable", async () => {
-    __setNextCustomFormInteraction({
-      failOnObservableCreate: true,
-    });
+    __setNextCustomFormInteraction({ failOnObservableCreate: true });
 
     const player = createFakePlayer();
     const uiState = createAgentUiStateV2();
@@ -121,7 +104,7 @@ function createFakePlayer(initialProperties: Record<string, unknown> = {}) {
     getDynamicProperty(identifier: string) {
       return properties.get(identifier);
     },
-    setDynamicProperty(identifier: string, value: unknown) {
+    setDynamicProperty(identifier: string, value?: string) {
       if (value === undefined) {
         properties.delete(identifier);
         return;

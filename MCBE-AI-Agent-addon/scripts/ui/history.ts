@@ -74,7 +74,7 @@ export function createHistoryId(prefix = "ui", createdAt = Date.now()): string {
  */
 export type ConversationBucketV2 = {
   id: string;
-  shortId: number;
+  shortLabel: string;
   title: string;
   history: HistoryItem[];
   lastActiveAt: number;

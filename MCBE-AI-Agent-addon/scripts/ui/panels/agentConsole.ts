@@ -1,9 +1,7 @@
 import type { Player } from "@minecraft/server";
 
-import { sendApprovalDecision, sendUiChatMessage } from "../../bridge/toolPlayer";
-import { formatResponseError, requestSession } from "../../bridge/sessionClient";
-import { buildAgentChatCommand } from "../commands";
-import { createHistoryId, formatRecentConversation, getRecentTurns } from "../history";
+import { formatHostError, requestSession, submitChat } from "../../bridge/hostClient";
+import { createHistoryId, getRecentTurns } from "../history";
 import type { AgentUiStateV2 } from "../state";
 import { getActiveBucket } from "../state";
 import { createCustomForm, createDduiObservable, showCustomFormSafely } from "../forms/formAdapter";
@@ -15,7 +13,7 @@ import { CLOSE_ROUTE, MAIN_ROUTE } from "./routes";
 const RECENT_TURNS_COUNT = 5;
 
 /**
- * 主面板 - 重构版。
+ * 主面板。
  *
  * 布局：
  * 1. 标题行: ✦ #short_id · 标题 [切换]
@@ -25,14 +23,10 @@ const RECENT_TURNS_COUNT = 5;
  */
 export async function showAgentConsole(player: Player, uiState: AgentUiStateV2): Promise<AgentPanelRoute> {
   try {
-    const bucket = getActiveBucket(uiState);
-
-    // ── Observables ──
     const titleLine = createDduiObservable(buildTitleLine(uiState));
     const statusLine = createDduiObservable(buildStatusLine(uiState));
     const conversationBody = createDduiObservable(buildConversationBody(uiState));
     const messageValue = createDduiObservable("");
-    const approvalStatusLine = createDduiObservable(buildApprovalStatusLine(uiState));
     let nextRoute: AgentPanelRoute = MAIN_ROUTE;
 
     // ── Refresh function (injected into uiState for external calls) ──
@@ -40,7 +34,6 @@ export async function showAgentConsole(player: Player, uiState: AgentUiStateV2):
       titleLine.setData(buildTitleLine(uiState));
       statusLine.setData(buildStatusLine(uiState));
       conversationBody.setData(buildConversationBody(uiState));
-      approvalStatusLine.setData(buildApprovalStatusLine(uiState));
     };
     uiState.refreshConversation = refreshConversation;
 
@@ -82,57 +75,63 @@ export async function showAgentConsole(player: Player, uiState: AgentUiStateV2):
           return;
         }
 
-        const now = Date.now();
-        const activeBucket = getActiveBucket(uiState);
-
-        // Write local history entry (source: "ui")
-        activeBucket.history = [
-          ...activeBucket.history,
-          {
-            id: createHistoryId("ui", now),
-            role: "user",
-            content: message,
-            createdAt: now,
-            source: "ui",
-          },
-        ];
-
-        uiState.lastPrompt.setData(message);
         uiState.bridgeStatus.setData("connecting");
-        uiState.stats = syncLocalHistoryCount(recordPromptSent(uiState.stats, now), activeBucket.history.length);
         messageValue.setData("");
         refreshConversation();
 
-        // Send via tool player with conversation_id
         const conversationId = uiState.activeConversationId;
-        try {
-          sendUiChatMessage(player.name, message, conversationId);
-          uiState.bridgeStatus.setData("sent");
-          player.sendMessage("MCBE AI Agent: 消息已发送至 AI 服务。");
-        } catch {
-          uiState.bridgeStatus.setData("error");
-          const command = buildAgentChatCommand(message);
-          player.sendMessage(`MCBE AI Agent: 自动发送失败，请在聊天框手动发送：${command}`);
-        }
-
-        refreshConversation();
-        const saveResult = saveAgentUiState(player, uiState);
-        if (!saveResult.ok) {
-          player.sendMessage("MCBE AI Agent: 保存历史失败，本次仅内存生效。");
-        }
+        // The host records the turn server-side and streams the answer back;
+        // only accept the local echo once it confirms the turn was accepted, so
+        // a rejected submit never leaves a phantom user line in the UI.
+        void submitChat(player.name, conversationId, message).then((result) => {
+          if (result.ok && result.accepted) {
+            const now = Date.now();
+            const bucket = getActiveBucket(uiState);
+            bucket.history = [
+              ...bucket.history,
+              {
+                id: createHistoryId("ui", now),
+                role: "user",
+                content: message,
+                createdAt: now,
+                source: "ui",
+              },
+            ];
+            uiState.lastPrompt.setData(message);
+            uiState.stats = syncLocalHistoryCount(recordPromptSent(uiState.stats, now), bucket.history.length);
+            uiState.bridgeStatus.setData("sent");
+            player.sendMessage("MCBE AI Agent: 消息已发送至 AI 服务。");
+          } else {
+            uiState.bridgeStatus.setData("error");
+            // Restore the text so the player can retry without retyping.
+            messageValue.setData(message);
+            if (result.reason === "BUSY" || result.reason === "QUEUE_FULL") {
+              player.sendMessage("MCBE AI Agent: AI 正忙，请稍后再试。");
+            } else if (result.error) {
+              player.sendMessage(`MCBE AI Agent: 发送失败: ${formatHostError(result.error)}`);
+            } else {
+              player.sendMessage(`MCBE AI Agent: 发送失败: ${describeReason(result.reason)}`);
+            }
+          }
+          uiState.refreshConversation?.();
+          const saveResult = saveAgentUiState(player, uiState);
+          if (!saveResult.ok) {
+            player.sendMessage("MCBE AI Agent: 保存历史失败，本次仅内存生效。");
+          }
+        });
       })
       .button("新会话", () => {
         const createNew = async () => {
-          const resp = await requestSession("new", { player_name: player.name });
-          if (resp.ok && resp.data) {
-            const data = resp.data as { conversation_id?: string; short_id?: number; title?: string };
+          const resp = await requestSession(player.name, "new");
+          if (resp.ok) {
+            const data = resp.data as { conversation_id?: string; short_id?: string; title?: string };
             if (data.conversation_id) {
               // Switch local state to new conversation
               uiState.activeConversationId = data.conversation_id;
               if (!uiState.conversations[data.conversation_id]) {
                 uiState.conversations[data.conversation_id] = {
                   id: data.conversation_id,
-                  shortId: data.short_id ?? 0,
+                  shortLabel: data.short_id ?? "",
                   title: data.title ?? "",
                   history: [],
                   lastActiveAt: Date.now(),
@@ -160,7 +159,7 @@ export async function showAgentConsole(player: Player, uiState: AgentUiStateV2):
               saveAgentUiState(player, uiState);
             }
           } else {
-            player.sendMessage(`MCBE AI Agent: 新建会话失败: ${formatResponseError(resp.error)}`);
+            player.sendMessage(`MCBE AI Agent: 新建会话失败: ${formatHostError(resp.error)}`);
           }
         };
         void createNew();
@@ -174,39 +173,6 @@ export async function showAgentConsole(player: Player, uiState: AgentUiStateV2):
         nextRoute = { panel: "more" };
         saveAgentUiState(player, uiState);
         form.close();
-      })
-      .spacer()
-      .divider();
-
-    // 审批段常驻：无论当前是否已有待审批项都构建，审批到达后通过 observable 原地更新
-    form
-      .spacer()
-      .label(approvalStatusLine)
-      .button("同意", () => {
-        const first = uiState.pendingApprovals.values().next().value;
-        if (!first) {
-          player.sendMessage("MCBE AI Agent: 当前没有待审批的工具调用。");
-          return;
-        }
-        void sendApprovalDecision(first.player_name, first.cid, first.approval_id, "approve")
-          .then(() => {
-            uiState.pendingApprovals.delete(first.approval_id);
-            refreshConversation();
-          })
-          .catch(() => player.sendMessage("MCBE AI Agent: 审批发送失败，请稍后重试。"));
-      })
-      .button("拒绝", () => {
-        const first = uiState.pendingApprovals.values().next().value;
-        if (!first) {
-          player.sendMessage("MCBE AI Agent: 当前没有待审批的工具调用。");
-          return;
-        }
-        void sendApprovalDecision(first.player_name, first.cid, first.approval_id, "deny")
-          .then(() => {
-            uiState.pendingApprovals.delete(first.approval_id);
-            refreshConversation();
-          })
-          .catch(() => player.sendMessage("MCBE AI Agent: 审批发送失败，请稍后重试。"));
       })
       .spacer()
       .divider();
@@ -233,21 +199,39 @@ export async function showAgentConsole(player: Player, uiState: AgentUiStateV2):
 
 // ── Build functions ──
 
+/** Map a host submit rejection reason to a readable Chinese hint. */
+function describeReason(reason: string): string {
+  switch (reason) {
+    case "BRIDGE_NOT_READY":
+      return "尚未连接 AI 服务，请等待连接就绪";
+    case "SHUTTING_DOWN":
+      return "服务正在关闭";
+    case "CONNECTION_CLOSED":
+      return "连接已断开，请重新连接";
+    case "UNAUTHORIZED":
+      return "尚未登录，请先在聊天框发送 #登录";
+    case "INVALID_PLAYER":
+      return "无法识别玩家身份";
+    case "EMPTY_MESSAGE":
+      return "消息不能为空";
+    case "UNKNOWN_PROVIDER":
+      return "当前模型配置无效";
+    default:
+      return reason || "未知原因";
+  }
+}
+
 function buildTitleLine(uiState: AgentUiStateV2): string {
   const bucket = getActiveBucket(uiState);
 
-  // Show pending approval count in title when applicable
-  const approvalCount = uiState.pendingApprovals.size;
-  const approvalPrefix = approvalCount > 0 ? `⏳ [审批${approvalCount}] ` : "";
-
   if (uiState.isStreaming) {
     const chars = uiState.streamingChars ?? 0;
-    return `${approvalPrefix}✦ 生成中 ${chars} chars`;
+    return `✦ 生成中 ${chars} chars`;
   }
 
-  const shortId = bucket.shortId > 0 ? `#${bucket.shortId}` : "";
+  const shortLabel = bucket.shortLabel ? `#${bucket.shortLabel} · ` : "";
   const title = bucket.title || "未命名";
-  return `${approvalPrefix}✦ ${shortId} · ${title}`;
+  return `✦ ${shortLabel}${title}`;
 }
 
 function buildStatusLine(uiState: AgentUiStateV2): string {
@@ -283,21 +267,4 @@ function buildConversationBody(uiState: AgentUiStateV2): string {
   }
 
   return lines.join("\n\n---\n\n");
-}
-
-/** Build a status line showing pending approvals (empty string if none). */
-function buildApprovalStatusLine(uiState: AgentUiStateV2): string {
-  const count = uiState.pendingApprovals.size;
-  if (count === 0) {
-    return "✔ 无待审批";
-  }
-
-  const parts: string[] = [];
-  let idx = 0;
-  for (const info of uiState.pendingApprovals.values()) {
-    idx++;
-    const batchInfo = info.batch_size && info.batch_size > 1 ? ` [批次 ${info.batch_index}/${info.batch_size}]` : "";
-    parts.push(`  ${idx}. ${info.tool_name}${batchInfo}: ${info.args_summary}`);
-  }
-  return `⏳ 待审批 ${count} 项:\n${parts.join("\n")}`;
 }

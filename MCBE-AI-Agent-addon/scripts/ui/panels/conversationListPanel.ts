@@ -4,8 +4,8 @@ import { createCustomForm, createDduiObservable, showCustomFormSafely } from "..
 import type { DduiObservable } from "../forms/formAdapter";
 import type { AgentUiStateV2 } from "../state";
 import { saveAgentUiState } from "../storage";
-import { formatResponseError, requestSession } from "../../bridge/sessionClient";
-import type { SessionConversationInfo } from "../../bridge/sessionClient";
+import { formatHostError, requestSession } from "../../bridge/hostClient";
+import type { SessionConversationInfo } from "../../bridge/hostClient";
 import type { AgentPanelRoute } from "./routes";
 import { MAIN_ROUTE } from "./routes";
 
@@ -18,7 +18,7 @@ const PAGE_SIZE = 5;
 export async function showConversationListPanel(player: Player, uiState: AgentUiStateV2): Promise<AgentPanelRoute> {
   try {
     // Fetch session list from Python
-    const resp = await requestSession("list", { player_name: player.name });
+    const resp = await requestSession(player.name, "list");
     const conversations: SessionConversationInfo[] = Array.isArray(resp.data?.conversations)
       ? (resp.data.conversations as SessionConversationInfo[])
       : [];
@@ -29,7 +29,7 @@ export async function showConversationListPanel(player: Player, uiState: AgentUi
           const bucket = uiState.conversations[id];
           return {
             id: bucket?.id ?? id,
-            short_id: bucket?.shortId ?? 0,
+            short_id: bucket?.shortLabel ?? "",
             title: bucket?.title ?? "",
             message_count: bucket?.history.length ?? 0,
             is_active: id === uiState.activeConversationId,
@@ -62,7 +62,7 @@ export async function showConversationListPanel(player: Player, uiState: AgentUi
         if (conv) {
           slot.target = conv;
           slot.label.setData(
-            `#${conv.short_id} · ${conv.title || "未命名"} · ${conv.message_count}轮${conv.is_active ? " ★" : ""}`
+            `${shortLabelOf(conv)}${conv.title || "未命名"} · ${conv.message_count}轮${conv.is_active ? " ★" : ""}`
           );
         } else {
           slot.target = null;
@@ -93,16 +93,13 @@ export async function showConversationListPanel(player: Player, uiState: AgentUi
             player.sendMessage("MCBE AI Agent: 该位置暂无会话。");
             return;
           }
-          const switchResp = await requestSession("switch", {
-            cid: slot.target.id,
-            player_name: player.name,
-          });
+          const switchResp = await requestSession(player.name, "switch", slot.target.id);
           if (switchResp.ok) {
             // Switch active conversation in local state
             uiState.activeConversationId = slot.target.id;
             saveAgentUiState(player, uiState);
           } else {
-            player.sendMessage(`MCBE AI Agent: 切换会话失败: ${formatResponseError(switchResp.error)}`);
+            player.sendMessage(`MCBE AI Agent: 切换会话失败: ${formatHostError(switchResp.error)}`);
           }
           form.close();
         };
@@ -134,16 +131,16 @@ export async function showConversationListPanel(player: Player, uiState: AgentUi
       .spacer()
       .button("＋ 新会话", () => {
         const createNew = async () => {
-          const newResp = await requestSession("new", { player_name: player.name });
+          const newResp = await requestSession(player.name, "new");
           if (newResp.ok && newResp.data) {
-            const data = newResp.data as { conversation_id?: string; short_id?: number; title?: string };
+            const data = newResp.data as { conversation_id?: string; short_id?: string; title?: string };
             if (data.conversation_id) {
               // Update local state
               uiState.activeConversationId = data.conversation_id;
               if (!uiState.conversations[data.conversation_id]) {
                 uiState.conversations[data.conversation_id] = {
                   id: data.conversation_id,
-                  shortId: data.short_id ?? 0,
+                  shortLabel: data.short_id ?? "",
                   title: data.title ?? "",
                   history: [],
                   lastActiveAt: Date.now(),
@@ -191,9 +188,15 @@ function formatPage(conversations: SessionConversationInfo[], pageIndex: number)
   return pageItems
     .map(
       (conv) =>
-        `#${conv.short_id} · ${conv.title || "未命名"} · ${conv.message_count}条${conv.is_active ? " [当前]" : ""}`
+        `${shortLabelOf(conv)}${conv.title || "未命名"} · ${conv.message_count}条${conv.is_active ? " [当前]" : ""}`
     )
     .join("\n\n---\n\n");
+}
+
+/** The host supplies an opaque short token; omit the prefix when absent. */
+function shortLabelOf(conv: SessionConversationInfo): string {
+  const label = conv.short_id?.trim();
+  return label ? `#${label} · ` : "";
 }
 
 function formatPageInfo(conversations: SessionConversationInfo[], pageIndex: number): string {

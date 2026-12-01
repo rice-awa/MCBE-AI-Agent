@@ -16,10 +16,7 @@ const PAGE_SIZE = 5;
  * 每页 5 条，倒序显示，只读翻页。
  * showToolEvents 设置控制是否显示 tool 条目。
  */
-export async function showConversationPreviewPanel(
-  player: Player,
-  uiState: AgentUiStateV2,
-): Promise<AgentPanelRoute> {
+export async function showConversationPreviewPanel(player: Player, uiState: AgentUiStateV2): Promise<AgentPanelRoute> {
   try {
     const bucket = getActiveBucket(uiState);
     const allHistory = bucket.history;
