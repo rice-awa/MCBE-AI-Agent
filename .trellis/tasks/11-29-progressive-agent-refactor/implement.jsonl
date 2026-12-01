@@ -1,3 +1,6 @@
-{"file": "docs/review/2026-11-29-progressive-refactor-plan.md", "reason": "各阶段设计、SDK 官方工件和迁移依据；第一批只实施 1A"}
+{"file": "docs/review/2026-11-29-progressive-refactor-plan.md", "reason": "2026-12-01 修订后的两阶段方案、SDK 迁移表和删除边界"}
+{"file": "mcbe-ws-sdk/docs/migration.zh.md", "reason": "SDK 0.3.1 已删除的 V1 API 与 McbeServer/v2 替代项"}
+{"file": "mcbe-ws-sdk/docs/protocol-v2.zh.md", "reason": "MCBEWS/2 协商状态机、方法、流和 461 字节预算"}
 {"file": ".trellis/spec/backend/session-and-identity.md", "reason": "显式当前玩家、会话归属、历史失效与隔离约束"}
-{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "当前 V1 的数据流基线；V2 线协议以新 SDK 为准"}
+{"file": ".trellis/spec/backend/runtime-architecture.md", "reason": "当前宿主/Agent 边界与需要替换的装配点"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Host、Addon、Agent、配置和下行路径的一致性检查"}

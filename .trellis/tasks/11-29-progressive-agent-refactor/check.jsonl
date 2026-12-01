@@ -1,3 +1,5 @@
-{"file": "docs/review/2026-11-29-progressive-refactor-plan.md", "reason": "按各阶段门禁验收；保留版本、实机、数据和回退证据"}
-{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "正式 wheel 隔离安装、Unicode 下行预算和相邻测试要求"}
-{"file": ".trellis/spec/addon/state-testing-and-build.md", "reason": "DDUI 状态、Addon 构建与玩家隔离验收，从 1B 开始"}
+{"file": "docs/review/2026-11-29-progressive-refactor-plan.md", "reason": "按两阶段门禁验收，保留版本、实机、数据和回退证据"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "pytest、离线契约测试、Unicode 下行预算和相邻测试要求"}
+{"file": ".trellis/spec/backend/configuration-and-secrets.md", "reason": "新版 provider 配置、密钥脱敏和不兼容旧配置的验收"}
+{"file": ".trellis/spec/backend/session-and-identity.md", "reason": "两名玩家共享连接时的历史隔离与归属"}
+{"file": ".trellis/spec/addon/state-testing-and-build.md", "reason": "DDUI 状态、Addon 构建与玩家隔离验收"}
