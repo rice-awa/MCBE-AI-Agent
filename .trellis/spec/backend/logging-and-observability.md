@@ -2,7 +2,8 @@
 
 ## 应用日志
 
-仓库统一通过 [`config/logging.py`](../../../config/logging.py) 的 `get_logger()` 获取 structlog logger。事件名使用稳定的 `snake_case`，结构化字段作为关键字传入：
+仓库统一通过 [`config/logging.py`](../../../config/logging.py) 的 `get_logger()` 获取
+structlog logger。事件名使用稳定的 `snake_case`，结构化字段作为关键字传入：
 
 ```python
 logger.info(
@@ -13,18 +14,28 @@ logger.info(
 )
 ```
 
-`debug` 用于队列、分片和调试细节；`info` 用于连接/Worker/Gateway 生命周期和用户可关联的正常事件；`warning` 用于队列满、未知连接、降级或重试；`error` 用于需要调查的失败。不要用 `print` 代替服务端日志（CLI 面向用户的输出除外）。
+`debug` 用于排队、分片和调试细节；`info` 用于连接、Gateway 生命周期和用户可关联的正常
+事件；`warning` 用于队列满、未知连接、降级或重试；`error` 用于需要调查的失败。不要用
+`print` 代替服务端日志（CLI 面向用户的输出除外）。
 
 ## 身份字段和脱敏
 
-涉及请求的日志优先带 `connection_id`、`player_name`、`conversation_id`、`trace_id`、`run_id` 或工具名等 bounded 身份字段，以便关联链路；不要直接写入聊天全文。敏感值统一经过 [`config/redaction.py`](../../../config/redaction.py) 的策略处理，包括异常、映射参数和长度限制。
+涉及请求的日志优先带 `connection_id`、`player_name`、`conversation_id`、`response_id`
+或工具名等 bounded 身份字段，以便关联链路；不要直接写入聊天全文。敏感值统一经过
+[`config/redaction.py`](../../../config/redaction.py) 的策略处理，包括异常、映射参数和长度
+限制。
 
-`enable_ws_raw_log`、`enable_llm_raw_log` 和 Trace `include_content` 默认关闭。即使临时打开，也要遵守脱敏和白名单，不把密钥、密码、Authorization header、完整工具参数或无界模型正文写入长期文件。
+`enable_ws_raw_log` / `enable_llm_raw_log` 默认关闭。即使临时打开，也要遵守脱敏和白名单，
+不把密钥、密码、Authorization header、完整工具参数或无界模型正文写入长期文件。原始报文
+日志由 SDK delivery 的 `log_raw` 路径输出，宿主不要另写一份。
 
-## Trace 与工具审计
+## 流式可观察性
 
-- `services/agent/trace.py` 记录版本化 Trace 事件到 JSONL；`TraceRecorder` 使用队列和后台 writer，写盘失败只增加 dropped/write_failed/gap 计数，不能阻塞 Agent 主路径。
-- 运行时 Harness 工具审计记录工具选择、参数预览、结果摘要和失败原因，不等同于普通应用日志。使用 `preview_parameters`、敏感 key 检查和长度上限；不要把完整工具结果直接记录。
-- Trace 的完整正文由 `_PAYLOAD_ALLOWED_KEYS` 白名单和 `include_content` 门控控制；新增正文字段必须评估隐私和大小，不要把任意 `kwargs` 原样序列化。
+- 一次提交有稳定的 `response_id`；文本增量、工具状态、完成/失败事件都携带
+  `player_name` / `conversation_id` / `response_id`。
+- 完成帧只写一次 usage `{i,o}`；调试时不要把每个 delta 都提升为 `info`。
+- 取消、超时、usage limit 与 LLM 异常使用稳定的错误 code，便于日志聚合；原始异常消息
+  只通过 `sanitize_error` 或 `redact_exception` 输出。
 
-参考测试：[`tests/test_logging.py`](../../../tests/test_logging.py)、[`tests/test_agent_trace.py`](../../../tests/test_agent_trace.py)、[`tests/test_runtime_harness_execution.py`](../../../tests/test_runtime_harness_execution.py)。
+参考测试：[`tests/test_logging.py`](../../../tests/test_logging.py)、
+[`tests/test_gateway_v2.py`](../../../tests/test_gateway_v2.py)。

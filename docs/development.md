@@ -1,6 +1,6 @@
 # 开发指南
 
-面向本仓库开发者的指南。术语与语言边界见 [`CONTEXT.md`](../CONTEXT.md)，协作与 Git 规范见 [`AGENTS.md`](../AGENTS.md)。
+面向本仓库开发者的指南。协作与 Git 规范见 [`AGENTS.md`](../AGENTS.md)。
 
 ## 环境准备
 
@@ -11,110 +11,69 @@
 常用命令：
 
 ```bash
-python cli.py init           # 初始化配置
-python cli.py info           # 查看配置信息
-python cli.py test-provider deepseek   # 测试 LLM 连接
-python cli.py serve          # 启动服务器
-pytest                       # 运行测试（live 类用例默认跳过）
-ruff check .                 # 静态检查（以仓库配置为准）
+python cli.py init                     # 初始化配置
+python cli.py info                     # 查看 provider 实例与摘要
+python cli.py test-provider main       # 用一次真实请求测试 provider
+python cli.py serve                    # 启动 Host + Agent
+pytest                                 # 运行测试
+ruff check .                           # 静态检查（以仓库配置为准）
 ```
+
+## 架构速览
+
+```text
+原生聊天 / DDUI（产品 Addon，MCBEWS/2）
+        ↕ mcbews:packet_v2 / stream/1
+Host Gateway（McbeServer + server.v2 + hook/sink）
+        ↕ 宿主业务方法（聊天、会话、文本流、快照）
+AgentApplication（队列、每玩家串行、取消、历史）
+        ↕
+最小 Agent（Pydantic AI Agent + 四协议 Model registry + 上下文裁剪 + 一个工具）
+        ↕
+SnapshotGateway → server.v2.request("get_player_snapshot")
+```
+
+- Gateway 只管连接、身份、路由、交付和分片，不直接改历史。
+- Agent 不导入 SDK DTO、DDUI 类型或分片逻辑。
+- 线协议只有 MCBEWS/2；不保留 V1 双栈、V1 fallback 或旧 Addon 兼容。
 
 ## 目录速览
 
 | 路径 | 职责 |
 |------|------|
-| `cli.py` | 应用入口；组装 `HostGatewayServer` + AgentWorkers |
-| `config/` | Pydantic Settings、日志、脱敏 |
-| `core/` | `MessageBroker` 队列、会话、对话压缩/存储 |
-| `models/` | 常量与 Pydantic 模型 |
-| `services/gateway/` | SDK 适配层：server / hook / 命令 / 出站桥 |
-| `services/agent/` | PydanticAI Agent、Worker、Tools、Provider 注册表 |
+| `cli.py` | 应用入口；组装 `HostGatewayServer` + `AgentApplication` |
+| `config/settings.py` | `config.json` 加载、provider 实例、Agent/流控/存储配置 |
+| `core/session.py` | 连接/玩家运行时标识 |
+| `services/gateway/` | MCBEWS/2 适配：server / hook / business / delivery / sink / session store |
+| `services/agent/` | Model registry、上下文裁剪、工具、Agent 内核、AgentApplication、历史存储 |
 | `MCBE-AI-Agent-addon/` | Minecraft 行为包 + 资源包（构建见其 README） |
 | `docs/` | 协议、部署、开发文档 |
 
-## 添加新的 LLM Provider
+## 添加新的 LLM Provider 实例
 
-Provider 注册表在 `services/agent/providers.py` 的 `RuntimeAdapterRegistry`。注册一个 provider 分两步：
+Provider 实例写在 `config.json` 的 `providers` 下，字段为
+`protocol` / `model` / `api_key` / `base_url` / `timeout` / `context_window`。
+`protocol` 只接受：
 
-1. 新增模型创建方法：
+- `openai-chat-completions`
+- `openai-responses`
+- `anthropic-messages`
+- `google-generate-content`
 
-```python
-def _create_custom_model(self, config: LLMProviderConfig) -> Model:
-    from custom_provider import CustomModel  # 实现 pydantic_ai.models.Model
-    return CustomModel(config.model, api_key=config.api_key)
-```
+实例名只是身份；第三方服务通过 `base_url` 与所选协议接入。`services/agent/providers.py`
+的 `ModelRegistry` 显式构造 Model 与 Provider，不使用实例名拼 `vendor:model` 字符串。
+原生 Ollama 已删除；需要 Ollama 时按 OpenAI 兼容协议显式配置。
 
-2. 在 `get_model()` 中注册分发：
+## 添加一个只读世界能力
 
-```python
-elif provider_name == "custom":
-    model = self._create_custom_model(config)
-```
+1. 产品 Addon 用 `registerCapability("method.name", handler)` 注册；
+2. Host 在对应业务层通过 `server.v2.request(connection_id, "method.name", params)` 调用；
+3. 在 `services/agent/tools.py` 增加工具，把结构化结果交给模型；
+4. 工具必须区分「不可用 / 未执行 / 失败 / 结果未知」，不要返回预格式化字符串。
 
-随后在 `config/settings.py` 的 provider 配置模型与 `config.example.json` 中补充 `custom` 段的 `api_key` / `base_url` / `model` 字段，并在 `providers.default` 或游戏内 `切换模型` 中选用。
-
-## 添加新的 Agent Tool
-
-内置工具集中在 `services/agent/tools.py` 的 `register_agent_tools(chat_agent, settings)` 中注册。新增工具：
-
-```python
-@chat_agent.tool
-async def your_tool(ctx: RunContext[AgentDependencies], param: str) -> str:
-    """工具描述（会进入模型上下文，务必写清参数与边界）"""
-    # 实现逻辑，注意不要阻塞事件循环
-    return "结果"
-```
-
-要点：
-
-- 工具描述是给模型看的契约，说明参数格式、失败返回约定（尽量返回稳定 `code`）。
-- 高风险命令类工具应接入 runtime harness 的审批/拒绝策略（`agent.runtime_harness.*` 配置），不要绕过。
-- 工具内禁止长阻塞调用；需要网络/命令执行时用异步封装并受 `run_command_timeout` 等配置约束。
-
-## 自定义游戏内命令
-
-命令的**唯一真源**是 `config/settings.py` 的 `commands` 默认值（前缀 → 命令类型）；`config.json` 的 `minecraft.commands` 可覆盖。游戏内 `帮助` 由 `command_help` 表生成。
-
-1. 在 `config/settings.py` 的 `commands` 默认值中添加条目（类型 + 别名 + 描述 + 用法）：
-
-```python
-"AGENT 示例": {
-    "type": "example_cmd",
-    "aliases": ["AGENT example"],
-    "description": "示例命令",
-    "usage": "<参数>"
-},
-```
-
-2. 在 `command_help` 表中补充该类型的帮助文案：
-
-```python
-"example_cmd": ("示例命令", "<参数>"),
-```
-
-3. 在 `services/gateway/command_handlers.py` 的 `handle_command()` 分发表中挂接处理器：
-
-```python
-"example_cmd": lambda: self.handle_example(state, content, player_name=player_name),
-```
-
-4. 实现处理器方法；涉及玩家相关状态时**必须显式携带 `player_name`**（多人共享同一 `/wsserver` 连接，禁止依赖 `ConnectionState.player_name`）。
-
-## Git 工作流
-
-- `master` 是稳定发布线，`dev` 是日常集成线；发布只从已验证的 `dev` 合入 `master`。
-- 错别字、少量文档整理、简单配置调整等低风险小改动可直接提交到 `dev`；新功能、非简单 bug 修复和跨模块改动从最新 `dev` 拉出 `feature/*` / `fix/*` 等主题分支后合回 `dev`。
-- 实现、测试和配套文档放在同一主题分支 / PR 中，普通文档不单独创建 `docs/*` 分支；新功能分支统一使用 `feature/*`，不使用 `feat/*`。
-- 主题分支合并后及时删除；详细规则见 [`AGENTS.md`](../AGENTS.md)。
-- 提交信息遵循 Conventional Commits（`feat(chat): ...` / `fix(agent): ...`）。
-- 详细规范见 [`AGENTS.md`](../AGENTS.md)。
-
-## 出站消息与流控
-
-- 出站长文本一律走 `BrokerResponseBridge` 或 SDK delivery（`McbeOutboundDelivery` / `McbewsV1Delivery`），不要在调用点自行分片。
-- 流控参数（`flow_control.*`）映射到 SDK `FlowControlSettings`；新增下行路径时复用现有 delivery。
+写入能力需要先设计审批，首版不包含。
 
 ## 测试
 
-- `pytest`：离线用例（`-m 'not live'`）覆盖队列、会话隔离、命令、harness 提示词等；live 用例需要真实 LLM/连接。
-- 新增功能或修复 bug 时补充相邻测试，改动涉及下行发送路径时验证分片与 player 维度隔离。
+- 离线确定性测试使用 `FunctionModel`；不要请求真实付费 API。
+- 真实 MCBE 验证必须在目标世界单独进行，未验证项要如实标注。

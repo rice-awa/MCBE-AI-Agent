@@ -1,29 +1,47 @@
 # 错误处理
 
-## 异常层级
+## 结构化结果
 
-服务端的领域异常定义在 [`core/exceptions.py`](../../../core/exceptions.py)，以 `MCBEAgentError` 为基类，按边界区分 `AuthenticationError`、`LLMProviderError`、`ConnectionError`、`MessageQueueError`、`CommandError` 和 `ConfigurationError` 等类型。需要向调用方提供结构化信息时，沿用异常的 `message` 和 `details`，不要在每个调用点重新拼接错误字符串。
+本项目不使用异常层级作为主要跨层契约，而是用显式结果对象：
 
-工具和 block operations 还使用结构化的 `ToolResult` / `BridgeResult`，其失败 code、message 和 bounded payload 是模型、用户响应和工具审计共同消费的契约。修改错误 code 时要同时检查工具提示、审计和相邻测试。
+- `SubmitResult`（`services/agent/events.py`）：`ok` / `busy` / `rejected(reason)`。
+- `SessionResult`：`ok` + `action` + `data`，失败时带 `error: {code, message}`。
+- `RunOutcome`（`services/agent/agent_core.py`）：一次运行的唯一终态，成功时带文本、
+  compact usage `{i,o}` 与新消息；失败时带 `error_code` / `error_message`。
+  典型 code：`TIMEOUT`、`USAGE_LIMIT`、`LLM_ERROR`、`NO_RESULT`。
+- `host.*` 能力失败返回 `{"ok": false, "error": {"code", "message"}}`，错误 code 稳定、
+  面向程序而非用户原文。
 
 ## 按边界处理
 
-- 配置加载在 CLI 启动边界失败：`cli.py` 将 `FileNotFoundError` / `ValueError` 转成带有 `config.json` 或环境变量提示的 CLI 输出；不要捕获后静默使用不完整默认值。
-- Gateway 命令把内部失败转换成 `CommandResponse` 或 `ErrorMessage`，并通过现有 response bridge 发送。用户消息应说明可行动的失败原因，不能把 Python traceback、密钥或内部 HTTP 响应原文直接发到游戏内。
-- Agent provider、MCP、Wiki 和 Addon 外部调用要保留 provider/工具上下文，记录经过脱敏的错误摘要，并让 Worker 进入既有失败/完成路径；不要让一个工具的异常杀掉 Worker 主循环。
-- `asyncio.CancelledError` 表示生命周期取消，应保持取消语义并执行清理；只有清理阶段的 best-effort 操作才可使用 `contextlib.suppress` 或受限的 `except`。
-- `asyncio.QueueFull` 是明确的背压结果，应记录队列状态并向调用方返回“稍后重试”类结果，而不是无限重试或阻塞 WebSocket 事件处理。
-
-参考实现：[`cli.py`](../../../cli.py)、[`services/agent/worker.py`](../../../services/agent/worker.py)、[`services/agent/tool_results.py`](../../../services/agent/tool_results.py)、[`services/agent/harness/execution.py`](../../../services/agent/harness/execution.py)。
+- 配置加载在 CLI 启动边界失败：`cli.py` 将 `FileNotFoundError` / `ValueError` 转成指出
+  `config.json` 或环境变量名的 CLI 输出；不要静默使用不完整默认值。
+- Gateway 命令把内部失败转换成中文可行动提示，并通过 tellraw / 事件流发送；不要把
+  Python traceback、密钥或内部 HTTP 响应原文发到游戏内。
+- `run_agent` 只把最终 `AgentRunResultEvent` 当作成功。取消、超时、usage limit 和异常
+  分别映射到明确的失败终态；模型流结束但没有最终结果时为 `NO_RESULT`，不得伪造成成功。
+- `asyncio.CancelledError` 保持取消语义并执行清理；只有清理阶段的 best-effort 操作才可
+  使用 `contextlib.suppress` 或受限的 `except`。
+- 队列满 / 每玩家 pending 超限时返回 `busy`，由 Gateway 告知用户稍后重试；不要无限重试
+  或阻塞 WebSocket 事件处理。
+- 文本流发送失败时发一次 `text.failed` 并尝试 tellraw 兜底；完成帧只发一次
+  `text.done` 与 usage。
 
 ## 外部状态未知
 
-Minecraft 命令、Addon 写入和某些网络调用可能已经触发外部副作用后才超时。此类工具结果必须区分“明确失败”和“执行结果未知”，不要自动重复可能有副作用的操作。运行时 Harness 的结果、审计字段和提示应保留这个语义；block 写入则通过 preflight、locked target 和 recheck 防止把过期计划当成成功。
+Minecraft 能力和网络调用可能已经触发外部副作用后才超时。工具结果必须区分「明确失败」和
+「执行结果未知」，不要自动重复可能有副作用的操作。首版只有只读的
+`get_player_snapshot`；即便如此，也要把 `unavailable` / `unsupported` / `error` 与真实
+快照分开，不把失败当成空数据。
 
 ## 不要这样处理
 
 - 不要在底层模块 `except Exception: return None`，这会丢失失败原因并让上层误判为成功。
 - 不要在日志中记录完整异常对象的敏感参数、Authorization header、API key 或完整 prompt。
-- 不要为每个命令新增一套错误格式；优先使用 `ErrorMessage`、`CommandResponse`、`ToolResult` 或既有 bridge contract。
+- 不要为每个命令新增一套错误格式；优先复用 `SubmitResult` / `SessionResult` /
+  `RunOutcome` / `error` 对象。
+- 不要绕过 `sanitize_error` 把原始 provider 错误直接回显给玩家。
 
-验证参考：[`tests/test_cli_config_validation.py`](../../../tests/test_cli_config_validation.py)、[`tests/test_runtime_harness_execution.py`](../../../tests/test_runtime_harness_execution.py)、[`tests/test_agent_worker.py`](../../../tests/test_agent_worker.py)。
+验证参考：[`tests/test_cli_config_validation.py`](../../../tests/test_cli_config_validation.py)、
+[`tests/test_agent_minimal.py`](../../../tests/test_agent_minimal.py)、
+[`tests/test_gateway_v2.py`](../../../tests/test_gateway_v2.py)。

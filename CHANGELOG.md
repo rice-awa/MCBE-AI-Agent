@@ -2,6 +2,32 @@
 
 本文件手工维护完整版本历史。GitHub Releases 的 release notes 由 workflow 自动生成，与本文件分工互补。
 
+## [2.6.0] - 2026-12-02
+
+### 🔌 MCBEWS/2 单一协议
+
+- Host 与产品 Addon 切换到 `mcbe-ws-sdk==0.3.1` 的 MCBEWS/2（`mcbews:negotiate_v2` /
+  `mcbews:packet_v2` / `stream/1`），移除 MCBEWS/1 双栈、V1 fallback 与旧 Addon 兼容。
+- 新增 `HostGatewayServer` / `HostConnectionHook` / `HostBusiness` / `TextDelivery`，业务通过
+  `server.v2` 与 SDK delivery 完成；出站分片继续使用 SDK `McbeOutboundDelivery`。
+
+### 🤖 最小 Agent 重构
+
+- Agent 重写为 Pydantic AI 2.77：`run_stream_events`、每玩家串行队列、取消与超时、
+  整轮上下文裁剪、一个只读工具 `get_player_snapshot`。
+- Provider 改为 `config.json` 中的命名实例，显式四协议：
+  `openai-chat-completions` / `openai-responses` / `anthropic-messages` /
+  `google-generate-content`；第三方通过 `base_url` 接入。
+- 删除 Runtime Harness、工具审批、写世界工具、模板/变量、MCP、Wiki、Trace、AI 广播、
+  `运行命令` 与原生 Ollama，以及相关配置和文档。
+- 删除旧对话历史读取/迁移逻辑；升级用户需重写 `config.json`，旧 `data/` 历史不再读取。
+
+### 🧩 Addon
+
+- 产品 Addon 直接引用同 tag SDK TS 源（`registerCapability` / `getV2Endpoint` /
+  `registerV2Stream` / `startAddon`），删除 V1 bridge、方块能力与协议资产。
+- 仅保留宿主业务方法与 `get_player_snapshot`；写世界/背包能力显式拒绝。
+
 ## [2.5.0] - 2026-08-04
 
 ### 🎯 版本体系统一

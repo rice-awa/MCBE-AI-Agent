@@ -10,8 +10,10 @@
 ## 工作原则
 
 - 优先做小而完整的改动，避免无关重构和过度抽象。
-- 修改玩家会话、聊天、上下文、模板、变量、模型切换或下行消息路径时，必须显式传递当前事件的 `player_name` / `sender`。
-- 新增或修改下行长文本发送路径时，必须走 `BrokerResponseBridge` 或 SDK delivery（`McbeOutboundDelivery` / `McbewsV1Delivery`），不要在调用点重复实现分片。
+- 修改玩家会话、聊天、上下文、模型切换或下行消息路径时，必须显式传递当前事件的 `player_name` / `sender`；不要用 SDK `ConnectionState.player_name` 做业务判断。
+- 新增或修改下行长文本发送路径时，必须走 `services/gateway/delivery.py` 或 SDK delivery（`McbeOutboundDelivery`），不要在调用点重复实现分片。
+- 线协议只有 MCBEWS/2；不要引入 MCBEWS/1 双栈、V1 fallback 或旧 Addon 兼容分支。
+- 不修改 `mcbe-ws-sdk` 源码；只消费其公开 API，SDK 问题记录到任务文档。
 - 查询文档和资料优先使用 `context7`（库/框架官方文档与代码示例）和 `firecrawl`（网页内容与搜索），具体流程按 `CLAUDE.md` 执行。
 - 不提交 `.env`、`config.json`、日志、密钥或其他本地敏感文件。
 
@@ -51,7 +53,7 @@ feature/* / fix/* / refactor/*  →  dev  →  master
 | `refactor/` | 重构（行为不变） | `refactor/agent-conversation` |
 | `test/` | 仅测试 | `test/agent-worker-isolation` |
 | `chore/` | 构建、依赖、杂项 | `chore/update-vitest` |
-| `worktree/` | 临时 worktree 隔离（不作为长期协作分支） | `worktree/agent-trace-audit` |
+| `worktree/` | 临时 worktree 隔离（不作为长期协作分支） | `worktree/agent-audit` |
 
 规则：
 
