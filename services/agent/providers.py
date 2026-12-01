@@ -1,382 +1,164 @@
-"""LLM Provider 注册表"""
+"""显式四协议 Model registry。
 
+实例名只是身份，不参与端点或协议推断。第三方服务通过 ``base_url`` 与显式
+``protocol`` 接入。所有 Model 都由本模块构造，缓存键包含实例、协议、模型、
+有效 base_url、timeout 与凭据摘要；只由本模块关闭自己创建的 HTTP 客户端。
+
+Pydantic AI 2.77 的 ``GoogleProvider`` 只支持 Gemini API（``vertexai`` 参数已不存在），
+需要 Vertex 时应在 Provider 层另行显式接入，而不是在这里按实例名猜测。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
 import hashlib
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, cast
 
-import httpx
+import httpx2
+from pydantic_ai import ModelSettings
 from pydantic_ai.models import Model
-from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.providers.deepseek import DeepSeekProvider
+from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+from pydantic_ai.providers.anthropic import AnthropicProvider
+from pydantic_ai.providers.google import GoogleProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 
-from config.logging import get_logger
-from config.redaction import format_body_for_log, redact_exception, sanitize_headers, sanitize_url
-from config.settings import LLMProviderConfig, Settings
-from core.exceptions import ProviderNotConfiguredError, ProviderNotFoundError
+from config.settings import ProviderConfig, Settings
 
-logger = get_logger(__name__)
-llm_raw_logger = get_logger("llm.raw")
+_OPENAI_PROTOCOLS = frozenset({"openai-chat-completions", "openai-responses"})
 
 
-class RuntimeAdapterRegistry:
-    """Owns LLM model adapters and their HTTP client lifecycle."""
+def _credential_fingerprint(api_key: str | None) -> str:
+    """凭据摘要；只有摘要进入缓存键，原始 key 永不记录。"""
 
-    _raw_body_max_chars = 2_000
+    return hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()
 
-    def __init__(self) -> None:
-        self._model_cache: dict[str, Model] = {}
-        self._http_client_cache: dict[str, httpx.AsyncClient] = {}
 
-    def get_model(self, config: LLMProviderConfig) -> Model:
-        """
-        根据配置获取模型实例
+@dataclass
+class _CachedModel:
+    model: Model
+    client: httpx2.AsyncClient
 
-        Args:
-            config: LLM 提供商配置
 
-        Returns:
-            PydanticAI Model 实例
+class ModelRegistry:
+    """按 ``providers.<instance>`` 构造并缓存 Pydantic AI Model。"""
 
-        Raises:
-            ProviderNotFoundError: 未知的提供商
-            ProviderNotConfiguredError: 提供商未正确配置
-        """
-        provider_name = config.name.lower()
-        cache_key = self._build_model_cache_key(config)
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._cache: dict[tuple[Any, ...], _CachedModel] = {}
+        self._closed = False
+        self._shutdown_lock = asyncio.Lock()
 
-        if not config.enabled:
-            raise ProviderNotConfiguredError(
-                provider_name,
-                details={"reason": "提供商未启用"},
-            )
+    # -- 配置访问 ---------------------------------------------------------
+    def provider_config(self, provider_name: str | None = None) -> ProviderConfig:
+        return self._settings.provider(provider_name)
 
-        if cached_model := self._model_cache.get(cache_key):
-            return cached_model
+    def protocol_for(self, provider_name: str | None = None) -> str:
+        return self.provider_config(provider_name).protocol
 
+    def cache_key(self, provider_name: str | None = None) -> tuple[Any, ...]:
+        """公开缓存键，便于测试断言；凭据只以 SHA-256 摘要出现。"""
+
+        name = provider_name or self._settings.providers.default
+        config = self.provider_config(name)
+        return (
+            name,
+            config.protocol,
+            config.model,
+            config.base_url or "",
+            config.timeout,
+            _credential_fingerprint(config.api_key),
+        )
+
+    # -- 构造 -------------------------------------------------------------
+    def get_model(self, provider_name: str | None = None) -> Model:
+        if self._closed:
+            raise RuntimeError("ModelRegistry has been shut down")
+
+        name = provider_name or self._settings.providers.default
+        key = self.cache_key(name)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached.model
+
+        config = self.provider_config(name)
+        client = httpx2.AsyncClient(timeout=config.timeout)
         try:
-            if provider_name == "deepseek":
-                model = self._create_deepseek_model(config)
-            elif provider_name == "openai":
-                model = self._create_openai_model(config)
-            elif provider_name == "anthropic":
-                model = self._create_anthropic_model(config)
-            elif provider_name == "ollama":
-                model = self._create_ollama_model(config)
-            else:
-                raise ProviderNotFoundError(provider_name)
-
-            self._model_cache[cache_key] = model
-            return model
-
-        except Exception as e:
-            logger.error(
-                "provider_creation_failed",
-                provider=provider_name,
-                error=str(e),
-            )
+            model = self._build_model(config, client)
+        except Exception:
+            # 构造失败时只回收本次创建的客户端。
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().create_task(client.aclose())
             raise
 
-    def _create_deepseek_model(self, config: LLMProviderConfig) -> Model:
-        """创建 DeepSeek 模型"""
-        if not config.api_key:
-            raise ProviderNotConfiguredError(
-                "deepseek",
-                details={"reason": "缺少 API Key"},
-            )
+        self._cache[key] = _CachedModel(model=model, client=client)
+        return model
 
-        logger.info(
-            "creating_deepseek_model",
-            model=config.model,
-            base_url=config.base_url,
-        )
-
-        http_client = self._get_or_create_http_client(config, "deepseek")
-        base_url = config.base_url or "https://api.deepseek.com"
-
-        # DeepSeekProvider 固定 base_url 属性；自定义 base_url 走 OpenAIProvider。
-        if config.base_url and config.base_url.rstrip("/") != "https://api.deepseek.com":
-            return OpenAIChatModel(
-                config.model,
-                provider=OpenAIProvider(
-                    api_key=config.api_key,
-                    base_url=base_url,
-                    http_client=http_client,
-                ),
-            )
-
-        return OpenAIChatModel(
-            config.model,
-            provider=DeepSeekProvider(
+    @staticmethod
+    def _build_model(config: ProviderConfig, client: httpx2.AsyncClient) -> Model:
+        if config.protocol == "openai-chat-completions":
+            chat_provider = OpenAIProvider(
                 api_key=config.api_key,
-                http_client=http_client,
-            ),
-        )
-
-    def _create_openai_model(self, config: LLMProviderConfig) -> Model:
-        """创建 OpenAI 模型"""
-        if not config.api_key:
-            raise ProviderNotConfiguredError(
-                "openai",
-                details={"reason": "缺少 API Key"},
+                base_url=config.base_url,
+                http_client=client,
             )
-
-        logger.info("creating_openai_model", model=config.model)
-
-        provider_kwargs: dict[str, Any] = {
-            "api_key": config.api_key,
-            "http_client": self._get_or_create_http_client(config, "openai"),
-        }
-        if config.base_url:
-            provider_kwargs["base_url"] = config.base_url
-
-        return OpenAIChatModel(
-            config.model,
-            provider=OpenAIProvider(**provider_kwargs),
-        )
-
-    def _create_anthropic_model(self, config: LLMProviderConfig) -> Model:
-        """创建 Anthropic 模型"""
-        if not config.api_key:
-            raise ProviderNotConfiguredError(
-                "anthropic",
-                details={"reason": "缺少 API Key"},
+            return OpenAIChatModel(config.model, provider=chat_provider)
+        if config.protocol == "openai-responses":
+            responses_provider = OpenAIProvider(
+                api_key=config.api_key,
+                base_url=config.base_url,
+                http_client=client,
             )
-
-        logger.info(
-            "creating_anthropic_model",
-            model=config.model,
-            base_url=config.base_url or "https://api.anthropic.com (default)",
-            timeout=config.timeout,
-        )
-
-        from pydantic_ai.models.anthropic import AnthropicModel
-        from pydantic_ai.providers.anthropic import AnthropicProvider
-
-        http_client = self._get_or_create_http_client(config, "anthropic")
-        provider_kwargs: dict[str, Any] = {
-            "api_key": config.api_key,
-            "http_client": http_client,
-        }
-        if config.base_url:
-            provider_kwargs["base_url"] = config.base_url
-        return AnthropicModel(
-            config.model,
-            provider=AnthropicProvider(**provider_kwargs),
-        )
-
-    def _create_ollama_model(self, config: LLMProviderConfig) -> Model:
-        """创建 Ollama 模型"""
-        logger.info(
-            "creating_ollama_model",
-            model=config.model,
-            base_url=config.base_url,
-            timeout=config.timeout,
-        )
-
-        from pydantic_ai.models.ollama import OllamaModel
-        from pydantic_ai.providers.ollama import OllamaProvider
-
-        http_client = self._get_or_create_http_client(config, "ollama")
-        return OllamaModel(
-            config.model,
-            provider=OllamaProvider(
-                base_url=config.base_url or "http://localhost:11434",
-                http_client=http_client,
-            ),
-        )
-
-    @staticmethod
-    def list_providers() -> list[str]:
-        """列出所有支持的提供商"""
-        return ["deepseek", "openai", "anthropic", "ollama"]
-
-    async def warmup_models(self, settings: Settings) -> None:
-        """
-        预热 LLM 模型，提前创建默认 provider 的模型实例
-
-        Args:
-            settings: 应用配置
-        """
-        if not settings.llm_warmup_enabled:
-            logger.info("llm_warmup_disabled")
-            return
-
-        logger.info(
-            "llm_warmup_starting",
-            default_provider=settings.default_provider,
-        )
-
-        try:
-            provider_config = settings.get_provider_config(settings.default_provider)
-            self.get_model(provider_config)
-
-            logger.info(
-                "llm_warmup_completed",
-                provider=settings.default_provider,
-                model=provider_config.model,
+            return OpenAIResponsesModel(config.model, provider=responses_provider)
+        if config.protocol == "anthropic-messages":
+            anthropic_provider = AnthropicProvider(
+                api_key=config.api_key,
+                base_url=config.base_url,
+                http_client=client,
             )
-
-        except Exception as e:
-            logger.warning(
-                "llm_warmup_failed",
-                provider=settings.default_provider,
-                error=str(e),
-                exc_info=True,
+            return AnthropicModel(config.model, provider=anthropic_provider)
+        if config.protocol == "google-generate-content":
+            google_provider = GoogleProvider(
+                api_key=config.api_key,
+                base_url=config.base_url,
+                http_client=client,
             )
+            return GoogleModel(config.model, provider=google_provider)
+        # ProviderConfig.protocol 已经是 Literal；这里防御历史/手写对象。
+        raise ValueError(f"unsupported provider protocol {config.protocol!r}")
 
+    # -- 运行设置 ---------------------------------------------------------
+    def model_settings(self, provider_name: str | None = None) -> ModelSettings:
+        """每轮的 ModelSettings；不含服务端 conversation / previous_response_id。"""
+
+        config = self.provider_config(provider_name)
+        settings: dict[str, Any] = {"request_timeout": config.timeout}
+        if config.protocol in _OPENAI_PROTOCOLS:
+            # 不依赖 OpenAI 服务端存储的响应链，历史始终由本地完整传回。
+            settings["openai_store"] = False
+        return cast(ModelSettings, settings)
+
+    # -- 生命周期 ---------------------------------------------------------
     async def shutdown(self) -> None:
-        """关闭 registry 维护的 HTTP 客户端。"""
-        for cache_key, client in list(self._http_client_cache.items()):
-            try:
-                await client.aclose()
-            except Exception as e:
-                logger.warning(
-                    "provider_http_client_close_failed",
-                    cache_key=cache_key,
-                    error=str(e),
-                )
+        """关闭本 registry 创建的所有 HTTP 客户端；重复调用安全。"""
 
-        self._http_client_cache.clear()
-        self._model_cache.clear()
-
-    @staticmethod
-    def get_model_string(config: LLMProviderConfig) -> str:
-        """
-        获取模型字符串（用于 Agent 初始化）
-
-        Args:
-            config: 提供商配置
-
-        Returns:
-            模型字符串，格式如 "deepseek:deepseek-chat"
-        """
-        provider_name = config.name.lower()
-        if provider_name in ["deepseek", "openai"]:
-            return f"{provider_name}:{config.model}"
-        if provider_name == "anthropic":
-            return f"anthropic:{config.model}"
-        if provider_name == "ollama":
-            return f"ollama:{config.model}"
-        return config.model
-
-    @staticmethod
-    def _build_model_cache_key(config: LLMProviderConfig) -> str:
-        """根据 provider 配置构建模型缓存键。"""
-        return ":".join(
-            [
-                config.name.lower(),
-                config.model,
-                config.base_url or "",
-                str(config.timeout),
-                RuntimeAdapterRegistry._credential_fingerprint(config.api_key),
-            ]
-        )
-
-    @staticmethod
-    def _build_http_client_cache_key(
-        config: LLMProviderConfig,
-        provider_name: str,
-    ) -> str:
-        return ":".join(
-            [
-                provider_name,
-                config.model,
-                config.base_url or "",
-                str(config.timeout),
-                RuntimeAdapterRegistry._credential_fingerprint(config.api_key),
-            ]
-        )
-
-    @staticmethod
-    def _credential_fingerprint(api_key: str | None) -> str:
-        if not api_key:
-            return ""
-        return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
-
-    def _get_or_create_http_client(
-        self,
-        config: LLMProviderConfig,
-        provider_name: str,
-    ) -> httpx.AsyncClient:
-        cache_key = self._build_http_client_cache_key(config, provider_name)
-        if cached_client := self._http_client_cache.get(cache_key):
-            return cached_client
-
-        client = self._create_llm_http_client(config, provider_name)
-        self._http_client_cache[cache_key] = client
-        return client
-
-    def _create_llm_http_client(
-        self,
-        config: LLMProviderConfig,
-        provider_name: str,
-        *,
-        enable_llm_raw_log: bool | None = None,
-    ) -> httpx.AsyncClient:
-        """创建 LLM HTTP 客户端；raw hook 仅在显式开启时安装，且不缓冲流式 body。"""
-        raw_enabled = (
-            enable_llm_raw_log
-            if enable_llm_raw_log is not None
-            else self._is_llm_raw_log_enabled()
-        )
-
-        if not raw_enabled:
-            return httpx.AsyncClient(timeout=config.timeout)
-
-        async def on_request(request: httpx.Request) -> None:
-            llm_raw_logger.info(
-                "llm_raw_request",
-                provider=provider_name,
-                model=config.model,
-                method=request.method,
-                url=sanitize_url(request.url),
-                headers=sanitize_headers(dict(request.headers)),
-                body=format_body_for_log(
-                    request.content,
-                    max_length=self._raw_body_max_chars,
-                ),
+        async with self._shutdown_lock:
+            self._closed = True
+            entries = list(self._cache.values())
+            self._cache.clear()
+            if not entries:
+                return
+            # 关闭失败不应阻止其他客户端关闭，也不把异常细节写进日志。
+            await asyncio.gather(
+                *(entry.client.aclose() for entry in entries),
+                return_exceptions=True,
             )
 
-        async def on_response(response: httpx.Response) -> None:
-            # 不得强制读取响应体：会消费/缓冲流式 body。
-            # 仅在 body 已被读取时记录；否则写占位符。
-            try:
-                raw = getattr(response, "_content", False)
-                if raw is False or raw is None:
-                    body = "<stream-or-unread-body-not-buffered>"
-                else:
-                    body = format_body_for_log(raw, max_length=self._raw_body_max_chars)
-            except Exception as e:
-                body = f"<response_read_error: {redact_exception(e)}>"
+    async def __aenter__(self) -> ModelRegistry:
+        return self
 
-            llm_raw_logger.info(
-                "llm_raw_response",
-                provider=provider_name,
-                model=config.model,
-                status_code=response.status_code,
-                url=sanitize_url(response.request.url),
-                headers=sanitize_headers(dict(response.headers)),
-                body=body,
-            )
-
-        return httpx.AsyncClient(
-            timeout=config.timeout,
-            event_hooks={"request": [on_request], "response": [on_response]},
-        )
-
-    @staticmethod
-    def _is_llm_raw_log_enabled() -> bool:
-        try:
-            from config.settings import get_settings
-
-            return bool(get_settings().enable_llm_raw_log)
-        except Exception:
-            return False
-
-    def _format_raw_body(self, content: bytes | str | None) -> str | None:
-        """兼容旧调用；统一走 shared redaction helper。"""
-        return format_body_for_log(content, max_length=self._raw_body_max_chars)
-
-    @staticmethod
-    def _sanitize_headers(headers: dict[str, str]) -> dict[str, str]:
-        return sanitize_headers(headers)
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.shutdown()
