@@ -17,4 +17,5 @@ testpaths = ["tests"]
 markers = [
     "live: tests that require real network/provider access",
 ]
+asyncio_mode = "auto"
 addopts = "-m 'not live'"
