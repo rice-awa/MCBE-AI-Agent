@@ -1,0 +1,1119 @@
+"""最小 Agent 的离线确定性测试。
+
+覆盖：普通问答不调工具、状态问答调工具并依据结果回答、工具失败不编造、
+两玩家历史隔离、同玩家串行、整轮裁剪与工具配对、四协议构造与缓存键。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+from pydantic_ai import RequestUsage
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+
+from config.settings import Settings
+from services.agent.application import AgentApplication
+from services.agent.context import (
+    bound_turns,
+    estimate_tokens,
+    split_turns,
+    trim_history,
+    trim_history_with_model,
+)
+from services.agent.contracts import (
+    PlayerSnapshotOutcome,
+    SnapshotBinding,
+    SnapshotStatus,
+)
+from services.agent.events import RunCompleted, RunFailed, ToolStatus
+from services.agent.history import ConversationStore
+from services.agent.providers import ModelRegistry
+
+SNAPSHOT_DATA = {"position": "100, 64, 200", "dimension": "主世界", "health": 20}
+
+
+# ---------------------------------------------------------------------------
+# 测试替身
+# ---------------------------------------------------------------------------
+
+
+class FakeSnapshotGateway:
+    def __init__(self, outcome: PlayerSnapshotOutcome | None = None) -> None:
+        self.outcome = outcome or PlayerSnapshotOutcome(
+            status=SnapshotStatus.OK,
+            target="",
+            data=dict(SNAPSHOT_DATA),
+            message="",
+        )
+        self.calls: list[tuple[UUID, str]] = []
+
+    async def fetch_player_snapshot(
+        self, connection_id: UUID, player_name: str
+    ) -> PlayerSnapshotOutcome:
+        self.calls.append((connection_id, player_name))
+        return PlayerSnapshotOutcome(
+            status=self.outcome.status,
+            target=player_name,
+            data=self.outcome.data,
+            message=self.outcome.message,
+        )
+
+
+class Collector:
+    def __init__(self) -> None:
+        self.events: list[Any] = []
+        self.terminal_count = 0
+        self.condition = asyncio.Condition()
+
+    async def __call__(self, event: Any) -> None:
+        async with self.condition:
+            self.events.append(event)
+            if isinstance(event, (RunCompleted, RunFailed)):
+                self.terminal_count += 1
+            self.condition.notify_all()
+
+    async def wait_terminal(self, count: int, timeout: float = 5.0) -> None:
+        async def _wait() -> None:
+            async with self.condition:
+                await self.condition.wait_for(
+                    lambda: self.terminal_count >= count
+                )
+
+        await asyncio.wait_for(_wait(), timeout)
+
+    def terminals(self) -> list[Any]:
+        return [
+            event
+            for event in self.events
+            if isinstance(event, (RunCompleted, RunFailed))
+        ]
+
+
+def _user_texts(messages: list[ModelMessage]) -> list[str]:
+    texts: list[str] = []
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in message.parts:
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                texts.append(part.content)
+    return texts
+
+
+def _last_user_text(messages: list[ModelMessage]) -> str:
+    texts = _user_texts(messages)
+    return texts[-1] if texts else ""
+
+
+def _last_tool_return(messages: list[ModelMessage]) -> ToolReturnPart | None:
+    """只返回最新消息里的工具结果，避免把历史轮次的结果当成本轮。"""
+
+    if not messages:
+        return None
+    for part in reversed(getattr(messages[-1], "parts", ())):
+        if isinstance(part, ToolReturnPart):
+            return part
+    return None
+
+
+def _model_factory(stream_function: Any) -> Callable[[Any], FunctionModel]:
+    def factory(config: Any) -> FunctionModel:
+        return FunctionModel(
+            stream_function=stream_function, model_name=config.model
+        )
+
+    return factory
+
+
+def _settings(tmp_path: Path, **agent_overrides: Any) -> Settings:
+    data: dict[str, Any] = {
+        "providers": {
+            "default": "main",
+            "main": {
+                "protocol": "openai-chat-completions",
+                "model": "test-model",
+            },
+        },
+        "storage": {"conversations_dir": str(tmp_path / "conversations")},
+    }
+    if agent_overrides:
+        data["agent"] = agent_overrides
+    return Settings.model_validate(data)
+
+
+async def _wait_until(predicate: Any, timeout: float = 5.0) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() > deadline:
+            raise AssertionError("condition was not met in time")
+        await asyncio.sleep(0.01)
+
+
+# ---------------------------------------------------------------------------
+# 运行行为
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_plain_question_does_not_call_tool(tmp_path: Path) -> None:
+    gateway = FakeSnapshotGateway()
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        yield "你好，我是助手。"
+
+    app = AgentApplication(
+        _settings(tmp_path), gateway, model_factory=_model_factory(stream)
+    )
+    collector = Collector()
+    result = app.submit(
+        connection_id=uuid4(),
+        player_name="Alice",
+        conversation_id=None,
+        text="你好",
+        sink=collector,
+    )
+    assert result.accepted is True
+    await collector.wait_terminal(1)
+
+    assert gateway.calls == []
+    completed = collector.terminals()[0]
+    assert isinstance(completed, RunCompleted)
+    assert "助手" in completed.text
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_status_question_calls_snapshot_tool(tmp_path: Path) -> None:
+    gateway = FakeSnapshotGateway()
+    tool_results: list[Any] = []
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        returned = _last_tool_return(messages)
+        if returned is None:
+            yield {0: DeltaToolCall(name="get_player_snapshot", json_args="{}", tool_call_id="call-1")}
+            return
+        tool_results.append(returned.content)
+        data = returned.content
+        assert isinstance(data, dict)
+        if data.get("status") == "ok":
+            payload = data.get("data") or {}
+            yield f"你在 {payload.get('position')}，维度 {payload.get('dimension')}。"
+        else:
+            yield "我无法读取你当前的位置。"
+
+    app = AgentApplication(
+        _settings(tmp_path), gateway, model_factory=_model_factory(stream)
+    )
+    connection_id = uuid4()
+    collector = Collector()
+    result = app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="我在哪？",
+        sink=collector,
+    )
+    assert result.accepted is True
+    await collector.wait_terminal(1)
+
+    assert gateway.calls == [(connection_id, "Alice")]
+    assert tool_results and tool_results[0]["status"] == "ok"
+    completed = collector.terminals()[0]
+    assert isinstance(completed, RunCompleted)
+    assert "100, 64, 200" in completed.text
+    assert set(completed.usage) == {"i", "o"}
+    assert any(
+        isinstance(event, ToolStatus) and event.state == "started"
+        for event in collector.events
+    )
+    assert any(
+        isinstance(event, ToolStatus) and event.state == "completed"
+        for event in collector.events
+    )
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tool_failure_is_reported_not_fabricated(tmp_path: Path) -> None:
+    gateway = FakeSnapshotGateway(
+        PlayerSnapshotOutcome(
+            status=SnapshotStatus.UNAVAILABLE,
+            target="",
+            message="世界快照能力当前不可用。",
+        )
+    )
+    tool_results: list[Any] = []
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        returned = _last_tool_return(messages)
+        if returned is None:
+            yield {0: DeltaToolCall(name="get_player_snapshot", json_args="{}", tool_call_id="call-1")}
+            return
+        tool_results.append(returned.content)
+        assert isinstance(returned.content, dict)
+        if returned.content.get("status") == "ok":
+            yield "你在 0, 0, 0。"
+        else:
+            yield "我无法读取你当前的位置。"
+
+    app = AgentApplication(
+        _settings(tmp_path), gateway, model_factory=_model_factory(stream)
+    )
+    collector = Collector()
+    app.submit(
+        connection_id=uuid4(),
+        player_name="Alice",
+        conversation_id=None,
+        text="我在哪？",
+        sink=collector,
+    )
+    await collector.wait_terminal(1)
+
+    assert tool_results[0]["status"] == "unavailable"
+    completed = collector.terminals()[0]
+    assert isinstance(completed, RunCompleted)
+    assert completed.text == "我无法读取你当前的位置。"
+    assert "0, 0, 0" not in completed.text
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_two_players_do_not_share_history(tmp_path: Path) -> None:
+    gateway = FakeSnapshotGateway()
+    seen: list[list[str]] = []
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        seen.append(_user_texts(messages))
+        yield "ok"
+
+    app = AgentApplication(
+        _settings(tmp_path), gateway, model_factory=_model_factory(stream)
+    )
+    connection_id = uuid4()
+
+    for index, prompt in enumerate(("A1", "A2", "B1"), start=1):
+        player = "Bob" if prompt.startswith("B") else "Alice"
+        collector = Collector()
+        app.submit(
+            connection_id=connection_id,
+            player_name=player,
+            conversation_id=None,
+            text=prompt,
+            sink=collector,
+        )
+        await collector.wait_terminal(1)
+        assert seen, f"run {index} did not reach the model"
+
+    alice_second = next(entry for entry in seen if entry and entry[-1] == "A2")
+    bob_only = next(entry for entry in seen if entry and entry[-1] == "B1")
+    assert alice_second == ["A1", "A2"]
+    assert bob_only == ["B1"]
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_same_player_is_serial_other_players_parallel(tmp_path: Path) -> None:
+    gateway = FakeSnapshotGateway()
+    started: list[str] = []
+    gate = asyncio.Event()
+    a1_started = asyncio.Event()
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        prompt = _last_user_text(messages)
+        started.append(prompt)
+        if prompt == "A1":
+            a1_started.set()
+            await gate.wait()
+        yield "ok"
+
+    app = AgentApplication(
+        _settings(tmp_path), gateway, model_factory=_model_factory(stream)
+    )
+    connection_id = uuid4()
+
+    first = Collector()
+    app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="A1",
+        sink=first,
+    )
+    await asyncio.wait_for(a1_started.wait(), 5)
+
+    second = Collector()
+    app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="A2",
+        sink=second,
+    )
+    bob = Collector()
+    app.submit(
+        connection_id=connection_id,
+        player_name="Bob",
+        conversation_id=None,
+        text="B1",
+        sink=bob,
+    )
+
+    await _wait_until(lambda: "B1" in started)
+    await asyncio.sleep(0.02)
+    assert "A2" not in started
+
+    gate.set()
+    await first.wait_terminal(1)
+    await second.wait_terminal(1)
+    await bob.wait_terminal(1)
+    assert started.index("A1") < started.index("A2")
+    assert started.index("B1") < started.index("A2")
+    await app.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 上下文裁剪
+# ---------------------------------------------------------------------------
+
+
+def _turn(index: int) -> list[ModelMessage]:
+    return [
+        ModelRequest(parts=[UserPromptPart(content=f"问题{index}")]),
+        ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="probe", args="{}", tool_call_id=f"c{index}"
+                )
+            ]
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name="probe",
+                    content={"index": index},
+                    tool_call_id=f"c{index}",
+                )
+            ]
+        ),
+        ModelResponse(parts=[TextPart(content=f"回答{index}")]),
+    ]
+
+
+def test_estimate_tokens_counts_non_ascii_higher() -> None:
+    ascii_message = ModelRequest(parts=[UserPromptPart(content="abcd")])
+    cjk_message = ModelRequest(parts=[UserPromptPart(content="中文")])
+    assert estimate_tokens([cjk_message]) > estimate_tokens([ascii_message])
+
+
+def test_trim_history_keeps_whole_turns_and_tool_pairing() -> None:
+    messages = [
+        message for index in range(3) for message in _turn(index)
+    ]
+    assert len(split_turns(messages)) == 3
+
+    trimmed = trim_history(
+        messages, context_window=30, output_reserve=0, instructions=""
+    )
+    # 预算只够最新一轮，但最新一轮必须完整保留。
+    assert len(trimmed) == 4
+    assert isinstance(trimmed[0], ModelRequest)
+    assert any(
+        isinstance(part, UserPromptPart) and part.content == "问题2"
+        for part in trimmed[0].parts
+    )
+
+    call_ids = {
+        part.tool_call_id
+        for message in trimmed
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    }
+    return_ids = {
+        part.tool_call_id
+        for message in trimmed
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    assert call_ids == return_ids == {"c2"}
+
+
+def test_trim_history_drops_oldest_turns_when_oversized() -> None:
+    messages = [
+        message for index in range(3) for message in _turn(index)
+    ]
+    full = trim_history(
+        messages, context_window=100_000, output_reserve=0, instructions=""
+    )
+    assert len(full) == 12
+
+    limited = trim_history(
+        messages, context_window=50, output_reserve=0, instructions=""
+    )
+    assert 0 < len(limited) < len(full)
+    assert not isinstance(getattr(limited[0], "parts", [None])[0], ToolReturnPart)
+    # 保留下来的轮次仍然从用户请求开始，且工具配对完整。
+    assert _last_user_text(limited) == "问题2"
+
+
+def test_bound_turns_keeps_recent_whole_turns() -> None:
+    messages = [
+        message for index in range(5) for message in _turn(index)
+    ]
+    bounded = bound_turns(messages, max_turns=2)
+    assert len(bounded) == 8
+    assert _user_texts(bounded) == ["问题3", "问题4"]
+
+
+class _CountingModel:
+    """只实现 count_tokens，用来验证模型 tokenizer 分支。"""
+
+    def __init__(self, total: int, *, fail: bool = False) -> None:
+        self.total = total
+        self.fail = fail
+        self.calls = 0
+
+    async def count_tokens(
+        self, messages: list[ModelMessage], settings: Any, params: Any
+    ) -> RequestUsage:
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("tokenizer unavailable")
+        return RequestUsage(input_tokens=self.total, output_tokens=0)
+
+
+@pytest.mark.asyncio
+async def test_trim_history_uses_model_count_tokens_when_supported() -> None:
+    messages = [message for index in range(3) for message in _turn(index)]
+    model = _CountingModel(total=10_000)
+
+    trimmed = await trim_history_with_model(
+        messages,
+        model=model,  # type: ignore[arg-type]
+        model_settings=None,
+        context_window=50,
+        output_reserve=0,
+        instructions="",
+    )
+    assert len(trimmed) == 4
+    assert model.calls >= 1
+    assert _user_texts(trimmed) == ["问题2"]
+
+
+@pytest.mark.asyncio
+async def test_trim_history_falls_back_when_count_tokens_fails() -> None:
+    messages = [message for index in range(3) for message in _turn(index)]
+    model = _CountingModel(total=10_000, fail=True)
+
+    trimmed = await trim_history_with_model(
+        messages,
+        model=model,  # type: ignore[arg-type]
+        model_settings=None,
+        context_window=50,
+        output_reserve=0,
+        instructions="",
+    )
+    # 校准失败时保留纯估算结果（两轮）。
+    assert len(trimmed) == 8
+    assert _user_texts(trimmed) == ["问题1", "问题2"]
+
+
+# ---------------------------------------------------------------------------
+# Provider 构造与缓存
+# ---------------------------------------------------------------------------
+
+_PROVIDER_DATA: dict[str, Any] = {
+    "default": "chat",
+    "chat": {
+        "protocol": "openai-chat-completions",
+        "model": "gpt-chat",
+        "api_key": "sk-chat-secret",
+        "base_url": "https://chat.example.invalid/v1",
+        "timeout": 30,
+    },
+    "responses": {
+        "protocol": "openai-responses",
+        "model": "gpt-responses",
+        "api_key": "sk-responses-secret",
+        "base_url": "https://responses.example.invalid/v1",
+        "timeout": 45,
+    },
+    "anthropic": {
+        "protocol": "anthropic-messages",
+        "model": "claude-test",
+        "api_key": "sk-anthropic-secret",
+        "base_url": "https://anthropic.example.invalid",
+        "timeout": 60,
+    },
+    "google": {
+        "protocol": "google-generate-content",
+        "model": "gemini-test",
+        "api_key": "sk-google-secret",
+        "base_url": "https://google.example.invalid",
+        "timeout": 75,
+    },
+}
+
+
+def _protocol_settings(providers: dict[str, Any]) -> Settings:
+    return Settings.model_validate({"providers": providers})
+
+
+@pytest.mark.asyncio
+async def test_four_protocol_models_are_constructed_explicitly() -> None:
+    registry = ModelRegistry(
+        _protocol_settings({"default": "chat", **{
+            key: value for key, value in _PROVIDER_DATA.items() if key != "default"
+        }})
+    )
+    expected = {
+        "chat": OpenAIChatModel,
+        "responses": OpenAIResponsesModel,
+        "anthropic": AnthropicModel,
+        "google": GoogleModel,
+    }
+    for name, model_type in expected.items():
+        model = registry.get_model(name)
+        assert isinstance(model, model_type)
+        assert registry.get_model(name) is model
+        assert registry.protocol_for(name) == _PROVIDER_DATA[name]["protocol"]
+
+        settings = registry.model_settings(name)
+        assert settings["request_timeout"] == _PROVIDER_DATA[name]["timeout"]
+        assert "previous_response_id" not in settings
+        assert "openai_previous_response_id" not in settings
+        if name in {"chat", "responses"}:
+            assert settings["openai_store"] is False
+        else:
+            assert "openai_store" not in settings
+
+    await registry.shutdown()
+    await registry.shutdown()  # 重复关闭安全
+    with pytest.raises(RuntimeError):
+        registry.get_model("chat")
+
+
+def test_provider_cache_key_covers_endpoint_timeout_and_credentials() -> None:
+    base = {
+        "protocol": "openai-chat-completions",
+        "model": "gpt-chat",
+        "api_key": "sk-base-secret",
+        "base_url": "https://a.example.invalid/v1",
+        "timeout": 30,
+    }
+
+    def key_for(**overrides: Any) -> tuple[Any, ...]:
+        config = {**base, **overrides}
+        registry = ModelRegistry(
+            _protocol_settings({"default": "main", "main": config})
+        )
+        return registry.cache_key("main")
+
+    base_key = key_for()
+    assert base_key != key_for(base_url="https://b.example.invalid/v1")
+    assert base_key != key_for(timeout=31)
+    assert base_key != key_for(api_key="sk-other-secret")
+    assert "sk-base-secret" not in str(base_key)
+    assert "sk-other-secret" not in str(key_for(api_key="sk-other-secret"))
+
+
+# ---------------------------------------------------------------------------
+# 生命周期、限制与取消
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_run_timeout_emits_timeout_failure(tmp_path: Path) -> None:
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        await asyncio.sleep(0.5)
+        yield "太晚了"
+
+    settings = _settings(tmp_path, run_timeout=0.05)
+    app = AgentApplication(
+        settings,
+        FakeSnapshotGateway(),
+        model_factory=_model_factory(stream),
+    )
+    collector = Collector()
+    app.submit(
+        connection_id=uuid4(),
+        player_name="Alice",
+        conversation_id=None,
+        text="慢请求",
+        sink=collector,
+    )
+    await collector.wait_terminal(1, timeout=3)
+    failed = collector.terminals()[0]
+    assert isinstance(failed, RunFailed)
+    assert failed.code == "TIMEOUT"
+    # 超时不是成功，不能写入历史。
+    store = ConversationStore(settings.storage.conversations_dir)
+    assert store.load("Alice", "default") == []
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cancel_connection_discards_run_and_history(tmp_path: Path) -> None:
+    started = asyncio.Event()
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        started.set()
+        await asyncio.sleep(30)
+        yield "never"
+
+    settings = _settings(tmp_path)
+    app = AgentApplication(
+        settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
+    )
+    connection_id = uuid4()
+    collector = Collector()
+    app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="长任务",
+        sink=collector,
+    )
+    await asyncio.wait_for(started.wait(), 5)
+    await asyncio.wait_for(app.cancel_connection(connection_id), 5)
+
+    # 被取消的连接不会收到成功或失败事件，也不会写回历史。
+    assert collector.terminals() == []
+    store = ConversationStore(settings.storage.conversations_dir)
+    assert store.load("Alice", "default") == []
+
+    rejected = app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="再来一次",
+        sink=Collector(),
+    )
+    assert rejected.accepted is False
+    assert rejected.reason == "CONNECTION_CLOSED"
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_pending_limit_returns_busy(tmp_path: Path) -> None:
+    gate = asyncio.Event()
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        await gate.wait()
+        yield "ok"
+
+    app = AgentApplication(
+        _settings(tmp_path, max_pending_per_player=1),
+        FakeSnapshotGateway(),
+        model_factory=_model_factory(stream),
+    )
+    connection_id = uuid4()
+    first = Collector()
+    accepted = app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="A1",
+        sink=first,
+    )
+    assert accepted.accepted is True
+
+    second = app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="A2",
+        sink=Collector(),
+    )
+    assert second.accepted is False
+    assert second.reason == "BUSY"
+
+    # 不同玩家不受该玩家 pending 限制影响。
+    other = app.submit(
+        connection_id=connection_id,
+        player_name="Bob",
+        conversation_id=None,
+        text="B1",
+        sink=Collector(),
+    )
+    assert other.accepted is True
+
+    gate.set()
+    await first.wait_terminal(1)
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_history_survives_application_restart(tmp_path: Path) -> None:
+    seen: list[list[str]] = []
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        seen.append(_user_texts(messages))
+        yield "ok"
+
+    settings = _settings(tmp_path)
+    first_app = AgentApplication(
+        settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
+    )
+    connection_id = uuid4()
+    collector = Collector()
+    first_app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="A1",
+        sink=collector,
+    )
+    await collector.wait_terminal(1)
+    await first_app.shutdown()
+    assert seen[-1] == ["A1"]
+
+    seen.clear()
+    second_app = AgentApplication(
+        settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
+    )
+    second_collector = Collector()
+    second_app.submit(
+        connection_id=uuid4(),
+        player_name="Alice",
+        conversation_id=None,
+        text="A2",
+        sink=second_collector,
+    )
+    await second_collector.wait_terminal(1)
+    assert seen[0] == ["A1", "A2"]
+
+    # 第三轮验证 new_messages() 是追加而不是把整段历史重复写入。
+    seen.clear()
+    third_collector = Collector()
+    second_app.submit(
+        connection_id=uuid4(),
+        player_name="Alice",
+        conversation_id=None,
+        text="A3",
+        sink=third_collector,
+    )
+    await third_collector.wait_terminal(1)
+    assert seen[0] == ["A1", "A2", "A3"]
+    await second_app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_disk_history_is_bounded_by_max_turns(tmp_path: Path) -> None:
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        yield "ok"
+
+    settings = _settings(tmp_path, max_history_turns=1)
+    app = AgentApplication(
+        settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
+    )
+    connection_id = uuid4()
+    for prompt in ("A1", "A2", "A3"):
+        collector = Collector()
+        app.submit(
+            connection_id=connection_id,
+            player_name="Alice",
+            conversation_id=None,
+            text=prompt,
+            sink=collector,
+        )
+        await collector.wait_terminal(1)
+
+    stored = ConversationStore(settings.storage.conversations_dir).load(
+        "Alice", "default"
+    )
+    # 一轮 = 用户请求 + 模型响应。
+    assert len(stored) == 2
+    assert _user_texts(stored) == ["A3"]
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_runtime_context_trimming_keeps_recent_turns(tmp_path: Path) -> None:
+    seen: list[list[str]] = []
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        seen.append(_user_texts(messages))
+        yield "ok"
+
+    settings = Settings.model_validate(
+        {
+            "providers": {
+                "default": "main",
+                "main": {
+                    "protocol": "openai-chat-completions",
+                    "model": "test-model",
+                    "context_window": 30,
+                },
+            },
+            "agent": {"context_output_reserve_tokens": 0},
+            "storage": {"conversations_dir": str(tmp_path / "conversations")},
+        }
+    )
+    app = AgentApplication(
+        settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
+    )
+    connection_id = uuid4()
+    for prompt in ("A1", "A2", "A3", "A4"):
+        collector = Collector()
+        app.submit(
+            connection_id=connection_id,
+            player_name="Alice",
+            conversation_id=None,
+            text=prompt,
+            sink=collector,
+        )
+        await collector.wait_terminal(1)
+
+    # 每轮预算只够最新一轮历史，因此模型只看到上一轮 + 本轮。
+    assert seen[-1] == ["A3", "A4"]
+    await app.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 快照绑定
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_snapshot_binding_unbound_then_bound(tmp_path: Path) -> None:
+    reported: list[str] = []
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        returned = _last_tool_return(messages)
+        if returned is None:
+            yield {0: DeltaToolCall(name="get_player_snapshot", json_args="{}", tool_call_id="call-1")}
+            return
+        content = returned.content
+        assert isinstance(content, dict)
+        status = str(content.get("status"))
+        reported.append(status)
+        yield f"status:{status}"
+
+    binding = SnapshotBinding()
+    app = AgentApplication(
+        _settings(tmp_path), binding, model_factory=_model_factory(stream)
+    )
+    connection_id = uuid4()
+
+    unbound = Collector()
+    app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="我在哪？",
+        sink=unbound,
+    )
+    await unbound.wait_terminal(1)
+    first = unbound.terminals()[0]
+    assert isinstance(first, RunCompleted)
+    assert first.text == "status:unavailable"
+
+    gateway = FakeSnapshotGateway()
+    binding.bind(gateway)
+    bound = Collector()
+    app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="现在呢？",
+        sink=bound,
+    )
+    await bound.wait_terminal(1)
+    second = bound.terminals()[0]
+    assert isinstance(second, RunCompleted)
+    assert second.text == "status:ok"
+    assert reported == ["unavailable", "ok"]
+    assert gateway.calls == [(connection_id, "Alice")]
+    await app.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 存储
+# ---------------------------------------------------------------------------
+
+
+def test_store_ignores_old_format_and_blocks_path_traversal(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    root = settings.storage.conversations_dir
+    old_path = root / "Alice" / "default.json"
+    old_path.parent.mkdir(parents=True, exist_ok=True)
+    old_path.write_text(
+        json.dumps({"version": 1, "messages": []}), encoding="utf-8"
+    )
+
+    store = ConversationStore(root)
+    assert store.load("Alice", "default") == []
+    assert store.list("Alice") == []
+
+    store.save("../escape", "../target", [])
+    files = list(root.rglob("*.json"))
+    assert files
+    for path in files:
+        assert root in path.parents
+    assert not (root.parent / "target.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_trim_history_count_tokens_accepts_fitting_history() -> None:
+    messages = [message for index in range(3) for message in _turn(index)]
+    model = _CountingModel(total=5)
+
+    trimmed = await trim_history_with_model(
+        messages,
+        model=model,  # type: ignore[arg-type]
+        model_settings=None,
+        context_window=50,
+        output_reserve=0,
+        instructions="",
+    )
+    # 估算裁剪保留两轮；tokenizer 确认未超预算，不再继续删。
+    assert len(trimmed) == 8
+    assert model.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_session_actions_manage_conversations(tmp_path: Path) -> None:
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        yield "ok"
+
+    app = AgentApplication(
+        _settings(tmp_path),
+        FakeSnapshotGateway(),
+        model_factory=_model_factory(stream),
+    )
+    connection_id = uuid4()
+    player = "Alice"
+
+    assert app.active_conversation(connection_id, player) == "default"
+
+    listed = await app.session(
+        connection_id=connection_id, player_name=player, action="list"
+    )
+    assert listed.ok
+    assert listed.data is not None
+    assert listed.data["conversations"] == []
+
+    created = await app.session(
+        connection_id=connection_id, player_name=player, action="new"
+    )
+    assert created.ok and created.data is not None
+    conversation_id = created.data["conversation_id"]
+    assert isinstance(conversation_id, str)
+    assert conversation_id.startswith("c-")
+    assert app.active_conversation(connection_id, player) == conversation_id
+
+    listed = await app.session(
+        connection_id=connection_id, player_name=player, action="list"
+    )
+    assert listed.ok and listed.data is not None
+    conversations = listed.data["conversations"]
+    assert isinstance(conversations, list)
+    assert conversations[0]["id"] == conversation_id
+    assert conversations[0]["is_active"] is True
+
+    switched = await app.session(
+        connection_id=connection_id,
+        player_name=player,
+        action="switch",
+        conversation_id="default",
+    )
+    assert switched.ok
+    assert app.active_conversation(connection_id, player) == "default"
+
+    saved = await app.session(
+        connection_id=connection_id,
+        player_name=player,
+        action="save",
+        session_id="s1",
+    )
+    assert saved.ok
+    sessions = await app.session(
+        connection_id=connection_id, player_name=player, action="saved"
+    )
+    assert sessions.ok and sessions.data is not None
+    saved_entries = sessions.data["sessions"]
+    assert isinstance(saved_entries, list)
+    assert saved_entries[0]["session_id"] == "s1"
+
+    restored = await app.session(
+        connection_id=connection_id,
+        player_name=player,
+        action="restore",
+        session_id="s1",
+    )
+    assert restored.ok
+
+    cleared = await app.session(
+        connection_id=connection_id, player_name=player, action="clear"
+    )
+    assert cleared.ok
+
+    deleted = await app.session(
+        connection_id=connection_id,
+        player_name=player,
+        action="delete",
+        conversation_id=conversation_id,
+    )
+    assert deleted.ok
+
+    invalid = await app.session(
+        connection_id=connection_id, player_name=player, action="bogus"
+    )
+    assert invalid.ok is False
+    assert invalid.error_code == "INVALID_ACTION"
+
+    missing = await app.session(
+        connection_id=connection_id, player_name=player, action="switch"
+    )
+    assert missing.ok is False
+    assert missing.error_code == "MISSING_CONVERSATION_ID"
+    await app.shutdown()
