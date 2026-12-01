@@ -4,7 +4,6 @@
 
 ## 必读入口
 
-- `CONTEXT.md`：项目共享语言与术语边界。涉及需求、设计、架构命名或文档更新前，优先对齐其中术语，避免使用其标注的替代表达。
 - `CLAUDE.md`：Claude Code 专用项目说明，包含当前架构要点、关键文件、配置约定和工具使用要求。
 - `config.example.json` / `.env.example`：配置字段来源；普通配置放 `config.json`，密钥和密码放 `.env`。
 
@@ -95,6 +94,15 @@ pytest
 - 使用 worktree 时，分支仍按上文命名并从最新 `dev` 拉出；提交、合并或移除 worktree 前先检查 `git status --short` 和 `git worktree list`。
 - 推送 / 开 PR 前确认目标分支：主题分支指向 `dev`，发布 PR 指向 `master`。
 - 合并完成后检查对应远端分支是否仍存在，及时清理已合并分支。
+
+## 基岩版方块 ID（易错，写提示词 / 文档 / 测试 / addon mock 时适用）
+
+- 基岩版没有 `minecraft:oak_door` / `minecraft:oak_trapdoor`，那是 Java 版 ID。橡木门与橡木活板门沿用 1.13 之前的旧名：`minecraft:wooden_door`（Oak Door，ID 64）与 `minecraft:trapdoor`（Oak Trapdoor，ID 96）。
+- 其他木种用现代名（`spruce_door`、`dark_oak_door` …）；`oak_planks` / `oak_log` / `oak_stairs` / `stone` 两版一致。
+- 命令层与 Script API 层同样成立：`@minecraft/vanilla-data` 的 `MinecraftBlockTypes` 枚举里只有 `WoodenDoor` / `Trapdoor`，没有 `OakDoor` / `OakTrapdoor`。
+- 门的状态名用 `minecraft:cardinal_direction`（north/south/east/west）、`upper_block_bit`、`open_bit`、`door_hinge_bit`；命令语法是 `["state":value]`，不是 Java 的 `[facing=south,half=lower]`。
+- 只要出现 `oak_door` / `oak_trapdoor`，即为基岩版事实错误。
+
 <!-- TRELLIS:START -->
 # Trellis Instructions
 
