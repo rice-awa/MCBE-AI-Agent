@@ -105,6 +105,20 @@ def test_setup_logfire_uses_development_and_self_hosted_base_url(
     )
 
 
+def test_setup_logfire_forwards_additional_span_processors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _fake_logfire()
+    monkeypatch.setattr(observability, "logfire", fake)
+    processor = object()
+
+    observability.setup_logfire(
+        Settings(), additional_span_processors=[processor]
+    )
+
+    assert fake.configure.call_args.kwargs["additional_span_processors"] == [processor]
+
+
 def test_setup_logfire_runs_only_once(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _fake_logfire()
     monkeypatch.setattr(observability, "logfire", fake)

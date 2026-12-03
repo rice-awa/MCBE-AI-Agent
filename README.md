@@ -245,6 +245,10 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 `websocket.raw` 与 `llm.raw` 原始日志不会进入 Logfire。需要自托管实例时设置
 `logfire.base_url`；完全关闭设置 `logfire.enabled: false`。
 
+没有账号也想本地看 trace 结构，可运行 `python tools/logfire_viewer.py`：它用
+FunctionModel 跑一次离线 Agent（含 `get_player_snapshot` 工具调用），在
+<http://127.0.0.1:8765> 展示 trace 树，不会上传任何数据。
+
 ### 代码中访问配置
 
 ```python

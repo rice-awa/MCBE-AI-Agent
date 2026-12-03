@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
+from typing import Any
 
 import logfire
 
@@ -30,8 +32,16 @@ class _RawLoggerFilter(logging.Filter):
         return not record.name.startswith(_RAW_LOGGER_PREFIXES)
 
 
-def setup_logfire(settings: Settings) -> bool:
+def setup_logfire(
+    settings: Settings,
+    *,
+    additional_span_processors: Sequence[Any] | None = None,
+) -> bool:
     """配置 Logfire 并注册 instrumentation；重复调用安全。
+
+    Args:
+        additional_span_processors: 额外 span 处理器，供本地查看器等工具接入；
+            正常服务不需要传入。
 
     Returns:
         本次是否真正执行了配置。``enabled=False`` 或已经配置过时返回 ``False``。
@@ -59,6 +69,7 @@ def setup_logfire(settings: Settings) -> bool:
         ),
         send_to_logfire=send_to_logfire,
         console=None if cfg.console else False,
+        additional_span_processors=additional_span_processors,
         advanced=(
             logfire.AdvancedOptions(base_url=cfg.base_url)
             if cfg.base_url
