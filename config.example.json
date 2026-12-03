@@ -144,5 +144,16 @@
     "rotation_interval": 1,
     "rotation_backup_count": 30
   },
+  "logfire": {
+    "enabled": true,
+    "service_name": "mcbe-ai-agent",
+    "environment": null,
+    "send_to_logfire": "if-token-present",
+    "console": false,
+    "send_logs": true,
+    "capture_content": false,
+    "capture_http_bodies": false,
+    "base_url": null
+  },
   "dev_mode": false
 }

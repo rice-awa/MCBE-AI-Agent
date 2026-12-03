@@ -156,6 +156,10 @@ def serve(
         enable_llm_raw_log=settings.logging.enable_llm_raw_log,
     )
 
+    from config.observability import setup_logfire
+
+    setup_logfire(settings)
+
     try:
         asyncio.run(_run(settings))
     except KeyboardInterrupt:
@@ -205,8 +209,10 @@ def test_provider(provider_name: str | None) -> None:
     async def _check() -> None:
         from pydantic_ai import Agent
 
+        from config.observability import setup_logfire
         from services.agent.providers import ModelRegistry
 
+        setup_logfire(settings)
         registry = ModelRegistry(settings)
         try:
             model = registry.get_model(name)

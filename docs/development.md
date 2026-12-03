@@ -42,7 +42,8 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | 路径 | 职责 |
 |------|------|
 | `cli.py` | 应用入口；组装 `HostGatewayServer` + `AgentApplication` |
-| `config/settings.py` | `config.json` 加载、provider 实例、Agent/流控/存储配置 |
+| `config/settings.py` | `config.json` 加载、provider 实例、Agent/流控/存储/Logfire 配置 |
+| `config/observability.py` | Logfire 初始化与 instrumentation（Pydantic AI / httpx / 日志） |
 | `core/session.py` | 连接/玩家运行时标识 |
 | `services/gateway/` | MCBEWS/2 适配：server / hook / business / delivery / sink / session store |
 | `services/agent/` | Model registry、上下文裁剪、工具、Agent 内核、AgentApplication、历史存储 |

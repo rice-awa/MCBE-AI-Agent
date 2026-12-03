@@ -222,12 +222,28 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 | `minecraft.commands` | 游戏内命令定义 | 见示例 |
 | `storage.conversations_dir` | 对话历史目录 | `data/conversations_v2` |
 | `logging.*` | 级别、文件、原始日志开关 | `INFO`；raw log 默认 `false` |
+| `logfire.*` | Logfire 追踪/日志上传与隐私开关 | 启用；无 token 时不上传 |
 | `dev_mode` | 开发模式（跳过登录） | `false` |
 
 ### `.env`
 
 只保留敏感变量：`SECRET_KEY`、`WEBSOCKET_PASSWORD`、`DEEPSEEK_API_KEY`、
-`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GOOGLE_API_KEY`。不要提交 `.env`。
+`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GOOGLE_API_KEY`、`LOGFIRE_TOKEN`。
+不要提交 `.env`。
+
+### 可观测性（Logfire）
+
+服务启动时自动接入 Pydantic Logfire：Agent 运行、工具调用与 LLM 请求会形成 trace，
+应用日志也会转发到同一项目。
+
+1. 在 [logfire.pydantic.dev](https://logfire.pydantic.dev) 创建项目并生成写 token；
+2. 在 `.env` 填入 `LOGFIRE_TOKEN=...`；
+3. 运行 `python cli.py serve`。
+
+没有 token 时服务照常启动，只是不上传遥测。默认不采集对话内容、工具参数和 HTTP
+正文（`logfire.capture_content` / `logfire.capture_http_bodies` 默认 `false`）；
+`websocket.raw` 与 `llm.raw` 原始日志不会进入 Logfire。需要自托管实例时设置
+`logfire.base_url`；完全关闭设置 `logfire.enabled: false`。
 
 ### 代码中访问配置
 

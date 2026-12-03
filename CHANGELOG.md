@@ -2,6 +2,17 @@
 
 本文件手工维护完整版本历史。GitHub Releases 的 release notes 由 workflow 自动生成，与本文件分工互补。
 
+## [Unreleased]
+
+### 🔭 可观测性
+
+- 接入 Pydantic Logfire：Agent 运行、工具调用与 LLM 请求自动形成 trace，并关联
+  `response_id` / `conversation_id` / 玩家名。
+- 新增 `config/observability.py` 与 `config.json` 的 `logfire` 配置段；`LOGFIRE_TOKEN`
+  从 `.env` 读取，没有 token 时服务正常启动且不上传遥测。
+- 默认不采集对话内容、工具参数与 HTTP 正文；`websocket.raw` / `llm.raw` 原始日志
+  被过滤，不会进入 Logfire。
+
 ## [2.6.0] - 2026-12-02
 
 ### 🔌 MCBEWS/2 单一协议

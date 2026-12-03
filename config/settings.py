@@ -107,6 +107,12 @@ def _secret_environment() -> dict[str, str]:
     return values
 
 
+def secret_environment() -> dict[str, str]:
+    """``.env`` 与进程环境的合并视图（进程环境优先）。"""
+
+    return _secret_environment()
+
+
 def _resolve_env_refs(value: Any, env: dict[str, str], path: str = "") -> Any:
     if isinstance(value, dict):
         return {
@@ -416,6 +422,43 @@ class LoggingConfig(BaseModel):
     rotation_backup_count: int = 30
 
 
+class LogfireConfig(BaseModel):
+    """Pydantic Logfire 可观测性配置。
+
+    ``LOGFIRE_TOKEN`` 是敏感值，只从 ``.env`` / 进程环境读取，不写进
+    ``config.json``。没有 token 时 ``if-token-present`` 让服务正常启动，只是
+    不上传遥测。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    service_name: str = "mcbe-ai-agent"
+    environment: str | None = None
+    send_to_logfire: Literal["if-token-present", "always", "never"] = "if-token-present"
+    console: bool = False
+    send_logs: bool = True
+    capture_content: bool = False
+    capture_http_bodies: bool = False
+    base_url: str | None = None
+
+    @field_validator("service_name")
+    @classmethod
+    def _service_name_not_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("service_name must not be blank")
+        return value
+
+    @field_validator("base_url")
+    @classmethod
+    def _normalize_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip().rstrip("/")
+        return value or None
+
+
 class AuthConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -446,6 +489,7 @@ class Settings(BaseModel):
     minecraft: MinecraftConfig = Field(default_factory=MinecraftConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    logfire: LogfireConfig = Field(default_factory=LogfireConfig)
     dev_mode: bool = False
 
     # -- convenience accessors (writable; they edit the nested sections) ------

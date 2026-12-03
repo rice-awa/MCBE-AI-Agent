@@ -48,10 +48,14 @@ class RunOutcome:
         return cls(success=False, error_code=code, error_message=message)
 
 
+AGENT_NAME = "mcbe-ai-agent"
+
+
 def build_agent(settings: Settings) -> Agent[AgentDeps, str]:
     """构造无状态 Agent；Model 与运行期设置都在每次运行传入。"""
 
     return Agent(
+        name=AGENT_NAME,
         deps_type=AgentDeps,
         output_type=str,
         instructions=settings.agent.instructions,
@@ -116,6 +120,10 @@ async def run_agent(
             deps=deps,
             model=model,
             model_settings=model_settings,
+            # 让 Logfire 的 trace 与宿主 response_id / 会话一一对应，便于审计。
+            run_id=response_id or None,
+            conversation_id=conversation_id or None,
+            metadata={"player_name": player_name} if player_name else None,
             usage_limits=UsageLimits(
                 request_limit=settings.agent.request_limit,
                 tool_calls_limit=settings.agent.tool_calls_limit,

@@ -95,7 +95,8 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | File | Purpose |
 |------|---------|
 | `cli.py` | 应用入口；组装 `SnapshotBinding` + `AgentApplication` + `HostGatewayServer` |
-| `config/settings.py` | Pydantic Settings；provider 实例、Agent/流控/存储/日志配置 |
+| `config/settings.py` | Pydantic Settings；provider 实例、Agent/流控/存储/日志/Logfire 配置 |
+| `config/observability.py` | Logfire 初始化：Pydantic AI / httpx instrumentation、日志转发与隐私开关 |
 | `core/session.py` | 连接/玩家运行时标识与 conversation id 规范化 |
 | `services/gateway/server.py` | `HostGatewayServer`：SDK Facade 生命周期 |
 | `services/gateway/hook.py` | `HostConnectionHook`：五个连接钩子（非阻塞） |
@@ -149,10 +150,10 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 - `.env`：只保存密钥、密码等敏感内容，`python cli.py init` 后由 `.env.example` 生成；不提交。
 
 `.env` 保留的敏感项：`SECRET_KEY`、`WEBSOCKET_PASSWORD`、`DEEPSEEK_API_KEY`、
-`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GOOGLE_API_KEY`。
+`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GOOGLE_API_KEY`、`LOGFIRE_TOKEN`。
 
 普通配置在 `config.json` 中维护，包括：`server`、`auth`、`providers`、`agent`、
-`flow_control`、`websocket`、`minecraft`、`storage`、`logging`、`dev_mode`。
+`flow_control`、`websocket`、`minecraft`、`storage`、`logging`、`logfire`、`dev_mode`。
 
 JSON 字符串可用 `${VAR}` 引用 `.env` 或进程环境变量；缺失或空值会导致启动失败并显示
 JSON 路径和变量名。旧版扁平 provider 配置（`deepseek_api_key` 等）不再接受。
