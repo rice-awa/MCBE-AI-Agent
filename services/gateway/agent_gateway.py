@@ -1,4 +1,4 @@
-"""World-capability adapter for the minimal Agent.
+"""World-capability adapter for the Agent.
 
 The Agent asks for the current player's snapshot through
 ``services.agent.contracts.SnapshotGateway``.  The host fulfils that request

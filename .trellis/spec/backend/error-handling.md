@@ -30,9 +30,8 @@
 ## 外部状态未知
 
 Minecraft 能力和网络调用可能已经触发外部副作用后才超时。工具结果必须区分「明确失败」和
-「执行结果未知」，不要自动重复可能有副作用的操作。首版只有只读的
-`get_player_snapshot`；即便如此，也要把 `unavailable` / `unsupported` / `error` 与真实
-快照分开，不把失败当成空数据。
+「执行结果未知」，不要自动重复可能有副作用的操作。只读工具（如 `get_player_snapshot`）
+同样要把 `unavailable` / `unsupported` / `error` 与真实快照分开，不把失败当成空数据。
 
 ## 不要这样处理
 

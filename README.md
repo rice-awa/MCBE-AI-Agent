@@ -2,8 +2,8 @@
 
 基于 **Pydantic AI 2.x** 的 Minecraft Bedrock Edition AI 聊天机器人服务器。这是
 [MCBE WebSocket GPT](https://github.com/rice-awa/MCBE_WebSocket_gpt) 项目的重构版本：
-MCBEWS/2 线协议、连接与 LLM 完全解耦、多人会话隔离、四协议多 Provider 实例，以及一个
-只读、可验证的最小 Agent。
+MCBEWS/2 线协议、连接与 LLM 完全解耦、多人会话隔离、四协议多 Provider 实例，以及可验证的
+Pydantic AI Agent 内核。
 
 > **升级提示（2026-11 重构）**：本项目已移除 MCBEWS/1、Runtime Harness、工具审批、写世界
 > 能力、模板/变量、MCP、Wiki、Trace 与原生 Ollama。旧 `config.json` 的扁平 provider 字段
@@ -22,10 +22,11 @@ MCBEWS/2 线协议、连接与 LLM 完全解耦、多人会话隔离、四协议
 - **结构化日志**: structlog；可选原始 WebSocket / LLM 日志（默认关闭）。
 - **出站流控**: 长文本由 SDK `McbeOutboundDelivery` 按实测 `461` 字节预算分片。
 
-### 🤖 最小 Agent
+### 🤖 Agent 内核
 - **Pydantic AI 2.x**: `run_stream_events` 流式运行，成功只以最终 `AgentRunResultEvent` 为准。
-- **一个只读工具**: `get_player_snapshot`（位置、生命值、维度、游戏模式、标签）。
-  工具不可用、未执行、失败或结果未知时会如实告知模型，不编造。
+- **内置只读工具**: `get_player_snapshot`（位置、生命值、维度、游戏模式、标签）。
+  工具不可用、未执行、失败或结果未知时会如实告知模型，不编造。新增工具沿用同一套
+  结构化结果与失败语义。
 - **上下文管理**: 整轮裁剪，保留 tool-call/result 配对并至少保留最新一轮；不做自动摘要。
 - **流式回复**: 增量合并后按句/长度刷新，完成帧只发一次 `text.done` 与 usage。
 - **取消与超时**: 切换会话、断线、超时、取消都有明确终止状态，不丢成"成功"。
@@ -184,7 +185,7 @@ AGENT 上下文 开启            # 携带当前对话历史
 ```
 
 模板、变量、MCP、广播、审批、`运行命令` 等命令已删除。旧命令类型会返回明确的
-"removed in the minimal-agent refactor" 错误，不会静默成功。
+「该功能已在架构重构中移除」错误，不会静默成功。
 
 ### 多人会话说明
 
@@ -259,10 +260,10 @@ pnpm local-deploy           # 部署到本地 Minecraft 开发目录
 > **⚠️ 前置条件**：世界设置中必须开启 **实验性 API / Beta API**。未开启时行为包不会加载，
 > 可信桥接玩家 `MCBEWS_BRIDGE` 也不会生成。
 
-产品 Addon 只暴露宿主业务方法（`host.chat.submit`、`host.session.request`、`host.events`
-流）与 SDK 默认的 `get_player_snapshot`；`run_world_command`、`get_inventory_snapshot`
-等写世界/背包能力被显式拒绝。连接必须进入 `READY_V2` 后业务才执行，旧 MCBEWS/1 路由会被
-拒绝且无业务副作用。
+产品 Addon 的能力面包括宿主业务方法（`host.chat.submit`、`host.session.request`、
+`host.events` 流）与 SDK 默认的 `get_player_snapshot`；未启用的写世界/背包能力（如
+`run_world_command`、`get_inventory_snapshot`）返回显式拒绝，不产生世界副作用。连接必须
+进入 `READY_V2` 后业务才执行，旧 MCBEWS/1 路由会被拒绝且无业务副作用。
 
 ## 部署
 

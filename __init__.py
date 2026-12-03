@@ -1,4 +1,4 @@
-"""MCBE AI Agent - MCBEWS/2 gateway + minimal Pydantic AI agent."""
+"""MCBE AI Agent - MCBEWS/2 gateway + Pydantic AI Agent."""
 
 from _version import __version__
 

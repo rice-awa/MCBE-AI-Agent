@@ -1,4 +1,4 @@
-"""最小 Agent 包：应用层、内核、工具、上下文与历史存储。"""
+"""Agent 包：应用层、内核、工具、上下文与历史存储。"""
 
 from services.agent.agent_core import RunOutcome, build_agent, run_agent
 from services.agent.application import AgentApplication

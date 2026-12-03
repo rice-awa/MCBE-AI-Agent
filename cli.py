@@ -24,7 +24,7 @@ logger = get_logger(__name__)
 
 
 class Application:
-    """MCBE AI Agent 应用（MCBEWS/2 + 最小 Agent）。"""
+    """MCBE AI Agent 应用（MCBEWS/2 + Pydantic AI Agent）。"""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()

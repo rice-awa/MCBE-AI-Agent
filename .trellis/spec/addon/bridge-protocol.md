@@ -99,7 +99,7 @@ export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
 | `text.delta` | `text` | 流式增量；Addon 累加并刷新预览 |
 | `text.done` | `text`（完整文本）、`usage: {i,o}` | 终止事件；只出现一次，写入历史与统计 |
 | `text.failed` | `code`、`message` | 终止事件；显示错误并写一条 system 历史 |
-| `tool.status` | `tool_name`、`state`（`started`/`completed`/`failed`） | 只读工具进度 |
+| `tool.status` | `tool_name`、`state`（`started`/`completed`/`failed`） | 工具执行进度 |
 | `session.changed` | `data`（含 `id`、`title`、`short_id` 等） | 会话元数据变化 |
 | `notice` | `message`、`level` | 服务端提示，直接发给玩家 |
 
@@ -113,15 +113,15 @@ export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
 
 ## 能力面
 
-产品只暴露：
+产品能力面包括：
 
 - SDK 默认的 `get_player_snapshot`；
 - `host.ready`（内部就绪握手）；
 - 明确的拒绝桩：`run_world_command`、`get_inventory_snapshot` 返回
   `UNSUPPORTED_CAPABILITY`，不得执行任何世界副作用。
 
-新增能力必须同时更新 Host 调用点、Agent 工具契约、拒绝列表和测试；首版不包含任何写世界
-能力或审批流程。
+新增能力必须同时更新 Host 调用点、Agent 工具契约、拒绝列表和测试。写入世界或高权限能力
+必须先设计审批、超时、失败与回退语义，再解除拒绝桩。
 
 ## 错误语义
 

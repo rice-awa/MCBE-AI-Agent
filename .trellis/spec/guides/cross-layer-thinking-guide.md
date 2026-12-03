@@ -9,7 +9,7 @@
   → SDK MCBEWS/2 事件与 sender
   → Gateway Hook / CommandHandlers / HostBusiness
   → AgentApplication（入队）
-  → Agent + 只读工具
+  → Agent + 工具
   → EventSink
   → TextDelivery / host.events（stream/1）
   → Addon 玩家 UI / 游戏世界

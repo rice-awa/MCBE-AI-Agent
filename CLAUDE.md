@@ -11,8 +11,9 @@ MCBE AI Agent 是一个 Minecraft Bedrock Edition AI 聊天机器人服务器，
 - **SDK**: `mcbe-ws-sdk==0.3.1`（MCBEWS/2 线协议；只消费公开 API，不修改 SDK 源码）
 - **主要依赖**: click, httpx, httpx2, PyJWT, structlog, websockets
 
-当前架构是 2026-11 渐进式重构后的版本：只保留 MCBEWS/2 与最小 Agent。旧 MCBEWS/1、
-Runtime Harness、审批、写世界工具、模板/变量、MCP、Wiki、Trace 均已删除，不提供兼容层。
+架构由 MCBEWS/2 传输层与 Pydantic AI Agent 内核组成。旧 MCBEWS/1、Runtime Harness、
+独立审批流、写世界工具、模板/变量、MCP、Wiki、Trace 均已删除，不提供兼容层；新增能力按
+现有工具与业务方法契约扩展。
 
 ## Common Commands
 
@@ -46,7 +47,7 @@ HostGatewayServer（services/gateway/）
 AgentApplication（services/agent/application.py）
   ├─ 每玩家串行队列 + 取消 + generation token
   ├─ 历史加载 / 整轮裁剪 / 保存
-  └─ 最小 Agent（run_stream_events）+ 一个只读工具
+  └─ Agent 内核（run_stream_events）+ 工具集合
       ▼
 ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 ```
@@ -66,7 +67,9 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 
 ## Agent 约束
 
-- 只有一个工具：`get_player_snapshot`（只读）。不提供审批、写世界、Shell、SubAgent、Code Mode。
+- 工具在 `services/agent/tools.py` 注册，内置只读工具 `get_player_snapshot`。新增只读能力
+  直接扩展；写入、Shell、SubAgent、Code Mode 等有副作用或高权限能力必须先设计审批、超时与
+  失败语义，不能作为普通工具直接暴露。
 - 上下文管理为整轮裁剪：保留 tool-call/result 配对，至少保留最新一轮；预算 =
   `context_window - context_output_reserve_tokens - instructions`；不做自动摘要。
 - 成功只来自 `AgentRunResultEvent`；超时、取消、usage limit、异常都转成明确的终止状态。
@@ -136,7 +139,7 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `帮助` | 显示帮助信息 |
 
 模板、变量、MCP、广播、审批和 `运行命令` 等命令已删除；旧命令类型返回明确的
-"removed in the minimal-agent refactor" 错误，不会静默成功。
+「该功能已在架构重构中移除」错误，不会静默成功。
 
 ## Configuration
 

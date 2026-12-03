@@ -1,4 +1,4 @@
-"""In-game command handling for the minimal Agent gateway.
+"""In-game command handling for the Agent gateway.
 
 Only the commands that still have a product meaning are implemented:
 
@@ -7,7 +7,7 @@ Only the commands that still have a product meaning are implemented:
 
 Approval, templates, variables, MCP, wiki, broadcast and direct admin command
 execution were removed with the legacy agent.  Their old command types answer
-with an explicit "removed in the minimal-agent refactor" error instead of
+with an explicit "removed in the architecture refactor" error instead of
 silently succeeding.
 """
 
@@ -187,7 +187,7 @@ class HostCommandHandlers:
         player_name: str,
         delivery: str = "tellraw",
     ) -> None:
-        del delivery  # the minimal agent always streams through tellraw
+        del delivery  # the Agent always streams through tellraw
         if not self.check_auth(state):
             await self._reply(state, player_name, "请先登录", level="error")
             return
@@ -477,7 +477,7 @@ class HostCommandHandlers:
         await self._reply(
             state,
             player_name,
-            f"该功能已在最小 Agent 重构中移除: {cmd_type}",
+            f"该功能已在架构重构中移除: {cmd_type}",
             level="error",
         )
 

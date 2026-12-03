@@ -1,6 +1,6 @@
-"""最小 Pydantic AI Agent 内核。
+"""Pydantic AI Agent 内核。
 
-只使用 Pydantic AI 的 Core API：静态短指令、一个只读工具、``run_stream_events``。
+只使用 Pydantic AI 的 Core API：静态短指令、工具集合、``run_stream_events``。
 成功只由最终的 ``AgentRunResultEvent`` 决定；早到的文本或流结束都不算成功。
 """
 

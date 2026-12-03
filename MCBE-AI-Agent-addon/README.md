@@ -18,9 +18,10 @@ MCBE AI Agent 的 Minecraft Bedrock 侧组件：提供脚本桥接（Script Brid
 `scripts/check-sdk.mjs`（`pnpm protocol:check`）只校验该源码可用，不同步协议资产。
 
 连接必须完成协商进入 `READY_V2` 后业务才执行；旧 MCBEWS/1 路由会被拒绝且无业务副作用。
-产品只暴露宿主业务方法（聊天提交、会话管理、文本事件流）与 SDK 默认的
-`get_player_snapshot`；`run_world_command`、`get_inventory_snapshot` 等写世界/背包能力
-被显式拒绝。DDUI 状态是玩家 DynamicProperty 的 per-conversation 格式，版本为 `2`。
+产品能力面包括宿主业务方法（聊天提交、会话管理、文本事件流）与 SDK 默认的
+`get_player_snapshot`；未启用的写世界/背包能力（如 `run_world_command`、
+`get_inventory_snapshot`）返回显式拒绝，不产生世界副作用。DDUI 状态是玩家 DynamicProperty
+的 per-conversation 格式，版本为 `2`。
 
 `host.events` 流按连接消费，面板关闭后仍写入历史；重连时重新绑定并重开流，不重放旧请求。
 

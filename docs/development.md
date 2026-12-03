@@ -28,7 +28,7 @@ Host Gateway（McbeServer + server.v2 + hook/sink）
         ↕ 宿主业务方法（聊天、会话、文本流、快照）
 AgentApplication（队列、每玩家串行、取消、历史）
         ↕
-最小 Agent（Pydantic AI Agent + 四协议 Model registry + 上下文裁剪 + 一个工具）
+Agent 内核（Pydantic AI Agent + 四协议 Model registry + 上下文裁剪 + 工具注册）
         ↕
 SnapshotGateway → server.v2.request("get_player_snapshot")
 ```
@@ -71,7 +71,7 @@ Provider 实例写在 `config.json` 的 `providers` 下，字段为
 3. 在 `services/agent/tools.py` 增加工具，把结构化结果交给模型；
 4. 工具必须区分「不可用 / 未执行 / 失败 / 结果未知」，不要返回预格式化字符串。
 
-写入能力需要先设计审批，首版不包含。
+写入或高权限能力需要先设计审批、超时、失败与回退语义，再接入工具层。
 
 ## 测试
 

@@ -34,7 +34,7 @@ README 的结构说明不能替代这个目录清单；新增模块时以文件�
   - `providers.py`：`ModelRegistry`，四协议显式构造；
   - `context.py`：整轮上下文裁剪；
   - `history.py`：对话历史存储；
-  - `tools.py`：只读工具（当前仅 `get_player_snapshot`）；
+  - `tools.py`：世界工具注册与只读工具实现；
   - `contracts.py` / `events.py`：快照契约、事件与提交结果。
 - `services/gateway/` 是 `mcbe-ws-sdk` 的宿主适配层：
   - `server.py` 组装 `McbeServer` 与宿主协作者；

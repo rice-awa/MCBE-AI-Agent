@@ -233,7 +233,7 @@ def _default_providers() -> ProvidersConfig:
 
 
 class AgentConfig(BaseModel):
-    """最小 Agent 的配置。"""
+    """Agent 的运行配置。"""
 
     model_config = ConfigDict(extra="forbid")
 

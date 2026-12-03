@@ -42,7 +42,7 @@ _CLOSED_CONNECTION_MEMORY = 256
 
 
 class AgentApplication:
-    """最小 Agent 的应用层。"""
+    """Agent 的应用层。"""
 
     def __init__(
         self,
