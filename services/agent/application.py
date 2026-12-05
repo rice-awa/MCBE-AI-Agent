@@ -71,7 +71,9 @@ class AgentApplication:
         self._model_factory = model_factory
         self._registry = None if model_factory is not None else ModelRegistry(settings)
         # 启动时加载一次；Agent 构造与上下文裁剪必须使用同一份文本。
-        self._instructions = load_system_prompt(settings.agent.prompt_dir)
+        self._instructions = load_system_prompt(
+            settings.agent.system_prompt_file
+        )
         self._agent = build_agent(settings, instructions=self._instructions)
 
         self._locks: dict[PlayerKey, asyncio.Lock] = {}

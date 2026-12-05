@@ -22,12 +22,12 @@
     "default": "main",
     "main": {
       "protocol": "openai-chat-completions",
-      "model": "deepseek-chat",
+      "model": "deepseek-v4-flash",
       "api_key": "${DEEPSEEK_API_KEY}",
       "base_url": "https://api.deepseek.com",
       "timeout": 60,
       "context_window": 128000,
-      "profile": "deepseek"
+      "vendor": "deepseek"
     }
   }
 }
@@ -36,8 +36,10 @@
 - `protocol` 只接受 `openai-chat-completions` / `openai-responses` /
   `anthropic-messages` / `google-generate-content`。
 - 实例名只是身份；第三方服务通过 `base_url` 接入，不要用实例名拼 `vendor:model` 字符串。
-- `profile` 是显式模型语义开关，目前只接受 `deepseek`，且只能用于 OpenAI 兼容协议；
-  不按实例名或 `base_url` 猜测。
+- `vendor` 是显式模型语义开关，目前只接受 `deepseek`，且只能用于 OpenAI 兼容协议；
+  它选择 pydantic-ai 内置的 `DeepSeekProvider`（自带思考字段与 `reasoning_content`
+  回传规则），不再手动传 ModelProfile；不按实例名或 `base_url` 猜测。旧 `profile`
+  字段不再接受。
 - `model: "deepseek-chat"` 不支持思考，配置校验阶段直接拒绝；使用
   `deepseek-v4-flash` 等支持思考的模型。
 - `default` 必须指向一个存在的实例。
@@ -45,12 +47,16 @@
 
 ## Agent 提示词与思考
 
-- `agent.prompt_dir`（默认 `prompts/system`）下的 `*.md` 在启动时按文件名升序拼接；
-  目录缺失、为空或全部空白时 `serve` 在监听前退出。旧 `agent.instructions` 不再接受。
+- `agent.system_prompt_file`（默认 `prompts/system.md`）指定系统提示词单文件，启动时读取
+  一次；文件缺失、不是文件或为空白时 `serve` 在监听前退出。旧 `agent.instructions` /
+  `agent.prompt_dir` 不再接受。
 - `agent.thinking` 接受 `true` / `false` / `minimal` / `low` / `medium` / `high` /
   `xhigh` / `max`，映射到 pydantic-ai `ModelSettings.thinking`。
-- `agent.show_thinking` 默认 `false`；开启后思考内容只以灰色 tellraw 输出到游戏内，
-  不发布诊断事件，也不改变 JSONL 中保存的消息。
+- `agent.show_thinking` 默认 `false`；它只控制是否以灰色 tellraw 把思考内容输出到游戏内，
+  不参与模型请求，不发布诊断事件，也不改变 JSONL 中保存的消息。
+- `agent.thinking_summary` 默认 `null`，表示不传递该参数、交给 provider 默认；只有显式
+  `true` 时才请求可读思考摘要（映射到 `ModelSettings.thinking_summary`）。它不是界面显示
+  开关，与 `show_thinking` 相互独立。
 
 ## 游戏内命令树与聊天触发
 

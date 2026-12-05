@@ -45,9 +45,16 @@ class _Collector:
 def _settings(
     tmp_path: Path,
     *,
-    prompt_dir: Path | None = None,
+    prompt_file: Path | None = None,
     show_thinking: bool = False,
+    thinking_summary: bool | None = None,
 ) -> Settings:
+    agent: dict[str, Any] = {
+        "system_prompt_file": str(prompt_file or (ROOT / "prompts" / "system.md")),
+        "show_thinking": show_thinking,
+    }
+    if thinking_summary is not None:
+        agent["thinking_summary"] = thinking_summary
     return Settings.model_validate(
         {
             "providers": {
@@ -58,10 +65,7 @@ def _settings(
                 },
             },
             "storage": {"conversations_dir": str(tmp_path / "conversations")},
-            "agent": {
-                "prompt_dir": str(prompt_dir or (ROOT / "prompts" / "system")),
-                "show_thinking": show_thinking,
-            },
+            "agent": agent,
         }
     )
 
@@ -71,41 +75,32 @@ def _settings(
 # ---------------------------------------------------------------------------
 
 
-def test_load_system_prompt_orders_and_joins_markdown(tmp_path: Path) -> None:
-    (tmp_path / "20-style.md").write_text("  第二段  ", encoding="utf-8")
-    (tmp_path / "10-tools.md").write_text("第一段", encoding="utf-8")
-    (tmp_path / "00-empty.md").write_text(" \n\t", encoding="utf-8")
-    (tmp_path / "notes.txt").write_text("忽略我", encoding="utf-8")
-    (tmp_path / "nested").mkdir()
-    (tmp_path / "nested" / "30-hidden.md").write_text("不读取", encoding="utf-8")
+def test_load_system_prompt_reads_single_file_and_strips(tmp_path: Path) -> None:
+    prompt_file = tmp_path / "system.md"
+    prompt_file.write_text("  第一段\n第二段  \n", encoding="utf-8")
 
-    assert load_system_prompt(tmp_path) == "第一段\n\n第二段"
+    assert load_system_prompt(prompt_file) == "第一段\n第二段"
 
 
-def test_load_system_prompt_rejects_missing_directory(tmp_path: Path) -> None:
+def test_load_system_prompt_rejects_missing_file(tmp_path: Path) -> None:
     with pytest.raises(PromptConfigurationError, match="not found"):
-        load_system_prompt(tmp_path / "missing")
+        load_system_prompt(tmp_path / "missing.md")
 
 
-def test_load_system_prompt_rejects_non_directory(tmp_path: Path) -> None:
-    path = tmp_path / "prompts"
-    path.write_text("not a directory", encoding="utf-8")
+def test_load_system_prompt_rejects_directory_path(tmp_path: Path) -> None:
+    prompt_dir = tmp_path / "prompts"
+    prompt_dir.mkdir()
 
     with pytest.raises(PromptConfigurationError, match="not found"):
-        load_system_prompt(path)
+        load_system_prompt(prompt_dir)
 
 
-def test_load_system_prompt_rejects_empty_directory(tmp_path: Path) -> None:
-    with pytest.raises(PromptConfigurationError, match=r"no \*\.md files"):
-        load_system_prompt(tmp_path)
-
-
-def test_load_system_prompt_rejects_all_blank_files(tmp_path: Path) -> None:
-    (tmp_path / "00-a.md").write_text(" \n", encoding="utf-8")
-    (tmp_path / "10-b.md").write_text("\t", encoding="utf-8")
+def test_load_system_prompt_rejects_blank_file(tmp_path: Path) -> None:
+    prompt_file = tmp_path / "system.md"
+    prompt_file.write_text(" \n\t", encoding="utf-8")
 
     with pytest.raises(PromptConfigurationError, match="empty"):
-        load_system_prompt(tmp_path)
+        load_system_prompt(prompt_file)
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +111,7 @@ def test_load_system_prompt_rejects_all_blank_files(tmp_path: Path) -> None:
 async def _run_app(
     tmp_path: Path,
     *,
-    prompt_dir: Path | None = None,
+    prompt_file: Path | None = None,
     show_thinking: bool = False,
     stream: Any,
 ) -> tuple[_Collector, list[str]]:
@@ -128,7 +123,7 @@ async def _run_app(
             yield item
 
     settings = _settings(
-        tmp_path, prompt_dir=prompt_dir, show_thinking=show_thinking
+        tmp_path, prompt_file=prompt_file, show_thinking=show_thinking
     )
     app = AgentApplication(
         settings,
@@ -153,19 +148,18 @@ async def _run_app(
 
 @pytest.mark.asyncio
 async def test_application_runs_with_markdown_instructions(tmp_path: Path) -> None:
-    prompt_dir = tmp_path / "prompts"
-    prompt_dir.mkdir()
-    (prompt_dir / "10-style.md").write_text("风格", encoding="utf-8")
-    (prompt_dir / "00-identity.md").write_text("身份", encoding="utf-8")
+    prompt_file = tmp_path / "prompts" / "system.md"
+    prompt_file.parent.mkdir()
+    prompt_file.write_text("身份与风格", encoding="utf-8")
 
     async def stream(messages: Any, info: Any) -> Any:
         yield "收到。"
 
     collector, seen = await _run_app(
-        tmp_path, prompt_dir=prompt_dir, stream=stream
+        tmp_path, prompt_file=prompt_file, stream=stream
     )
 
-    assert seen == ["身份\n\n风格"]
+    assert seen == ["身份与风格"]
     completed = collector.events[-1]
     assert isinstance(completed, RunCompleted)
     assert completed.text == "收到。"
@@ -193,11 +187,11 @@ async def test_thinking_is_emitted_only_when_enabled(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 统一思考设置
+# 思考设置
 # ---------------------------------------------------------------------------
 
 
-def test_model_settings_map_thinking_levels() -> None:
+def test_show_thinking_does_not_write_thinking_summary() -> None:
     settings = Settings.model_validate(
         {"agent": {"thinking": "high", "show_thinking": True}}
     )
@@ -206,7 +200,16 @@ def test_model_settings_map_thinking_levels() -> None:
     mapped = registry.model_settings()
 
     assert mapped["thinking"] == "high"
-    assert mapped["thinking_summary"] is True
+    assert "thinking_summary" not in mapped
+
+
+def test_thinking_summary_is_written_only_when_explicit() -> None:
+    settings = Settings.model_validate(
+        {"agent": {"thinking": True, "thinking_summary": False}}
+    )
+    registry = ModelRegistry(settings)
+
+    assert registry.model_settings()["thinking_summary"] is False
 
 
 def test_thinking_settings_defaults() -> None:
@@ -214,7 +217,8 @@ def test_thinking_settings_defaults() -> None:
     registry = ModelRegistry(settings)
 
     assert settings.agent.thinking is True
+    assert settings.agent.thinking_summary is None
     assert settings.agent.show_thinking is False
     mapped = registry.model_settings()
     assert mapped["thinking"] is True
-    assert mapped["thinking_summary"] is False
+    assert "thinking_summary" not in mapped

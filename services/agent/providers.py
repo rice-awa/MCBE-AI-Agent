@@ -2,7 +2,11 @@
 
 实例名只是身份，不参与端点或协议推断。第三方服务通过 ``base_url`` 与显式
 ``protocol`` 接入。所有 Model 都由本模块构造，缓存键包含实例、协议、模型、
-有效 base_url、timeout 与凭据摘要；只由本模块关闭自己创建的 HTTP 客户端。
+有效 base_url、timeout、vendor 与凭据摘要；只由本模块关闭自己创建的 HTTP 客户端。
+
+``vendor`` 是显式的模型语义开关：OpenAI 兼容协议下设置 ``vendor="deepseek"``
+时用 ``DeepSeekProvider`` 构造，由 provider 提供 DeepSeek 的思考字段与回传规则；
+不再按实例名或 ``base_url`` 猜测。
 
 Pydantic AI 2.77 的 ``GoogleProvider`` 只支持 Gemini API（``vertexai`` 参数已不存在），
 需要 Vertex 时应在 Provider 层另行显式接入，而不是在这里按实例名猜测。
@@ -13,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -23,33 +26,38 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
-from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.providers.google import GoogleProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 
-from config.settings import ProviderConfig, ProviderProfile, Settings
+from config.settings import ProviderConfig, Settings
 
 _OPENAI_PROTOCOLS = frozenset({"openai-chat-completions", "openai-responses"})
-
-_PROFILE_FACTORIES: dict[
-    ProviderProfile, Callable[[str], ModelProfile | None]
-] = {
-    "deepseek": DeepSeekProvider.model_profile,
-}
-
-
-def _model_profile(config: ProviderConfig) -> ModelProfile | None:
-    if config.profile is None:
-        return None
-    return _PROFILE_FACTORIES[config.profile](config.model)
 
 
 def _credential_fingerprint(api_key: str | None) -> str:
     """凭据摘要；只有摘要进入缓存键，原始 key 永不记录。"""
 
     return hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()
+
+
+def _openai_provider(
+    config: ProviderConfig, client: httpx2.AsyncClient
+) -> OpenAIProvider | DeepSeekProvider:
+    """OpenAI 兼容 provider；``vendor="deepseek"`` 时改用 DeepSeek 语义。"""
+
+    if config.vendor == "deepseek":
+        return DeepSeekProvider(
+            api_key=config.api_key,
+            base_url=config.base_url,
+            http_client=client,
+        )
+    return OpenAIProvider(
+        api_key=config.api_key,
+        base_url=config.base_url,
+        http_client=client,
+    )
 
 
 @dataclass
@@ -85,7 +93,7 @@ class ModelRegistry:
             config.model,
             config.base_url or "",
             config.timeout,
-            config.profile or "",
+            config.vendor or "",
             _credential_fingerprint(config.api_key),
         )
 
@@ -116,26 +124,14 @@ class ModelRegistry:
     @staticmethod
     def _build_model(config: ProviderConfig, client: httpx2.AsyncClient) -> Model:
         if config.protocol == "openai-chat-completions":
-            chat_provider = OpenAIProvider(
-                api_key=config.api_key,
-                base_url=config.base_url,
-                http_client=client,
-            )
             return OpenAIChatModel(
                 config.model,
-                provider=chat_provider,
-                profile=_model_profile(config),
+                provider=_openai_provider(config, client),
             )
         if config.protocol == "openai-responses":
-            responses_provider = OpenAIProvider(
-                api_key=config.api_key,
-                base_url=config.base_url,
-                http_client=client,
-            )
             return OpenAIResponsesModel(
                 config.model,
-                provider=responses_provider,
-                profile=_model_profile(config),
+                provider=_openai_provider(config, client),
             )
         if config.protocol == "anthropic-messages":
             anthropic_provider = AnthropicProvider(
@@ -163,8 +159,11 @@ class ModelRegistry:
             "request_timeout": config.timeout,
             # 统一抽象：布尔值交给 provider 默认强度，字符串指定强度。
             "thinking": self._settings.agent.thinking,
-            "thinking_summary": self._settings.agent.show_thinking,
         }
+        # ``thinking_summary`` 是模型请求开关，与交付层的 ``show_thinking`` 无关；
+        # 只有显式配置时才写入，避免覆盖 provider 默认值。
+        if self._settings.agent.thinking_summary is not None:
+            settings["thinking_summary"] = self._settings.agent.thinking_summary
         if config.protocol in _OPENAI_PROTOCOLS:
             # 不依赖 OpenAI 服务端存储的响应链，历史始终由本地完整传回。
             settings["openai_store"] = False

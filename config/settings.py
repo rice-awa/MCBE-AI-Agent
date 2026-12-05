@@ -21,7 +21,7 @@
           "context_window": 128000
         }
       },
-      "agent": {"prompt_dir": "prompts/system", "thinking": true, ...},
+      "agent": {"system_prompt_file": "prompts/system.md", "thinking": true, ...},
       "flow_control": {...},
       "websocket": {...},
       "minecraft": {...},
@@ -67,7 +67,7 @@ Protocol = Literal[
 
 ThinkingEffort = Literal["minimal", "low", "medium", "high", "xhigh", "max"]
 ThinkingLevel = bool | ThinkingEffort
-ProviderProfile = Literal["deepseek"]
+ProviderVendor = Literal["deepseek"]
 _THINKING_EFFORTS = frozenset(
     {"minimal", "low", "medium", "high", "xhigh", "max"}
 )
@@ -169,7 +169,7 @@ class ProviderConfig(BaseModel):
     base_url: str | None = None
     timeout: float = Field(default=60.0, gt=0)
     context_window: int = Field(default=128_000, gt=0)
-    profile: ProviderProfile | None = None
+    vendor: ProviderVendor | None = None
 
     @field_validator("model")
     @classmethod
@@ -188,10 +188,10 @@ class ProviderConfig(BaseModel):
         return value or None
 
     @model_validator(mode="after")
-    def _profile_protocol(self) -> ProviderConfig:
-        if self.profile is not None and self.protocol not in _OPENAI_PROTOCOLS:
+    def _vendor_protocol(self) -> ProviderConfig:
+        if self.vendor is not None and self.protocol not in _OPENAI_PROTOCOLS:
             raise ValueError(
-                "provider profile is only supported for OpenAI-compatible protocols"
+                "provider vendor is only supported for OpenAI-compatible protocols"
             )
         return self
 
@@ -273,9 +273,12 @@ class AgentConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    prompt_dir: Path = Path("prompts/system")
+    system_prompt_file: Path = Path("prompts/system.md")
     thinking: ThinkingLevel = True
+    # 交付层开关：决定是否把模型返回的思考内容发到游戏内，不参与模型请求。
     show_thinking: bool = False
+    # 模型请求开关：向 provider 请求思考摘要/原文；None 表示不写入该字段。
+    thinking_summary: bool | None = None
     max_history_turns: int = Field(default=20, ge=1)
     context_output_reserve_tokens: int = Field(default=1024, ge=0)
     request_limit: int = Field(default=8, ge=1)
@@ -285,11 +288,11 @@ class AgentConfig(BaseModel):
     agent_retries: int = Field(default=3, ge=0)
     max_pending_per_player: int = Field(default=4, ge=1)
 
-    @field_validator("prompt_dir", mode="before")
+    @field_validator("system_prompt_file", mode="before")
     @classmethod
-    def _prompt_dir_not_blank(cls, value: Any) -> Any:
+    def _system_prompt_file_not_blank(cls, value: Any) -> Any:
         if isinstance(value, str) and not value.strip():
-            raise ValueError("prompt_dir must not be blank")
+            raise ValueError("system_prompt_file must not be blank")
         return value
 
     @field_validator("thinking", mode="before")
@@ -309,6 +312,13 @@ class AgentConfig(BaseModel):
     def _strict_show_thinking(cls, value: Any) -> Any:
         if not isinstance(value, bool):
             raise ValueError("show_thinking must be a boolean")
+        return value
+
+    @field_validator("thinking_summary", mode="before")
+    @classmethod
+    def _strict_thinking_summary(cls, value: Any) -> Any:
+        if value is not None and not isinstance(value, bool):
+            raise ValueError("thinking_summary must be a boolean or null")
         return value
 
 

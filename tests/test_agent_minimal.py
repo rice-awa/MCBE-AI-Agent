@@ -649,12 +649,12 @@ def test_provider_cache_key_covers_endpoint_timeout_and_credentials() -> None:
 
 
 @pytest.mark.asyncio
-async def test_explicit_deepseek_profile_is_applied_and_cached() -> None:
+async def test_deepseek_vendor_uses_deepseek_provider() -> None:
     base = {
         "protocol": "openai-chat-completions",
         "model": "deepseek-flash",
-        "api_key": None,
-        "profile": "deepseek",
+        "api_key": "test-key",
+        "vendor": "deepseek",
     }
     registry = ModelRegistry(
         _protocol_settings({"default": "main", "main": dict(base)})
@@ -665,12 +665,12 @@ async def test_explicit_deepseek_profile_is_applied_and_cached() -> None:
     assert model.profile["supports_thinking"] is True
     assert model.profile["openai_chat_thinking_field"] == "reasoning_content"
 
-    without_profile = ModelRegistry(
+    without_vendor = ModelRegistry(
         _protocol_settings(
-            {"default": "main", "main": {**base, "profile": None}}
+            {"default": "main", "main": {**base, "vendor": None}}
         )
     )
-    assert registry.cache_key("main") != without_profile.cache_key("main")
+    assert registry.cache_key("main") != without_vendor.cache_key("main")
     await registry.shutdown()
 
 

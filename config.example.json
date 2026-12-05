@@ -18,7 +18,7 @@
       "base_url": "https://api.deepseek.com",
       "timeout": 60,
       "context_window": 128000,
-      "profile": "deepseek"
+      "vendor": "deepseek"
     },
     "openai-responses": {
       "protocol": "openai-responses",
@@ -46,8 +46,9 @@
     }
   },
   "agent": {
-    "prompt_dir": "prompts/system",
+    "system_prompt_file": "prompts/system.md",
     "thinking": true,
+    "thinking_summary": null,
     "show_thinking": false,
     "max_history_turns": 20,
     "context_output_reserve_tokens": 1024,

@@ -144,8 +144,9 @@ def test_old_agent_instructions_are_rejected() -> None:
 def test_agent_prompt_and_thinking_defaults() -> None:
     settings = Settings()
 
-    assert settings.agent.prompt_dir == Path("prompts/system")
+    assert settings.agent.system_prompt_file == Path("prompts/system.md")
     assert settings.agent.thinking is True
+    assert settings.agent.thinking_summary is None
     assert settings.agent.show_thinking is False
 
 
@@ -155,9 +156,9 @@ def test_invalid_thinking_value_fails(value: object) -> None:
         Settings.model_validate({"agent": {"thinking": value}})
 
 
-def test_blank_prompt_dir_is_rejected() -> None:
-    with pytest.raises(ValidationError, match="prompt_dir"):
-        Settings.model_validate({"agent": {"prompt_dir": "   "}})
+def test_blank_system_prompt_file_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="system_prompt_file"):
+        Settings.model_validate({"agent": {"system_prompt_file": "   "}})
 
 
 def test_non_boolean_show_thinking_is_rejected() -> None:
@@ -165,8 +166,13 @@ def test_non_boolean_show_thinking_is_rejected() -> None:
         Settings.model_validate({"agent": {"show_thinking": "yes"}})
 
 
-def test_profile_requires_openai_compatible_protocol() -> None:
-    with pytest.raises(ValidationError, match="profile"):
+def test_non_boolean_thinking_summary_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="thinking_summary"):
+        Settings.model_validate({"agent": {"thinking_summary": "yes"}})
+
+
+def test_vendor_requires_openai_compatible_protocol() -> None:
+    with pytest.raises(ValidationError, match="vendor"):
         Settings.model_validate(
             {
                 "providers": {
@@ -174,7 +180,7 @@ def test_profile_requires_openai_compatible_protocol() -> None:
                     "main": {
                         "protocol": "anthropic-messages",
                         "model": "claude-test",
-                        "profile": "deepseek",
+                        "vendor": "deepseek",
                     },
                 }
             }
@@ -190,14 +196,14 @@ def test_deepseek_chat_model_is_rejected() -> None:
                     "main": {
                         "protocol": "openai-chat-completions",
                         "model": "deepseek-chat",
-                        "profile": "deepseek",
+                        "vendor": "deepseek",
                     },
                 }
             }
         )
 
 
-def test_serve_fails_before_listening_when_prompt_dir_is_missing(
+def test_serve_fails_before_listening_when_prompt_file_is_missing(
     tmp_path, monkeypatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -209,7 +215,7 @@ def test_serve_fails_before_listening_when_prompt_dir_is_missing(
     )
     get_settings.cache_clear()
     data = _example(tmp_path)
-    data["agent"]["prompt_dir"] = str(tmp_path / "missing-prompts")
+    data["agent"]["system_prompt_file"] = str(tmp_path / "missing-prompts.md")
     (tmp_path / "config.json").write_text(
         json.dumps(data, ensure_ascii=False), encoding="utf-8"
     )

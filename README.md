@@ -36,10 +36,11 @@ Pydantic AI Agent 内核。
 
 ### 🤖 Agent 内核
 - **Pydantic AI 2.x**: `run_stream_events` 流式运行，成功只以最终 `AgentRunResultEvent` 为准。
-- **提示词文件化**: 系统提示词来自 `prompts/system/*.md`，启动时加载一次，Agent 构造与
-  上下文预算共用同一份文本。
+- **提示词文件化**: 系统提示词来自单文件 `prompts/system.md`，启动时加载一次，Agent 构造
+  与上下文预算共用同一份文本。
 - **统一思考配置**: `agent.thinking` 映射到 pydantic-ai `ModelSettings.thinking`；
-  `agent.show_thinking` 开启时思考内容只以灰色 tellraw 出现在游戏内，不进入 DDUI 事件流。
+  `agent.thinking_summary` 默认不传，显式 `true` 才请求可读思考摘要；`agent.show_thinking`
+  开启时思考内容只以灰色 tellraw 出现在游戏内，不进入 DDUI 事件流。
 - **内置只读工具**: `get_player_snapshot`（位置、生命值、维度、游戏模式、标签）。
   工具不可用、未执行、失败或结果未知时会如实告知模型，不编造。新增工具沿用同一套
   结构化结果与失败语义。
@@ -61,7 +62,7 @@ MCBE-AI-Agent/
 │   ├── gateway/               # MCBEWS/2 适配：server/hook/business/delivery/auth/session
 │   ├── agent/                 # AgentApplication、Agent 内核、Provider、上下文、JSONL 历史
 │   └── auth/                  # 按玩家签发/校验 JWT
-├── prompts/system/            # 系统提示词（*.md 按文件名升序拼接）
+├── prompts/system.md          # 系统提示词（启动时加载一次）
 ├── MCBE-AI-Agent-addon/       # Minecraft 行为包 + 资源包工程（含 DDUI）
 ├── tests/                     # 离线测试（FunctionModel，不调用付费 API）
 ├── docs/                      # 开发指南、部署文档、审计平台
@@ -129,20 +130,21 @@ DEEPSEEK_API_KEY=your-api-key-here
       "base_url": "https://api.deepseek.com",
       "timeout": 60,
       "context_window": 128000,
-      "profile": "deepseek"
+      "vendor": "deepseek"
     }
   }
 }
 ```
 
 `${VAR}` 指向的变量缺失或为空时，启动会失败并显示对应 JSON 路径和变量名。
-`profile` 是显式的模型语义开关，目前只支持 `deepseek`，且只能用于 OpenAI 兼容协议；
-它让 pydantic-ai 使用 DeepSeek 的思考字段与回传规则。是否实际产生思考仍取决于模型
-ID（例如 `deepseek-v4-flash` / V4 系列）。`deepseek-chat` 不支持思考，项目不再接受；
-配置该模型会在启动校验阶段直接报错。
+`vendor` 是显式的模型语义开关，目前只支持 `deepseek`，且只能用于 OpenAI 兼容协议；
+它让 pydantic-ai 选择内置 `DeepSeekProvider`（自带思考字段与 `reasoning_content`
+回传规则），而不是手动传 ModelProfile。是否实际产生思考仍取决于模型 ID（例如
+`deepseek-v4-flash` / V4 系列）。`deepseek-chat` 不支持思考，项目不再接受；配置该模型
+会在启动校验阶段直接报错。
 
-系统提示词不在 `config.json` 中：把 markdown 片段放进 `agent.prompt_dir`（默认
-`prompts/system`），启动时按文件名升序拼接。修改提示词后需要重启服务。
+系统提示词不在 provider 配置中，而由 `agent.system_prompt_file` 指定（默认
+`prompts/system.md`），启动时读取一次。修改提示词后需要重启服务。
 
 ### 4. 查看与测试
 
@@ -289,10 +291,11 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 | `providers.default` | 默认 provider 实例名 | `main` |
 | `providers.<name>.protocol` | 四协议之一 | 必填 |
 | `providers.<name>.model` / `.api_key` / `.base_url` / `.timeout` / `.context_window` | 实例参数 | 见示例 |
-| `providers.<name>.profile` | 显式模型语义（`deepseek`，仅 OpenAI 兼容协议） | `null` |
-| `agent.prompt_dir` | 系统提示词目录（`*.md` 按文件名升序拼接） | `prompts/system` |
+| `providers.<name>.vendor` | 显式模型语义（`deepseek`，仅 OpenAI 兼容协议） | `null` |
+| `agent.system_prompt_file` | 系统提示词单文件路径，启动时读取一次 | `prompts/system.md` |
 | `agent.thinking` | 统一思考强度：`true` / `false` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | `true` |
-| `agent.show_thinking` | 在游戏内以灰色流式输出思考内容 | `false` |
+| `agent.show_thinking` | 仅在游戏内以灰色流式输出思考内容，不参与模型请求 | `false` |
+| `agent.thinking_summary` | 显式 `true` 时请求可读思考摘要；`null` 交给 provider 默认 | `null` |
 | `agent.max_history_turns` | 保留轮数上限 | `20` |
 | `agent.context_output_reserve_tokens` | 为输出预留的 token | `1024` |
 | `agent.request_limit` / `tool_calls_limit` | 单次运行限制 | `8` / `4` |
@@ -309,8 +312,9 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 | `logfire.*` | Logfire 上传与本地审计（`audit_db`）开关 | 启用；本地审计写 `data/audit.sqlite3` |
 | `dev_mode` | 开发模式（跳过登录） | `false` |
 
-旧配置中的 `agent.instructions` 不再接受；启动会报未知字段。迁移时把该字符串写入
-`prompts/system/00-identity.md`，其余配置保持不变。
+旧配置中的 `agent.instructions` 与 `agent.prompt_dir` 不再接受；启动会报未知字段。
+迁移时把旧提示词写入 `prompts/system.md`，并把 provider 的 `profile` 改为 `vendor`，
+其余配置保持不变。
 
 ### `.env`
 
