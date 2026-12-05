@@ -10,6 +10,14 @@
 ## 快速开始
 
 ```bash
+# 一条命令：Host + 审计前端，并自动打开浏览器
+python cli.py serve --audit
+```
+
+`--audit` 会在 `127.0.0.1:8765` 启动审计前端并打开浏览器；端口被占用时用
+`--audit-port` 换一个，仍失败则 Host 照常启动，只打印警告。也可以分开运行：
+
+```bash
 # 终端 1：启动 Host（默认把真实 trace 写入 data/audit.sqlite3）
 python cli.py serve
 

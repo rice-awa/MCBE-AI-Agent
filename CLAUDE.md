@@ -21,7 +21,7 @@ MCBE AI Agent 是一个 Minecraft Bedrock Edition AI 聊天机器人服务器，
 python cli.py init                     # 从示例生成 config.json 与 .env
 python cli.py info                     # 查看 provider 实例与配置摘要
 python cli.py test-provider <name>     # 用一次真实请求测试 provider
-python cli.py serve [--dev]            # 启动 Host + Agent
+python cli.py serve [--dev] [--audit]  # 启动 Host + Agent（--audit 同时开审计前端）
 pytest                                 # 运行离线测试
 cd MCBE-AI-Agent-addon && pnpm test    # Addon 测试
 cd MCBE-AI-Agent-addon && pnpm build   # Addon 构建（含 protocol:check）

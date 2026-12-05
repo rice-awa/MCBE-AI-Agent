@@ -6,9 +6,11 @@ import asyncio
 import os
 import shutil
 import signal
+import threading
+import webbrowser
 from contextlib import suppress
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import click
 
@@ -117,6 +119,41 @@ def init() -> None:
     click.echo("下一步：编辑 .env 填入 API Key，然后运行 `python cli.py serve`。")
 
 
+def _start_audit_viewer(settings: Settings, *, port: int = 8765) -> tuple[Any, Any]:
+    """随 Host 启动本地审计前端；返回 ``(server, store)`` 供退出时关闭。"""
+
+    from config.observability import resolve_audit_db
+    from tools.audit.server import create_server
+    from tools.audit.store import AuditStore
+
+    db = resolve_audit_db(settings)
+    if not db:
+        raise click.ClickException(
+            "本地审计未启用：把 logfire.audit_db 设为路径，"
+            "或用 MCBE_AUDIT_DB 指定数据库。"
+        )
+
+    store = None
+    try:
+        store = AuditStore(db)
+        server = create_server(store, host="127.0.0.1", port=port)
+    except Exception as exc:  # noqa: BLE001 - 前端失败不应阻止 Host 启动
+        click.echo(
+            f"⚠️  审计前端启动失败（{db} / 127.0.0.1:{port}）: {exc}",
+            err=True,
+        )
+        if store is not None:
+            store.close()
+        return None, None
+
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{port}"
+    click.echo(f"审计前端: {url}")
+    click.echo(f"审计数据库: {db}")
+    threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+    return server, store
+
+
 @cli.command()
 @click.option("--host", default=None, help="监听地址")
 @click.option("--port", default=None, type=int, help="监听端口")
@@ -126,11 +163,26 @@ def init() -> None:
     type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR"]),
 )
 @click.option("--dev", is_flag=True, default=False, help="开发模式：跳过登录")
+@click.option(
+    "--audit",
+    is_flag=True,
+    default=False,
+    help="同时启动本地审计前端并打开浏览器",
+)
+@click.option(
+    "--audit-port",
+    default=8765,
+    type=click.IntRange(1, 65535),
+    show_default=True,
+    help="审计前端监听端口（仅 --audit）",
+)
 def serve(
     host: str | None,
     port: int | None,
     log_level: str | None,
     dev: bool,
+    audit: bool,
+    audit_port: int,
 ) -> None:
     """启动 Host 与 Agent。"""
 
@@ -163,10 +215,20 @@ def serve(
 
     setup_logfire(settings)
 
+    audit_server: Any = None
+    audit_store: Any = None
+    if audit:
+        audit_server, audit_store = _start_audit_viewer(settings, port=audit_port)
     try:
         asyncio.run(_run(settings))
     except KeyboardInterrupt:
         click.echo("\n已停止。")
+    finally:
+        if audit_server is not None:
+            audit_server.shutdown()
+            audit_server.server_close()
+        if audit_store is not None:
+            audit_store.close()
 
 
 @cli.command()

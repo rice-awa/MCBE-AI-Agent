@@ -251,6 +251,8 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 与耗时。Host 和查看器分别运行即可实时刷新：
 
 ```bash
+python cli.py serve --audit  # 同时启动审计前端并打开浏览器
+# 或分开运行：
 python cli.py serve          # 真实请求写入 data/audit.sqlite3
 python tools/audit_viewer.py # http://127.0.0.1:8765
 ```

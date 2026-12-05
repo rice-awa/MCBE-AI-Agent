@@ -40,7 +40,7 @@ class _RawLoggerFilter(logging.Filter):
         return not record.name.startswith(_RAW_LOGGER_PREFIXES)
 
 
-def _resolve_audit_db(settings: Settings) -> str | None:
+def resolve_audit_db(settings: Settings) -> str | None:
     """``MCBE_AUDIT_DB``（``.env`` 或进程环境）优先于 ``config.json``。
 
     变量存在但值为空白时明确关闭本地审计；未设置时才回落到配置。
@@ -73,7 +73,7 @@ def setup_logfire(
         return False
 
     cfg = settings.logfire
-    audit_db = _resolve_audit_db(settings)
+    audit_db = resolve_audit_db(settings)
     if not cfg.enabled and not audit_db:
         return False
 
