@@ -69,9 +69,11 @@ export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
 }
 ```
 
-失败：`ok: false`，`reason` 为稳定 code（如 `BUSY`、`UNAUTHORIZED`、`INVALID_PARAMS`、
-`UNKNOWN_PROVIDER`），可选 `error: {code, message}`。Host 只入队，真正的文本通过
-`host.events` 到达。
+- 已受理但未入队（如 `BUSY`、队列满）时返回 `ok: true` + `accepted: false` + 稳定
+  `reason`；这是业务拒绝，不是传输失败。
+- 传输/参数/认证失败时返回 `ok: false`，`reason` 为稳定 code（如 `UNAUTHORIZED`、
+  `INVALID_PARAMS`、`UNKNOWN_PROVIDER`），可选 `error: {code, message}`。
+- Host 只入队，真正的文本通过 `host.events` 到达。
 
 ### host.session.request
 

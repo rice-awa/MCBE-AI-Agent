@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from uuid import UUID
 
 DEFAULT_PLAYER_KEY = "__anonymous__"
-DEFAULT_CONVERSATION_ID = "default"
 
 
 @dataclass
