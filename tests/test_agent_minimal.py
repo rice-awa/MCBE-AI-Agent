@@ -733,6 +733,51 @@ async def test_failed_stream_is_not_written_and_next_turn_uses_last_success(
 
 
 @pytest.mark.asyncio
+async def test_append_failure_is_reported_and_not_marked_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        yield "ok"
+
+    settings = _settings(tmp_path)
+    app = AgentApplication(
+        settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
+    )
+    finished: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "services.agent.application.record_request_finished",
+        lambda **kwargs: finished.append(kwargs),
+    )
+
+    def fail_append(*args: Any, **kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(app._store, "append_turn", fail_append)
+
+    collector = Collector()
+    app.submit(
+        connection_id=uuid4(),
+        player_name="Alice",
+        conversation_id=None,
+        text="A1",
+        sink=collector,
+    )
+    await collector.wait_terminal(1)
+
+    terminal = collector.terminals()[0]
+    assert isinstance(terminal, RunFailed)
+    assert terminal.code == "SESSION_ERROR"
+    # 落盘失败后审计不能被留成成功。
+    assert finished[-1]["success"] is False
+    assert finished[-1]["code"] == "SESSION_ERROR"
+    store = ConversationStore(settings.storage.conversations_dir)
+    assert all(entry["message_count"] == 0 for entry in store.list("Alice"))
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_cancel_connection_discards_run_and_history(tmp_path: Path) -> None:
     started = asyncio.Event()
 
@@ -905,9 +950,12 @@ async def test_new_connection_starts_fresh_and_resume_restores_history(
 
 @pytest.mark.asyncio
 async def test_jsonl_keeps_full_history(tmp_path: Path) -> None:
+    seen: list[list[str]] = []
+
     async def stream(
         messages: list[ModelMessage], info: AgentInfo
     ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        seen.append(_user_texts(messages))
         yield "ok"
 
     settings = _settings(tmp_path, max_history_turns=1)
@@ -932,6 +980,8 @@ async def test_jsonl_keeps_full_history(tmp_path: Path) -> None:
     # JSONL 保留完整轮次；max_history_turns 只在 prompt 预算里生效。
     assert [entry["message_count"] for entry in store.list("Alice")] == [3]
     assert _user_texts(store.load("Alice", conversation)) == ["A1", "A2", "A3"]
+    # 送入模型的 prompt 只保留最近一轮历史（上一轮 + 本轮）。
+    assert seen[-1] == ["A2", "A3"]
     await app.shutdown()
 
 

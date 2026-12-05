@@ -5,7 +5,6 @@ from core.session import (
     DEFAULT_PLAYER_KEY,
     ConnectionRuntime,
     PlayerRuntime,
-    normalize_conversation_id,
 )
 
 __all__ = [
@@ -13,5 +12,4 @@ __all__ = [
     "DEFAULT_PLAYER_KEY",
     "ConnectionRuntime",
     "PlayerRuntime",
-    "normalize_conversation_id",
 ]

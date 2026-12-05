@@ -1,8 +1,8 @@
 """Host-owned per-connection / per-player runtime state.
 
 The SDK owns the connection: its id, transport and protocol.  The host owns
-what each connection and player is currently doing: authentication, continuous
-mode, context switch, selected provider instance and active conversation.
+what each connection and player is currently doing: authentication, selected
+provider instance and active conversation.
 
 ``core.session.ConnectionRuntime`` already models this shape (including
 ``PlayerRuntime``), so the store only needs to create / look up / remove those

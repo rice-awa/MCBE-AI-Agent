@@ -178,7 +178,10 @@ def trim_history(
 def bound_turns(
     messages: Sequence[ModelMessage], *, max_turns: int
 ) -> list[ModelMessage]:
-    """只保留最近 ``max_turns`` 整轮，用于磁盘持久化上限。"""
+    """只保留最近 ``max_turns`` 整轮，用于内存中的 prompt 轮数上限。
+
+    磁盘 JSONL 保留完整记录；本函数只裁剪送入模型的上下文。
+    """
 
     if max_turns <= 0:
         return []

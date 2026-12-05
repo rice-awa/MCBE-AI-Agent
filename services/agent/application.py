@@ -25,7 +25,7 @@ from pydantic_ai.models import Model
 from config.observability import record_request_finished, record_request_start
 from config.settings import ProviderConfig, Settings
 from services.agent.agent_core import RunOutcome, build_agent, run_agent, sanitize_error
-from services.agent.context import trim_history_with_model
+from services.agent.context import bound_turns, trim_history_with_model
 from services.agent.contracts import SnapshotGateway
 from services.agent.events import (
     EventSink,
@@ -212,6 +212,11 @@ class AgentApplication:
                 history = await asyncio.to_thread(
                     self._store.load, player_name, conversation
                 )
+                # 磁盘保留完整记录，prompt 只取最近 ``max_history_turns`` 整轮，
+                # 再按 token 预算裁剪；两者都在内存中完成。
+                history = bound_turns(
+                    history, max_turns=self._settings.agent.max_history_turns
+                )
                 model = self._model_for(config, provider_name)
                 model_settings = self._model_settings(provider_name)
                 trimmed = await trim_history_with_model(
@@ -259,16 +264,39 @@ class AgentApplication:
 
                 if outcome.success:
                     # 只有成功的整轮才追加 JSONL；失败不修改历史。
-                    await asyncio.to_thread(
-                        self._store.append_turn,
-                        player_name,
-                        conversation,
-                        run_id=response_id,
-                        user=text,
-                        assistant=outcome.text,
-                        usage=outcome.usage,
-                        messages=outcome.messages,
-                    )
+                    try:
+                        await asyncio.to_thread(
+                            self._store.append_turn,
+                            player_name,
+                            conversation,
+                            run_id=response_id,
+                            user=text,
+                            assistant=outcome.text,
+                            usage=outcome.usage,
+                            messages=outcome.messages,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - 持久化失败是明确失败
+                        # 落盘失败时不能把审计留成 ``ok``：本轮没有进入会话历史。
+                        message = sanitize_error(exc)
+                        record_request_finished(
+                            request_id=response_id,
+                            success=False,
+                            text=outcome.text,
+                            code="SESSION_ERROR",
+                            message=message,
+                        )
+                        if not self._is_stale(player_key, generation):
+                            await self._emit(
+                                sink,
+                                RunFailed(
+                                    player_name=player_name,
+                                    conversation_id=conversation,
+                                    response_id=response_id,
+                                    code="SESSION_ERROR",
+                                    message="无法保存对话记录，请稍后重试",
+                                ),
+                            )
+                        return
                     if self._is_stale(player_key, generation):
                         return
                     await self._emit(

@@ -9,33 +9,6 @@ from uuid import UUID
 DEFAULT_PLAYER_KEY = "__anonymous__"
 DEFAULT_CONVERSATION_ID = "default"
 
-SessionKey = tuple[UUID, str, str]
-SessionLockKey = tuple[UUID, str]
-
-
-def normalize_conversation_id(conversation_id: str | None) -> str:
-    value = (conversation_id or DEFAULT_CONVERSATION_ID).strip()
-    return value or DEFAULT_CONVERSATION_ID
-
-
-def make_session_key(
-    connection_id: UUID,
-    player_name: str | None,
-    conversation_id: str | None = None,
-) -> SessionKey:
-    return (
-        connection_id,
-        player_name or DEFAULT_PLAYER_KEY,
-        normalize_conversation_id(conversation_id),
-    )
-
-
-def make_session_lock_key(
-    connection_id: UUID,
-    player_name: str | None,
-) -> SessionLockKey:
-    return (connection_id, player_name or DEFAULT_PLAYER_KEY)
-
 
 @dataclass
 class PlayerRuntime:
