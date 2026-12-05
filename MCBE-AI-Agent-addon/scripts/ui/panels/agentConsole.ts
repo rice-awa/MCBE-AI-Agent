@@ -1,9 +1,9 @@
 import type { Player } from "@minecraft/server";
 
-import { formatHostError, requestSession, submitChat } from "../../bridge/hostClient";
+import { formatHostError, parseNumericId, requestSession, submitChat } from "../../bridge/hostClient";
 import { createHistoryId, getRecentTurns } from "../history";
 import type { AgentUiStateV2 } from "../state";
-import { getActiveBucket } from "../state";
+import { bucketDisplayId, getActiveBucket } from "../state";
 import { createCustomForm, createDduiObservable, showCustomFormSafely } from "../forms/formAdapter";
 import { saveAgentUiState } from "../storage";
 import { recordPromptSent, syncLocalHistoryCount } from "../stats";
@@ -16,7 +16,7 @@ const RECENT_TURNS_COUNT = 5;
  * 主面板。
  *
  * 布局：
- * 1. 标题行: ✦ #short_id · 标题 [切换]
+ * 1. 标题行: ✦ #numeric_id · 标题 [切换]
  * 2. 状态行: 桥接状态 / 生成中 / 完成+token
  * 3. 最近 5 轮完整对话（无 tool）
  * 4. 输入框 + [发送] [新会话] [全部对话] [更多]
@@ -124,19 +124,27 @@ export async function showAgentConsole(player: Player, uiState: AgentUiStateV2):
         const createNew = async () => {
           const resp = await requestSession(player.name, "new");
           if (resp.ok) {
-            const data = resp.data as { conversation_id?: string; short_id?: string; title?: string };
+            const data = resp.data as {
+              conversation_id?: string;
+              numeric_id?: number | string | null;
+              short_id?: string;
+              title?: string;
+            };
             if (data.conversation_id) {
-              // Switch local state to new conversation
+              // Switch local state to new conversation using the host's id.
               uiState.activeConversationId = data.conversation_id;
-              if (!uiState.conversations[data.conversation_id]) {
-                uiState.conversations[data.conversation_id] = {
-                  id: data.conversation_id,
-                  shortLabel: data.short_id ?? "",
-                  title: data.title ?? "",
-                  history: [],
-                  lastActiveAt: Date.now(),
-                };
-              }
+              const numericId = parseNumericId(data.numeric_id);
+              const bucket = uiState.conversations[data.conversation_id] ?? {
+                id: data.conversation_id,
+                shortLabel: data.short_id ?? "",
+                title: data.title ?? "",
+                history: [],
+                lastActiveAt: Date.now(),
+              };
+              if (numericId !== null) bucket.numericId = numericId;
+              if (data.short_id) bucket.shortLabel = data.short_id;
+              if (data.title) bucket.title = data.title;
+              uiState.conversations[data.conversation_id] = bucket;
               if (!uiState.conversationOrder.includes(data.conversation_id)) {
                 uiState.conversationOrder.unshift(data.conversation_id);
               }
@@ -229,9 +237,9 @@ function buildTitleLine(uiState: AgentUiStateV2): string {
     return `✦ 生成中 ${chars} chars`;
   }
 
-  const shortLabel = bucket.shortLabel ? `#${bucket.shortLabel} · ` : "";
+  const displayId = bucketDisplayId(bucket);
   const title = bucket.title || "未命名";
-  return `✦ ${shortLabel}${title}`;
+  return displayId ? `✦ ${displayId} · ${title}` : `✦ ${title}`;
 }
 
 function buildStatusLine(uiState: AgentUiStateV2): string {

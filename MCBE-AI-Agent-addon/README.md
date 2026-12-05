@@ -8,7 +8,7 @@ MCBE AI Agent 的 Minecraft Bedrock 侧组件：提供脚本桥接（Script Brid
 ## 功能
 
 - **脚本桥接**：在 MCBEWS/2（`mcbews:negotiate_v2` / `mcbews:packet_v2`）上与 Python 服务端双向通信
-- **游戏内 UI**：聊天面板、会话列表/切换、已保存会话、统计与流式文本展示
+- **游戏内 UI**：聊天面板、会话列表/恢复（显示宿主分配的数字编号 `#n`）、统计与流式文本展示；打开面板时从 Host 同步 active 会话与最近轮次
 
 ## MCBEWS/2 契约
 

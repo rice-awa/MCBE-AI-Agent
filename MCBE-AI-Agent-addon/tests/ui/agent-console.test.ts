@@ -85,6 +85,46 @@ describe("agent console panel", () => {
     expect(__getLastCustomForm()?.getFieldData("消息内容")).toBe("你好");
   });
 
+  it("shows the numeric conversation id in the title line", async () => {
+    const uiState = createAgentUiStateV2();
+    uiState.conversations.default.numericId = 2;
+    uiState.conversations.default.title = "旅行计划";
+
+    await showAgentConsole(createFakePlayer(), uiState);
+
+    const labels = __getLastCustomForm()?.getLabelTexts().join("\n") ?? "";
+    expect(labels).toContain("✦ #2 · 旅行计划");
+  });
+
+  it("creates a new conversation using the host's numeric id", async () => {
+    resetHostClientForTests();
+    bind({
+      request: async (_method: string, params: unknown) =>
+        envelope(
+          (params as Record<string, unknown>).action === "new"
+            ? {
+                ok: true,
+                action: "new",
+                data: { conversation_id: "c-new", numeric_id: 3, title: "新会话" },
+              }
+            : { ok: false, action: "list", error: { code: "UNEXPECTED", message: "unexpected" } }
+        ),
+      stream: async () => ({
+        [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+      }),
+    });
+    __setNextCustomFormInteraction({ clickButtonLabel: "新会话", autoCloseAfterButtonClick: true });
+
+    const uiState = createAgentUiStateV2();
+
+    await showAgentConsole(createFakePlayer(), uiState);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(uiState.activeConversationId).toBe("c-new");
+    expect(uiState.conversations["c-new"]).toMatchObject({ numericId: 3, title: "新会话" });
+    expect(uiState.conversationOrder[0]).toBe("c-new");
+  });
+
   it("shows all expected buttons on the main panel", async () => {
     await showAgentConsole(createFakePlayer(), createAgentUiStateV2());
 

@@ -2,13 +2,35 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import { __getLastCustomForm, __resetDduiMock, __setNextCustomFormInteraction } from "@minecraft/server-ui";
 
+import { bind, resetHostClientForTests } from "../../scripts/bridge/hostClient";
 import { showSettingsPanel } from "../../scripts/ui/panels/settingsPanel";
 import { createAgentUiStateV2 } from "../../scripts/ui/state";
 import { AGENT_UI_STATE_PROPERTY_KEY } from "../../scripts/ui/storage";
 
+function envelope(result: Record<string, unknown>): Record<string, unknown> {
+  return { v: "MCBEWS/2", kind: "response", id: "p.epoch.1", result };
+}
+
+function bindSessionClient(listResult: Record<string, unknown>, historyResult: Record<string, unknown>) {
+  bind({
+    request: async (_method: string, params: unknown) => {
+      const action = (params as Record<string, unknown>).action;
+      return envelope(action === "history" ? historyResult : listResult);
+    },
+    stream: async () => ({
+      [Symbol.asyncIterator]() {
+        return { next: async () => ({ done: true, value: undefined }) };
+      },
+    }),
+  });
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
 describe("settings panel", () => {
   beforeEach(() => {
     __resetDduiMock();
+    resetHostClientForTests();
   });
 
   it("only exposes the tool-event preference", async () => {
@@ -43,37 +65,70 @@ describe("settings panel", () => {
     expect(persisted.settings).toEqual({ showToolEvents: true });
   });
 
-  it("clears the local display history from settings", async () => {
-    __setNextCustomFormInteraction({
-      clickButtonLabel: "清空本地显示记录",
-      autoCloseAfterButtonClick: true,
-    });
+  it("refreshes the display from the host instead of clearing local history", async () => {
+    bindSessionClient(
+      {
+        ok: true,
+        action: "list",
+        data: {
+          active_conversation_id: "c-2",
+          conversations: [
+            { id: "c-2", numeric_id: 2, title: "旅行计划", message_count: 2, is_active: true },
+          ],
+        },
+      },
+      {
+        ok: true,
+        action: "history",
+        data: {
+          conversation_id: "c-2",
+          numeric_id: 2,
+          title: "旅行计划",
+          messages: [
+            { role: "user", content: "宿主消息" },
+            { role: "assistant", content: "宿主回复" },
+          ],
+        },
+      }
+    );
+
+    __setNextCustomFormInteraction({ clickButtonLabel: "刷新显示" });
 
     const player = createFakePlayer();
     const uiState = createAgentUiStateV2();
     uiState.conversations.default.history = [
-      {
-        id: "history-1",
-        role: "user",
-        content: "hello",
-        createdAt: 1,
-        source: "ui",
-      },
+      { id: "history-1", role: "user", content: "本地旧缓存", createdAt: 1, source: "ui" },
     ];
-    uiState.stats.localHistoryCount = 1;
-    uiState.lastResponsePreview.setData("world");
 
     const route = await showSettingsPanel(player, uiState);
+    await flush();
 
     expect(route).toEqual({ panel: "main" });
-    expect(uiState.conversations.default.history).toEqual([]);
-    expect(uiState.stats.localHistoryCount).toBe(0);
-    expect(uiState.lastResponsePreview.getData()).toBe("");
-    expect(player.messages).toContain("MCBE AI Agent: 本地聊天显示记录已清空。");
+    expect(uiState.activeConversationId).toBe("c-2");
+    expect(uiState.conversations["c-2"].history.map((item) => item.content)).toEqual([
+      "宿主消息",
+      "宿主回复",
+    ]);
+    expect(player.messages).toContain("MCBE AI Agent: 显示已刷新。");
 
     const persisted = JSON.parse(String(player.getDynamicProperty(AGENT_UI_STATE_PROPERTY_KEY)));
-    expect(persisted.conversations[0].history).toEqual([]);
-    expect(persisted.stats.localHistoryCount).toBe(0);
+    expect(persisted.activeConversationId).toBe("c-2");
+  });
+
+  it("keeps the local cache when the refresh cannot reach the host", async () => {
+    __setNextCustomFormInteraction({ clickButtonLabel: "刷新显示" });
+
+    const player = createFakePlayer();
+    const uiState = createAgentUiStateV2();
+    uiState.conversations.default.history = [
+      { id: "history-1", role: "user", content: "本地缓存", createdAt: 1, source: "ui" },
+    ];
+
+    await showSettingsPanel(player, uiState);
+    await flush();
+
+    expect(uiState.conversations.default.history.map((item) => item.content)).toEqual(["本地缓存"]);
+    expect(player.messages).toContain("MCBE AI Agent: 会话同步不可用，已保留本地显示。");
   });
 
   it("returns to the main panel when the player dismisses settings", async () => {

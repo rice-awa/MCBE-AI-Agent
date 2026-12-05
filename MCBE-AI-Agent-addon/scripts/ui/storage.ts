@@ -34,6 +34,8 @@ type PersistedAgentUiStateV1 = {
 /** v2 persisted format — per-conversation buckets */
 type PersistedConversationBucketV2 = {
   id: string;
+  /** Per-player conversation number assigned by the host. */
+  numericId?: number;
   /** Older builds persisted a numeric `shortId`; still tolerated on read. */
   shortId?: number;
   shortLabel?: string;
@@ -78,6 +80,7 @@ export function loadAgentUiState(owner: DynamicPropertyOwner): AgentUiStateV2 {
     for (const bucket of v2.conversations ?? []) {
       conversations[bucket.id] = {
         id: bucket.id,
+        numericId: normalizeNumericId(bucket.numericId),
         shortLabel: normalizeShortLabel(bucket.shortLabel, bucket.shortId),
         title: bucket.title ?? "",
         history: normalizeHistory(bucket.history),
@@ -227,6 +230,12 @@ function normalizeShortLabel(label: unknown, legacyShortId: unknown): string {
   return "";
 }
 
+/** Persisted numeric ids are non-negative integers; anything else is absent. */
+function normalizeNumericId(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  return Math.max(0, Math.floor(value));
+}
+
 /** Drop normalized fields that were absent so they do not clobber defaults. */
 function definedStats(stats: Partial<AgentUiStats>): Partial<AgentUiStats> {
   return Object.fromEntries(Object.entries(stats).filter(([, value]) => value !== undefined)) as Partial<AgentUiStats>;
@@ -261,6 +270,7 @@ export function saveAgentUiState(owner: DynamicPropertyOwner, state: AgentUiStat
       if (!bucket) continue;
       buckets.push({
         id: bucket.id,
+        numericId: bucket.numericId,
         shortLabel: bucket.shortLabel,
         title: bucket.title,
         history: bucket.history.slice(-PERSISTED_HISTORY_LIMIT),

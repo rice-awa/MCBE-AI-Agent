@@ -5,7 +5,6 @@ import { __getLastCustomForm, __resetDduiMock, __setNextCustomFormInteraction } 
 
 import { bind, resetHostClientForTests } from "../../scripts/bridge/hostClient";
 import { showConversationListPanel } from "../../scripts/ui/panels/conversationListPanel";
-import { showSessionFilesPanel } from "../../scripts/ui/panels/sessionFilesPanel";
 import { createAgentUiStateV2 } from "../../scripts/ui/state";
 
 type Handler = (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -56,7 +55,7 @@ describe("conversation list panel", () => {
     resetHostClientForTests();
   });
 
-  it("requests the list action and renders the host's string short_id token", async () => {
+  it("requests the list action and renders the host's numeric id", async () => {
     const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
     bindSessionClient(async (method, params) => {
       calls.push({ method, params });
@@ -68,12 +67,20 @@ describe("conversation list panel", () => {
           conversations: [
             {
               id: "c-9a3f1b2c",
+              numeric_id: 2,
               short_id: "c-9a3f1b",
               title: "旅行计划",
               message_count: 4,
               is_active: true,
             },
-            { id: "default", short_id: "default", title: "默认会话", message_count: 0, is_active: false },
+            {
+              id: "c-default",
+              numeric_id: "1",
+              short_id: "default",
+              title: "默认会话",
+              message_count: 0,
+              is_active: false,
+            },
           ],
         },
       };
@@ -86,10 +93,28 @@ describe("conversation list panel", () => {
       params: { player_name: "Alex", action: "list" },
     });
 
-    // The page body is rendered from `formatPage`, which uses the string token.
+    // The numeric id wins over the opaque short token.
     const body = __getLastCustomForm()?.getLabelTexts().join("\n") ?? "";
-    expect(body).toContain("#c-9a3f1b · 旅行计划 · 4条 [当前]");
-    expect(body).toContain("#default · 默认会话 · 0条");
+    expect(body).toContain("#2 · 旅行计划 · 4条 [当前]");
+    expect(body).toContain("#1 · 默认会话 · 0条");
+    expect(body).not.toContain("c-9a3f1b");
+  });
+
+  it("falls back to the opaque short token when the host sends no numeric id", async () => {
+    bindSessionClient(async () => ({
+      ok: true,
+      action: "list",
+      data: {
+        conversations: [
+          { id: "c-legacy", short_id: "c-legacy", title: "旧会话", message_count: 1, is_active: true },
+        ],
+      },
+    }));
+
+    await showConversationListPanel(createFakePlayer() as never, createAgentUiStateV2());
+
+    const body = __getLastCustomForm()?.getLabelTexts().join("\n") ?? "";
+    expect(body).toContain("#c-legacy · 旧会话 · 1条 [当前]");
   });
 
   it("falls back to local conversations when the host list fails", async () => {
@@ -102,18 +127,23 @@ describe("conversation list panel", () => {
     const player = createFakePlayer();
     const uiState = createAgentUiStateV2();
     uiState.conversations.default.history = [{ id: "h1", role: "user", content: "hi", createdAt: 1, source: "ui" }];
+    uiState.conversations.default.numericId = 1;
 
     await showConversationListPanel(player as never, uiState);
 
     const body = __getLastCustomForm()?.getLabelTexts().join("\n") ?? "";
-    expect(body).toContain("默认会话");
+    expect(body).toContain("#1 · 默认会话");
     expect(body).toContain("1条");
   });
 
-  it("creates a new conversation and adopts the host's conversation id", async () => {
+  it("creates a new conversation and adopts the host's numeric id", async () => {
     bindSessionClient(async (_method, params) => {
       if (params.action === "new") {
-        return { ok: true, action: "new", data: { conversation_id: "c-new0001", short_id: "c-new000" } };
+        return {
+          ok: true,
+          action: "new",
+          data: { conversation_id: "c-new0001", numeric_id: 4, title: "新会话" },
+        };
       }
       return { ok: true, action: "list", data: { conversations: [] } };
     });
@@ -125,104 +155,49 @@ describe("conversation list panel", () => {
     await flush();
 
     expect(uiState.activeConversationId).toBe("c-new0001");
-    expect(uiState.conversations["c-new0001"]).toMatchObject({ shortLabel: "c-new000" });
+    expect(uiState.conversations["c-new0001"]).toMatchObject({ numericId: 4, title: "新会话" });
     expect(uiState.conversationOrder).toContain("c-new0001");
   });
-});
 
-describe("session files panel", () => {
-  beforeEach(() => {
-    __resetDduiMock();
-    __resetMinecraftServerMock();
-    resetHostClientForTests();
-  });
-
-  it("reads saved sessions from data.sessions and renders their saved_at time", async () => {
-    const calls: string[] = [];
+  it("resumes a conversation through the resume action", async () => {
+    const calls: Array<Record<string, unknown>> = [];
     bindSessionClient(async (_method, params) => {
-      calls.push(String(params.action));
+      calls.push(params);
+      if (params.action === "resume") {
+        return {
+          ok: true,
+          action: "resume",
+          data: { conversation_id: "c-2", numeric_id: 2, title: "旅行计划" },
+        };
+      }
       return {
         ok: true,
-        action: "saved",
+        action: "list",
         data: {
-          sessions: [
-            {
-              session_id: "s-abc123",
-              title: "存档 A",
-              message_count: 3,
-              saved_at: "2026-12-01T10:20:30+00:00",
-            },
+          active_conversation_id: "c-1",
+          conversations: [
+            { id: "c-2", numeric_id: 2, title: "旅行计划", message_count: 4, is_active: false },
+            { id: "c-1", numeric_id: 1, title: "默认会话", message_count: 0, is_active: true },
           ],
         },
       };
     });
 
-    await showSessionFilesPanel(createFakePlayer() as never, createAgentUiStateV2());
-
-    const texts = __getLastCustomForm()?.getLabelTexts().join("\n") ?? "";
-    expect(texts).toContain("存档 A");
-    expect(texts).toContain("2026-12-01T10:20");
-    expect(calls).toContain("saved");
-  });
-
-  it("saves the active conversation and reports the session id", async () => {
-    bindSessionClient(async (_method, params) => {
-      if (params.action === "save") {
-        return { ok: true, action: "save", data: { session_id: "s-xyz789", title: "t", message_count: 2 } };
-      }
-      return { ok: true, action: "saved", data: { sessions: [] } };
+    __setNextCustomFormInteraction({
+      clickButtonLabel: "#2 · 旅行计划 · 4轮",
+      autoCloseAfterButtonClick: true,
     });
-
-    __setNextCustomFormInteraction({ clickButtonLabel: "保存当前会话" });
-    const player = createFakePlayer();
     const uiState = createAgentUiStateV2();
-    uiState.activeConversationId = "c-live";
 
-    await showSessionFilesPanel(player as never, uiState);
+    await showConversationListPanel(createFakePlayer() as never, uiState);
     await flush();
 
-    const texts = __getLastCustomForm()?.getLabelTexts().join("\n") ?? "";
-    expect(texts).toContain("s-xyz789");
-  });
-
-  it("restores a saved session by session_id", async () => {
-    const restoreCalls: Array<Record<string, unknown>> = [];
-    bindSessionClient(async (_method, params) => {
-      if (params.action === "restore") {
-        restoreCalls.push(params);
-        return { ok: true, action: "restore", data: { conversation_id: "c-restored" } };
-      }
-      return {
-        ok: true,
-        action: "saved",
-        data: { sessions: [{ session_id: "s-restore", title: "存档 B", message_count: 1, saved_at: "2026-12-01" }] },
-      };
+    expect(calls.find((params) => params.action === "resume")).toEqual({
+      player_name: "Alex",
+      action: "resume",
+      conversation_id: "c-2",
     });
-
-    __setNextCustomFormInteraction({ clickButtonLabel: "恢复" });
-    const player = createFakePlayer();
-
-    await showSessionFilesPanel(player as never, createAgentUiStateV2());
-    await flush();
-
-    expect(restoreCalls[0]).toEqual({ player_name: "Alex", action: "restore", session_id: "s-restore" });
-    expect(player.messages.join("\n")).toContain("会话已恢复");
-  });
-
-  it("shows an unavailable message when the host rejects the save", async () => {
-    bindSessionClient(async (_method, params) => {
-      if (params.action === "save") {
-        return { ok: false, action: "save", error: { code: "SESSION_ERROR", message: "磁盘不可写" } };
-      }
-      return { ok: true, action: "saved", data: { sessions: [] } };
-    });
-
-    __setNextCustomFormInteraction({ clickButtonLabel: "保存当前会话" });
-
-    await showSessionFilesPanel(createFakePlayer() as never, createAgentUiStateV2());
-    await flush();
-
-    const texts = __getLastCustomForm()?.getLabelTexts().join("\n") ?? "";
-    expect(texts).toContain("SESSION_ERROR");
+    expect(uiState.activeConversationId).toBe("c-2");
+    expect(uiState.conversations["c-2"]).toMatchObject({ numericId: 2, title: "旅行计划" });
   });
 });

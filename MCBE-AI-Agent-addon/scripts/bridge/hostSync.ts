@@ -13,7 +13,9 @@ import { appendHistoryItem, createHistoryId } from "../ui/history";
 import type { HistoryItem } from "../ui/history";
 import type { AgentUiStateV2, BridgeStatus, ConversationBucket } from "../ui/state";
 import { PERSISTED_HISTORY_LIMIT, loadAgentUiState, saveAgentUiState } from "../ui/storage";
-import { recordTokenUsage } from "../ui/stats";
+import { recordTokenUsage, syncLocalHistoryCount } from "../ui/stats";
+import { parseNumericId, parseSessionConversations, requestSession, requestSessionHistory } from "./hostClient";
+import type { SessionHistoryMessage } from "./hostClient";
 
 type Usage = { i: number; o: number };
 
@@ -243,6 +245,146 @@ function finalizeSystemLine(playerName: string, conversationId: string, content:
   }
 }
 
+/** Move a conversation to the front so the active one leads the list. */
+function promoteConversation(uiState: AgentUiStateV2, conversationId: string): void {
+  const rest = uiState.conversationOrder.filter((id) => id !== conversationId);
+  uiState.conversationOrder = [conversationId, ...rest];
+}
+
+function historyItemsFromMessages(messages: SessionHistoryMessage[]): HistoryItem[] {
+  const fallback = Date.now();
+  return messages.map((message, index): HistoryItem => {
+    const createdAt = message.createdAt ?? fallback + index;
+    return {
+      id: `sync-${message.role}-${createdAt}-${index}`,
+      role: message.role,
+      content: message.content,
+      createdAt,
+      source: message.role === "user" ? "ui" : "python",
+    };
+  });
+}
+
+/**
+ * Replace one bucket's transcript with the host's authoritative history.
+ *
+ * The local DynamicProperty transcript is a cache/fallback; this wholesale
+ * replacement keeps repeated syncs from duplicating lines.
+ */
+function applyConversationHistory(
+  uiState: AgentUiStateV2,
+  conversationId: string,
+  messages: SessionHistoryMessage[],
+  metadata: { numericId?: number | null; title?: string }
+): void {
+  const bucket = ensureBucket(uiState, conversationId);
+  bucket.history = historyItemsFromMessages(messages).slice(-PERSISTED_HISTORY_LIMIT);
+  bucket.lastActiveAt = Date.now();
+  if (typeof metadata.numericId === "number" && Number.isFinite(metadata.numericId)) {
+    bucket.numericId = Math.max(0, Math.floor(metadata.numericId));
+  }
+  if (metadata.title) bucket.title = metadata.title;
+  uiState.stats = syncLocalHistoryCount(uiState.stats, bucket.history.length);
+  const lastAssistant = [...bucket.history].reverse().find((item) => item.role === "assistant");
+  if (lastAssistant) uiState.lastResponsePreview.setData(previewText(lastAssistant.content));
+}
+
+/**
+ * Pull the host's active conversation metadata and transcript into the DDUI
+ * state.
+ *
+ * Returns `false` when the host cannot be reached (or the transcript request
+ * fails); callers then keep the local cache and surface a visible hint. The
+ * bridge status is not downgraded here so a background refresh cannot overwrite
+ * a stream failure that the user still needs to see.
+ */
+export async function syncActiveConversation(player: Player, uiState: AgentUiStateV2): Promise<boolean> {
+  try {
+    const listed = await requestSession(player.name, "list");
+    if (!listed.ok) return false;
+
+    const conversations = parseSessionConversations(listed.data);
+    const activeInfo = conversations.find((conversation) => conversation.is_active);
+    const activeFromData = asText(listed.data.active_conversation_id)?.trim();
+    const activeId = activeInfo?.id ?? activeFromData;
+
+    // Host reachable but no active conversation on this connection: a fresh
+    // connection starts a new session on first interaction. Show an empty
+    // view instead of re-adopting the previous connection's conversation;
+    // old conversations remain reachable from the conversation list.
+    if (!activeId) {
+      const placeholder = ensureBucket(uiState, "default");
+      placeholder.history = [];
+      placeholder.numericId = undefined;
+      placeholder.shortLabel = "";
+      placeholder.title = "新对话";
+      uiState.activeConversationId = placeholder.id;
+      promoteConversation(uiState, placeholder.id);
+      uiState.bridgeStatus.setData("ready");
+      uiState.refreshConversation?.();
+      return true;
+    }
+
+    uiState.activeConversationId = activeId;
+    const bucket = ensureBucket(uiState, activeId);
+    if (activeInfo) {
+      const numericId = parseNumericId(activeInfo.numeric_id);
+      if (numericId !== null) bucket.numericId = numericId;
+      if (activeInfo.title) bucket.title = activeInfo.title;
+      const shortLabel = activeInfo.short_id?.trim();
+      if (shortLabel) bucket.shortLabel = shortLabel;
+    }
+    promoteConversation(uiState, activeId);
+
+    const historyResult = await requestSessionHistory(player.name, activeId);
+    if (!historyResult.ok || !historyResult.history) return false;
+
+    applyConversationHistory(uiState, activeId, historyResult.history.messages, {
+      numericId: historyResult.history.numericId,
+      title: historyResult.history.title,
+    });
+    uiState.bridgeStatus.setData("ready");
+    uiState.refreshConversation?.();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Best-effort refresh after a terminal chat event; ignores failures. */
+function refreshActiveConversation(playerName: string): void {
+  const player = findPlayer(playerName);
+  if (!player) return;
+  const uiState = activeStateFor(player);
+  if (!uiState) return;
+  void syncActiveConversation(player, uiState).catch(() => {});
+}
+
+/**
+ * Refresh after a failed round.
+ *
+ * The host does not persist failed rounds, so the sync drops the local system
+ * line. Re-append it afterwards so the player still sees the error in DDUI,
+ * without duplicating a line the host might already include.
+ */
+function refreshAfterFailure(playerName: string, conversationId: string, failureLine: string): void {
+  const player = findPlayer(playerName);
+  if (!player) return;
+  const uiState = activeStateFor(player);
+  if (!uiState) return;
+  void syncActiveConversation(player, uiState)
+    .then((synced) => {
+      if (!synced) return;
+      const bucket = ensureBucket(uiState, conversationId);
+      if (bucket.history.some((item) => item.role === "system" && item.content === failureLine)) return;
+      bucket.history = appendHistoryItem(bucket.history, systemItem(failureLine, Date.now()), PERSISTED_HISTORY_LIMIT);
+      uiState.stats = syncLocalHistoryCount(uiState.stats, bucket.history.length);
+      uiState.refreshConversation?.();
+      saveAgentUiState(player, uiState);
+    })
+    .catch(() => {});
+}
+
 function handleTextDelta(item: Record<string, unknown>): void {
   const playerName = asText(item.player_name);
   if (!playerName) return;
@@ -304,6 +446,10 @@ function handleTextDone(item: Record<string, unknown>): void {
       }
     }
   }
+
+  // The host persists the successful round before emitting `text.done`; pull
+  // that authoritative transcript so game chat and DDUI stay in sync.
+  refreshActiveConversation(playerName);
 }
 
 function handleTextFailed(item: Record<string, unknown>): void {
@@ -328,7 +474,12 @@ function handleTextFailed(item: Record<string, unknown>): void {
   }
   // The host already tellraws the failure to the requesting player, so this
   // only records a visible line in the DDUI history/preview.
-  finalizeSystemLine(playerName, conversationId, `AI 回复失败（${code}）：${message}`);
+  const failureLine = `AI 回复失败（${code}）：${message}`;
+  finalizeSystemLine(playerName, conversationId, failureLine);
+
+  // A failed round is still a terminal chat round; re-pull the host transcript
+  // (which omits failed rounds) and keep the local error line visible.
+  refreshAfterFailure(playerName, conversationId, failureLine);
 }
 
 function handleToolStatus(item: Record<string, unknown>): void {
@@ -359,29 +510,35 @@ function handleNotice(item: Record<string, unknown>): void {
 /**
  * A conversation-management action completed on the host.
  *
- * The host sets the item's `conversation_id` to the player's *active*
- * conversation after applying the action, which is what the DDUI should now
- * follow. Metadata (`title`, opaque `short_id`) may or may not accompany it.
+ * The host reports the player's *active* conversation after applying the
+ * action, which is what the DDUI should now follow. Metadata (`numeric_id`,
+ * `title`, opaque `short_id`) may arrive at the top level or inside `data`.
  */
 function handleSessionChanged(item: Record<string, unknown>): void {
-  const player = findPlayer(asText(item.player_name) ?? "");
+  const playerName = asText(item.player_name);
+  const player = findPlayer(playerName ?? "");
   const uiState = activeStateFor(player);
   if (!uiState) return;
 
   const data = isRecord(item.data) ? item.data : {};
-  const activeId = conversationIdOf(item.conversation_id);
+  const activeId = conversationIdOf(item.conversation_id ?? data.conversation_id);
   // Track the host's active conversation so the panel does not drift after a
-  // switch/new/restore performed in another panel or on another device.
+  // resume/new performed in another panel or on another device.
   uiState.activeConversationId = activeId;
 
   const bucket = ensureBucket(uiState, activeId);
-  const title = asText(data.title);
-  // The host sends `short_id` as an opaque string token.
-  const shortLabel = asText(data.short_id);
+  const title = asText(item.title) ?? asText(data.title);
+  const numericId = parseNumericId(item.numeric_id ?? data.numeric_id);
+  // The host sends `short_id` as an opaque string token (display fallback).
+  const shortLabel = asText(item.short_id) ?? asText(data.short_id);
   if (title !== undefined) bucket.title = title;
+  if (numericId !== null) bucket.numericId = numericId;
   if (shortLabel !== undefined) bucket.shortLabel = shortLabel;
   bucket.lastActiveAt = Date.now();
+  promoteConversation(uiState, activeId);
   uiState.refreshConversation?.();
+
+  if (playerName) refreshActiveConversation(playerName);
 }
 
 /** Apply one `host.events` item. Unknown item types are ignored. */

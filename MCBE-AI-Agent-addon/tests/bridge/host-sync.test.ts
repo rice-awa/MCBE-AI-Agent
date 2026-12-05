@@ -2,14 +2,57 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import { __resetMinecraftServerMock, __setMockPlayers } from "@minecraft/server";
 
+import { bind, resetHostClientForTests } from "../../scripts/bridge/hostClient";
 import {
   clearActiveUiState,
   handleHostEvent,
   resetHostSyncForTests,
   setActiveUiState,
+  syncActiveConversation,
 } from "../../scripts/bridge/hostSync";
-import { createAgentUiStateV2 } from "../../scripts/ui/state";
+import { createAgentUiStateV2, getActiveBucket } from "../../scripts/ui/state";
 import { loadAgentUiState } from "../../scripts/ui/storage";
+
+type SessionRequest = (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+
+function envelope(result: Record<string, unknown>): Record<string, unknown> {
+  return { v: "MCBEWS/2", kind: "response", id: "p.epoch.1", result };
+}
+
+function bindSessionClient(handler: SessionRequest): void {
+  bind({
+    request: async (method: string, params: unknown) =>
+      envelope(await handler(method, params as Record<string, unknown>)),
+    stream: async () => ({
+      [Symbol.asyncIterator]() {
+        return { next: async () => ({ done: true, value: undefined }) };
+      },
+    }),
+  });
+}
+
+function hostList(activeId = "c-2", numericId = 2, title = "旅行"): Record<string, unknown> {
+  return {
+    ok: true,
+    action: "list",
+    data: {
+      active_conversation_id: activeId,
+      conversations: [
+        { id: activeId, numeric_id: numericId, title, message_count: 2, is_active: true },
+      ],
+    },
+  };
+}
+
+function hostHistory(activeId = "c-2", messages: Array<Record<string, unknown>> = []): Record<string, unknown> {
+  return {
+    ok: true,
+    action: "history",
+    data: { conversation_id: activeId, numeric_id: 2, title: "旅行", messages },
+  };
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 type FakePlayer = {
   id: string;
@@ -68,6 +111,7 @@ function done(text: string, overrides: Record<string, unknown> = {}): void {
 describe("host event sync", () => {
   beforeEach(() => {
     resetHostSyncForTests();
+    resetHostClientForTests();
     __resetMinecraftServerMock();
   });
 
@@ -311,19 +355,24 @@ describe("host event sync", () => {
     const state = createAgentUiStateV2();
     setActiveUiState(player.id, state, player.name);
 
-    // The host sends `short_id` as an opaque string token, not a number.
     handleHostEvent({
       type: "session.changed",
       player_name: "Alex",
       conversation_id: "conv-9",
-      data: { id: "conv-9", title: "新会话", short_id: "c-9a3f" },
+      numeric_id: 9,
+      title: "新会话",
+      data: { id: "conv-9", short_id: "c-9a3f" },
     });
 
-    expect(state.conversations["conv-9"]).toMatchObject({ title: "新会话", shortLabel: "c-9a3f" });
-    expect(state.conversationOrder).toContain("conv-9");
+    expect(state.conversations["conv-9"]).toMatchObject({
+      title: "新会话",
+      numericId: 9,
+      shortLabel: "c-9a3f",
+    });
+    expect(state.conversationOrder[0]).toBe("conv-9");
   });
 
-  it("follows the host's active conversation after a switch", () => {
+  it("follows the host's active conversation after a resume", () => {
     const player = createPlayer();
     __setMockPlayers([player]);
     const state = createAgentUiStateV2();
@@ -334,12 +383,13 @@ describe("host event sync", () => {
     handleHostEvent({
       type: "session.changed",
       player_name: "Alex",
-      conversation_id: "c-switched",
-      data: { conversation_id: "c-switched" },
+      conversation_id: "c-resumed",
+      data: { conversation_id: "c-resumed", numeric_id: 3 },
     });
 
-    expect(state.activeConversationId).toBe("c-switched");
-    expect(state.conversations["c-switched"]).toBeDefined();
+    expect(state.activeConversationId).toBe("c-resumed");
+    expect(state.conversations["c-resumed"]).toBeDefined();
+    expect(state.conversations["c-resumed"].numericId).toBe(3);
   });
 
   it("treats a numeric short_id from session.changed as absent", () => {
@@ -357,6 +407,184 @@ describe("host event sync", () => {
 
     // A wrong-typed token must not overwrite the label with "7".
     expect(state.conversations["conv-9"].shortLabel).toBe("");
+  });
+
+  it("syncs the active conversation metadata and host transcript", async () => {
+    const player = createPlayer();
+    __setMockPlayers([player]);
+    const state = createAgentUiStateV2();
+    setActiveUiState(player.id, state, player.name);
+
+    const calls: string[] = [];
+    bindSessionClient(async (_method, params) => {
+      calls.push(String(params.action));
+      if (params.action === "list") return hostList();
+      return hostHistory("c-2", [
+        { role: "user", content: "你好" },
+        { role: "assistant", content: "你好！" },
+      ]);
+    });
+
+    const synced = await syncActiveConversation(player as never, state);
+
+    expect(synced).toBe(true);
+    expect(calls).toEqual(["list", "history"]);
+    expect(state.activeConversationId).toBe("c-2");
+    expect(state.conversations["c-2"]).toMatchObject({ numericId: 2, title: "旅行" });
+    expect(state.conversations["c-2"].history.map((item) => item.content)).toEqual(["你好", "你好！"]);
+    expect(state.conversations["c-2"].history.map((item) => item.role)).toEqual(["user", "assistant"]);
+    expect(state.stats.localHistoryCount).toBe(2);
+    expect(state.bridgeStatus.getData()).toBe("ready");
+  });
+
+  it("keeps the local cache when the host list request fails", async () => {
+    const player = createPlayer();
+    __setMockPlayers([player]);
+    const state = createAgentUiStateV2();
+    state.conversations.default.history = [
+      { id: "local-1", role: "user", content: "本地缓存", createdAt: 1, source: "ui" },
+    ];
+    setActiveUiState(player.id, state, player.name);
+
+    bindSessionClient(async () => ({ ok: false, action: "list", error: { code: "TIMEOUT", message: "slow" } }));
+
+    const synced = await syncActiveConversation(player as never, state);
+
+    expect(synced).toBe(false);
+    expect(state.conversations.default.history.map((item) => item.content)).toEqual(["本地缓存"]);
+    // A failed background refresh must not downgrade a visible stream state.
+    expect(state.bridgeStatus.getData()).toBe("disconnected");
+  });
+
+  it("starts a fresh empty view when the host has no active conversation", async () => {
+    const player = createPlayer();
+    __setMockPlayers([player]);
+    const state = createAgentUiStateV2();
+    state.activeConversationId = "c-old";
+    state.conversations["c-old"] = {
+      id: "c-old",
+      shortLabel: "",
+      title: "旧会话",
+      history: [{ id: "old-1", role: "user", content: "旧消息", createdAt: 1, source: "ui" }],
+      lastActiveAt: 1,
+    };
+    setActiveUiState(player.id, state, player.name);
+
+    const calls: string[] = [];
+    bindSessionClient(async (_method, params) => {
+      calls.push(String(params.action));
+      return { ok: true, action: "list", data: { conversations: [] } };
+    });
+
+    const synced = await syncActiveConversation(player as never, state);
+
+    expect(synced).toBe(true);
+    // No history request for a conversation the host has not created.
+    expect(calls).toEqual(["list"]);
+    expect(state.activeConversationId).toBe("default");
+    expect(getActiveBucket(state).history).toEqual([]);
+    // The previous connection's conversation is kept, just not active.
+    expect(state.conversations["c-old"].history.map((item) => item.content)).toEqual(["旧消息"]);
+  });
+
+  it("does not duplicate lines when the same history is synced twice", async () => {
+    const player = createPlayer();
+    __setMockPlayers([player]);
+    const state = createAgentUiStateV2();
+    setActiveUiState(player.id, state, player.name);
+
+    bindSessionClient(async (_method, params) => {
+      if (params.action === "list") return hostList();
+      return hostHistory("c-2", [
+        { role: "user", content: "你好" },
+        { role: "assistant", content: "你好！" },
+      ]);
+    });
+
+    await syncActiveConversation(player as never, state);
+    await syncActiveConversation(player as never, state);
+
+    expect(state.conversations["c-2"].history).toHaveLength(2);
+  });
+
+  it("refreshes host history when session.changed arrives", async () => {
+    const player = createPlayer();
+    __setMockPlayers([player]);
+    const state = createAgentUiStateV2();
+    setActiveUiState(player.id, state, player.name);
+
+    bindSessionClient(async (_method, params) => {
+      if (params.action === "list") return hostList("c-2", 2, "旅行");
+      return hostHistory("c-2", [
+        { role: "user", content: "游戏内消息" },
+        { role: "assistant", content: "宿主历史" },
+      ]);
+    });
+
+    handleHostEvent({
+      type: "session.changed",
+      player_name: "Alex",
+      conversation_id: "c-2",
+      numeric_id: 2,
+      title: "旅行",
+      data: { conversation_id: "c-2" },
+    });
+    await flush();
+
+    expect(state.activeConversationId).toBe("c-2");
+    expect(state.conversations["c-2"].numericId).toBe(2);
+    expect(state.conversations["c-2"].history.map((item) => item.content)).toEqual([
+      "游戏内消息",
+      "宿主历史",
+    ]);
+  });
+
+  it("refreshes host history after text.done", async () => {
+    const player = createPlayer();
+    __setMockPlayers([player]);
+    const state = createAgentUiStateV2();
+    state.activeConversationId = "c-2";
+    setActiveUiState(player.id, state, player.name);
+
+    bindSessionClient(async (_method, params) => {
+      if (params.action === "list") return hostList();
+      return hostHistory("c-2", [
+        { role: "user", content: "你好" },
+        { role: "assistant", content: "宿主回复" },
+      ]);
+    });
+
+    done("本地回复", { conversation_id: "c-2" });
+    await flush();
+
+    expect(state.conversations["c-2"].history.map((item) => item.content)).toEqual(["你好", "宿主回复"]);
+  });
+
+  it("refreshes host history after text.failed and keeps the error line", async () => {
+    const player = createPlayer();
+    __setMockPlayers([player]);
+    const state = createAgentUiStateV2();
+    state.activeConversationId = "c-2";
+    setActiveUiState(player.id, state, player.name);
+
+    bindSessionClient(async (_method, params) => {
+      if (params.action === "list") return hostList();
+      return hostHistory("c-2", [{ role: "user", content: "你好" }]);
+    });
+
+    handleHostEvent({
+      type: "text.failed",
+      player_name: "Alex",
+      conversation_id: "c-2",
+      response_id: "resp-f",
+      code: "TIMEOUT",
+      message: "模型超时",
+    });
+    await flush();
+
+    const contents = state.conversations["c-2"].history.map((item) => item.content);
+    expect(contents).toContain("你好");
+    expect(contents.some((content) => content.includes("模型超时"))).toBe(true);
   });
 
   it("ignores an empty completion without appending history", () => {

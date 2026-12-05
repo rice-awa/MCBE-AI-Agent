@@ -7,7 +7,9 @@ import {
   getClient,
   isReady,
   openEvents,
+  parseSessionConversations,
   requestSession,
+  requestSessionHistory,
   resetHostClientForTests,
   submitChat,
   toHostError,
@@ -99,6 +101,21 @@ describe("host client", () => {
       ]);
     });
 
+    it("omits conversation_id when the local id is missing instead of inventing default", async () => {
+      const requests: Array<{ method: string; params: unknown }> = [];
+      bind({
+        request: async (method: string, params: unknown) => {
+          requests.push({ method, params });
+          return envelope({ ok: true, accepted: true, reason: "ACCEPTED", response_id: "resp-1" });
+        },
+        stream: async () => createFakeStream(),
+      });
+
+      await submitChat("Alex", undefined, "hi");
+
+      expect(requests[0].params).toEqual({ player_name: "Alex", message: "hi" });
+    });
+
     it("maps a busy result without treating it as a transport error", async () => {
       bind({
         request: async () => envelope({ ok: true, accepted: false, reason: "QUEUE_FULL", response_id: null }),
@@ -169,46 +186,50 @@ describe("host client", () => {
   });
 
   describe("requestSession", () => {
-    it("passes conversation and session ids and maps result data", async () => {
+    it("passes the conversation id for resume and maps result data", async () => {
       const requests: Array<{ method: string; params: unknown }> = [];
       bind({
         request: async (method: string, params: unknown) => {
           requests.push({ method, params });
-          return envelope({ ok: true, action: "switch", data: { conversation_id: "conv-2" } });
+          return envelope({ ok: true, action: "resume", data: { conversation_id: "conv-2", numeric_id: 2 } });
         },
         stream: async () => createFakeStream(),
       });
 
-      const result = await requestSession("Alex", "switch", "conv-2");
+      const result = await requestSession("Alex", "resume", "conv-2");
 
       // The envelope's `meta` is ignored; only `result` is business data.
-      expect(result).toEqual({ ok: true, action: "switch", data: { conversation_id: "conv-2" } });
+      expect(result).toEqual({
+        ok: true,
+        action: "resume",
+        data: { conversation_id: "conv-2", numeric_id: 2 },
+      });
       expect(requests).toEqual([
         {
           method: "host.session.request",
-          params: { player_name: "Alex", action: "switch", conversation_id: "conv-2" },
+          params: { player_name: "Alex", action: "resume", conversation_id: "conv-2" },
         },
       ]);
     });
 
-    it("passes a session id for restore and maps a structured error", async () => {
+    it("maps a structured session error", async () => {
       const requests: Array<{ method: string; params: unknown }> = [];
       bind({
         request: async (method: string, params: unknown) => {
           requests.push({ method, params });
-          return envelope({ ok: false, action: "restore", error: { code: "NOT_FOUND", message: "missing" } });
+          return envelope({ ok: false, action: "resume", error: { code: "NOT_FOUND", message: "missing" } });
         },
         stream: async () => createFakeStream(),
       });
 
-      const result = await requestSession("Alex", "restore", undefined, "sess-1");
+      const result = await requestSession("Alex", "resume", "conv-9");
 
       expect(result.ok).toBe(false);
       expect(result.error).toEqual({ code: "NOT_FOUND", message: "missing" });
       expect(requests[0].params).toEqual({
         player_name: "Alex",
-        action: "restore",
-        session_id: "sess-1",
+        action: "resume",
+        conversation_id: "conv-9",
       });
     });
 
@@ -226,11 +247,92 @@ describe("host client", () => {
         stream: async () => createFakeStream(),
       });
 
-      const result = await requestSession("Alex", "save", "conv-1");
+      const result = await requestSession("Alex", "list");
 
       expect(result.ok).toBe(false);
-      expect(result.action).toBe("save");
+      expect(result.action).toBe("list");
       expect(result.error?.code).toBe("CONNECTION_CLOSED");
+    });
+  });
+
+  describe("requestSessionHistory", () => {
+    it("requests history and normalizes user/assistant messages", async () => {
+      const requests: Array<{ method: string; params: unknown }> = [];
+      bind({
+        request: async (method: string, params: unknown) => {
+          requests.push({ method, params });
+          return envelope({
+            ok: true,
+            action: "history",
+            data: {
+              conversation_id: "c-2",
+              numeric_id: "2",
+              title: "旅行",
+              messages: [
+                { role: "user", content: "你好", created_at: "2026-12-05T00:00:00Z" },
+                { role: "system", content: "ignore me" },
+                { role: "assistant", content: "你好！" },
+              ],
+            },
+          });
+        },
+        stream: async () => createFakeStream(),
+      });
+
+      const result = await requestSessionHistory("Alex", "c-2");
+
+      expect(requests[0]).toEqual({
+        method: "host.session.request",
+        params: { player_name: "Alex", action: "history", conversation_id: "c-2" },
+      });
+      expect(result.ok).toBe(true);
+      expect(result.history?.conversationId).toBe("c-2");
+      expect(result.history?.numericId).toBe(2);
+      expect(result.history?.title).toBe("旅行");
+      expect(result.history?.messages.map((message) => message.role)).toEqual(["user", "assistant"]);
+      expect(result.history?.messages[0].createdAt).toBe(Date.parse("2026-12-05T00:00:00Z"));
+    });
+
+    it("returns a structured failure when the host rejects history", async () => {
+      bind({
+        request: async () =>
+          envelope({ ok: false, action: "history", error: { code: "NOT_FOUND", message: "missing" } }),
+        stream: async () => createFakeStream(),
+      });
+
+      const result = await requestSessionHistory("Alex", "c-missing");
+
+      expect(result.ok).toBe(false);
+      expect(result.history).toBeNull();
+      expect(result.error).toEqual({ code: "NOT_FOUND", message: "missing" });
+    });
+
+    it("returns BRIDGE_NOT_READY when unbound", async () => {
+      const result = await requestSessionHistory("Alex", "c-2");
+      expect(result.ok).toBe(false);
+      expect(result.error?.code).toBe("BRIDGE_NOT_READY");
+    });
+  });
+
+  describe("parseSessionConversations", () => {
+    it("normalizes numeric ids and skips entries without an id", () => {
+      const conversations = parseSessionConversations({
+        conversations: [
+          { id: "c-2", numeric_id: "2", title: "旅行", message_count: 3, is_active: true },
+          { id: "c-3", numeric_id: 3.9, title: "工作" },
+          { title: "missing id" },
+        ],
+      });
+
+      expect(conversations).toHaveLength(2);
+      expect(conversations[0]).toMatchObject({
+        id: "c-2",
+        numeric_id: 2,
+        title: "旅行",
+        message_count: 3,
+        is_active: true,
+      });
+      expect(conversations[1]).toMatchObject({ id: "c-3", numeric_id: 3, is_active: false });
     });
   });
 

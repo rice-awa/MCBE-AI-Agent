@@ -116,6 +116,17 @@ describe("agent ui state", () => {
     expect(state.stats.roundTokensCombined).toBe(0);
   });
 
+  it("round-trips the host numeric conversation id", () => {
+    const player = createFakePlayer();
+    const state = createAgentUiStateV2();
+    state.conversations.default.numericId = 2;
+
+    expect(saveAgentUiState(player, state).ok).toBe(true);
+    const loaded = loadAgentUiState(player);
+
+    expect(loaded.conversations.default.numericId).toBe(2);
+  });
+
   it("persists only the compact versioned UI state (v2)", () => {
     const player = createFakePlayer();
     const state = createAgentUiStateV2();

@@ -27,10 +27,15 @@ export type SessionResult = {
   error?: HostError;
 };
 
+/** Conversation actions understood by the host. `switch` was renamed to `resume`. */
+export type SessionAction = "list" | "new" | "clear" | "resume" | "history";
+
 /** One conversation entry returned by `host.session.request` (`action: "list"`). */
 export type SessionConversationInfo = {
   id: string;
-  /** Opaque host token (string), not a number. */
+  /** Per-player numeric id assigned by the host; the preferred display token. */
+  numeric_id?: number | null;
+  /** Opaque host token (string); display fallback when `numeric_id` is missing. */
   short_id?: string;
   title: string;
   message_count: number;
@@ -38,15 +43,26 @@ export type SessionConversationInfo = {
   updated_at?: string | null;
 };
 
-/** One saved-session entry returned by `host.session.request` (`action: "saved"`). */
-export type SessionSavedInfo = {
-  session_id: string;
-  short_id?: string;
+/** One user/assistant line returned by `history`. */
+export type SessionHistoryMessage = {
+  role: "user" | "assistant";
+  content: string;
+  /** Host timestamp normalised to epoch milliseconds. */
+  createdAt?: number;
+};
+
+export type SessionHistory = {
+  conversationId: string;
+  numericId: number | null;
   title: string;
-  message_count: number;
-  /** Host timestamps this as `saved_at`; `updated_at` is tolerated. */
-  saved_at?: string | null;
-  updated_at?: string | null;
+  messages: SessionHistoryMessage[];
+};
+
+export type SessionHistoryResult = {
+  ok: boolean;
+  action: string;
+  history: SessionHistory | null;
+  error?: HostError;
 };
 
 export type HostEventItem = Record<string, unknown>;
@@ -99,6 +115,70 @@ export function toHostError(error: unknown): HostError {
 
 export function formatHostError(error: HostError | undefined): string {
   return error ? `${error.code}: ${error.message}` : "未知错误";
+}
+
+/** Accept an integer or numeric string; anything else is treated as missing. */
+export function parseNumericId(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.max(0, Math.floor(value));
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed)) return Math.max(0, Math.floor(parsed));
+  }
+  return null;
+}
+
+function timestampOf(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return Math.max(0, Math.floor(value));
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  return null;
+}
+
+function normalizeConversationInfo(value: unknown): SessionConversationInfo | null {
+  if (!isRecord(value)) return null;
+  const id = text(value.id)?.trim();
+  if (!id) return null;
+  const messageCount =
+    typeof value.message_count === "number" && Number.isFinite(value.message_count)
+      ? Math.max(0, Math.floor(value.message_count))
+      : 0;
+  return {
+    id,
+    numeric_id: parseNumericId(value.numeric_id),
+    short_id: text(value.short_id),
+    title: text(value.title) ?? "",
+    message_count: messageCount,
+    is_active: value.is_active === true,
+    updated_at: text(value.updated_at) ?? null,
+  };
+}
+
+/** Normalise the `data.conversations` array returned by `action: "list"`. */
+export function parseSessionConversations(data: Record<string, unknown>): SessionConversationInfo[] {
+  const raw = data.conversations;
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map(normalizeConversationInfo)
+    .filter((conversation): conversation is SessionConversationInfo => conversation !== null);
+}
+
+function normalizeHistoryMessage(value: unknown): SessionHistoryMessage | null {
+  if (!isRecord(value)) return null;
+  const role = value.role === "user" || value.role === "assistant" ? value.role : null;
+  const content = text(value.content);
+  if (!role || content === undefined) return null;
+  const createdAt = timestampOf(value.created_at ?? value.createdAt);
+  return {
+    role,
+    content,
+    ...(createdAt !== null ? { createdAt } : {}),
+  };
 }
 
 /** Store the client of the current admitted connection. */
@@ -159,6 +239,10 @@ function normalizeSubmit(result: Record<string, unknown>): SubmitChatResult {
 /**
  * Submit one chat turn. The host returns immediately; the model runs in the
  * background and its output arrives on the `host.events` stream.
+ *
+ * The host owns the active conversation for this connection, so the local id
+ * is advisory: it is sent only when present and no `"default"` placeholder is
+ * invented for a session the host has not created.
  */
 export async function submitChat(
   playerName: string,
@@ -169,12 +253,11 @@ export async function submitChat(
   if (!client) {
     return { ok: false, accepted: false, reason: "BRIDGE_NOT_READY", response_id: null };
   }
+  const params: Record<string, unknown> = { player_name: playerName, message };
+  const localConversationId = conversationId?.trim();
+  if (localConversationId) params.conversation_id = localConversationId;
   try {
-    const response = await client.request("host.chat.submit", {
-      player_name: playerName,
-      conversation_id: conversationId?.trim() || "default",
-      message,
-    });
+    const response = await client.request("host.chat.submit", params);
     return normalizeSubmit(unwrapResult(response));
   } catch (error) {
     const hostError = toHostError(error);
@@ -185,9 +268,8 @@ export async function submitChat(
 /** Run one conversation-management action against the host. */
 export async function requestSession(
   playerName: string,
-  action: string,
-  conversationId?: string,
-  sessionId?: string
+  action: SessionAction,
+  conversationId?: string
 ): Promise<SessionResult> {
   const client = currentClient;
   if (!client) {
@@ -203,7 +285,6 @@ export async function requestSession(
     action,
   };
   if (conversationId?.trim()) params.conversation_id = conversationId.trim();
-  if (sessionId?.trim()) params.session_id = sessionId.trim();
 
   try {
     const response = await client.request("host.session.request", params);
@@ -219,6 +300,42 @@ export async function requestSession(
   } catch (requestError) {
     return { ok: false, action, data: {}, error: toHostError(requestError) };
   }
+}
+
+/**
+ * Fetch the host's authoritative transcript for a conversation.
+ *
+ * Only user/assistant text is returned; system and tool lines stay on the host.
+ */
+export async function requestSessionHistory(
+  playerName: string,
+  conversationId?: string
+): Promise<SessionHistoryResult> {
+  const result = await requestSession(playerName, "history", conversationId);
+  if (!result.ok) {
+    return {
+      ok: false,
+      action: result.action,
+      history: null,
+      ...(result.error ? { error: result.error } : {}),
+    };
+  }
+  const data = result.data;
+  const id = text(data.conversation_id)?.trim() || conversationId?.trim() || "";
+  const rawMessages = Array.isArray(data.messages) ? data.messages : [];
+  const messages = rawMessages
+    .map(normalizeHistoryMessage)
+    .filter((message): message is SessionHistoryMessage => message !== null);
+  return {
+    ok: true,
+    action: result.action,
+    history: {
+      conversationId: id,
+      numericId: parseNumericId(data.numeric_id),
+      title: text(data.title) ?? "",
+      messages,
+    },
+  };
 }
 
 /**

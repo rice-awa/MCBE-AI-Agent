@@ -9,12 +9,11 @@ import { showSettingsPanel } from "./panels/settingsPanel";
 import { showStatsPanel } from "./panels/statsPanel";
 import { showConversationPreviewPanel } from "./panels/conversationPreviewPanel";
 import { showConversationListPanel } from "./panels/conversationListPanel";
-import { showSessionFilesPanel } from "./panels/sessionFilesPanel";
 import { loadAgentUiState, saveAgentUiState } from "./storage";
 import type { AgentUiStateV2 } from "./state";
 import { recordUiOpened } from "./stats";
 import { isReady } from "../bridge/hostClient";
-import { setActiveUiState, clearActiveUiState } from "../bridge/hostSync";
+import { setActiveUiState, clearActiveUiState, syncActiveConversation } from "../bridge/hostSync";
 
 const OPEN_COOLDOWN_TICKS = 20;
 const lastOpenedTicks = new Map<string, number>();
@@ -68,6 +67,15 @@ export async function openAgentUi(player: Player): Promise<void> {
   // 注册活跃 UI 状态，以便响应同步模块实时更新
   setActiveUiState(player.id, uiState, player.name);
 
+  // Pull the host's active conversation and transcript before showing any
+  // panel, so a conversation started (or switched) in game chat is visible.
+  // On failure the local DynamicProperty cache stays in place with a hint.
+  const synced = await syncActiveConversation(player, uiState);
+  if (!synced) {
+    player.sendMessage("MCBE AI Agent: 会话同步不可用，已显示本地缓存。");
+  }
+  saveAgentUiState(player, uiState);
+
   try {
     let route: AgentPanelRoute = { panel: "main" };
     while (route.panel !== "close") {
@@ -89,9 +97,6 @@ export async function openAgentUi(player: Player): Promise<void> {
           break;
         case "conversationPreview":
           route = await showConversationPreviewPanel(player, uiState);
-          break;
-        case "sessionFiles":
-          route = await showSessionFilesPanel(player, uiState);
           break;
       }
     }

@@ -1,10 +1,9 @@
 import type { Player } from "@minecraft/server";
 
 import { createCustomForm, createDduiObservable, showCustomFormSafely } from "../forms/formAdapter";
-import { clearHistory } from "../history";
 import type { AgentUiStateV2 } from "../state";
 import { saveAgentUiState } from "../storage";
-import { syncLocalHistoryCount } from "../stats";
+import { syncActiveConversation } from "../../bridge/hostSync";
 import type { AgentPanelRoute } from "./routes";
 import { CLOSE_ROUTE, MAIN_ROUTE } from "./routes";
 
@@ -34,18 +33,21 @@ export async function showSettingsPanel(player: Player, uiState: AgentUiStateV2)
         );
         form.close();
       })
-      .button("清空本地显示记录", () => {
-        // Only clears the local DDUI transcript for the active conversation;
-        // the host keeps its own authoritative history.
-        const activeBucket = uiState.conversations[uiState.activeConversationId];
-        if (activeBucket) {
-          activeBucket.history = clearHistory(activeBucket.history);
-        }
-        uiState.stats = syncLocalHistoryCount(uiState.stats, activeBucket?.history.length ?? 0);
-        uiState.lastResponsePreview.setData("");
-        saveAgentUiState(player, uiState);
-        player.sendMessage("MCBE AI Agent: 本地聊天显示记录已清空。");
-        form.close();
+      .button("刷新显示", () => {
+        // The host owns the authoritative transcript; refresh it instead of
+        // destroying the local display (which would diverge from the host).
+        const refreshDisplay = async () => {
+          const synced = await syncActiveConversation(player, uiState);
+          if (synced) {
+            saveAgentUiState(player, uiState);
+            player.sendMessage("MCBE AI Agent: 显示已刷新。");
+          } else {
+            player.sendMessage("MCBE AI Agent: 会话同步不可用，已保留本地显示。");
+            saveAgentUiState(player, uiState);
+          }
+          form.close();
+        };
+        void refreshDisplay();
       });
 
     const shown = await showCustomFormSafely(player, form);

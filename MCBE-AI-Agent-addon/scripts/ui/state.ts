@@ -33,7 +33,9 @@ export type AgentUiSettingsV2 = {
 
 export type ConversationBucket = {
   id: string;
-  /** Host-provided short conversation token; opaque string, never numeric. */
+  /** Per-player numeric id assigned by the host; preferred for display. */
+  numericId?: number;
+  /** Host-provided short conversation token; opaque string, display fallback. */
   shortLabel: string;
   title: string;
   history: HistoryItem[];
@@ -194,6 +196,20 @@ export function createAgentUiStateV2(): AgentUiStateV2 {
     streamingChars: 0,
     streamingText: "",
   };
+}
+
+/**
+ * Display token for a conversation bucket.
+ *
+ * The host's per-player numeric id is authoritative; the opaque short token is
+ * only a fallback for conversations synced from older hosts.
+ */
+export function bucketDisplayId(bucket: ConversationBucket | undefined): string {
+  if (!bucket) return "";
+  if (typeof bucket.numericId === "number" && Number.isFinite(bucket.numericId)) {
+    return `#${Math.max(0, Math.floor(bucket.numericId))}`;
+  }
+  return bucket.shortLabel ? `#${bucket.shortLabel}` : "";
 }
 
 /**
