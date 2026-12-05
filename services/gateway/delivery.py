@@ -27,6 +27,7 @@ from services.agent.events import (
     RunCompleted,
     RunFailed,
     TextDelta,
+    ThinkingDelta,
     ToolStatus,
 )
 from services.gateway.events import ConnectionEventBus
@@ -42,6 +43,8 @@ _TOOL_OBSERVE_NOTICE = "正在读取你的世界状态…"
 _DEFAULT_AGENT_COLOR = "§a"
 _DEFAULT_ERROR_COLOR = "§c"
 _TOOL_COLOR = "§7"
+_THINKING_COLOR = "§7"
+_THINKING_PREFIX = "思考: "
 
 
 def _compact_usage(usage: Any) -> dict[str, int]:
@@ -110,6 +113,8 @@ class TextDelivery:
         self._error_color = error_color
         self._pending = ""
         self._full = ""
+        self._thinking_pending = ""
+        self._thinking_started = False
 
     async def __call__(self, event: AgentEvent) -> None:
         await self.handle(event)
@@ -117,6 +122,8 @@ class TextDelivery:
     async def handle(self, event: AgentEvent) -> None:
         if isinstance(event, TextDelta):
             await self._on_delta(event)
+        elif isinstance(event, ThinkingDelta):
+            await self._on_thinking(event)
         elif isinstance(event, ToolStatus):
             await self._on_tool(event)
         elif isinstance(event, RunCompleted):
@@ -136,8 +143,14 @@ class TextDelivery:
                 "text": event.text,
             }
         )
-        if self._should_flush(event.text):
+        if self._should_flush(event.text, self._pending):
             await self._flush()
+
+    async def _on_thinking(self, event: ThinkingDelta) -> None:
+        # 思考内容只出现在游戏内 tellraw，不进入 DDUI 事件流。
+        self._thinking_pending += event.text
+        if self._should_flush(event.text, self._thinking_pending):
+            await self._flush_thinking()
 
     async def _on_tool(self, event: ToolStatus) -> None:
         self._publish(
@@ -155,6 +168,7 @@ class TextDelivery:
             await self._send_tellraw(_TOOL_OBSERVE_NOTICE, _TOOL_COLOR)
 
     async def _on_completed(self, event: RunCompleted) -> None:
+        await self._flush_thinking()
         await self._flush()
         if not self._full and event.text:
             # Some non-streaming paths only surface the text on the final
@@ -173,6 +187,7 @@ class TextDelivery:
         )
 
     async def _on_failed(self, event: RunFailed) -> None:
+        await self._flush_thinking()
         await self._flush()
         self._publish(
             {
@@ -188,16 +203,24 @@ class TextDelivery:
             f"{event.message}（{event.code}）", self._error_color
         )
 
-    def _should_flush(self, latest: str) -> bool:
+    def _should_flush(self, latest: str, pending: str) -> bool:
         if any(char in _SENTENCE_BOUNDARIES for char in latest):
             return True
-        return len(self._pending) >= _FLUSH_THRESHOLD
+        return len(pending) >= _FLUSH_THRESHOLD
 
     async def _flush(self) -> None:
         if not self._pending:
             return
         text, self._pending = self._pending, ""
         await self._send_tellraw(text, self._agent_color)
+
+    async def _flush_thinking(self) -> None:
+        if not self._thinking_pending:
+            return
+        text, self._thinking_pending = self._thinking_pending, ""
+        prefix = "" if self._thinking_started else _THINKING_PREFIX
+        self._thinking_started = True
+        await self._send_tellraw(f"{prefix}{text}", _THINKING_COLOR)
 
     async def _send_tellraw(self, text: str, color: str) -> None:
         if self._tellraw is None:

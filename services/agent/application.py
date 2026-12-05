@@ -38,6 +38,7 @@ from services.agent.events import (
     TextDelta,
 )
 from services.agent.history import ConversationStore
+from services.agent.prompts import load_system_prompt
 from services.agent.providers import ModelRegistry
 from services.agent.tools import AgentDeps
 
@@ -69,7 +70,9 @@ class AgentApplication:
         self._store = ConversationStore(settings.storage.conversations_dir)
         self._model_factory = model_factory
         self._registry = None if model_factory is not None else ModelRegistry(settings)
-        self._agent = build_agent(settings)
+        # 启动时加载一次；Agent 构造与上下文裁剪必须使用同一份文本。
+        self._instructions = load_system_prompt(settings.agent.prompt_dir)
+        self._agent = build_agent(settings, instructions=self._instructions)
 
         self._locks: dict[PlayerKey, asyncio.Lock] = {}
         self._session_locks: dict[PlayerKey, asyncio.Lock] = {}
@@ -233,7 +236,7 @@ class AgentApplication:
                     model_settings=model_settings,
                     context_window=config.context_window,
                     output_reserve=self._settings.agent.context_output_reserve_tokens,
-                    instructions=self._settings.agent.instructions,
+                    instructions=self._instructions,
                 )
 
                 outcome: RunOutcome = await run_agent(

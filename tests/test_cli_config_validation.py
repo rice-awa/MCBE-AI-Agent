@@ -3,7 +3,9 @@
 import json
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
+from pydantic import ValidationError
 
 from cli import cli
 from config.settings import Settings, get_settings
@@ -132,6 +134,74 @@ def test_settings_repr_does_not_leak_secrets() -> None:
     assert "login-super-secret" not in rendered
     assert "sk-super-secret" not in rendered
     assert "test-model" in rendered
+
+
+def test_old_agent_instructions_are_rejected() -> None:
+    with pytest.raises(ValidationError, match="instructions"):
+        Settings.model_validate({"agent": {"instructions": "旧提示词"}})
+
+
+def test_agent_prompt_and_thinking_defaults() -> None:
+    settings = Settings()
+
+    assert settings.agent.prompt_dir == Path("prompts/system")
+    assert settings.agent.thinking is True
+    assert settings.agent.show_thinking is False
+
+
+@pytest.mark.parametrize("value", ["", "foo", 3])
+def test_invalid_thinking_value_fails(value: object) -> None:
+    with pytest.raises(ValidationError, match="thinking"):
+        Settings.model_validate({"agent": {"thinking": value}})
+
+
+def test_blank_prompt_dir_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="prompt_dir"):
+        Settings.model_validate({"agent": {"prompt_dir": "   "}})
+
+
+def test_non_boolean_show_thinking_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="show_thinking"):
+        Settings.model_validate({"agent": {"show_thinking": "yes"}})
+
+
+def test_profile_requires_openai_compatible_protocol() -> None:
+    with pytest.raises(ValidationError, match="profile"):
+        Settings.model_validate(
+            {
+                "providers": {
+                    "default": "main",
+                    "main": {
+                        "protocol": "anthropic-messages",
+                        "model": "claude-test",
+                        "profile": "deepseek",
+                    },
+                }
+            }
+        )
+
+
+def test_serve_fails_before_listening_when_prompt_dir_is_missing(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    monkeypatch.setattr("cli.setup_logging", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "config.observability.setup_logfire", lambda settings: None
+    )
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["agent"]["prompt_dir"] = str(tmp_path / "missing-prompts")
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(cli, ["serve"])
+
+    assert result.exit_code == 1
+    assert "提示词加载失败" in result.output
 
 
 def test_missing_env_reference_names_the_path(tmp_path, monkeypatch) -> None:

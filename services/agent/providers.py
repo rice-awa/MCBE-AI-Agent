@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -22,13 +23,27 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers.anthropic import AnthropicProvider
+from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.providers.google import GoogleProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 
-from config.settings import ProviderConfig, Settings
+from config.settings import ProviderConfig, ProviderProfile, Settings
 
 _OPENAI_PROTOCOLS = frozenset({"openai-chat-completions", "openai-responses"})
+
+_PROFILE_FACTORIES: dict[
+    ProviderProfile, Callable[[str], ModelProfile | None]
+] = {
+    "deepseek": DeepSeekProvider.model_profile,
+}
+
+
+def _model_profile(config: ProviderConfig) -> ModelProfile | None:
+    if config.profile is None:
+        return None
+    return _PROFILE_FACTORIES[config.profile](config.model)
 
 
 def _credential_fingerprint(api_key: str | None) -> str:
@@ -70,6 +85,7 @@ class ModelRegistry:
             config.model,
             config.base_url or "",
             config.timeout,
+            config.profile or "",
             _credential_fingerprint(config.api_key),
         )
 
@@ -105,14 +121,22 @@ class ModelRegistry:
                 base_url=config.base_url,
                 http_client=client,
             )
-            return OpenAIChatModel(config.model, provider=chat_provider)
+            return OpenAIChatModel(
+                config.model,
+                provider=chat_provider,
+                profile=_model_profile(config),
+            )
         if config.protocol == "openai-responses":
             responses_provider = OpenAIProvider(
                 api_key=config.api_key,
                 base_url=config.base_url,
                 http_client=client,
             )
-            return OpenAIResponsesModel(config.model, provider=responses_provider)
+            return OpenAIResponsesModel(
+                config.model,
+                provider=responses_provider,
+                profile=_model_profile(config),
+            )
         if config.protocol == "anthropic-messages":
             anthropic_provider = AnthropicProvider(
                 api_key=config.api_key,
@@ -135,7 +159,12 @@ class ModelRegistry:
         """每轮的 ModelSettings；不含服务端 conversation / previous_response_id。"""
 
         config = self.provider_config(provider_name)
-        settings: dict[str, Any] = {"request_timeout": config.timeout}
+        settings: dict[str, Any] = {
+            "request_timeout": config.timeout,
+            # 统一抽象：布尔值交给 provider 默认强度，字符串指定强度。
+            "thinking": self._settings.agent.thinking,
+            "thinking_summary": self._settings.agent.show_thinking,
+        }
         if config.protocol in _OPENAI_PROTOCOLS:
             # 不依赖 OpenAI 服务端存储的响应链，历史始终由本地完整传回。
             settings["openai_store"] = False

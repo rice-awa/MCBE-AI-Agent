@@ -21,6 +21,8 @@ from pydantic_ai import (
     PartStartEvent,
     TextPart,
     TextPartDelta,
+    ThinkingPart,
+    ThinkingPartDelta,
     UsageLimits,
 )
 from pydantic_ai.exceptions import AgentRunError, ModelHTTPError, UsageLimitExceeded
@@ -28,7 +30,7 @@ from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import Model
 
 from config.settings import Settings
-from services.agent.events import EventSink, TextDelta, ToolStatus
+from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
 from services.agent.tools import AgentDeps, get_player_snapshot
 
 
@@ -59,14 +61,14 @@ class RunOutcome:
 AGENT_NAME = "mcbe-ai-agent"
 
 
-def build_agent(settings: Settings) -> Agent[AgentDeps, str]:
+def build_agent(settings: Settings, *, instructions: str) -> Agent[AgentDeps, str]:
     """构造无状态 Agent；Model 与运行期设置都在每次运行传入。"""
 
     return Agent(
         name=AGENT_NAME,
         deps_type=AgentDeps,
         output_type=str,
-        instructions=settings.agent.instructions,
+        instructions=instructions,
         tools=[get_player_snapshot],
         retries=settings.agent.agent_retries,
     )
@@ -154,7 +156,21 @@ async def run_agent(
             async for event in events:
                 if isinstance(event, PartStartEvent):
                     part = getattr(event, "part", None)
-                    if isinstance(part, TextPart) and part.content:
+                    if (
+                        isinstance(part, ThinkingPart)
+                        and part.content
+                        and settings.agent.show_thinking
+                    ):
+                        await _emit(
+                            sink,
+                            ThinkingDelta(
+                                player_name=player_name,
+                                conversation_id=conversation_id,
+                                response_id=response_id,
+                                text=part.content,
+                            ),
+                        )
+                    elif isinstance(part, TextPart) and part.content:
                         _capture(part.content)
                         await _emit(
                             sink,
@@ -167,7 +183,21 @@ async def run_agent(
                         )
                 elif isinstance(event, PartDeltaEvent):
                     delta = getattr(event, "delta", None)
-                    if isinstance(delta, TextPartDelta) and delta.content_delta:
+                    if (
+                        isinstance(delta, ThinkingPartDelta)
+                        and delta.content_delta
+                        and settings.agent.show_thinking
+                    ):
+                        await _emit(
+                            sink,
+                            ThinkingDelta(
+                                player_name=player_name,
+                                conversation_id=conversation_id,
+                                response_id=response_id,
+                                text=delta.content_delta,
+                            ),
+                        )
+                    elif isinstance(delta, TextPartDelta) and delta.content_delta:
                         _capture(delta.content_delta)
                         await _emit(
                             sink,

@@ -84,8 +84,13 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 - 工具在 `services/agent/tools.py` 注册，内置只读工具 `get_player_snapshot`。新增只读能力
   直接扩展；写入、Shell、SubAgent、Code Mode 等有副作用或高权限能力必须先设计审批、超时与
   失败语义，不能作为普通工具直接暴露。
+- 系统提示词来自 `agent.prompt_dir`（默认 `prompts/system`）下的 `*.md`，启动时按文件名
+  升序拼接一次；Agent 构造与上下文裁剪必须共用同一份文本，不热重载。
 - 上下文管理为整轮裁剪：从当前会话 JSONL 加载后，保留 tool-call/result 配对，至少保留最新
   一轮；预算 = `context_window - context_output_reserve_tokens - instructions`；不做自动摘要。
+- 思考强度由全局 `agent.thinking` 映射到 pydantic-ai `ModelSettings.thinking`；思考内容默认
+  不输出到游戏内。`agent.show_thinking=true` 时只追加灰色 tellraw，不发布 `host.events`
+  思考事件，也不改变 JSONL 中的思考消息。
 - 只有成功轮次追加 JSONL；失败、超时、取消不写历史，也不改变下一次成功轮次的上下文。
   失败时保留 `partial_text` 并写入审计（状态 `error`）。
 - 成功只来自 `AgentRunResultEvent`；超时、取消、usage limit、异常都转成明确的终止状态。
@@ -125,7 +130,8 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `services/gateway/agent_gateway.py` | `V2SnapshotGateway`：get_player_snapshot 适配 |
 | `services/agent/application.py` | `AgentApplication`：队列、锁、取消、`ensure_session`、会话管理 |
 | `services/agent/agent_core.py` | Pydantic AI Agent 构建与运行 |
-| `services/agent/providers.py` | `ModelRegistry`：四协议显式构造与客户端关闭 |
+| `services/agent/providers.py` | `ModelRegistry`：四协议显式构造、provider profile 与客户端关闭 |
+| `services/agent/prompts.py` | `load_system_prompt`：按文件名升序拼接 `prompts/system/*.md` |
 | `services/agent/context.py` | 整轮上下文裁剪 |
 | `services/agent/tools.py` | `get_player_snapshot` 工具 |
 | `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表/历史读取 |
@@ -137,12 +143,14 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 
 `config.json` 中默认提供四个实例，可自行增删：
 
-- `main`：OpenAI 兼容 Chat Completions（默认指向 DeepSeek）
+- `main`：OpenAI 兼容 Chat Completions（默认指向 DeepSeek，示例带 `"profile": "deepseek"`）
 - `openai-responses`：OpenAI Responses API
 - `anthropic`：Anthropic Messages
 - `gemini`：Google Generative Content
 
-原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式配置一个实例。
+`providers.<name>.profile` 是显式模型语义开关，目前只接受 `deepseek`，且只能用于 OpenAI
+兼容协议；不要按实例名或 `base_url` 自动猜测。它不会改变 transport，只让模型获得 DeepSeek
+的思考字段与回传规则。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式配置一个实例。
 
 ## Supported Commands (In-Game)
 
@@ -176,6 +184,11 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 普通配置在 `config.json` 中维护，包括：`server`、`auth`、`providers`、`agent`、
 `flow_control`、`websocket`、`minecraft`、`storage`、`logging`、`logfire`、`dev_mode`。
 
+- `agent.prompt_dir`：系统提示词目录，默认 `prompts/system`；目录缺失、为空或全部空白时
+  `serve` 在监听前退出。旧 `agent.instructions` 不再接受。
+- `agent.thinking`：`true` / `false` / `minimal` / `low` / `medium` / `high` / `xhigh` /
+  `max`，默认 `true`；`agent.show_thinking` 控制游戏内灰色思考输出，默认 `false`。
+- `providers.<name>.profile`：仅 `deepseek`，且只能用于 OpenAI 兼容协议。
 - `minecraft.command_tree`：层级命令树，节点 key 是稳定 ID，匹配只用 `aliases`；节点可带
   `type` / `children`。支持的 `type` 由 `config/settings.py` 的 `SUPPORTED_COMMAND_TYPES`
   限定，其他类型编译期告警并跳过。

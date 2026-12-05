@@ -53,7 +53,9 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | `services/gateway/settings_map.py` | `compile_command_tree`：把层级命令树编译成 SDK `CommandRegistry` 的扁平表 |
 | `services/gateway/command_handlers.py` | 游戏内命令动作、帮助输出、会话与模型切换 |
 | `services/agent/` | Model registry、上下文裁剪、工具、Agent 内核、AgentApplication |
+| `services/agent/prompts.py` | 按文件名升序拼接 `prompts/system/*.md`；启动时加载一次 |
 | `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表与历史读取 |
+| `prompts/system/` | 系统提示词片段（`00-`、`10-` 等前缀控制顺序） |
 | `services/auth/jwt_handler.py` | 按玩家名签发 / 校验 / 持久化 / 滑动续期 JWT |
 | `MCBE-AI-Agent-addon/` | Minecraft 行为包 + 资源包（含 DDUI，构建见其 README） |
 | `tools/audit_viewer.py` | 本地审计平台：会话视图与请求详情 |
@@ -148,8 +150,9 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 ## 添加新的 LLM Provider 实例
 
 Provider 实例写在 `config.json` 的 `providers` 下，字段为
-`protocol` / `model` / `api_key` / `base_url` / `timeout` / `context_window`。
-`protocol` 只接受：
+`protocol` / `model` / `api_key` / `base_url` / `timeout` / `context_window` /
+`profile`。`profile` 目前只接受 `deepseek`，且只能用于 OpenAI 兼容协议；它显式选择
+DeepSeek 的思考字段与回传语义，不按实例名或 `base_url` 猜测。`protocol` 只接受：
 
 - `openai-chat-completions`
 - `openai-responses`

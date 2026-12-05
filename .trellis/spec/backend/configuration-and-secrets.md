@@ -26,7 +26,8 @@
       "api_key": "${DEEPSEEK_API_KEY}",
       "base_url": "https://api.deepseek.com",
       "timeout": 60,
-      "context_window": 128000
+      "context_window": 128000,
+      "profile": "deepseek"
     }
   }
 }
@@ -35,8 +36,19 @@
 - `protocol` 只接受 `openai-chat-completions` / `openai-responses` /
   `anthropic-messages` / `google-generate-content`。
 - 实例名只是身份；第三方服务通过 `base_url` 接入，不要用实例名拼 `vendor:model` 字符串。
+- `profile` 是显式模型语义开关，目前只接受 `deepseek`，且只能用于 OpenAI 兼容协议；
+  不按实例名或 `base_url` 猜测。
 - `default` 必须指向一个存在的实例。
 - 旧版扁平 provider 字段（`deepseek_api_key` 等）不再接受，必须迁移为实例格式。
+
+## Agent 提示词与思考
+
+- `agent.prompt_dir`（默认 `prompts/system`）下的 `*.md` 在启动时按文件名升序拼接；
+  目录缺失、为空或全部空白时 `serve` 在监听前退出。旧 `agent.instructions` 不再接受。
+- `agent.thinking` 接受 `true` / `false` / `minimal` / `low` / `medium` / `high` /
+  `xhigh` / `max`，映射到 pydantic-ai `ModelSettings.thinking`。
+- `agent.show_thinking` 默认 `false`；开启后思考内容只以灰色 tellraw 输出到游戏内，
+  不发布诊断事件，也不改变 JSONL 中保存的消息。
 
 ## 游戏内命令树与聊天触发
 

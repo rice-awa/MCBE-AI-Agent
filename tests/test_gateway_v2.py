@@ -40,6 +40,7 @@ from services.agent.events import (
     SessionResult,
     SubmitResult,
     TextDelta,
+    ThinkingDelta,
     ToolStatus,
 )
 from services.auth.jwt_handler import JWTHandler
@@ -492,6 +493,62 @@ async def test_text_delivery_completion_without_deltas_reaches_chat():
     assert items[-1]["type"] == "text.done"
     assert items[-1]["text"] == "最终回答"
     assert told == ["最终回答"]
+
+
+@pytest.mark.asyncio
+async def test_text_delivery_streams_thinking_gray_without_bus_items():
+    bus = ConnectionEventBus(maxsize=16)
+    items: list[dict[str, object]] = []
+
+    async def consume() -> None:
+        async for item in bus.subscribe():
+            items.append(item)
+
+    task = asyncio.create_task(consume())
+    await asyncio.sleep(0)
+
+    sent: list[tuple[str, str]] = []
+
+    async def tellraw(text: str, color: str = "") -> None:
+        sent.append((text, color))
+
+    delivery = TextDelivery(
+        player_name="Alice", conversation_id="c1", bus=bus, tellraw=tellraw
+    )
+    await delivery(ThinkingDelta("Alice", "c1", "r1", "先想。"))
+    await delivery(ThinkingDelta("Alice", "c1", "r1", "再想"))
+    await delivery(
+        RunCompleted("Alice", "c1", "r1", "答案。", {"input_tokens": 1, "output_tokens": 2})
+    )
+    await asyncio.sleep(0)
+    bus.close()
+    await asyncio.wait_for(task, timeout=1)
+
+    assert [item["type"] for item in items] == ["text.done"]
+    assert sent == [
+        ("思考: 先想。", "§7"),
+        ("再想", "§7"),
+        ("答案。", "§a"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_text_delivery_flushes_thinking_before_failure():
+    sent: list[tuple[str, str]] = []
+
+    async def tellraw(text: str, color: str = "") -> None:
+        sent.append((text, color))
+
+    delivery = TextDelivery(
+        player_name="Alice", conversation_id="c1", tellraw=tellraw
+    )
+    await delivery(ThinkingDelta("Alice", "c1", "r1", "没想完"))
+    await delivery(RunFailed("Alice", "c1", "r1", "TIMEOUT", "请求超时"))
+
+    assert sent == [
+        ("思考: 没想完", "§7"),
+        ("请求超时（TIMEOUT）", "§c"),
+    ]
 
 
 @pytest.mark.asyncio

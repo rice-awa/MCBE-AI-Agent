@@ -72,7 +72,7 @@ async def main():
         )
     )
     assert setup_logfire(settings) is True
-    agent = build_agent(settings)
+    agent = build_agent(settings, instructions="你是测试助手。")
     model = FunctionModel(stream_function=stream, model_name="real-model")
     outcome = await run_agent(
         agent,

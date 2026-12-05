@@ -17,7 +17,8 @@
       "api_key": "${DEEPSEEK_API_KEY}",
       "base_url": "https://api.deepseek.com",
       "timeout": 60,
-      "context_window": 128000
+      "context_window": 128000,
+      "profile": "deepseek"
     },
     "openai-responses": {
       "protocol": "openai-responses",
@@ -45,7 +46,9 @@
     }
   },
   "agent": {
-    "instructions": "你是一个 Minecraft 基岩版世界里的助手。当问题涉及玩家当前的位置、生命值、维度、游戏模式或标签时，先调用 get_player_snapshot 获取真实数据。只根据工具结果回答世界状态问题；工具不可用、未执行、失败或结果未知时如实说明，不要编造。回答简短自然，不使用 Markdown，不生成 emoji。",
+    "prompt_dir": "prompts/system",
+    "thinking": true,
+    "show_thinking": false,
     "max_history_turns": 20,
     "context_output_reserve_tokens": 1024,
     "request_limit": 8,

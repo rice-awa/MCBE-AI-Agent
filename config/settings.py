@@ -21,7 +21,7 @@
           "context_window": 128000
         }
       },
-      "agent": {"instructions": "...", ...},
+      "agent": {"prompt_dir": "prompts/system", "thinking": true, ...},
       "flow_control": {...},
       "websocket": {...},
       "minecraft": {...},
@@ -64,6 +64,16 @@ Protocol = Literal[
     "anthropic-messages",
     "google-generate-content",
 ]
+
+ThinkingEffort = Literal["minimal", "low", "medium", "high", "xhigh", "max"]
+ThinkingLevel = bool | ThinkingEffort
+ProviderProfile = Literal["deepseek"]
+_THINKING_EFFORTS = frozenset(
+    {"minimal", "low", "medium", "high", "xhigh", "max"}
+)
+_OPENAI_PROTOCOLS = frozenset(
+    {"openai-chat-completions", "openai-responses"}
+)
 
 CONFIG_FILE = Path("config.json")
 DOTENV_FILE = Path(".env")
@@ -157,6 +167,7 @@ class ProviderConfig(BaseModel):
     base_url: str | None = None
     timeout: float = Field(default=60.0, gt=0)
     context_window: int = Field(default=128_000, gt=0)
+    profile: ProviderProfile | None = None
 
     @field_validator("model")
     @classmethod
@@ -173,6 +184,14 @@ class ProviderConfig(BaseModel):
             return None
         value = value.strip().rstrip("/")
         return value or None
+
+    @model_validator(mode="after")
+    def _profile_protocol(self) -> ProviderConfig:
+        if self.profile is not None and self.protocol not in _OPENAI_PROTOCOLS:
+            raise ValueError(
+                "provider profile is only supported for OpenAI-compatible protocols"
+            )
+        return self
 
 
 class ProvidersConfig(BaseModel):
@@ -243,12 +262,9 @@ class AgentConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    instructions: str = (
-        "你是一个 Minecraft 基岩版世界里的助手。"
-        "当问题涉及玩家当前的位置、生命值、维度、游戏模式或标签时，先调用 get_player_snapshot 获取真实数据。"
-        "只根据工具结果回答世界状态问题；工具不可用、未执行、失败或结果未知时如实说明，不要编造。"
-        "回答简短自然，不使用 Markdown，不生成 emoji。"
-    )
+    prompt_dir: Path = Path("prompts/system")
+    thinking: ThinkingLevel = True
+    show_thinking: bool = False
     max_history_turns: int = Field(default=20, ge=1)
     context_output_reserve_tokens: int = Field(default=1024, ge=0)
     request_limit: int = Field(default=8, ge=1)
@@ -257,6 +273,32 @@ class AgentConfig(BaseModel):
     request_timeout: float = Field(default=90.0, gt=0)
     agent_retries: int = Field(default=3, ge=0)
     max_pending_per_player: int = Field(default=4, ge=1)
+
+    @field_validator("prompt_dir", mode="before")
+    @classmethod
+    def _prompt_dir_not_blank(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("prompt_dir must not be blank")
+        return value
+
+    @field_validator("thinking", mode="before")
+    @classmethod
+    def _valid_thinking(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value in _THINKING_EFFORTS:
+            return value
+        raise ValueError(
+            "thinking must be a boolean or one of: "
+            "minimal, low, medium, high, xhigh, max"
+        )
+
+    @field_validator("show_thinking", mode="before")
+    @classmethod
+    def _strict_show_thinking(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("show_thinking must be a boolean")
+        return value
 
 
 class FlowControlConfig(BaseModel):

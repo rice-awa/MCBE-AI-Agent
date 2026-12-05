@@ -19,6 +19,7 @@ from config.logging import get_logger, setup_logging
 from config.settings import CONFIG_FILE, DOTENV_FILE, Settings, get_settings, load_settings
 from services.agent.application import AgentApplication
 from services.agent.contracts import SnapshotBinding
+from services.agent.prompts import PromptConfigurationError
 from services.auth.jwt_handler import JWTHandler
 from services.gateway.server import HostGatewayServer
 
@@ -221,6 +222,9 @@ def serve(
         audit_server, audit_store = _start_audit_viewer(settings, port=audit_port)
     try:
         asyncio.run(_run(settings))
+    except PromptConfigurationError as exc:
+        click.echo(f"❌ 提示词加载失败: {exc}", err=True)
+        raise SystemExit(1) from exc
     except KeyboardInterrupt:
         click.echo("\n已停止。")
     finally:

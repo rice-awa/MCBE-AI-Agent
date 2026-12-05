@@ -648,6 +648,32 @@ def test_provider_cache_key_covers_endpoint_timeout_and_credentials() -> None:
     assert "sk-other-secret" not in str(key_for(api_key="sk-other-secret"))
 
 
+@pytest.mark.asyncio
+async def test_explicit_deepseek_profile_is_applied_and_cached() -> None:
+    base = {
+        "protocol": "openai-chat-completions",
+        "model": "deepseek-flash",
+        "api_key": None,
+        "profile": "deepseek",
+    }
+    registry = ModelRegistry(
+        _protocol_settings({"default": "main", "main": dict(base)})
+    )
+    model = registry.get_model("main")
+
+    assert isinstance(model, OpenAIChatModel)
+    assert model.profile["supports_thinking"] is True
+    assert model.profile["openai_chat_thinking_field"] == "reasoning_content"
+
+    without_profile = ModelRegistry(
+        _protocol_settings(
+            {"default": "main", "main": {**base, "profile": None}}
+        )
+    )
+    assert registry.cache_key("main") != without_profile.cache_key("main")
+    await registry.shutdown()
+
+
 # ---------------------------------------------------------------------------
 # 生命周期、限制与取消
 # ---------------------------------------------------------------------------

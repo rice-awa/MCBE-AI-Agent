@@ -15,6 +15,7 @@ from services.agent.events import (
     SessionResult,
     SubmitResult,
     TextDelta,
+    ThinkingDelta,
     ToolStatus,
 )
 from services.agent.history import ConversationStore
@@ -37,6 +38,7 @@ __all__ = [
     "SnapshotStatus",
     "SubmitResult",
     "TextDelta",
+    "ThinkingDelta",
     "ToolStatus",
     "build_agent",
     "run_agent",

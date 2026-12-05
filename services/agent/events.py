@@ -22,6 +22,14 @@ class TextDelta:
 
 
 @dataclass(frozen=True, slots=True)
+class ThinkingDelta:
+    player_name: str
+    conversation_id: str
+    response_id: str
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
 class ToolStatus:
     player_name: str
     conversation_id: str
@@ -49,7 +57,7 @@ class RunFailed:
     message: str
 
 
-AgentEvent = TextDelta | ToolStatus | RunCompleted | RunFailed
+AgentEvent = TextDelta | ThinkingDelta | ToolStatus | RunCompleted | RunFailed
 EventSink = Callable[[AgentEvent], Awaitable[None]]
 
 
