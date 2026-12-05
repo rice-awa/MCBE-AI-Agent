@@ -123,7 +123,8 @@
     "success_prefix": "✅ ",
     "error_color": "§c",
     "info_color": "§b",
-    "success_color": "§a"
+    "success_color": "§a",
+    "agent_color": "§a"
   },
   "storage": {
     "conversations_dir": "data/conversations_v2",

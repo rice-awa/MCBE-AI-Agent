@@ -366,6 +366,7 @@ class MinecraftConfig(BaseModel):
     error_color: str = "§c"
     info_color: str = "§b"
     success_color: str = "§a"
+    agent_color: str = "§a"
 
     def command_type(self, prefix: str) -> str | None:
         item = self.commands.get(prefix)

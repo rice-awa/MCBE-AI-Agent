@@ -374,6 +374,38 @@ async def test_text_delivery_completion_without_deltas_reaches_chat():
     assert told == ["最终回答"]
 
 
+@pytest.mark.asyncio
+async def test_text_delivery_uses_configured_answer_and_error_colors():
+    sent: list[tuple[str, str]] = []
+
+    async def tellraw(text: str, color: str = "") -> None:
+        sent.append((text, color))
+
+    streaming = TextDelivery(
+        player_name="Alice",
+        conversation_id="c1",
+        tellraw=tellraw,
+        agent_color="§a",
+        error_color="§e",
+    )
+    await streaming(TextDelta("Alice", "c1", "r1", "你好。"))
+    await streaming(RunFailed("Alice", "c1", "r1", "TIMEOUT", "请求超时"))
+
+    final_only = TextDelivery(
+        player_name="Alice",
+        conversation_id="c1",
+        tellraw=tellraw,
+        agent_color="§a",
+    )
+    await final_only(RunCompleted("Alice", "c1", "r2", "最终回答", {"i": 1, "o": 2}))
+
+    assert sent == [
+        ("你好。", "§a"),
+        ("请求超时（TIMEOUT）", "§e"),
+        ("最终回答", "§a"),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Snapshot gateway mapping
 # ---------------------------------------------------------------------------

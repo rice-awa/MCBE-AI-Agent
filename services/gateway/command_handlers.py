@@ -504,6 +504,8 @@ class HostCommandHandlers:
             conversation_id=conversation_id,
             bus=bus,
             tellraw=tellraw,
+            agent_color=self._settings.minecraft.agent_color,
+            error_color=self._settings.minecraft.error_color,
         )
 
     async def _reply(

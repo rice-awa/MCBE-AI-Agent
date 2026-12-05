@@ -39,8 +39,8 @@ TellrawSender = Callable[[str, str], Awaitable[None]]
 _SENTENCE_BOUNDARIES = frozenset("。！？!?\n")
 _FLUSH_THRESHOLD = 80
 _TOOL_OBSERVE_NOTICE = "正在读取你的世界状态…"
+_DEFAULT_AGENT_COLOR = "§a"
 _DEFAULT_ERROR_COLOR = "§c"
-_INFO_COLOR = "§b"
 _TOOL_COLOR = "§7"
 
 
@@ -99,11 +99,15 @@ class TextDelivery:
         conversation_id: str,
         bus: ConnectionEventBus | None = None,
         tellraw: TellrawSender | None = None,
+        agent_color: str = _DEFAULT_AGENT_COLOR,
+        error_color: str = _DEFAULT_ERROR_COLOR,
     ) -> None:
         self._player_name = player_name
         self._conversation_id = conversation_id
         self._bus = bus
         self._tellraw = tellraw
+        self._agent_color = agent_color
+        self._error_color = error_color
         self._pending = ""
         self._full = ""
 
@@ -155,7 +159,7 @@ class TextDelivery:
         if not self._full and event.text:
             # Some non-streaming paths only surface the text on the final
             # result; make sure the in-game answer is not lost.
-            await self._send_tellraw(event.text, "")
+            await self._send_tellraw(event.text, self._agent_color)
         merged = self._full or event.text
         self._publish(
             {
@@ -181,7 +185,7 @@ class TextDelivery:
             }
         )
         await self._send_tellraw(
-            f"{event.message}（{event.code}）", _DEFAULT_ERROR_COLOR
+            f"{event.message}（{event.code}）", self._error_color
         )
 
     def _should_flush(self, latest: str) -> bool:
@@ -193,7 +197,7 @@ class TextDelivery:
         if not self._pending:
             return
         text, self._pending = self._pending, ""
-        await self._send_tellraw(text, "")
+        await self._send_tellraw(text, self._agent_color)
 
     async def _send_tellraw(self, text: str, color: str) -> None:
         if self._tellraw is None:

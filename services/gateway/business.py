@@ -245,6 +245,8 @@ class HostBusiness:
             conversation_id=conversation_id,
             bus=self._buses.get_or_create(connection_id),
             tellraw=tellraw,
+            agent_color=self._settings.minecraft.agent_color,
+            error_color=self._settings.minecraft.error_color,
         )
 
     def _publish(self, connection_id: UUID, item: dict[str, object]) -> None:
