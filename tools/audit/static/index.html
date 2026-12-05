@@ -94,6 +94,7 @@
     --bar-err: rgba(248, 113, 113, .34);
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html, body { height: 100%; }
   body {
     margin: 0;
@@ -239,6 +240,55 @@
     border-radius: 8px; background: var(--panel-2); color: var(--muted); font-size: 12.5px;
   }
   .load-more:hover { border-color: var(--accent); color: var(--accent); }
+
+  /* ---------- view switch ---------- */
+  .segmented {
+    display: inline-flex; gap: 3px; padding: 3px;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+  }
+  .seg-btn {
+    border: 0; background: transparent; color: var(--muted);
+    padding: 5px 13px; border-radius: 7px; font-size: 12.5px; font-weight: 650;
+    white-space: nowrap;
+  }
+  .seg-btn:hover { color: var(--text); }
+  .seg-btn.active { background: var(--panel); color: var(--accent); box-shadow: var(--shadow); }
+  .selects.one { grid-template-columns: 1fr; }
+
+  /* ---------- sessions ---------- */
+  .session-badge {
+    display: inline-flex; align-items: center; padding: 1px 8px;
+    border-radius: 999px; background: var(--accent-soft); color: var(--accent);
+    font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums;
+  }
+  .timeline { display: grid; gap: 8px; }
+  .turn {
+    display: block; width: 100%; text-align: left;
+    border: 1px solid var(--border); border-radius: 11px;
+    background: var(--panel); padding: 10px 12px; color: var(--text);
+    transition: border-color .12s ease, background .12s ease;
+  }
+  .turn:hover { border-color: var(--accent); background: var(--panel-2); }
+  .turn.active { border-color: var(--accent); background: var(--accent-soft); }
+  .turn.is-error { border-left: 3px solid var(--err); }
+  .turn-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .turn-index { font-weight: 700; font-variant-numeric: tabular-nums; flex: none; }
+  .turn-time {
+    color: var(--faint); font-size: 11.5px; font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .turn-user {
+    margin-top: 5px; font-weight: 600; font-size: 13px;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; word-break: break-word;
+  }
+  .turn-output {
+    margin-top: 3px; color: var(--muted); font-size: 12.5px;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; word-break: break-word;
+  }
+  .back-btn { margin-bottom: 12px; }
+  .req-meta .mono { font-family: var(--mono); }
 
   /* ---------- detail ---------- */
   .detail { min-width: 0; min-height: 0; overflow-y: auto; padding: 18px 22px 44px; }
@@ -440,6 +490,10 @@
     </div>
   </div>
   <span class="live" id="live" data-state="off"><span class="pulse"></span><span id="liveText">连接中</span></span>
+  <div class="segmented" id="viewSwitch" role="tablist" aria-label="切换会话 / 请求视图">
+    <button class="seg-btn active" type="button" role="tab" data-view="sessions" aria-selected="true">会话</button>
+    <button class="seg-btn" type="button" role="tab" data-view="requests" aria-selected="false">请求</button>
+  </div>
   <div class="search">
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
     <input id="search" type="search" placeholder="搜索玩家、模型、会话或消息内容" autocomplete="off" spellcheck="false">
@@ -472,8 +526,9 @@
         </select>
       </div>
     </div>
-    <div class="list-head"><span id="listCount">0 条请求</span><span id="listState"></span></div>
-    <div class="request-list" id="requestList"></div>
+    <div class="list-head"><span id="listCount">0 个会话</span><span id="listState"></span></div>
+    <div class="request-list" id="requestList" hidden></div>
+    <div class="request-list" id="sessionList"></div>
     <button class="load-more" id="loadMore" hidden>加载更多</button>
   </aside>
   <section class="detail" id="detailPane"></section>
@@ -486,12 +541,16 @@
 
 const $ = (id) => document.getElementById(id);
 const state = {
+  view: "sessions",
   items: [],
   total: 0,
   offset: 0,
   limit: 50,
-  selectedId: null,
+  requestsLoaded: false,
+  selectedId: null,       // 「请求」视图选中的 request
+  sessionTurnId: null,    // 从会话时间线打开的 request
   detail: null,
+  detailId: null,
   tab: "overview",
   filters: { status: "", player: "", range: "", duration: "", q: "" },
   meta: null,
@@ -499,7 +558,25 @@ const state = {
   knownIds: new Set(),
   loading: false,
   detailToken: 0,
+  sessions: [],
+  sessionsTotal: 0,
+  sessionsOffset: 0,
+  sessionsLimit: 50,
+  sessionsLoading: false,
+  selectedSession: null,
+  sessionDetail: null,
+  sessionLoadError: null,
+  sessionToken: 0,
 };
+
+function sessionKey(item) {
+  if (!item) return "";
+  return `${item.player || ""}\u0000${item.conversation || "(default)"}`;
+}
+function sameSession(a, b) { return !!a && !!b && sessionKey(a) === sessionKey(b); }
+function activeRequestId() {
+  return state.view === "sessions" ? state.sessionTurnId : state.selectedId;
+}
 
 const STATUS_LABEL = { ok: "成功", error: "失败", running: "运行中", incomplete: "未完成" };
 const OP_LABEL = { invoke_agent: "agent", chat: "chat", execute_tool: "tool" };
@@ -574,7 +651,9 @@ async function api(path, options) {
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`;
     try { const body = await res.json(); if (body && body.error) message = body.error; } catch (err) {}
-    throw new Error(message);
+    const error = new Error(message);
+    error.status = res.status;
+    throw error;
   }
   return res.json();
 }
@@ -686,12 +765,185 @@ function renderList() {
       req.status === "error" ? el("span", "err", req.error_code || "错误") : null
     );
     button.appendChild(meta);
-    button.addEventListener("click", () => selectRequest(req.id));
+    button.addEventListener("click", () => selectRequest(req.id, "requests"));
     host.appendChild(button);
   }
-  $("listCount").textContent = `${state.items.length} / ${state.total} 条请求`;
-  $("listState").textContent = state.loading ? "加载中…" : (state.filters.q ? "搜索中" : "");
-  $("loadMore").hidden = state.items.length >= state.total;
+  if (state.view === "requests") {
+    $("listCount").textContent = `${state.items.length} / ${state.total} 条请求`;
+    $("listState").textContent = state.loading ? "加载中…" : (state.filters.q ? "搜索中" : "");
+    $("loadMore").hidden = state.items.length >= state.total;
+  }
+}
+
+/* ---------------- sessions ---------------- */
+function matchesSessionFilters(item) {
+  if (state.filters.player && item.player !== state.filters.player) return false;
+  if (state.filters.q) {
+    const q = state.filters.q.toLowerCase();
+    const hay = [item.title, item.player, item.conversation]
+      .filter(Boolean).join(" ").toLowerCase();
+    if (!hay.includes(q)) return false;
+  }
+  return true;
+}
+
+function sessionDot(item) {
+  if (item.error_count && !item.ok_count) return "error";
+  if (item.ok_count) return "ok";
+  return "running";
+}
+
+function renderSessionList() {
+  const host = $("sessionList");
+  clear(host);
+  const items = state.sessions.filter(matchesSessionFilters);
+  if (!items.length) {
+    const hint = el("div", "hint");
+    hint.textContent = state.sessions.length
+      ? "没有符合筛选条件的会话。"
+      : "暂无会话。运行 python cli.py serve 后，真实聊天会按会话出现在这里。";
+    host.appendChild(hint);
+  }
+  for (const item of items) {
+    const button = el("button", `req${sameSession(item, state.selectedSession) ? " active" : ""}`);
+    button.type = "button";
+    const top = el("div", "req-top");
+    append(top,
+      el("span", `dot ${sessionDot(item)}`),
+      el("span", "req-player", item.player || "未知玩家"),
+      el("span", "req-model", `#${item.turn_count}`),
+      el("span", "req-time", fmtTime(item.last_activity_at))
+    );
+    append(button, top, el("div", "req-preview", item.title || item.conversation || "(无标题)"));
+    const meta = el("div", "req-meta");
+    append(meta,
+      el("span", "", `${item.turn_count} 轮`),
+      item.ok_count ? el("span", "", `${item.ok_count} 成功`) : null,
+      item.error_count ? el("span", "err", `${item.error_count} 失败`) : null,
+      el("span", "", `${fmtNum(item.input_tokens)} / ${fmtNum(item.output_tokens)} tok`),
+      el("span", "mono", item.conversation)
+    );
+    button.appendChild(meta);
+    button.addEventListener("click", () => selectSession(item));
+    host.appendChild(button);
+  }
+  if (state.view === "sessions") {
+    $("listCount").textContent = `${items.length} / ${state.sessionsTotal} 个会话`;
+    $("listState").textContent = state.sessionsLoading ? "加载中…" : (state.filters.q ? "搜索中" : "");
+    $("loadMore").hidden = state.sessions.length >= state.sessionsTotal;
+  }
+}
+
+function clearSelectedSessionState() {
+  state.selectedSession = null;
+  state.sessionDetail = null;
+  state.sessionLoadError = null;
+  state.sessionTurnId = null;
+  state.detail = null;
+  state.detailId = null;
+  state.sessionToken += 1;
+}
+
+async function loadSessions(options) {
+  const reset = !options || options.reset !== false;
+  const silent = !!(options && options.silent);
+  if (state.sessionsLoading) return;
+  state.sessionsLoading = true;
+  if (!silent) renderSessionList();
+  try {
+    const params = new URLSearchParams();
+    const limit = reset
+      ? Math.max(state.sessionsLimit, state.sessions.length)
+      : state.sessionsLimit;
+    params.set("limit", String(limit));
+    params.set("offset", String(reset ? 0 : state.sessionsOffset));
+    if (state.filters.player) params.set("player", state.filters.player);
+    const data = await api(`/api/sessions?${params.toString()}`);
+    const incoming = data.items || [];
+    if (reset) {
+      state.sessions = incoming;
+      state.sessionsOffset = incoming.length;
+    } else {
+      const existing = new Set(state.sessions.map(sessionKey));
+      for (const item of incoming) if (!existing.has(sessionKey(item))) state.sessions.push(item);
+      state.sessionsOffset = state.sessions.length;
+    }
+    state.sessionsTotal = data.total || 0;
+    if (state.filters.player && state.selectedSession
+        && state.selectedSession.player !== state.filters.player) {
+      clearSelectedSessionState();
+    }
+  } catch (err) {
+    if (!silent) showToast(`会话列表加载失败：${err.message}`);
+  } finally {
+    state.sessionsLoading = false;
+    renderSessionList();
+    if (state.view !== "sessions") return;
+    if (reset && !state.selectedSession && state.sessions.length) {
+      selectSession(state.sessions[0]);
+      return;
+    }
+    if (!state.sessionTurnId) renderDetail();
+  }
+}
+
+function selectSession(item) {
+  state.selectedSession = { player: item.player, conversation: item.conversation };
+  state.sessionTurnId = null;
+  state.sessionDetail = null;
+  state.sessionLoadError = null;
+  state.detail = null;
+  state.detailId = null;
+  renderSessionList();
+  renderDetail();
+  void fetchSelectedSession({ silent: false });
+}
+
+async function fetchSelectedSession(options) {
+  const silent = !!(options && options.silent);
+  if (!state.selectedSession) return;
+  const target = {
+    player: state.selectedSession.player,
+    conversation: state.selectedSession.conversation,
+  };
+  const token = ++state.sessionToken;
+  const url = `/api/sessions/${encodeURIComponent(target.player)}/${encodeURIComponent(target.conversation)}`;
+  try {
+    const data = await api(url);
+    if (token !== state.sessionToken || !sameSession(state.selectedSession, target)) return;
+    state.sessionDetail = data;
+    state.sessionLoadError = null;
+    if (state.view === "sessions" && !state.sessionTurnId) renderDetail();
+  } catch (err) {
+    if (token !== state.sessionToken) return;
+    if (err.status === 404) {
+      clearSelectedSessionState();
+      showToast("会话已不可用，可能已被清理");
+      if (state.view === "sessions") renderDetail();
+      return;
+    }
+    if (!silent) {
+      state.sessionDetail = null;
+      state.sessionLoadError = err.message;
+      if (state.view === "sessions" && !state.sessionTurnId) renderDetail();
+      showToast(`会话详情加载失败：${err.message}`);
+    }
+  }
+}
+
+let sessionSyncTimer = null;
+function scheduleSessionSync() {
+  clearTimeout(sessionSyncTimer);
+  sessionSyncTimer = setTimeout(() => { void syncLiveSessions(); }, 350);
+}
+
+async function syncLiveSessions() {
+  if (state.view === "sessions") {
+    await loadSessions({ reset: true, silent: true });
+    if (state.selectedSession) await fetchSelectedSession({ silent: true });
+  }
+  const activeId = activeRequestId();
+  if (activeId) scheduleDetailRefresh(activeId);
 }
 
 async function loadRequests(options) {
@@ -727,14 +979,16 @@ async function loadRequests(options) {
       state.offset = state.items.length;
     }
     state.total = data.total || 0;
-    if (!state.selectedId && state.items.length) {
-      selectRequest(state.items[0].id);
+    state.requestsLoaded = true;
+    if (state.view === "requests" && !state.selectedId && state.items.length) {
+      selectRequest(state.items[0].id, "requests");
     }
   } catch (err) {
     showToast(`请求列表加载失败：${err.message}`);
   } finally {
     state.loading = false;
     renderList();
+    if (state.view === "requests") renderDetail();
   }
 }
 
@@ -750,24 +1004,35 @@ function upsertRequest(req) {
   if (index >= 0) state.items[index] = Object.assign({}, state.items[index], req);
   else if (matchesFilters(req)) state.items.unshift(req);
   renderList();
-  if (!state.selectedId && isNew) selectRequest(req.id);
-  if (state.selectedId === req.id) scheduleDetailRefresh(req.id);
+  if (state.view === "requests" && !state.selectedId && isNew) {
+    selectRequest(req.id, "requests");
+  }
+  if (activeRequestId() === req.id) scheduleDetailRefresh(req.id);
+  scheduleSessionSync();
 }
 
-async function selectRequest(id) {
-  state.selectedId = id;
+async function selectRequest(id, source) {
+  const fromSession = source === "session";
+  if (fromSession) state.sessionTurnId = id;
+  else state.selectedId = id;
   state.detail = null;
+  state.detailId = null;
   renderList();
+  renderSessionList();
+  renderDetail();
   const token = ++state.detailToken;
-  $("detailPane").replaceChildren(el("div", "empty", "正在加载请求详情…"));
   try {
     const detail = await api(`/api/requests/${encodeURIComponent(id)}`);
-    if (token !== state.detailToken || state.selectedId !== id) return;
+    if (token !== state.detailToken || activeRequestId() !== id) return;
     state.detail = detail;
+    state.detailId = id;
     renderDetail();
   } catch (err) {
     if (token !== state.detailToken) return;
-    $("detailPane").replaceChildren(el("div", "empty", `加载失败：${err.message}`));
+    if (fromSession) state.sessionTurnId = null;
+    else state.selectedId = null;
+    showToast(`请求详情加载失败：${err.message}`);
+    renderDetail();
   }
 }
 
@@ -775,11 +1040,12 @@ let detailTimer = null;
 function scheduleDetailRefresh(id) {
   clearTimeout(detailTimer);
   detailTimer = setTimeout(async () => {
-    if (state.selectedId !== id) return;
+    if (activeRequestId() !== id) return;
     try {
       const detail = await api(`/api/requests/${encodeURIComponent(id)}`);
-      if (state.selectedId !== id) return;
+      if (activeRequestId() !== id) return;
       state.detail = detail;
+      state.detailId = id;
       renderDetail();
     } catch (err) { /* 实时刷新失败时保留当前内容 */ }
   }, 180);
@@ -789,11 +1055,136 @@ function scheduleDetailRefresh(id) {
 function renderDetail() {
   const host = $("detailPane");
   clear(host);
-  const detail = state.detail;
-  if (!detail) {
-    host.appendChild(emptyState("选择一个请求", "从左侧列表选择一次 Agent 运行，查看 trace、消息、工具调用与用量。"));
+  const activeId = activeRequestId();
+  if (activeId) {
+    if (state.detail && state.detailId === activeId) renderRequestDetail(host);
+    else host.appendChild(el("div", "empty", "正在加载请求详情…"));
     return;
   }
+  if (state.view === "sessions") {
+    if (state.selectedSession) {
+      renderSessionDetail(host);
+    } else {
+      host.appendChild(emptyState("选择一个会话", "从左侧选择玩家会话，查看这个会话的多轮时间线与详情。"));
+    }
+    return;
+  }
+  host.appendChild(emptyState("选择一个请求", "从左侧列表选择一次 Agent 运行，查看 trace、消息、工具调用与用量。"));
+}
+
+function renderSessionDetail(host) {
+  const detail = state.sessionDetail;
+  if (!detail || !detail.session) {
+    host.appendChild(el(
+      "div",
+      "empty",
+      state.sessionLoadError ? `会话详情加载失败：${state.sessionLoadError}` : "正在加载会话…"
+    ));
+    return;
+  }
+  const session = detail.session;
+  const turns = (detail.turns || []).slice().sort((a, b) => {
+    const left = Number(a.started_at || a.created_at || 0);
+    const right = Number(b.started_at || b.created_at || 0);
+    return (left - right) || String(a.id).localeCompare(String(b.id));
+  });
+
+  const head = el("div", "detail-head");
+  const main = el("div", "dh-main");
+  const title = el("div", "dh-title");
+  append(title,
+    el("span", "session-badge", `#${session.turn_count}`),
+    el("span", "", session.title || session.conversation || "未命名会话")
+  );
+  const sub = el("div", "dh-sub", [
+    session.player || "未知玩家",
+    session.conversation,
+    `${session.turn_count} 轮`,
+    `${fmtDateTime(session.first_activity_at)} → ${fmtDateTime(session.last_activity_at)}`,
+  ].filter(Boolean).join(" · "));
+  append(main, title, sub);
+  const right = el("div", "dh-right");
+  append(right,
+    session.error_count ? el("span", "status-pill error", `${session.error_count} 失败`) : null,
+    el("span", "status-pill ok", `${session.ok_count} 成功`)
+  );
+  append(head, main, right);
+  host.appendChild(head);
+
+  host.appendChild(el("div", "section-title", "会话概览"));
+  const grid = el("div", "kv-grid");
+  append(grid,
+    kv("玩家", session.player || "—"),
+    kv("会话", session.conversation || "—", true),
+    kv("轮次", String(session.turn_count)),
+    kv("成功 / 失败", `${session.ok_count} / ${session.error_count}`),
+    kv("输入 tokens", fmtNum(session.input_tokens)),
+    kv("输出 tokens", fmtNum(session.output_tokens)),
+    kv("首次活动", fmtDateTime(session.first_activity_at)),
+    kv("最后活动", `${fmtDateTime(session.last_activity_at)} · ${fmtRelative(session.last_activity_at)}`)
+  );
+  host.appendChild(grid);
+
+  host.appendChild(el("div", "section-title", `轮次时间线（${turns.length}）`));
+  if (!turns.length) {
+    host.appendChild(el("div", "hint", "这个会话还没有轮次。"));
+    return;
+  }
+  const timeline = el("div", "timeline");
+  const seen = new Set();
+  let index = 0;
+  for (const turn of turns) {
+    if (!turn || !turn.id || seen.has(turn.id)) continue;
+    seen.add(turn.id);
+    index += 1;
+    const row = el(
+      "button",
+      `turn${turn.id === state.sessionTurnId ? " active" : ""}${turn.status === "error" ? " is-error" : ""}`
+    );
+    row.type = "button";
+    row.dataset.id = turn.id;
+    const top = el("div", "turn-top");
+    append(top,
+      el("span", `dot ${turn.status || ""}`.trim()),
+      el("span", "turn-index", `#${index}`),
+      el("span", "turn-time", fmtDateTime(turn.started_at)),
+      el("span", "req-time", fmtDur(turn.duration_ms))
+    );
+    append(row, top,
+      el("div", "turn-user", turn.input_preview || "(无输入)"),
+      el("div", "turn-output", turn.output_preview
+        || (turn.status === "error" ? (turn.error_code || "运行失败") : "(无输出)"))
+    );
+    const meta = el("div", "req-meta");
+    const trace = turn.trace_id ? el("span", "mono", String(turn.trace_id).slice(0, 12)) : null;
+    if (trace) trace.title = turn.trace_id;
+    append(meta,
+      el("span", "", statusLabel(turn.status)),
+      el("span", "", `${fmtNum(turn.input_tokens)} / ${fmtNum(turn.output_tokens)} tok`),
+      trace
+    );
+    row.appendChild(meta);
+    row.addEventListener("click", () => selectRequest(turn.id, "session"));
+    timeline.appendChild(row);
+  }
+  host.appendChild(timeline);
+}
+
+function renderRequestDetail(host) {
+  if (state.view === "sessions") {
+    const back = el("button", "icon-btn wide back-btn", "← 返回会话");
+    back.type = "button";
+    back.addEventListener("click", () => {
+      state.sessionTurnId = null;
+      state.detail = null;
+      state.detailId = null;
+      state.tab = "overview";
+      renderSessionList();
+      renderDetail();
+    });
+    host.appendChild(back);
+  }
+  const detail = state.detail;
   const req = detail.request;
   const head = el("div", "detail-head");
   const main = el("div", "dh-main");
@@ -1113,6 +1504,51 @@ function renderRaw(host, detail) {
   host.appendChild(el("pre", "", safeStringify(detail)));
 }
 
+/* ---------------- view switch ---------------- */
+function updateViewUI() {
+  document.querySelectorAll("#viewSwitch .seg-btn").forEach((btn) => {
+    const active = btn.dataset.view === state.view;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  const sessions = state.view === "sessions";
+  $("statusChips").hidden = sessions;
+  $("rangeFilter").hidden = sessions;
+  $("durationFilter").hidden = sessions;
+  $("playerFilter").parentElement.classList.toggle("one", sessions);
+  $("requestList").hidden = sessions;
+  $("sessionList").hidden = !sessions;
+  $("search").placeholder = sessions
+    ? "搜索会话标题、玩家或会话 ID"
+    : "搜索玩家、模型、会话或消息内容";
+}
+
+function setView(view) {
+  if (view !== "sessions" && view !== "requests") return;
+  if (state.view === view) return;
+  state.view = view;
+  updateViewUI();
+  if (view === "sessions") {
+    renderSessionList();
+    if (!state.sessions.length) {
+      void loadSessions({ reset: true });
+    } else if (!state.selectedSession) {
+      selectSession(state.sessions[0]);
+    } else if (!state.sessionDetail && !state.sessionLoadError) {
+      void fetchSelectedSession({ silent: false });
+    }
+    renderDetail();
+  } else {
+    renderList();
+    if (!state.requestsLoaded) {
+      void loadRequests({ reset: true });
+    } else if (!state.selectedId && state.items.length) {
+      selectRequest(state.items[0].id, "requests");
+    }
+    renderDetail();
+  }
+}
+
 /* ---------------- live ---------------- */
 function setLive(stateName, text) {
   const live = $("live");
@@ -1179,12 +1615,14 @@ async function boot() {
     clearTimeout(boot._searchTimer);
     boot._searchTimer = setTimeout(() => {
       state.filters.q = event.target.value.trim();
-      loadRequests({ reset: true });
+      if (state.view === "sessions") renderSessionList();
+      else loadRequests({ reset: true });
     }, 260);
   });
   $("playerFilter").addEventListener("change", (event) => {
     state.filters.player = event.target.value;
-    loadRequests({ reset: true });
+    if (state.view === "sessions") loadSessions({ reset: true });
+    else loadRequests({ reset: true });
   });
   $("rangeFilter").addEventListener("change", (event) => {
     state.filters.range = event.target.value;
@@ -1194,10 +1632,18 @@ async function boot() {
     state.filters.duration = event.target.value;
     loadRequests({ reset: true });
   });
-  $("loadMore").addEventListener("click", () => loadRequests({ reset: false }));
+  $("loadMore").addEventListener("click", () => {
+    if (state.view === "sessions") loadSessions({ reset: false });
+    else loadRequests({ reset: false });
+  });
+  document.querySelectorAll("#viewSwitch .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setView(btn.dataset.view));
+  });
 
   statusChips();
   renderStats();
+  updateViewUI();
+  renderDetail();
 
   try {
     state.meta = await api("/api/meta");
@@ -1212,7 +1658,11 @@ async function boot() {
   }
 
   connectLive();
-  await loadRequests({ reset: true });
+  await Promise.all([
+    loadRequests({ reset: true }),
+    loadSessions({ reset: true }),
+  ]);
+  renderDetail();
 }
 
 boot();

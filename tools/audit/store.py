@@ -27,6 +27,13 @@ MAX_TEXT_CHARS = 200_000
 MAX_ATTRIBUTES_CHARS = 400_000
 MAX_EVENT_PAYLOAD_CHARS = 20_000
 
+#: 会话聚合时空 / NULL conversation 的展示分组。
+DEFAULT_CONVERSATION_KEY = "(default)"
+DEFAULT_SESSION_LIMIT = 50
+MAX_SESSION_LIMIT = 200
+#: 轮次列表里的输出预览长度；完整正文仍可通过 ``/api/requests/{id}`` 读取。
+SESSION_PREVIEW_CHARS = 500
+
 REQUEST_FIELDS = (
     "trace_id",
     "agent_call_id",
@@ -111,6 +118,71 @@ CREATE TABLE IF NOT EXISTS events (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_request ON events(request_id);
+"""
+
+# 会话视图只是在现有 ``requests`` 行上做查询层聚合，不新增表。
+# ``base`` 统一规范化 conversation：空字符串 / NULL 落入 ``(default)`` 分组；
+# ``previews`` 用窗口函数挑出该会话最早一条非空 ``input_preview`` 作为标题。
+_SESSION_BASE_SQL = """
+WITH base AS (
+    SELECT
+        r.id AS id,
+        r.player AS player,
+        COALESCE(NULLIF(r.conversation, ''), '(default)') AS conversation,
+        COALESCE(r.started_at, r.created_at) AS activity_at,
+        r.status AS status,
+        r.input_tokens AS input_tokens,
+        r.output_tokens AS output_tokens,
+        r.input_preview AS input_preview
+    FROM requests AS r
+    WHERE r.player IS NOT NULL AND TRIM(r.player) != ''
+),
+aggregated AS (
+    SELECT
+        player,
+        conversation,
+        COUNT(*) AS turn_count,
+        MIN(activity_at) AS first_activity_at,
+        MAX(activity_at) AS last_activity_at,
+        COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0) AS ok_count,
+        COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) AS error_count,
+        COALESCE(SUM(input_tokens), 0) AS input_tokens,
+        COALESCE(SUM(output_tokens), 0) AS output_tokens
+    FROM base
+    GROUP BY player, conversation
+),
+previews AS (
+    SELECT
+        player,
+        conversation,
+        input_preview,
+        ROW_NUMBER() OVER (
+            PARTITION BY player, conversation
+            ORDER BY activity_at ASC, id ASC
+        ) AS rn
+    FROM base
+    WHERE input_preview IS NOT NULL AND TRIM(input_preview) != ''
+)
+SELECT
+    a.player AS player,
+    a.conversation AS conversation,
+    a.turn_count AS turn_count,
+    a.first_activity_at AS first_activity_at,
+    a.last_activity_at AS last_activity_at,
+    a.ok_count AS ok_count,
+    a.error_count AS error_count,
+    a.input_tokens AS input_tokens,
+    a.output_tokens AS output_tokens,
+    p.input_preview AS title_preview
+FROM aggregated AS a
+LEFT JOIN previews AS p
+    ON p.player = a.player
+   AND p.conversation = a.conversation
+   AND p.rn = 1
+"""
+
+_SESSION_ORDER_SQL = """
+ORDER BY a.last_activity_at DESC, a.player ASC, a.conversation ASC
 """
 
 # 已是终态的行不能被后到的 ``running`` / ``incomplete`` 覆盖（span 批量导出
@@ -491,6 +563,101 @@ class AuditStore:
             "offset": offset,
         }
 
+    # -- 会话聚合 ---------------------------------------------------------
+    def list_sessions(
+        self,
+        *,
+        limit: int = DEFAULT_SESSION_LIMIT,
+        offset: int = 0,
+        player: str | None = None,
+    ) -> dict[str, Any]:
+        """按 ``(player, conversation)`` 聚合请求，返回会话列表。
+
+        - 归并依据现有 ``requests`` 行，不新增表或迁移。
+        - 同一会话的多轮仍各自是独立请求/trace；这里只提供会话级汇总。
+        - 空 / NULL conversation 统一归入 ``(default)`` 分组。
+        """
+
+        limit, offset = _sanitize_paging(limit, offset)
+        player = player.strip() if isinstance(player, str) and player.strip() else None
+
+        where, params = _session_where(player)
+        total_sql = (
+            "SELECT COUNT(*) FROM ("
+            "SELECT 1 FROM requests "
+            "WHERE player IS NOT NULL AND TRIM(player) != ''"
+        )
+        total_params: list[Any] = []
+        if player is not None:
+            total_sql += " AND player = ?"
+            total_params.append(player)
+        total_sql += (
+            " GROUP BY player, COALESCE(NULLIF(conversation, ''), '(default)'))"
+        )
+
+        rows_sql = (
+            _SESSION_BASE_SQL
+            + where
+            + _SESSION_ORDER_SQL
+            + " LIMIT ? OFFSET ?"
+        )
+        with self._lock:
+            total_row = self._conn.execute(total_sql, total_params).fetchone()
+            rows = self._conn.execute(
+                rows_sql, [*params, limit, offset]
+            ).fetchall()
+        return {
+            "items": [_session_row(row) for row in rows],
+            "total": int(total_row[0]) if total_row is not None else 0,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    def get_session(
+        self, player: str, conversation: str | None
+    ) -> dict[str, Any] | None:
+        """返回单个会话的汇总；没有匹配请求时返回 ``None``。"""
+
+        normalized = normalize_conversation(conversation)
+        if not player:
+            return None
+        sql = (
+            _SESSION_BASE_SQL
+            + " WHERE a.player = ? AND a.conversation = ? LIMIT 1"
+        )
+        with self._lock:
+            row = self._conn.execute(sql, (player, normalized)).fetchone()
+        return _session_row(row) if row is not None else None
+
+    def get_session_turns(
+        self, player: str, conversation: str | None
+    ) -> list[dict[str, Any]]:
+        """返回会话的轮次摘要，按开始时间升序（同一会话内一轮一个 request）。"""
+
+        normalized = normalize_conversation(conversation)
+        if normalized == DEFAULT_CONVERSATION_KEY:
+            condition = (
+                "(conversation IS NULL OR conversation = '' "
+                "OR conversation = '(default)')"
+            )
+        else:
+            condition = "conversation = ?"
+        params: list[Any] = [player] if normalized == DEFAULT_CONVERSATION_KEY else [
+            player,
+            normalized,
+        ]
+        sql = (
+            "SELECT id, player, conversation, status, started_at, ended_at, "
+            "duration_ms, input_tokens, output_tokens, error_code, "
+            "error_message, input_preview, output_text, trace_id, created_at "
+            "FROM requests "
+            f"WHERE player = ? AND {condition} "
+            "ORDER BY COALESCE(started_at, created_at) ASC, id ASC"
+        )
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [_turn_row(row) for row in rows]
+
     def stats(self) -> dict[str, Any]:
         with self._lock:
             row = self._conn.execute(
@@ -557,6 +724,94 @@ class AuditStore:
         return {"players": players, "providers": providers, "models": models}
 
 
+def _sanitize_paging(limit: Any, offset: Any) -> tuple[int, int]:
+    """把外部传入的分页参数收拢到安全范围。"""
+
+    try:
+        limit_value = int(limit)
+    except (TypeError, ValueError):
+        limit_value = DEFAULT_SESSION_LIMIT
+    try:
+        offset_value = int(offset)
+    except (TypeError, ValueError):
+        offset_value = 0
+    return max(1, min(limit_value, MAX_SESSION_LIMIT)), max(0, offset_value)
+
+
+def normalize_conversation(value: str | None) -> str:
+    """空 / NULL conversation 统一映射到 ``(default)`` 分组。"""
+
+    if value is None:
+        return DEFAULT_CONVERSATION_KEY
+    text = str(value)
+    return text if text else DEFAULT_CONVERSATION_KEY
+
+
+def _session_where(player: str | None) -> tuple[str, list[Any]]:
+    if player is None:
+        return "", []
+    return " WHERE a.player = ?", [player]
+
+
+def _compact_preview(
+    value: str | None, limit: int = SESSION_PREVIEW_CHARS
+) -> str | None:
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) > limit:
+        return text[:limit] + "…"
+    return text
+
+
+def _session_row(row: sqlite3.Row) -> dict[str, Any]:
+    conversation = normalize_conversation(row["conversation"])
+    raw_title = row["title_preview"]
+    title = (
+        raw_title.strip()
+        if isinstance(raw_title, str) and raw_title.strip()
+        else conversation
+    )
+    return {
+        "player": row["player"],
+        "conversation": conversation,
+        "title": title,
+        "turn_count": int(row["turn_count"] or 0),
+        "first_activity_at": row["first_activity_at"],
+        "last_activity_at": row["last_activity_at"],
+        "ok_count": int(row["ok_count"] or 0),
+        "error_count": int(row["error_count"] or 0),
+        "input_tokens": int(row["input_tokens"] or 0),
+        "output_tokens": int(row["output_tokens"] or 0),
+    }
+
+
+def _turn_row(row: sqlite3.Row) -> dict[str, Any]:
+    input_tokens = int(row["input_tokens"] or 0)
+    output_tokens = int(row["output_tokens"] or 0)
+    return {
+        "id": row["id"],
+        "run_id": row["id"],
+        "player": row["player"],
+        "conversation": normalize_conversation(row["conversation"]),
+        "status": row["status"] or "unknown",
+        "input_preview": row["input_preview"],
+        "output_preview": _compact_preview(row["output_text"]),
+        "started_at": row["started_at"],
+        "ended_at": row["ended_at"],
+        "duration_ms": row["duration_ms"],
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+        "error_code": row["error_code"],
+        "error_message": row["error_message"],
+        "trace_id": row["trace_id"] or "",
+        "created_at": row["created_at"],
+    }
+
+
 def _request_row(row: sqlite3.Row) -> dict[str, Any]:
     item = dict(row)
     for key in ("input_messages_json", "attributes_json"):
@@ -580,9 +835,14 @@ def iter_request_items(items: Iterable[Mapping[str, Any]]) -> list[dict[str, Any
 
 __all__ = [
     "AuditStore",
+    "DEFAULT_CONVERSATION_KEY",
     "DEFAULT_DB_PATH",
+    "DEFAULT_SESSION_LIMIT",
+    "MAX_SESSION_LIMIT",
     "MAX_TEXT_CHARS",
     "REQUEST_FIELDS",
+    "SESSION_PREVIEW_CHARS",
+    "normalize_conversation",
     "parse_json",
     "safe_json",
     "truncate",

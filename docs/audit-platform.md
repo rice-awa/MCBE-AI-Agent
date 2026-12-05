@@ -1,6 +1,7 @@
 # 本地审计平台
 
-把每次 Agent 运行（`host.chat.submit` 或游戏内 `AGENT 聊天` 触发的 `run_agent`）
+把每次 Agent 运行（`host.chat.submit` 或游戏内 `AI <内容>` / `AI 聊天 <内容>` /
+`@ai <内容>` 触发的 `run_agent`）
 的 trace、输入/输出消息、工具调用、token 用量、耗时与错误持久化到本地 SQLite，
 并提供一个实时 Web UI。数据默认只留在本机，不需要 `LOGFIRE_TOKEN`，也不占用
 产品端口 `8080`。
@@ -25,7 +26,8 @@ python cli.py serve
 python tools/audit_viewer.py
 ```
 
-打开 <http://127.0.0.1:8765>。在游戏里发一条 `AGENT 聊天 你好`，请求会在受理时
+打开 <http://127.0.0.1:8765>。在游戏里发一条 `AI 你好`（或 `AI 聊天 你好` /
+`@ai 你好`），请求会在受理时
 立即以 `running` 状态出现，结束后更新为 `ok` / `error`，SSE 会自动刷新。
 
 常用参数：
@@ -92,6 +94,21 @@ SQLite 三张表（`tools/audit/store.py`）：
 - provider 优先显示 Host 传入的 provider 实例名（`main` / `gemini` 等）；
   缺失时退回 instrumentation 的 `gen_ai.provider.name`。
 
+## 会话聚合
+
+审计仍以「一轮 Agent run = 一条 `requests` 行 = 一个 trace」为粒度；会话视图只是在
+查询层按 `(player, conversation)` 聚合同一玩家的多轮请求，不新增表，也不改变写入路径。
+
+- 归并键为请求行的 `player` + `conversation`；`conversation` 为空或 `NULL` 时归入
+  `(default)` 分组。没有 `player` 的请求（如异常数据）不参与会话聚合。
+- 标题取该会话中**最早一条非空** `input_preview`；没有输入内容时回落到 conversation id。
+- 汇总字段：轮次数、首次/最后活动时间、成功数、失败数、输入/输出 token 合计。
+- 排序：最后活动时间倒序；时间相同再用 `player`、`conversation` 升序，保证分页稳定。
+- 会话内轮次按 `COALESCE(started_at, created_at)` 升序返回；每轮仍带自己的 request id、
+  trace id、状态、错误码、耗时和 token。输出预览截断到 500 字符，完整正文用
+  `/api/requests/{id}` 查看。
+- 同一会话的多轮不会合并 trace；每轮仍是独立 trace，前端按 request id 去重展示。
+
 ## HTTP API
 
 | 方法 | 路径 | 说明 |
@@ -100,6 +117,8 @@ SQLite 三张表（`tools/audit/store.py`）：
 | GET | `/api/health` | 健康检查 |
 | GET | `/api/meta` | 数据库路径、facets（玩家/provider/模型）、统计 |
 | GET | `/api/stats` | 总数、成功/失败/运行中/未完成、平均与 P95 耗时、token 合计 |
+| GET | `/api/sessions` | 会话聚合列表；参数 `limit` `offset` `player`，返回 `{items,total,limit,offset}` |
+| GET | `/api/sessions/{player}/{conversation}` | 会话概要 + 轮次列表；路径参数需 URL 编码，无匹配时返回 404 |
 | GET | `/api/requests` | 分页列表；参数 `limit` `offset` `player` `status` `provider` `q` `min_duration_ms` `max_duration_ms` `since` `until` |
 | GET | `/api/requests/{id}` | 详情：`request` + `spans` + `events` + `messages` + `tools` + `chats` |
 | GET | `/api/requests/{id}/spans` | 单独取 trace span |
@@ -109,13 +128,20 @@ SQLite 三张表（`tools/audit/store.py`）：
 
 SSE 每 350ms 轮询 `events` 表，心跳 10 秒；事件帧带自增 `id`，浏览器断线重连时
 自动携带 `Last-Event-ID`，不会丢事件。跨进程同样有效，因为事件流存在 SQLite 里。
+会话视图会按 `request.started` / `request.updated` / `request.finished` 自动刷新会话列表
+和当前打开的会话时间线；同一 request 只渲染一次。
 
 ## 前端
 
 参考 Langfuse / LangSmith / Jaeger 的信息架构，单文件
 `tools/audit/static/index.html`（无构建链、无外部资源）：
 
-- 左侧：请求列表 + 状态 chip、玩家、时间范围、全文搜索；新请求通过 SSE 插入并高亮。
+- 顶部切换「会话 / 请求」；默认展示会话视图。
+- 会话视图：左侧为按最后活动时间倒序的会话卡片（标题、轮次数、成功/失败、token）；
+  右侧显示会话概要与轮次时间线，点击某一轮进入该 request 的 Overview / Messages /
+  Tools / Usage / Raw 详情，可返回会话。
+- 请求视图：左侧为原始请求列表 + 状态 chip、玩家、时间范围、全文搜索；新请求通过 SSE
+  插入并高亮。
 - 右侧五个分区：
   - **Overview**：请求元信息卡片 + trace 瀑布图（按 operation 着色，点击展开 span 属性/事件）；
   - **Messages**：按 role 渲染对话与 tool call/result；
@@ -133,10 +159,12 @@ pytest
 
 覆盖：
 
-- `tests/test_audit_store.py`：持久化、筛选分页、统计、事件游标、span 归属、终态保护；
+- `tests/test_audit_store.py`：持久化、筛选分页、统计、事件游标、span 归属、终态保护，
+  以及会话分组、标题选择、轮次顺序、`(default)` 分组、CJK、分页边界；
 - `tests/test_audit_exporter.py`：用真实 SDK `ReadableSpan` 验证成功/失败映射、
   消息与 token、工具计数、幂等、忽略 logfire span；
-- `tests/test_audit_api.py`：JSON API、静态页、404、SSE `Last-Event-ID` 续传；
+- `tests/test_audit_api.py`：JSON API、静态页、404、SSE `Last-Event-ID` 续传，
+  以及 `/api/sessions` 列表/筛选/分页、会话详情、URL 编码与原始请求视图保持；
 - `tests/test_audit_integration.py`：产品启动配置下真实 span 落库，以及
   `AgentApplication` 受理即写 `running`、结束写终态；
 - `tests/test_observability.py`：审计默认开启、环境变量覆盖、关闭开关、失败降级。

@@ -164,6 +164,182 @@ def test_stats_and_facets(tmp_path: Path) -> None:
         store.close()
 
 
+def _seed_session_requests(store: AuditStore) -> None:
+    rows = [
+        ("r1", "Steve", "c1", "ok", 100.0, 10, 4, "", None),
+        ("r2", "Steve", "c1", "error", 200.0, 5, 1, "第二个问题", "失败：请求超时"),
+        ("r3", "Steve", "c1", "ok", 150.0, 2, 2, "第一句", "第一次回答"),
+        ("r4", "Steve", None, "ok", 50.0, 1, 1, "默认会话", "默认回答"),
+        ("r5", "Alex", "c2", "running", 300.0, 0, 0, "", None),
+        ("r6", "Alex", "c2", "ok", 400.0, 3, 2, "later", "later answer"),
+        ("r7", "小明", "c-测试", "ok", 500.0, 7, 8, "你好", "你好！"),
+    ]
+    for rid, player, conversation, status, started, inp, out, preview, output in rows:
+        store.upsert_request(
+            rid,
+            {
+                "trace_id": f"t-{rid}",
+                "agent_call_id": rid,
+                "player": player,
+                "conversation": conversation,
+                "status": status,
+                "started_at": started,
+                "ended_at": started + 1,
+                "duration_ms": 1000.0,
+                "input_tokens": inp,
+                "output_tokens": out,
+                "input_preview": preview,
+                "output_text": output,
+            },
+        )
+
+
+def test_list_sessions_groups_aggregates_and_titles(tmp_path: Path) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    try:
+        _seed_session_requests(store)
+        # 没有玩家身份的请求不参与会话聚合。
+        store.upsert_request(
+            "orphan", {"trace_id": "t-orphan", "conversation": "c1"}
+        )
+
+        listing = store.list_sessions()
+        assert listing["total"] == 4
+        assert listing["limit"] == 50
+        assert listing["offset"] == 0
+        assert [
+            (item["player"], item["conversation"]) for item in listing["items"]
+        ] == [
+            ("小明", "c-测试"),
+            ("Alex", "c2"),
+            ("Steve", "c1"),
+            ("Steve", "(default)"),
+        ]
+
+        by_key = {
+            (item["player"], item["conversation"]): item
+            for item in listing["items"]
+        }
+        steve = by_key[("Steve", "c1")]
+        # 最早一条非空 input_preview 才是标题（r1 预览为空）。
+        assert steve["title"] == "第一句"
+        assert steve["turn_count"] == 3
+        assert steve["ok_count"] == 2
+        assert steve["error_count"] == 1
+        assert steve["input_tokens"] == 17
+        assert steve["output_tokens"] == 7
+        assert steve["first_activity_at"] == 100.0
+        assert steve["last_activity_at"] == 200.0
+
+        default = by_key[("Steve", "(default)")]
+        assert default["title"] == "默认会话"
+        assert default["turn_count"] == 1
+
+        chinese = by_key[("小明", "c-测试")]
+        assert chinese["title"] == "你好"
+        assert chinese["input_tokens"] == 7
+    finally:
+        store.close()
+
+
+def test_list_sessions_pagination_player_filter_and_paging_bounds(
+    tmp_path: Path,
+) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    try:
+        _seed_session_requests(store)
+
+        first_page = store.list_sessions(limit=1)
+        assert first_page["total"] == 4
+        assert first_page["limit"] == 1
+        assert [item["player"] for item in first_page["items"]] == ["小明"]
+
+        second_page = store.list_sessions(limit=2, offset=1)
+        assert second_page["total"] == 4
+        assert [item["player"] for item in second_page["items"]] == ["Alex", "Steve"]
+
+        steve = store.list_sessions(player="Steve")
+        assert steve["total"] == 2
+        assert {item["player"] for item in steve["items"]} == {"Steve"}
+
+        assert store.list_sessions(limit=0)["limit"] == 1
+        assert store.list_sessions(limit=9999)["limit"] == 200
+        assert store.list_sessions(offset=-5)["offset"] == 0
+        assert store.list_sessions(limit=10, offset=99)["items"] == []
+    finally:
+        store.close()
+
+
+def test_get_session_and_turns_order_previews_and_default_group(
+    tmp_path: Path,
+) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    try:
+        _seed_session_requests(store)
+        # 字面量 ``(default)`` 与 NULL conversation 归入同一个默认分组。
+        store.upsert_request(
+            "r8",
+            {
+                "trace_id": "t-r8",
+                "player": "Steve",
+                "conversation": "(default)",
+                "status": "ok",
+                "started_at": 60.0,
+                "input_tokens": 2,
+                "output_tokens": 2,
+                "input_preview": "字面默认",
+                "output_text": "字面默认回答",
+            },
+        )
+        long_output = "x" * 800
+        store.upsert_request(
+            "r9",
+            {
+                "trace_id": "t-r9",
+                "player": "Steve",
+                "conversation": "c1",
+                "status": "error",
+                "started_at": 250.0,
+                "output_text": long_output,
+                "error_code": "TIMEOUT",
+                "error_message": "请求超时",
+            },
+        )
+
+        session = store.get_session("Steve", "c1")
+        assert session is not None
+        assert session["turn_count"] == 4
+        assert session["title"] == "第一句"
+        assert store.get_session("Steve", "missing") is None
+        assert store.get_session("", "c1") is None
+
+        turns = store.get_session_turns("Steve", "c1")
+        assert [turn["id"] for turn in turns] == ["r1", "r3", "r2", "r9"]
+        assert turns[0]["run_id"] == "r1"
+        assert turns[0]["output_preview"] is None
+        assert turns[1]["output_preview"] == "第一次回答"
+        assert turns[1]["total_tokens"] == 4
+        assert turns[2]["status"] == "error"
+        assert turns[2]["output_preview"] == "失败：请求超时"
+        assert turns[3]["error_code"] == "TIMEOUT"
+        assert turns[3]["error_message"] == "请求超时"
+        assert turns[3]["output_preview"] is not None
+        assert turns[3]["output_preview"].endswith("…")
+        assert len(turns[3]["output_preview"]) == 501
+
+        default_turns = store.get_session_turns("Steve", "(default)")
+        assert [turn["id"] for turn in default_turns] == ["r4", "r8"]
+        assert all(turn["conversation"] == "(default)" for turn in default_turns)
+
+        # 空字符串 conversation 与 NULL 等价。
+        assert [turn["id"] for turn in store.get_session_turns("Steve", "")] == [
+            "r4",
+            "r8",
+        ]
+    finally:
+        store.close()
+
+
 def test_events_after_cursor_and_attach_spans(tmp_path: Path) -> None:
     store = AuditStore(tmp_path / "audit.sqlite3")
     try:

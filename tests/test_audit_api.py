@@ -8,6 +8,7 @@ import threading
 import time
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import urlopen
 
 import pytest
@@ -155,6 +156,158 @@ def test_static_page_and_404(audit_server) -> None:
     with pytest.raises(HTTPError) as missing:
         urlopen(f"{base}/api/requests/nope", timeout=5)
     assert missing.value.code == 404
+
+
+def _add_session_requests(store: AuditStore) -> None:
+    store.upsert_request(
+        "req-2",
+        {
+            "trace_id": "trace-2",
+            "agent_call_id": "req-2",
+            "player": "Steve",
+            "conversation": "conv-1",
+            "status": "error",
+            "started_at": 200.0,
+            "ended_at": 201.0,
+            "duration_ms": 500.0,
+            "input_tokens": 5,
+            "output_tokens": 1,
+            "input_preview": "第二个问题",
+            "output_text": "部分输出",
+            "error_code": "TIMEOUT",
+            "error_message": "请求超时",
+        },
+    )
+    store.upsert_request(
+        "req-3",
+        {
+            "trace_id": "trace-3",
+            "agent_call_id": "req-3",
+            "player": "Alex",
+            "conversation": "conv-2",
+            "status": "ok",
+            "started_at": 300.0,
+            "ended_at": 302.0,
+            "duration_ms": 100.0,
+            "input_tokens": 4,
+            "output_tokens": 2,
+            "input_preview": "另一个会话",
+            "output_text": "回答",
+        },
+    )
+
+
+def test_sessions_api_lists_filters_and_paginates(audit_server) -> None:
+    store, base = audit_server
+    _add_session_requests(store)
+
+    status, listing = _get_json(f"{base}/api/sessions")
+    assert status == 200
+    assert listing["total"] == 2
+    assert listing["limit"] == 50
+    assert listing["offset"] == 0
+    assert [
+        (item["player"], item["conversation"]) for item in listing["items"]
+    ] == [("Alex", "conv-2"), ("Steve", "conv-1")]
+
+    steve = listing["items"][1]
+    assert steve["title"] == "我现在在哪里？"
+    assert steve["turn_count"] == 2
+    assert steve["ok_count"] == 1
+    assert steve["error_count"] == 1
+    assert steve["input_tokens"] == 105
+    assert steve["output_tokens"] == 10
+
+    status, filtered = _get_json(
+        f"{base}/api/sessions?player=Steve&limit=1&offset=0"
+    )
+    assert status == 200
+    assert filtered["total"] == 1
+    assert filtered["limit"] == 1
+    assert [item["conversation"] for item in filtered["items"]] == ["conv-1"]
+
+    status, second_page = _get_json(f"{base}/api/sessions?limit=1&offset=1")
+    assert status == 200
+    assert second_page["total"] == 2
+    assert [item["conversation"] for item in second_page["items"]] == ["conv-1"]
+
+    status, bounded = _get_json(f"{base}/api/sessions?limit=9999&offset=-3")
+    assert status == 200
+    assert bounded["limit"] == 200
+    assert bounded["offset"] == 0
+
+    # 原始按请求视图保持不变。
+    status, requests = _get_json(f"{base}/api/requests?limit=10")
+    assert status == 200
+    assert requests["total"] == 3
+
+
+def test_session_detail_url_encoded_and_default_conversation(audit_server) -> None:
+    store, base = audit_server
+    _add_session_requests(store)
+    store.upsert_request(
+        "req-cn",
+        {
+            "trace_id": "trace-cn",
+            "player": "小明",
+            "conversation": "c-测试",
+            "status": "ok",
+            "started_at": 400.0,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "input_preview": "你好",
+            "output_text": "你好！",
+        },
+    )
+    store.upsert_request(
+        "req-default",
+        {
+            "trace_id": "trace-default",
+            "player": "Steve",
+            "conversation": None,
+            "status": "ok",
+            "started_at": 50.0,
+            "input_preview": "默认会话",
+        },
+    )
+
+    player = quote("小明", safe="")
+    conversation = quote("c-测试", safe="")
+    status, detail = _get_json(f"{base}/api/sessions/{player}/{conversation}")
+    assert status == 200
+    assert detail["session"]["player"] == "小明"
+    assert detail["session"]["conversation"] == "c-测试"
+    assert detail["session"]["title"] == "你好"
+    assert [turn["id"] for turn in detail["turns"]] == ["req-cn"]
+    assert detail["turns"][0]["output_preview"] == "你好！"
+
+    default_key = quote("(default)", safe="")
+    status, default_detail = _get_json(
+        f"{base}/api/sessions/Steve/{default_key}"
+    )
+    assert status == 200
+    assert default_detail["session"]["conversation"] == "(default)"
+    assert [turn["id"] for turn in default_detail["turns"]] == ["req-default"]
+
+    status, session_detail = _get_json(f"{base}/api/sessions/Steve/conv-1")
+    assert status == 200
+    assert session_detail["session"]["turn_count"] == 2
+    assert [turn["id"] for turn in session_detail["turns"]] == ["req-1", "req-2"]
+    assert session_detail["turns"][1]["status"] == "error"
+    assert session_detail["turns"][1]["output_preview"] == "部分输出"
+
+
+def test_session_detail_404(audit_server) -> None:
+    _, base = audit_server
+    with pytest.raises(HTTPError) as missing:
+        urlopen(f"{base}/api/sessions/Steve/missing", timeout=5)
+    assert missing.value.code == 404
+    body = json.loads(missing.value.read().decode("utf-8"))
+    assert body["error"] == "session not found"
+
+    with pytest.raises(HTTPError) as incomplete:
+        urlopen(f"{base}/api/sessions/Steve", timeout=5)
+    assert incomplete.value.code == 404
 
 
 def test_iter_event_payloads_replays_after_cursor(tmp_path: Path) -> None:

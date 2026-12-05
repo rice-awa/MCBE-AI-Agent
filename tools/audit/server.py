@@ -6,7 +6,10 @@
     GET  /api/meta                 数据库、facets、统计
     GET  /api/health
     GET  /api/stats
-    GET  /api/requests             分页 / 筛选
+    GET  /api/sessions             按 (player, conversation) 聚合的会话列表
+    GET  /api/sessions/{player}/{conversation}
+                                   会话概要 + 轮次时间线
+    GET  /api/requests             分页 / 筛选（原始按请求视图）
     GET  /api/requests/{id}        请求详情（request + spans + events + tools）
     GET  /api/requests/{id}/spans
     GET  /api/requests/{id}/events
@@ -176,6 +179,10 @@ def _handler_factory(store: AuditStore) -> type[BaseHTTPRequestHandler]:
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
             query = parse_qs(parsed.query)
+            # 会话详情的 player / conversation 可能含中文或 ``/``：按原始
+            # path 分段后逐段解码，避免先 unquote 再把 conversation 拆开。
+            raw_segments = [segment for segment in parsed.path.split("/") if segment]
+            decoded_segments = [unquote(segment) for segment in raw_segments]
             try:
                 if path in ("/", "/index.html"):
                     self._send(200, _index_html().encode("utf-8"), "text/html; charset=utf-8")
@@ -194,6 +201,32 @@ def _handler_factory(store: AuditStore) -> type[BaseHTTPRequestHandler]:
                     return
                 if path == "/api/stats":
                     self._json(store.stats())
+                    return
+                if path in ("/api/sessions", "/api/sessions/"):
+                    self._json(
+                        store.list_sessions(
+                            limit=_optional_int(_first(query, "limit"), 50),
+                            offset=_optional_int(_first(query, "offset"), 0),
+                            player=_first(query, "player"),
+                        )
+                    )
+                    return
+                if decoded_segments[:2] == ["api", "sessions"]:
+                    if len(decoded_segments) < 4:
+                        self._error(404, "session not found")
+                        return
+                    player = decoded_segments[2]
+                    conversation = unquote("/".join(raw_segments[3:]))
+                    session = store.get_session(player, conversation)
+                    if session is None:
+                        self._error(404, "session not found")
+                        return
+                    self._json(
+                        {
+                            "session": session,
+                            "turns": store.get_session_turns(player, conversation),
+                        }
+                    )
                     return
                 if path == "/api/requests":
                     self._json(
