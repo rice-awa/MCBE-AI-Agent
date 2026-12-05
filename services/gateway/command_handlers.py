@@ -180,8 +180,16 @@ class HostCommandHandlers:
         runtime = self._player(state, player_name)
         runtime.authenticated = True
         token = self._jwt.issue(player_name)
-        self._jwt.remember(player_name, token)
-        await self._reply(state, player_name, "登录成功", level="success")
+        if self._jwt.remember(player_name, token):
+            await self._reply(state, player_name, "登录成功", level="success")
+            return
+        # 当前连接仍保持登录，但令牌没有落盘，重连后无法自动恢复。
+        await self._reply(
+            state,
+            player_name,
+            "登录成功，但登录状态无法保存；重连后需要重新 #登录",
+            level="error",
+        )
 
     async def reply_not_logged_in(
         self, state: ConnectionState, *, player_name: str

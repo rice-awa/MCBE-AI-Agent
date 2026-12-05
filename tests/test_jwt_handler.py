@@ -83,7 +83,7 @@ def test_verify_password(tmp_path: Path) -> None:
 def test_remember_persists_v2_format_atomically(tmp_path: Path) -> None:
     handler, settings = _handler(tmp_path)
     token = handler.issue("Alice")
-    handler.remember("Alice", token)
+    assert handler.remember("Alice", token) is True
 
     path = Path(settings.storage.tokens_file)
     raw = json.loads(path.read_text(encoding="utf-8"))
@@ -92,6 +92,19 @@ def test_remember_persists_v2_format_atomically(tmp_path: Path) -> None:
     assert raw["players"]["Alice"]["updated_at"]
 
     # No temporary files leak out of the atomic write.
+    assert [item.name for item in tmp_path.iterdir()] == ["tokens.json"]
+
+
+def test_remember_reports_failed_persistence(tmp_path: Path) -> None:
+    # Point the token path at a directory so the atomic replace fails with OSError.
+    blocked = tmp_path / "tokens.json"
+    blocked.mkdir()
+    settings = Settings()
+    settings.storage.tokens_file = blocked
+    handler = JWTHandler(settings)
+
+    assert handler.remember("Alice", handler.issue("Alice")) is False
+    # No temporary file leaks out of the failed write.
     assert [item.name for item in tmp_path.iterdir()] == ["tokens.json"]
 
 

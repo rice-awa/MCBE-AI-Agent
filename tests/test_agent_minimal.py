@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -774,6 +775,74 @@ async def test_append_failure_is_reported_and_not_marked_ok(
     assert finished[-1]["code"] == "SESSION_ERROR"
     store = ConversationStore(settings.storage.conversations_dir)
     assert all(entry["message_count"] == 0 for entry in store.list("Alice"))
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_append_rolls_back_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling while the JSONL write is in flight must not leave a turn."""
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        yield "ok"
+
+    settings = _settings(tmp_path)
+    app = AgentApplication(
+        settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
+    )
+    finished: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "services.agent.application.record_request_finished",
+        lambda **kwargs: finished.append(kwargs),
+    )
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_append = app._store.append_turn
+
+    def blocking_append(*args: Any, **kwargs: Any) -> None:
+        entered.set()
+        release.wait(5)
+        # Simulate the worker finishing after the task was cancelled.
+        real_append(*args, **kwargs)
+
+    monkeypatch.setattr(app._store, "append_turn", blocking_append)
+
+    connection_id = uuid4()
+    collector = Collector()
+    submitted = app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="A1",
+        sink=collector,
+    )
+    assert submitted.response_id
+    await _wait_until(entered.is_set)
+
+    cancel_task = asyncio.create_task(app.cancel_player(connection_id, "Alice"))
+    await asyncio.sleep(0.05)  # let the cancellation reach the in-flight write
+    release.set()
+    await asyncio.wait_for(cancel_task, 5)
+
+    store = ConversationStore(settings.storage.conversations_dir)
+    entries = store.list("Alice")
+    assert entries
+    conversation = str(entries[0]["conversation_id"])
+    # The turn written after cancellation was removed, and the title recomputed.
+    assert store.recent_turns("Alice", conversation, 10) == []
+    assert [entry["message_count"] for entry in entries] == [0]
+    meta = store.get_meta("Alice", conversation)
+    assert meta is not None and meta["title"] == ""
+
+    # Audit reflects cancellation, never success, and no completion is emitted.
+    assert finished, "a terminal audit record is required"
+    assert all(record.get("success") is not True for record in finished)
+    assert finished[-1]["code"] == "CANCELLED"
+    assert collector.terminals() == []
     await app.shutdown()
 
 

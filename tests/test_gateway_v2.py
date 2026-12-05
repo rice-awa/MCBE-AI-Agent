@@ -89,8 +89,9 @@ class FakeJWT:
     def verify(self, player_name: str, token: str) -> bool:
         return self.tokens.get(player_name) == token
 
-    def remember(self, player_name: str, token: str) -> None:
+    def remember(self, player_name: str, token: str) -> bool:
         self.tokens[player_name] = token
+        return True
 
     def restore(self, player_name: str) -> str | None:
         return self.tokens.get(player_name)
@@ -109,6 +110,13 @@ class FakeJWT:
 
     def cleanup_expired(self) -> int:
         return 0
+
+
+class FailingRememberJWT(FakeJWT):
+    """Fake whose token cannot be persisted even though login authenticates."""
+
+    def remember(self, player_name: str, token: str) -> bool:
+        return False
 
 
 class FakeAgentApp:
@@ -885,6 +893,29 @@ async def test_login_success_and_failure():
     assert sessions.player(other, "Bob").authenticated is False
     assert "Bob" not in jwt.tokens
     assert any("密码错误" in line for line in _command_lines(sent))
+
+
+@pytest.mark.asyncio
+async def test_login_warns_when_token_cannot_be_persisted():
+    settings = Settings(dev_mode=False)
+    sessions = HostSessionStore()
+    buses = EventBusRegistry()
+    cid = uuid4()
+    sessions.create(cid)
+    sent: list[str] = []
+    state = _state(cid, sent)
+    handlers = _handlers(
+        settings, sessions, buses, FakeAgentApp(), jwt=FailingRememberJWT("pw")
+    )
+
+    await handlers.handle_login(state, "pw", player_name="Alice")
+
+    # Authentication for this connection still succeeds...
+    assert sessions.player(cid, "Alice").authenticated is True
+    assert handlers.check_auth(state, "Alice") is True
+    # ...but the player is told the persisted login is unavailable.
+    lines = _command_lines(sent)
+    assert any("无法保存" in line and "#登录" in line for line in lines)
 
 
 @pytest.mark.asyncio

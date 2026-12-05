@@ -103,14 +103,17 @@ class JWTHandler:
             return False
         return payload.get("sub") == name
 
-    def remember(self, player_name: str, token: str) -> None:
-        """保存玩家令牌并立即落盘。"""
+    def remember(self, player_name: str, token: str) -> bool:
+        """保存玩家令牌并立即落盘；返回是否真正写入磁盘。"""
         name = player_name.strip()
         if not name or not token:
-            return
+            return False
         self._players[name] = {"token": token, "updated_at": _now_iso()}
-        self._save_tokens()
+        if not self._save_tokens():
+            logger.warning("token_persist_failed", player_name=name)
+            return False
         logger.info("token_saved", player_name=name)
+        return True
 
     def restore(self, player_name: str) -> str | None:
         """返回该玩家持久化的令牌（不校验是否过期）。"""
@@ -202,12 +205,14 @@ class JWTHandler:
         self._players = cleaned
         logger.info("tokens_loaded", count=len(cleaned))
 
-    def _save_tokens(self) -> None:
-        self.token_file.parent.mkdir(parents=True, exist_ok=True)
+    def _save_tokens(self) -> bool:
+        """原子写入令牌文件；失败时返回 False 并清理临时文件。"""
+
         temp_path = self.token_file.with_name(
             f".{self.token_file.name}.{os.getpid()}.tmp"
         )
         try:
+            self.token_file.parent.mkdir(parents=True, exist_ok=True)
             with open(temp_path, "w", encoding="utf-8") as handle:
                 json.dump(
                     {"version": _TOKEN_FILE_VERSION, "players": self._players},
@@ -218,11 +223,13 @@ class JWTHandler:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temp_path, self.token_file)
-            logger.debug("tokens_saved", count=len(self._players))
         except OSError as exc:
             logger.error("save_tokens_error", error_type=type(exc).__name__)
             with suppress(OSError):
                 temp_path.unlink(missing_ok=True)
+            return False
+        logger.debug("tokens_saved", count=len(self._players))
+        return True
 
 
 __all__ = ["JWTHandler"]

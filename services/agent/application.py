@@ -20,8 +20,10 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from pydantic_ai import ModelSettings
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import Model
 
+from config.logging import get_logger
 from config.observability import record_request_finished, record_request_start
 from config.settings import ProviderConfig, Settings
 from services.agent.agent_core import RunOutcome, build_agent, run_agent, sanitize_error
@@ -38,6 +40,8 @@ from services.agent.events import (
 from services.agent.history import ConversationStore
 from services.agent.providers import ModelRegistry
 from services.agent.tools import AgentDeps
+
+logger = get_logger(__name__)
 
 PlayerKey = tuple[UUID, str]
 ModelFactory = Callable[[ProviderConfig], Model]
@@ -187,6 +191,10 @@ class AgentApplication:
         player_key: PlayerKey = (connection_id, player_name)
         provider_label = provider_name or self._settings.default_provider
         audit_finished = False
+        terminal_sent = False
+        # 已写入 JSONL、但尚未记录终态/发出终止事件的轮次；取消时需要回滚。
+        turn_run_id: str | None = None
+        conversation = conversation_id
         streamed: list[str] = []
 
         async def capture_sink(event: Any) -> None:
@@ -247,69 +255,20 @@ class AgentApplication:
                     provider_name=provider_label,
                 )
 
-                # 先落审计终态：失败也保留已流出的部分输出。
-                record_request_finished(
-                    request_id=response_id,
-                    success=outcome.success,
-                    text=outcome.text if outcome.success else outcome.partial_text,
-                    usage=outcome.usage if outcome.success else None,
-                    code=outcome.error_code,
-                    message=outcome.error_message,
-                )
-                audit_finished = True
-
-                # 断线/取消/切换会话后旧结果不得写回，也不得再发事件。
-                if self._is_stale(player_key, generation):
-                    return
-
-                if outcome.success:
-                    # 只有成功的整轮才追加 JSONL；失败不修改历史。
-                    try:
-                        await asyncio.to_thread(
-                            self._store.append_turn,
-                            player_name,
-                            conversation,
-                            run_id=response_id,
-                            user=text,
-                            assistant=outcome.text,
-                            usage=outcome.usage,
-                            messages=outcome.messages,
-                        )
-                    except Exception as exc:  # noqa: BLE001 - 持久化失败是明确失败
-                        # 落盘失败时不能把审计留成 ``ok``：本轮没有进入会话历史。
-                        message = sanitize_error(exc)
-                        record_request_finished(
-                            request_id=response_id,
-                            success=False,
-                            text=outcome.text,
-                            code="SESSION_ERROR",
-                            message=message,
-                        )
-                        if not self._is_stale(player_key, generation):
-                            await self._emit(
-                                sink,
-                                RunFailed(
-                                    player_name=player_name,
-                                    conversation_id=conversation,
-                                    response_id=response_id,
-                                    code="SESSION_ERROR",
-                                    message="无法保存对话记录，请稍后重试",
-                                ),
-                            )
-                        return
+                # 失败/超时/使用量超限：立即记录失败终态，部分输出进入审计。
+                if not outcome.success:
+                    record_request_finished(
+                        request_id=response_id,
+                        success=False,
+                        text=outcome.partial_text,
+                        code=outcome.error_code,
+                        message=outcome.error_message,
+                    )
+                    audit_finished = True
+                    # 断线/取消/切换会话后旧结果不得再发事件。
                     if self._is_stale(player_key, generation):
                         return
-                    await self._emit(
-                        sink,
-                        RunCompleted(
-                            player_name=player_name,
-                            conversation_id=conversation,
-                            response_id=response_id,
-                            text=outcome.text,
-                            usage=dict(outcome.usage),
-                        ),
-                    )
-                else:
+                    terminal_sent = True
                     await self._emit(
                         sink,
                         RunFailed(
@@ -320,7 +279,98 @@ class AgentApplication:
                             message=outcome.error_message or "模型调用失败",
                         ),
                     )
+                    return
+
+                # 成功文本在写盘成功前不算完成：切换会话/取消后不得落盘。
+                if self._is_stale(player_key, generation):
+                    record_request_finished(
+                        request_id=response_id,
+                        success=False,
+                        text=outcome.text,
+                        code="CANCELLED",
+                        message="本次请求已取消",
+                    )
+                    audit_finished = True
+                    return
+
+                # 只有成功的整轮才追加 JSONL；失败不修改历史。
+                committed, append_error = await self._commit_turn(
+                    player_name=player_name,
+                    conversation_id=conversation,
+                    run_id=response_id,
+                    user=text,
+                    assistant=outcome.text,
+                    usage=outcome.usage,
+                    messages=outcome.messages,
+                )
+                if not committed:
+                    # 落盘失败时审计不能被留成 ``ok``：本轮没有进入会话历史。
+                    record_request_finished(
+                        request_id=response_id,
+                        success=False,
+                        text=outcome.text,
+                        code="SESSION_ERROR",
+                        message=append_error or "无法保存对话记录",
+                    )
+                    audit_finished = True
+                    if not self._is_stale(player_key, generation):
+                        terminal_sent = True
+                        await self._emit(
+                            sink,
+                            RunFailed(
+                                player_name=player_name,
+                                conversation_id=conversation,
+                                response_id=response_id,
+                                code="SESSION_ERROR",
+                                message="无法保存对话记录，请稍后重试",
+                            ),
+                        )
+                    return
+
+                turn_run_id = response_id
+
+                # 写盘后才发现会话已切换/取消：回滚该轮，审计与磁盘保持一致。
+                if self._is_stale(player_key, generation):
+                    await self._rollback_turn(
+                        player_name, conversation, response_id
+                    )
+                    turn_run_id = None
+                    record_request_finished(
+                        request_id=response_id,
+                        success=False,
+                        text=outcome.text,
+                        code="CANCELLED",
+                        message="本次请求已取消",
+                    )
+                    audit_finished = True
+                    return
+
+                # JSONL 已提交后才把审计标成成功，成功只记录这一次。
+                record_request_finished(
+                    request_id=response_id,
+                    success=True,
+                    text=outcome.text,
+                    usage=outcome.usage,
+                )
+                audit_finished = True
+                turn_run_id = None
+                terminal_sent = True
+                await self._emit(
+                    sink,
+                    RunCompleted(
+                        player_name=player_name,
+                        conversation_id=conversation,
+                        response_id=response_id,
+                        text=outcome.text,
+                        usage=dict(outcome.usage),
+                    ),
+                )
         except asyncio.CancelledError:
+            # 写入已提交但终态尚未记录：回滚该轮，避免取消的轮次留在 JSONL。
+            if turn_run_id is not None:
+                await self._rollback_turn(
+                    player_name, conversation, turn_run_id
+                )
             if not audit_finished:
                 record_request_finished(
                     request_id=response_id,
@@ -329,13 +379,14 @@ class AgentApplication:
                     code="CANCELLED",
                     message="本次请求已取消",
                 )
-            if not self._is_stale(player_key, generation):
+            if not terminal_sent and not self._is_stale(player_key, generation):
+                terminal_sent = True
                 await self._emit(
                     sink,
                     RunFailed(
                         player_name=player_name,
                         conversation_id=self._active.get(
-                            player_key, conversation_id
+                            player_key, conversation
                         ),
                         response_id=response_id,
                         code="CANCELLED",
@@ -344,6 +395,10 @@ class AgentApplication:
                 )
             raise
         except Exception as exc:  # noqa: BLE001 - 转为脱敏终态
+            if turn_run_id is not None:
+                await self._rollback_turn(
+                    player_name, conversation, turn_run_id
+                )
             if not audit_finished:
                 record_request_finished(
                     request_id=response_id,
@@ -352,7 +407,8 @@ class AgentApplication:
                     code="LLM_ERROR",
                     message=sanitize_error(exc),
                 )
-            if not self._is_stale(player_key, generation):
+            if not terminal_sent and not self._is_stale(player_key, generation):
+                terminal_sent = True
                 await self._emit(
                     sink,
                     RunFailed(
@@ -365,6 +421,73 @@ class AgentApplication:
                 )
         finally:
             self._pending[player_key] = max(0, self._pending.get(player_key, 1) - 1)
+
+    async def _commit_turn(
+        self,
+        *,
+        player_name: str,
+        conversation_id: str,
+        run_id: str,
+        user: str,
+        assistant: str,
+        usage: dict[str, int] | None,
+        messages: list[ModelMessage],
+    ) -> tuple[bool, str | None]:
+        """Append one successful turn; cancellation-safe.
+
+        ``asyncio.to_thread`` cannot interrupt a running write, so on
+        cancellation we wait for the worker to finish and roll the turn back
+        before re-raising.  Returns ``(committed, error_message)``; failures are
+        reported instead of raised so the caller can record an explicit
+        ``SESSION_ERROR`` terminal state.
+        """
+
+        append_task = asyncio.create_task(
+            asyncio.to_thread(
+                self._store.append_turn,
+                player_name,
+                conversation_id,
+                run_id=run_id,
+                user=user,
+                assistant=assistant,
+                usage=usage,
+                messages=messages,
+            )
+        )
+        try:
+            # ``shield`` keeps the worker alive when this task is cancelled; we
+            # observe it below and undo the write instead of losing track of it.
+            await asyncio.shield(append_task)
+        except asyncio.CancelledError:
+            try:
+                await append_task
+            except Exception:  # noqa: BLE001 - append failure still needs rollback
+                pass
+            finally:
+                await self._rollback_turn(
+                    player_name, conversation_id, run_id
+                )
+            raise
+        except Exception as exc:  # noqa: BLE001 - persist failure is explicit
+            return False, sanitize_error(exc)
+        return True, None
+
+    async def _rollback_turn(
+        self, player_name: str, conversation_id: str, run_id: str
+    ) -> None:
+        """Remove a turn that must not survive (cancelled/stale); no-op if absent."""
+
+        try:
+            await asyncio.to_thread(
+                self._store.remove_turn, player_name, conversation_id, run_id
+            )
+        except Exception:  # noqa: BLE001 - rollback is best effort
+            logger.warning(
+                "conversation_turn_rollback_failed",
+                player_name=player_name,
+                conversation_id=conversation_id,
+                run_id=run_id,
+            )
 
     # -- 会话 -------------------------------------------------------------
     async def ensure_session(self, connection_id: UUID, player_name: str) -> str:

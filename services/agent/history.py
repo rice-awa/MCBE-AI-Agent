@@ -254,6 +254,55 @@ class ConversationStore:
             new_lines.append(json.dumps(turn, ensure_ascii=False) + "\n")
             self._write_lines(path, new_lines)
 
+    def remove_turn(
+        self, player_name: str, conversation_id: str, run_id: str
+    ) -> bool:
+        """Remove the last turn with ``run_id``; return whether one was removed.
+
+        Used to roll back a turn whose run was cancelled or discarded after the
+        write started.  Missing files, corrupt lines and absent ``run_id`` are
+        all tolerated.  The meta title is recomputed from the first remaining
+        user turn and ``updated_at`` is refreshed.
+        """
+
+        with self._player_lock(player_name):
+            path = self._conversation_path(player_name, conversation_id)
+            lines = self._read_lines(path)
+            meta = self._read_meta(path, lines)
+            if meta is None:
+                return False
+
+            body = lines[1:]
+            removed = False
+            for index in range(len(body) - 1, -1, -1):
+                raw = _parse_line(body[index])
+                if (
+                    raw is not None
+                    and raw.get("kind") == "turn"
+                    and raw.get("run_id") == run_id
+                ):
+                    del body[index]
+                    removed = True
+                    break
+            if not removed:
+                return False
+
+            title = ""
+            for line in body:
+                raw = _parse_line(line)
+                if raw is None or raw.get("kind") != "turn":
+                    continue
+                user = str(raw.get("user") or "")
+                if user.strip():
+                    title = _truncate_title(user)
+                    break
+
+            meta["title"] = title
+            meta["updated_at"] = _now_iso()
+            new_lines = [json.dumps(meta, ensure_ascii=False) + "\n", *body]
+            self._write_lines(path, new_lines)
+            return True
+
     def load(self, player_name: str, conversation_id: str) -> _MessageList:
         """Return all valid turn messages concatenated in file order."""
 
