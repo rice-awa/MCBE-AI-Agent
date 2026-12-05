@@ -109,6 +109,9 @@
 - 会话标题取该会话最早一条请求的 `input_preview`；无输入时回落到 conversation id。
 - 同一会话的多轮不再作为多条顶层重复记录展示；每轮仍是一个独立 trace。
 - 失败轮次在时间线中显示失败状态；部分输出在轮次详情中可见。
+- 前端实现允许使用 React 19 + Ant Design 6 + Vite 构建链，但构建产物必须是可由现有
+  stdlib `tools/audit/server.py` 原样返回的单个 `tools/audit/static/index.html`；运行时
+  不得新增 Node 服务，也不得依赖 CDN 或外部静态资源。SQLite、`/api/*` 与 SSE 契约不变。
 
 ### R7. DDUI 同步
 
@@ -138,6 +141,7 @@
 - [ ] 每轮成功聊天后 JSONL 增加一行；流式失败/超时/断线取消不增加行，下一次成功轮次仍基于上次成功历史。
 - [ ] 失败请求在审计中显示 `error` 且包含错误码/消息；如有部分输出，详情中可见。
 - [ ] 审计前端以会话列表为主视图；同一会话的多轮显示在一个会话下，每轮对应一个 trace；不出现同一轮重复多条记录。
+- [ ] 审计前端由 `tools/audit/web/` 构建为单个 `tools/audit/static/index.html`，由现有 stdlib `server.py` 原样返回；产物无外部 script/stylesheet URL，运行时不需要 Node；`pnpm typecheck` 与 `pnpm build` 通过。
 - [ ] DDUI 打开时显示宿主当前 active 会话的历史；游戏内 `AI 对话 new` 后重新打开面板不再显示旧历史。
 - [ ] `pytest`、`cd MCBE-AI-Agent-addon && pnpm test`、`pnpm build` 通过；未实机验证项明确标注。
 - [ ] 全仓搜索不到 `AGENT 聊天`、`AGENT 对话`、`continuous_mode`、`AGENT 保存`、`AGENT 上下文`、`sessionFiles` 的活引用（历史归档/CHANGELOG 除外）。
@@ -151,7 +155,11 @@
 - 不把多轮合并成一个 trace；trace 粒度仍为一轮。
 - 不做自动摘要、向量记忆、写世界工具或审批。
 - 不做 JSONL 自动压缩/轮转。
-- 不引入 Web 框架；审计前端继续使用 stdlib HTTP + 单页静态文件。
+- ~~不引入 Web 框架；审计前端继续使用 stdlib HTTP + 单页静态文件。~~
+  **已被本任务的新决策取代**：允许 React 19 + Ant Design 6 + Vite 构建链；运行时仍由
+  stdlib HTTP 提供单个静态 `index.html`，不新增 Node 服务，不依赖 CDN。
+- 不新增或替换审计后端服务：继续使用 stdlib HTTP + SQLite 与现有 `/api/*` 契约；前端
+  构建链只用于生成静态产物。
 
 ## Risks and Deferred Items
 

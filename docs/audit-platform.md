@@ -133,23 +133,53 @@ SSE 每 350ms 轮询 `events` 表，心跳 10 秒；事件帧带自增 `id`，�
 
 ## 前端
 
-参考 Langfuse / LangSmith / Jaeger 的信息架构，单文件
-`tools/audit/static/index.html`（无构建链、无外部资源）：
+### 架构与构建
 
-- 顶部切换「会话 / 请求」；默认展示会话视图。
+审计前端是 React 19 + Ant Design 6 的单页应用，源码在 `tools/audit/web/`，由
+Vite + `vite-plugin-singlefile` 构建成**一个** `tools/audit/static/index.html`：
+
+- 构建产物内联全部 JS/CSS，不引用 CDN 或外部 asset；运行时不需要 Node，也不需要给
+  stdlib `server.py` 增加静态资源路由。
+- `tools/audit/server.py` 仍然只返回 `static/index.html`，`/api/*` 与 SSE 路径不变。
+- 提交的 `static/index.html` 是构建产物，不要手改；修改 UI 请改 `tools/audit/web/src/**`
+  后重新构建。
+- `ConfigProvider` 使用 `zhCN` locale 与 Ant Design 主题算法；深色/浅色选择写入
+  `localStorage`，首次访问跟随 `prefers-color-scheme`。
+
+开发与构建（Node.js 22+、pnpm 11+）：
+
+```bash
+cd tools/audit/web
+pnpm install
+pnpm dev          # http://127.0.0.1:5174，/api 代理到 127.0.0.1:8765
+pnpm typecheck    # tsc --noEmit
+pnpm build        # 类型检查 + 生成 ../static/index.html
+```
+
+开发时先启动 `python tools/audit_viewer.py`（或 `python cli.py serve --audit`）提供 API，
+再开 `pnpm dev`。`pnpm build` 的输出会覆盖 `tools/audit/static/index.html`，提交前确认
+`pnpm typecheck` 与 `pnpm build` 都通过。
+
+### 信息架构
+
+参考 Langfuse / LangSmith / Jaeger 的信息架构：
+
+- 顶部切换「会话 / 请求」；默认展示会话视图；SSE 连接状态以 Badge 显示。
 - 会话视图：左侧为按最后活动时间倒序的会话卡片（标题、轮次数、成功/失败、token）；
   右侧显示会话概要与轮次时间线，点击某一轮进入该 request 的 Overview / Messages /
   Tools / Usage / Raw 详情，可返回会话。
-- 请求视图：左侧为原始请求列表 + 状态 chip、玩家、时间范围、全文搜索；新请求通过 SSE
-  插入并高亮。
+- 请求视图：左侧为原始请求表格 + 状态 chip、玩家、时间范围、全文搜索；新请求通过 SSE
+  插入并短暂高亮。
 - 右侧五个分区：
-  - **Overview**：请求元信息卡片 + trace 瀑布图（按 operation 着色，点击展开 span 属性/事件）；
+  - **Overview**：请求元信息 + trace 瀑布图（按 operation 着色，点击展开 span 属性/事件）；
   - **Messages**：按 role 渲染对话与 tool call/result；
   - **Tools**：工具名、状态、耗时、参数与结果；
   - **Usage**：token 汇总与每次模型调用明细；
   - **Raw JSON**：完整详情，可复制。
-- 深色/浅色主题（跟随系统，可手动切换并记住）；窄屏自动上下堆叠。
-- 所有动态文本都用 `textContent` / DOM API 写入，不使用用户数据拼接 `innerHTML`。
+- 深色/浅色主题（跟随系统，可手动切换并记住）；窄屏（<992px）左侧列表收进 `Drawer`，
+  表格使用横向滚动，不产生整页横向溢出。
+- 所有动态文本都通过 React children 渲染（默认转义），不使用
+  `dangerouslySetInnerHTML`，也不把用户数据拼进 HTML 字符串。
 
 ## 测试
 
@@ -169,6 +199,17 @@ pytest
   `AgentApplication` 受理即写 `running`、结束写终态；
 - `tests/test_observability.py`：审计默认开启、环境变量覆盖、关闭开关、失败降级。
 
+涉及前端源码时额外运行：
+
+```bash
+cd tools/audit/web
+pnpm typecheck
+pnpm build
+```
+
+提交的 `static/index.html` 必须与源码构建结果一致；构建产物应保持单文件，不出现外部
+`<script src>` 或 `<link rel="stylesheet">` URL。
+
 ## 文件
 
 | 文件 | 作用 |
@@ -178,7 +219,9 @@ pytest
 | `tools/audit/span_mapping.py` | `ReadableSpan` -> 请求/span 记录 |
 | `tools/audit/exporter.py` | `SpanExporter` + `BatchSpanProcessor` 工厂 |
 | `tools/audit/server.py` | stdlib HTTP API + SSE |
-| `tools/audit/static/index.html` | 单页前端 |
+| `tools/audit/static/index.html` | 构建后的单文件前端（提交，勿手改） |
+| `tools/audit/web/` | React + Ant Design 前端源码、Vite 配置与 pnpm 锁文件 |
+| `tools/audit/web/src/` | 页面、API 客户端、主题与组件 |
 | `config/observability.py` | 审计默认接入、请求开始/结束记录 |
 
 ## 限制
