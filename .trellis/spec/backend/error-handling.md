@@ -7,8 +7,11 @@
 - `SubmitResult`（`services/agent/events.py`）：`ok` / `busy` / `rejected(reason)`。
 - `SessionResult`：`ok` + `action` + `data`，失败时带 `error: {code, message}`。
 - `RunOutcome`（`services/agent/agent_core.py`）：一次运行的唯一终态，成功时带文本、
-  compact usage `{i,o}` 与新消息；失败时带 `error_code` / `error_message`。
-  典型 code：`TIMEOUT`、`USAGE_LIMIT`、`LLM_ERROR`、`NO_RESULT`。
+  compact usage `{i,o}` 与新消息；失败时带 `error_code` / `error_message` 与
+  `partial_text`（已流出的部分文本）。典型 code：`TIMEOUT`、`USAGE_LIMIT`、
+  `LLM_ERROR`、`NO_RESULT`。
+- 失败/超时/取消轮次**不写** JSONL，也不修改内存上下文；`partial_text` 只进入审计
+  （`status=error` + `output_text`），下次成功轮次仍基于上次成功历史。
 - `host.*` 能力失败返回 `{"ok": false, "error": {"code", "message"}}`，错误 code 稳定、
   面向程序而非用户原文。
 

@@ -21,15 +21,16 @@ text framing；不要把 persistence `2` 写成已接入官方 DDUI API。
   "activeConversationId": "default",
   "conversations": [
     {
-      "id": "default",
-      "shortId": 0,
+      "id": "c-1a2b3c4d",
+      "numericId": 1,
+      "shortLabel": "",
       "title": "",
       "history": [],
       "lastActiveAt": 0
     }
   ],
-  "conversationOrder": ["default"],
-  "settings": { "autoSaveHistory": true, "showToolEvents": false, "defaultDelivery": "tellraw" },
+  "conversationOrder": ["c-1a2b3c4d"],
+  "settings": { "showToolEvents": false },
   "stats": { "...": 0 },
   "bridgeStatus": "disconnected"
 }
@@ -49,6 +50,17 @@ text framing；不要把 persistence `2` 写成已接入官方 DDUI API。
 - 面板关闭时仍消费 `host.events`，通过加载-更新-保存持久状态写历史；活跃 UI 与持久状态
   两条路径**互斥**，确保 usage 只计一次。
 - `tool.status` 只影响预览，不写入历史。
+
+## 宿主会话同步
+
+- `syncActiveConversation(player, uiState)`：`list` → 找 active → `history`；用返回的
+  messages **整体替换**该 bucket 的 history（不追加，避免重复）。
+- 打开 DDUI 前必须 `await` 同步；失败时保留本地缓存并显示桥接状态提示。
+- Host 可达但没有 active 会话（新连接首次交互前）：显示空的「新对话」视图，不把上次
+  连接的旧会话当作当前会话；旧会话仍可从列表 `resume`。
+- `session.changed` 更新 active 并异步重新拉取 history；`text.done` / `text.failed`
+  后也重新拉取。失败轮次不在 Host history 中，Addon 保留本地错误行。
+- 数字 ID 只用于展示（`#<numeric_id>`）；会话身份始终使用完整 `conversation_id`。
 
 ## 测试
 

@@ -50,10 +50,13 @@ export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
 ```json
 {
   "player_name": "Steve",
-  "conversation_id": "default",
+  "conversation_id": "c-1a2b3c4d",
   "message": "你好"
 }
 ```
+
+`conversation_id` 只是建议值，可省略；Host 始终使用本连接的 active 会话（为空则先
+`ensure_session`），客户端不能通过它劫持别人的会话。不要发送 `"default"` 占位。
 
 响应：
 
@@ -72,22 +75,28 @@ export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
 
 ### host.session.request
 
-请求字段：`player_name`（必填）、`action`、可选 `conversation_id`、`session_id`。
-`action` 支持 `list` / `new` / `switch` / `save` / `restore` / `delete` / `clear` /
-`status` / `saved`。
+请求字段：`player_name`（必填）、`action`、可选 `conversation_id`。
+`action` 只支持 `list` / `new` / `clear` / `resume` / `history`；`switch`、`save`、
+`restore`、`delete`、`status`、`saved`、`session_id` 已删除。
 
-响应：
+- `list` → `data: {active_conversation_id, conversations: [{id, conversation_id,
+  numeric_id, short_id, title, message_count, is_active, updated_at}]}`。
+- `new` / `clear` → 创建并切换到新的空会话，`data` 至少含 `conversation_id`、
+  `numeric_id`、`title`；旧会话保留。
+- `resume` → 接受完整 `conversation_id` 或数字 ID，切换到该会话。
+- `history` → `data: {conversation_id, numeric_id, title, messages: [{role:
+  "user"|"assistant", content, created_at}]}`；按时间升序、纯文本、最多最近 20 轮；
+  空会话返回 `ok: true` + `messages: []`。
 
 ```json
 {
   "ok": true,
-  "action": "switch",
-  "data": { "...": "..." }
+  "action": "history",
+  "data": { "conversation_id": "c-1a2b3c4d", "numeric_id": 2, "title": "你好", "messages": [] }
 }
 ```
 
-失败：`ok: false`，`error: {code, message}`。`switch` 必须显式携带非空
-`conversation_id`；`default` 是合法 ID，不是"字段缺失"哨兵。
+失败：`ok: false`，`error: {code, message}`，code 稳定（如 `NOT_FOUND`）。
 
 ## host.events 事件
 
@@ -97,10 +106,10 @@ export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
 | type | 关键字段 | 说明 |
 |---|---|---|
 | `text.delta` | `text` | 流式增量；Addon 累加并刷新预览 |
-| `text.done` | `text`（完整文本）、`usage: {i,o}` | 终止事件；只出现一次，写入历史与统计 |
-| `text.failed` | `code`、`message` | 终止事件；显示错误并写一条 system 历史 |
+| `text.done` | `text`（完整文本）、`usage: {i,o}` | 终止事件；Host **先追加 JSONL 再发送**，Addon 收到后回拉 `history` |
+| `text.failed` | `code`、`message` | 终止事件；显示错误并写一条本地 system 行；失败轮次不在 Host history 中 |
 | `tool.status` | `tool_name`、`state`（`started`/`completed`/`failed`） | 工具执行进度 |
-| `session.changed` | `data`（含 `id`、`title`、`short_id` 等） | 会话元数据变化 |
+| `session.changed` | `player_name`、`conversation_id`、`numeric_id`、`title`、`data` | 会话切换；游戏内命令与 DDUI 请求都会发布 |
 | `notice` | `message`、`level` | 服务端提示，直接发给玩家 |
 
 接收端约束：

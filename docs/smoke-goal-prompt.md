@@ -47,20 +47,19 @@
 
 #### Phase 1 单玩家基线
 
-自主完成：`/wsserver` → `#登录 <密码>` → `AGENT 聊天 你好`。确认登录失败有明确提示、聊天有流式回复、日志中 `READY_V2` 出现在任何业务执行之前。
+自主完成：`/wsserver` → `#登录 <密码>` → `AI 你好`。再分别用 `AI 聊天 你好`、`@ai 你好`（以及 `你好 @ai`）确认三种触发方式都能得到流式回复；确认错误密码有明确提示、日志中 `READY_V2` 出现在任何业务执行之前。
 
 #### Phase 2 命令矩阵（单玩家）
 
 逐条执行并记录：
 
 - `#登录` 正确/错误密码
-- `AGENT 聊天`、`AGENT 保存`
-- `AGENT 对话 new/switch/clear/status/list/save/restore/delete/saved`
-- `AGENT 连续模式 开启/关闭/状态`
-- `AGENT 上下文 开启/关闭/状态`
+- 聊天触发：`AI <内容>`、`AI 聊天 <内容>`、`@ai <内容>`、`<内容> @ai`，都应提交同一段聊天并流式回复
+- `AI 对话 new` / `clear` / `resume <数字>` / `list`；确认别名 `AI 会话 列表`、`AI 对话 切换 <数字>` 也可用
+- 普通聊天（既无 `AI` / `AI 聊天` 前缀也无 `@ai`）不触发 AI；`@ai AI 对话 list` 按聊天内容 `对话 list` 处理，不执行会话命令
 - `切换模型 list`，再切回 `main`
 - `帮助`
-- 已删除功能（模板、变量、MCP、广播、审批、运行命令等）必须返回“该功能已在架构重构中移除”，不得静默成功
+- 旧 `AGENT 聊天`、`AGENT 对话`、`AGENT 保存`、连续模式、上下文开关以及 save/restore/delete 已删除、不再注册；输入后不应执行任何 AI 请求或产生副作用（不再是「返回已移除提示」）
 
 每步都用截图子代理确认游戏内文本，而不是只看服务端日志。
 
@@ -69,6 +68,7 @@
 目标：两名玩家共享同一连接，各自两个 conversation，互不串线。
 
 - 第二个客户端：优先第二个 AVD，或同一 AVD 用 `-read-only -port 5556` 启动第二个实例，并准备第二个账号。同账号无法双开时，如实标记该项 `NOT VERIFIED`。
+- 按玩家认证：A 执行 `#登录` 后 B 仍应要求登录；同一连接下两人各自持有 token。
 - 交叉验证：A 的回复只到 A，B 的回复只到 B；A 切换 conversation 不影响 B；历史、锁、上下文按 `(connection_id, player_name, conversation_id)` 分桶。
 - 记录 `event.sender`、ScriptEvent source 与桥身份是否一致。
 
@@ -144,7 +144,7 @@
 
 在冒烟测试之外，继续优化仓库现有的 Pydantic AI + Logfire 审计追踪平台：
 
-1. 以 `tools/logfire_viewer.py`、`config/observability.py` 和真实运行数据为基础，形成可长期使用的本地审计平台，而不只是离线演示页。
+1. 以 `tools/audit_viewer.py`、`config/observability.py` 和真实运行数据为基础，形成可长期使用的本地审计平台，而不只是离线演示页。
 2. 前端清晰易用，支持实时查看每一个请求：请求列表、筛选、trace 树/瀑布图、请求详情（消息、工具调用与结果、token usage、耗时、错误）、实时增量更新。
 3. 可参考 Langfuse / LangSmith / Jaeger / Honeycomb 等成熟产品的信息架构，但不照搬品牌与视觉。
 4. 该目标由独立子代理并行完成，产出实现、测试与使用说明；不得影响正在进行的 MCBE 冒烟测试环境，不得 git commit / push。

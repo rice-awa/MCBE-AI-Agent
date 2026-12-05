@@ -38,6 +38,63 @@
 - `default` 必须指向一个存在的实例。
 - 旧版扁平 provider 字段（`deepseek_api_key` 等）不再接受，必须迁移为实例格式。
 
+## 游戏内命令树与聊天触发
+
+`minecraft` 配置使用层级 `command_tree`，不再接受扁平 `commands`：
+
+```json
+{
+  "minecraft": {
+    "command_tree": {
+      "login": {"aliases": ["#登录"], "type": "login", "usage": "<密码>"},
+      "ai": {
+        "aliases": ["AI", "Assistant"],
+        "type": "chat",
+        "usage": "<内容>",
+        "children": {
+          "chat": {"aliases": ["聊天", "chat", "聊"], "type": "chat"},
+          "conversation": {
+            "aliases": ["对话", "会话", "conversation", "conv"],
+            "type": "conversation",
+            "children": {
+              "new": {"aliases": ["new", "新建", "新"], "type": "conversation.new"},
+              "clear": {"aliases": ["clear", "清空", "清除"], "type": "conversation.clear"},
+              "resume": {"aliases": ["resume", "恢复", "切换", "switch"], "type": "conversation.resume"},
+              "list": {"aliases": ["list", "列表"], "type": "conversation.list"}
+            }
+          }
+        }
+      },
+      "model": {"aliases": ["切换模型"], "type": "switch_model"},
+      "help": {"aliases": ["帮助"], "type": "help"}
+    },
+    "chat_mentions": ["@ai", "＠ai"]
+  }
+}
+```
+
+- 节点 key 是稳定 ID，不参与匹配；`aliases` 必须是非空单 token。
+- `services/gateway/settings_map.py:compile_command_tree()` 递归展开
+  `根别名 × 子别名 × …`，按 `(-depth, -token_length)` 排序后交给 SDK
+  `CommandRegistry`；重复前缀在启动时抛错，不允许静默覆盖。
+- `type` 只允许 `SUPPORTED_COMMAND_TYPES`（login / chat / conversation /
+  conversation.new|clear|resume|list / switch_model / help）；旧 `template`、`variable`、
+  `mcp`、`broadcast`、`approve`、`run_command` 在编译期 warning 后跳过，不注册。
+- `chat_mentions` 中的任一标记在消息任意位置出现（大小写不敏感）即优先进入聊天，优先于
+  命令解析；清洗后为空则回复用法。
+
+## 认证 token 文件
+
+`storage.tokens_file` 使用按玩家名索引的 v2 格式：
+
+```json
+{"version": 2, "players": {"Alice": {"token": "...", "updated_at": "..."}}}
+```
+
+- 写入使用临时文件 + `os.replace` 原子替换。
+- 根为 list 的旧 `{uuid, token}` 格式记录 warning 后视为空，不迁移；升级后需要重新登录一次。
+- JWT payload 必须带 `sub=player_name`；校验签名、过期时间与 `sub`，并支持滑动续期。
+
 ## 新增配置字段
 
 1. 在 `config.example.json` 写入可运行的默认值和正确的嵌套路径。

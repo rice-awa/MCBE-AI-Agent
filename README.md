@@ -9,6 +9,13 @@ Pydantic AI Agent 内核。
 > 能力、模板/变量、MCP、Wiki、Trace 与原生 Ollama。旧 `config.json` 的扁平 provider 字段
 > **不再兼容**，必须按本 README 的 `providers` 实例格式重写；`data/` 下旧对话历史不会被读取
 > 或迁移。升级前请自行备份 `config.json`、`.env` 与 `data/`。服务端不会删除这些文件。
+>
+> **聊天触发与会话重构（2026-12）**：游戏内聊天改为 `AI <内容>`、`AI 聊天 <内容>`，或消息
+> 中任意位置出现 `@ai` / `＠ai`（大小写不敏感）时触发；`AGENT 聊天`、`AGENT 对话`、
+> `AGENT 保存`、连续模式与上下文开关命令已删除。登录改为按玩家名签发并持久化 JWT，升级后
+> 每个玩家需要重新 `#登录` 一次。每次新连接都从空会话开始，历史以 JSONL 追加保存；旧
+> `data/conversations_v2/**/*.json` 不读取、不迁移。`minecraft.commands` 也改为
+> `minecraft.command_tree` + `minecraft.chat_mentions`。
 
 ## 核心特性
 
@@ -16,8 +23,13 @@ Pydantic AI Agent 内核。
 - **MCBEWS/2 单一协议**: `mcbews:negotiate_v2` / `mcbews:packet_v2` / `stream/1`，由
   `mcbe-ws-sdk` 拥有；没有 V1 双栈或 fallback。
 - **异步非阻塞**: 连接钩子不等待 LLM；请求通过每玩家队列和后台任务执行。
-- **多人隔离**: 世界共享一条 `/wsserver` 连接时，历史、锁、上下文按
-  `(connection_id, player_name, conversation_id)` 隔离。
+- **聊天优先触发**: `AI <内容>` / `AI 聊天 <内容>` 直接对话；消息任意位置出现 `@ai`
+  （含全角 `＠ai`，大小写不敏感）时优先按聊天处理；普通聊天不会触发 AI。
+- **多人隔离**: 世界共享一条 `/wsserver` 连接时，认证、历史、锁、上下文按玩家隔离。
+- **玩家级登录**: `#登录` 为当前玩家签发绑定玩家名的 JWT 并持久化；重连后第一条消息自动
+  恢复并滑动续期，同一连接上的其他玩家仍需各自登录。
+- **连接即新会话**: 每次新 WebSocket 连接从空会话开始；旧会话保留，可用数字 ID `list` /
+  `resume` 找回。每轮成功聊天以 JSONL 追加保存，失败/超时/取消不写入。
 - **类型安全**: Pydantic 配置、事件、工具结果与会话结果；未知字段默认拒绝。
 - **结构化日志**: structlog；可选原始 WebSocket / LLM 日志（默认关闭）。
 - **出站流控**: 长文本由 SDK `McbeOutboundDelivery` 按实测 `461` 字节预算分片。
@@ -27,9 +39,11 @@ Pydantic AI Agent 内核。
 - **内置只读工具**: `get_player_snapshot`（位置、生命值、维度、游戏模式、标签）。
   工具不可用、未执行、失败或结果未知时会如实告知模型，不编造。新增工具沿用同一套
   结构化结果与失败语义。
-- **上下文管理**: 整轮裁剪，保留 tool-call/result 配对并至少保留最新一轮；不做自动摘要。
+- **上下文管理**: 每轮从当前会话 JSONL 加载后整轮裁剪，保留 tool-call/result 配对并至少
+  保留最新一轮；不做自动摘要。只有成功的轮次会追加到磁盘。
 - **流式回复**: 增量合并后按句/长度刷新，完成帧只发一次 `text.done` 与 usage。
-- **取消与超时**: 切换会话、断线、超时、取消都有明确终止状态，不丢成"成功"。
+- **取消与超时**: 切换会话、断线、超时、取消都有明确终止状态，不丢成"成功"；失败轮次的
+  已流式输出会记录到本地审计，但不写入对话历史，下一次成功轮次仍基于上次成功上下文。
 - **四协议 Provider**: 命名实例可指向 OpenAI 兼容、Responses、Anthropic 或 Google 端点。
 
 ## 项目结构
@@ -40,13 +54,13 @@ MCBE-AI-Agent/
 ├── config/                    # Pydantic Settings、日志、脱敏
 ├── core/                      # 连接/玩家运行时标识
 ├── services/
-│   ├── gateway/               # MCBEWS/2 适配：server/hook/business/delivery/session
-│   ├── agent/                 # AgentApplication、Agent 内核、Provider、上下文、历史
-│   └── auth/                  # JWT 认证
-├── MCBE-AI-Agent-addon/       # Minecraft 行为包 + 资源包工程
+│   ├── gateway/               # MCBEWS/2 适配：server/hook/business/delivery/auth/session
+│   ├── agent/                 # AgentApplication、Agent 内核、Provider、上下文、JSONL 历史
+│   └── auth/                  # 按玩家签发/校验 JWT
+├── MCBE-AI-Agent-addon/       # Minecraft 行为包 + 资源包工程（含 DDUI）
 ├── tests/                     # 离线测试（FunctionModel，不调用付费 API）
-├── docs/                      # 开发指南、部署文档
-├── data/                      # 对话历史、token 统计等运行数据（不入库）
+├── docs/                      # 开发指南、部署文档、审计平台
+├── data/                      # JSONL 对话历史、tokens.json、审计数据库（不入库）
 ├── _version.py                # 版本唯一真源
 └── config.example.json        # 配置模板
 ```
@@ -155,37 +169,62 @@ python cli.py serve --dev
 
 ```
 #登录 123456
-AGENT 聊天 你好，请介绍一下自己
+AI 你好，请介绍一下自己
 ```
+
+聊天有三种等价触发方式：
+
+```
+AI 你好
+AI 聊天 你好
+@ai 你好
+```
+
+`@ai` 可以出现在消息任意位置，大小写不敏感，全角 `＠ai` 也有效（例如 `你好 @ai`）。
+提及标记优先于命令解析：`@ai AI 对话 list` 会被当作聊天内容 `对话 list`，不会执行会话
+命令。既没有 `AI` / `AI 聊天` 前缀、也没有 `@ai` 的普通聊天不会送给 AI。
+
+登录按玩家生效：`#登录` 成功后，该玩家会获得一个绑定玩家名的 JWT 并写入
+`storage.tokens_file`。同一连接上的其他玩家仍需各自登录；重连后的第一条消息会自动恢复
+登录并滑动续期。`dev_mode` 下自动认证。
 
 ### 3. 命令大全
 
-`帮助` 可列出游戏内命令；前缀、别名和用法来自 `config.example.json` 的 `minecraft.commands`。
+`帮助` 可列出游戏内命令；根别名、动作别名和子命令别名来自 `config.example.json` 的
+`minecraft.command_tree`，聊天提及标记来自 `minecraft.chat_mentions`。
 
 | 命令 | 说明 | 用法 |
 |------|------|------|
-| `#登录 <密码>` | 用户认证 | `<密码>` |
-| `AGENT 聊天 <内容>` | 与 AI 对话 | `<内容>` |
-| `AGENT 保存` | 保存当前对话历史 | - |
-| `AGENT 对话 <子命令>` | 管理对话 | `new/switch/clear/status/list/save/restore/delete/saved` |
-| `AGENT 连续模式 <开启/关闭/状态>` | 无需前缀自动触发 AI 聊天 | `<开启\|关闭\|状态>` |
-| `AGENT 上下文 <开启/关闭/状态>` | 管理上下文开关 | `<开启\|关闭\|状态>` |
-| `切换模型 <实例名\|list>` | 切换 provider 实例 | `<实例名\|list>` |
+| `#登录 <密码>` | 玩家级认证；重连后自动恢复 | `<密码>` |
+| `AI <内容>` / `AI 聊天 <内容>` | 与 AI 对话 | `<内容>` |
+| `@ai <内容>` | 在消息任意位置提及 `@ai` 即触发聊天 | `<内容>` |
+| `AI 对话 <子命令>` | 管理当前玩家的对话 | `new/clear/resume/list` |
+| `切换模型 <实例名\|list>` | 切换当前玩家的 provider 实例 | `<实例名\|list>` |
 | `帮助` | 显示帮助信息 | - |
+
+根别名默认是 `AI` 和 `Assistant`；聊天动作别名是 `聊天` / `chat` / `聊`；会话动作别名是
+`对话` / `会话` / `conversation` / `conv`；子命令别名：
+
+- `new`：`new` / `新建` / `新`
+- `clear`：`clear` / `清空` / `清除`
+- `resume`：`resume` / `恢复` / `切换` / `switch`
+- `list`：`list` / `列表`
 
 命令示例：
 
 ```
-AGENT 对话 new 建筑规划       # 新建并切换到对话
-AGENT 对话 switch default    # 切换到指定对话
-AGENT 对话 list              # 查看当前玩家的对话
-AGENT 对话 saved             # 查看已保存对话
-AGENT 上下文 开启            # 携带当前对话历史
-切换模型 anthropic           # 切换 provider 实例
+AI 对话 list              # 列出该玩家的对话，显示 #数字编号
+AI 对话 new               # 新建一个空对话并设为当前
+AI 对话 resume 2          # 按数字编号切换到对话 #2
+AI 对话 clear             # 等价于 new：开始新的空对话，旧对话保留
+Assistant conv list       # 别名组合同样可用
+切换模型 anthropic        # 切换当前玩家的 provider 实例
 ```
 
-模板、变量、MCP、广播、审批、`运行命令` 等命令已删除。旧命令类型会返回明确的
-「该功能已在架构重构中移除」错误，不会静默成功。
+`AGENT 聊天`、`AGENT 对话`、`AGENT 保存`、`AGENT 连续模式`、`AGENT 上下文`，以及
+`save` / `restore` / `delete` / `status` / `saved` 子命令都已删除；模板、变量、MCP、广播、
+审批、`运行命令` 也不再注册。旧 `config.json` 中的这些命令条目会在启动时被忽略并记录
+告警，不会静默执行。
 
 ### 多人会话说明
 
@@ -193,11 +232,38 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 这条连接。后端以 `(connection_id, player_name)` 区分玩家，并在玩家内用 `conversation_id`
 区分对话：
 
+- 认证按玩家隔离：Alice 登录不会让同一连接上的 Bob 通过认证；每人各自持有 token。
 - 玩家 A 和玩家 B 的历史互不读取；同一玩家的不同对话也互不读取。
-- `AGENT 对话` 负责新建、切换、清除、保存、恢复和删除；`AGENT 上下文` 只控制是否携带历史。
+- 每次新连接开始时，每个玩家的当前会话为空；第一次交互才会创建新会话。旧会话保留，
+  可用 `AI 对话 list` 查看、`AI 对话 resume <数字>` 切回。
+- 每个玩家的数字 ID 从 `1` 开始独立编号，只增不复用；`new` / `clear` 创建新的空会话，
+  不删除旧会话。
+- DDUI 传入的 `conversation_id` 不作为聊天归属的权威来源；宿主始终使用当前 active 会话，
+  只有显式 `resume` 才会切换。
+- 会话切换（游戏内命令或 DDUI 请求）会发布 `session.changed`，DDUI 据此更新当前会话。
 - `切换模型` 只影响发起命令的玩家。
 - 同一玩家的请求串行处理，不同玩家可以并发。
 - 身份只来自当前消息的 `sender` / 显式 `player_name`；不读取 SDK 连接的 `player_name`。
+
+### 对话存储
+
+对话保存在 `<storage.conversations_dir>/<玩家目录>/<conversation_id>.jsonl`
+（默认目录 `data/conversations_v2`）。文件第一行是会话头：
+
+```json
+{"kind":"meta","version":1,"player_name":"Alice","conversation_id":"c-1a2b3c4d","numeric_id":1,"title":"你好","created_at":"...","updated_at":"..."}
+```
+
+之后每个成功轮次追加一行：
+
+```json
+{"kind":"turn","version":1,"run_id":"...","timestamp":"...","user":"你好","assistant":"你好！","usage":{"i":12,"o":8},"messages":[...]}
+```
+
+- 只有 `outcome.success` 才追加；失败、超时、取消不写 JSONL，也不会改变下一次成功轮次的
+  上下文。
+- 加载时跳过损坏或半截行；上下文裁剪只在内存和 prompt 中执行，磁盘保留完整聊天记录。
+- 旧 `.json` 对话文件不读取、不迁移。
 
 ## 配置
 
@@ -219,8 +285,10 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 | `agent.max_pending_per_player` | 每玩家排队上限 | `4` |
 | `flow_control.*` | 出站长文本分片与刷新节奏 | 见示例 |
 | `websocket.*` | ping / 队列 / 大小限制 | 见示例 |
-| `minecraft.commands` | 游戏内命令定义 | 见示例 |
-| `storage.conversations_dir` | 对话历史目录 | `data/conversations_v2` |
+| `minecraft.command_tree` | 层级命令树：稳定节点 ID + `aliases` / `type` / `children` | 见示例 |
+| `minecraft.chat_mentions` | 触发聊天的提及标记（大小写不敏感） | `["@ai", "＠ai"]` |
+| `storage.conversations_dir` | JSONL 对话历史根目录 | `data/conversations_v2` |
+| `storage.tokens_file` | 按玩家持久化的 JWT 文件 | `data/tokens.json` |
 | `logging.*` | 级别、文件、原始日志开关 | `INFO`；raw log 默认 `false` |
 | `logfire.*` | Logfire 上传与本地审计（`audit_db`）开关 | 启用；本地审计写 `data/audit.sqlite3` |
 | `dev_mode` | 开发模式（跳过登录） | `false` |
@@ -248,7 +316,9 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 
 本地审计平台默认开启，不需要 `LOGFIRE_TOKEN`：`logfire.audit_db`（默认
 `data/audit.sqlite3`）会接收每次真实 Agent 运行的 trace、消息、工具调用、token
-与耗时。Host 和查看器分别运行即可实时刷新：
+与耗时。前端默认以「会话」为主视图，按 `(player, conversation)` 聚合多轮请求，每个会话
+内以轮次时间线展示；「请求」视图保留按单轮 trace 查看。失败轮次也会记录错误码与部分输出。
+Host 和查看器分别运行即可实时刷新：
 
 ```bash
 python cli.py serve --audit  # 同时启动审计前端并打开浏览器
@@ -295,6 +365,11 @@ pnpm local-deploy           # 部署到本地 Minecraft 开发目录
 `host.events` 流）与 SDK 默认的 `get_player_snapshot`；未启用的写世界/背包能力（如
 `run_world_command`、`get_inventory_snapshot`）返回显式拒绝，不产生世界副作用。连接必须
 进入 `READY_V2` 后业务才执行，旧 MCBEWS/1 路由会被拒绝且无业务副作用。
+
+DDUI 以宿主为会话权威：打开面板时通过 `host.session.request` 的 `list` / `history` 同步
+当前 active 会话与最近轮次；游戏内切换会话会发布 `session.changed`，面板收到后更新 active
+并重新拉取历史。设置中的「清空本地显示记录」已改为「刷新显示」；保存/恢复/删除会话文件
+的面板已移除，旧 `switch` 动作用 `resume` 代替，列表显示 `#数字编号`。
 
 ## 部署
 

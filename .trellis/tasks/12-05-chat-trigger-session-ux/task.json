@@ -3,7 +3,7 @@
   "name": "chat-trigger-session-ux",
   "title": "重构聊天触发、会话生命周期与审计会话视图",
   "description": "",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": null,

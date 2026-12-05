@@ -947,7 +947,7 @@ def phase_connect(r: Runner) -> None:
     r.start("connect.chat_hello", "connect")
     chat_mark = r.logs.mark()
     try:
-        r.game.submit("AGENT 聊天 你好")
+        r.game.submit("AI 你好")
         done = r.logs.wait(
             chat_mark,
             lambda i: i.get("event") == "websocket_response_sent"
@@ -991,78 +991,63 @@ def _expect(r: Runner, check_id: str, command: str, needle: str,
         r.fail(f"{command} 未得到预期响应", str(exc), [str(shot)])
 
 
+def _expect_chat(r: Runner, check_id: str, command: str, *,
+                 timeout: float | None = None) -> None:
+    """Submit a chat trigger and require a terminal ``text.done`` frame."""
+    r.start(check_id, "commands")
+    mark = r.logs.mark()
+    try:
+        r.game.submit(command)
+        done = r.logs.wait(
+            mark,
+            lambda i: i.get("event") == "websocket_response_sent"
+            and "text.done" in LogBuffer.line_blob(i),
+            timeout=timeout or r.cfg.timeout,
+        )
+        if done is None:
+            raise SmokeError("未见 text.done")
+        texts = _collect_tellraw(r, mark)
+        r.ok((texts or "text.done")[:100].replace("\n", " | "))
+    except Exception as exc:
+        shot = r.shot("commands", check_id)
+        r.fail(f"{command} 未得到聊天回复", str(exc), [str(shot)])
+
+
 def phase_commands(r: Runner) -> None:
-    _expect(r, "commands.chat", "AGENT 聊天 请只回复：收到", "收到",
-            timeout=r.cfg.timeout)
-    _expect(r, "commands.save", "AGENT 保存", "已保存当前对话")
+    # Chat trigger forms: root prefix, explicit chat action, and @ai mention.
+    _expect_chat(r, "commands.chat_root", "AI 你好")
+    _expect_chat(r, "commands.chat_action", "AI 聊天 你好")
+    _expect_chat(r, "commands.chat_mention", "@ai 你好")
+
+    # Session commands use per-player numeric IDs starting at 1.
     r.start("commands.conv_new", "commands")
-    new_id: str | None = None
+    numeric_id: str | None = None
     try:
         mark = r.logs.mark()
-        r.game.submit("AGENT 对话 new")
+        r.game.submit("AI 对话 new")
         text = wait_tellraw(r, mark, "已新建对话", 20)
         if text is None:
             raise SmokeError("未见“已新建对话”")
-        match = re.search(r"已新建对话[:：]\s*(\S+)", _collect_tellraw(r, mark))
-        new_id = match.group(1) if match else None
-        r.ok(f"新对话 id={new_id or '<未解析>'}")
+        match = re.search(r"#(\d+)", _collect_tellraw(r, mark))
+        numeric_id = match.group(1) if match else None
+        r.ok(f"新对话 #{numeric_id or '<未解析>'}")
     except Exception as exc:
-        r.fail("AGENT 对话 new 失败", str(exc))
+        r.fail("AI 对话 new 失败", str(exc))
 
-    _expect(r, "commands.conv_status", "AGENT 对话 status", "当前对话")
-    _expect(r, "commands.conv_list", "AGENT 对话 list", "对话列表")
-    if new_id:
-        _expect(r, "commands.conv_switch", f"AGENT 对话 switch {new_id}", "已切换到对话")
-        _expect(r, "commands.conv_switch_default", "AGENT 对话 switch default", "已切换到对话: default")
+    _expect(r, "commands.conv_list", "AI 对话 list", "对话列表")
+    _expect(r, "commands.conv_list_alias", "Assistant conv list", "对话列表")
+    if numeric_id:
+        _expect(r, "commands.conv_resume", f"AI 对话 resume {numeric_id}", "已切换到对话")
+        _expect(r, "commands.conv_resume_alias", f"AI 对话 切换 {numeric_id}", "已切换到对话")
     else:
-        r.start("commands.conv_switch", "commands")
-        r.skip("未解析到新对话 ID")
-        r.start("commands.conv_switch_default", "commands")
-        r.skip("未解析到新对话 ID")
-    _expect(r, "commands.conv_save", "AGENT 对话 save", "已保存当前对话")
-    _expect(r, "commands.conv_clear", "AGENT 对话 clear", "已清空当前对话")
-
-    r.start("commands.conv_saved", "commands")
-    saved_id: str | None = None
-    try:
-        mark = r.logs.mark()
-        r.game.submit("AGENT 对话 saved")
-        text = wait_tellraw(r, mark, "存档列表", 20)
-        if text is None:
-            raise SmokeError("未见“存档列表”")
-        match = re.search(r"(s-[\w-]+)", _collect_tellraw(r, mark))
-        saved_id = match.group(1) if match else None
-        r.ok(f"存档 id={saved_id or '<未解析>'}")
-    except Exception as exc:
-        r.fail("AGENT 对话 saved 失败", str(exc))
-
-    if saved_id:
-        _expect(r, "commands.conv_restore", f"AGENT 对话 restore {saved_id}", "已切换到对话")
-        _expect(r, "commands.conv_delete_saved", f"AGENT 对话 delete {saved_id}", "已删除对话")
-    else:
-        for check_id in ("commands.conv_restore", "commands.conv_delete_saved"):
+        for check_id in ("commands.conv_resume", "commands.conv_resume_alias"):
             r.start(check_id, "commands")
-            r.skip("未解析到存档 ID")
+            r.skip("未解析到数字编号")
+    _expect(r, "commands.conv_clear", "AI 对话 clear", "已清空当前对话")
 
-    if new_id:
-        _expect(r, "commands.conv_delete", f"AGENT 对话 delete {new_id}", "已删除对话")
-    else:
-        r.start("commands.conv_delete", "commands")
-        r.skip("未解析到新对话 ID")
-    _expect(r, "commands.continuous_on", "AGENT 连续模式 开启", "连续模式已开启")
-    _expect(r, "commands.continuous_status", "AGENT 连续模式 状态", "连续模式: 开启")
-    _expect(r, "commands.continuous_off", "AGENT 连续模式 关闭", "连续模式已关闭")
-    _expect(r, "commands.context_off", "AGENT 上下文 关闭", "上下文已关闭")
-    _expect(r, "commands.context_status", "AGENT 上下文 状态", "上下文: 关闭")
-    _expect(r, "commands.context_on", "AGENT 上下文 开启", "上下文已启用")
     _expect(r, "commands.model_list", "切换模型 list", "可用模型实例")
     _expect(r, "commands.model_main", "切换模型 main", "已切换到模型实例: main")
     _expect(r, "commands.help", "帮助", "可用命令")
-    for name, prefix in (
-        ("template", "模板"), ("variable", "变量"), ("mcp", "MCP"),
-        ("broadcast", "广播"), ("approve", "审批"), ("run_command", "运行命令"),
-    ):
-        _expect(r, f"commands.removed.{name}", prefix, "该功能已在架构重构中移除")
 
 
 # -- Phase 4: 文本与流控 -----------------------------------------------------
@@ -1084,7 +1069,7 @@ def phase_flow(r: Runner) -> None:
     r.start("flow.cjk_emoji", "flow")
     mark = r.logs.mark()
     try:
-        message = "AGENT 聊天 请原样重复这句，不要省略：你好世界😀🎮 中文与表情测试"
+        message = "AI 聊天 请原样重复这句，不要省略：你好世界😀🎮 中文与表情测试"
         r.game.submit(message)
         done = r.logs.wait(mark, lambda i: "text.done" in LogBuffer.line_blob(i),
                            timeout=r.cfg.timeout)
@@ -1117,7 +1102,7 @@ def phase_flow(r: Runner) -> None:
     r.start("flow.budget_461", "flow")
     long_mark = r.logs.mark()
     try:
-        r.game.submit("AGENT 聊天 请写一段约400字的基岩版世界介绍，不要使用emoji，分成几段。")
+        r.game.submit("AI 聊天 请写一段约400字的基岩版世界介绍，不要使用emoji，分成几段。")
         done = r.logs.wait(long_mark, lambda i: "text.done" in LogBuffer.line_blob(i),
                            timeout=r.cfg.timeout)
         shot = r.shot("flow", "long_reply")
@@ -1147,7 +1132,7 @@ def phase_flow(r: Runner) -> None:
     try:
         send_and_expect(r, "切换模型 broken", "已切换到模型实例: broken", timeout=15)
         failed_mark = r.logs.mark()
-        r.game.submit("AGENT 聊天 触发一次失败")
+        r.game.submit("AI 聊天 触发一次失败")
         failed = r.logs.wait(failed_mark, lambda i: "text.failed" in LogBuffer.line_blob(i),
                              timeout=r.cfg.timeout)
         if failed is None:
@@ -1209,7 +1194,7 @@ def phase_abnormal(r: Runner) -> None:
     else:
         try:
             mark = r.logs.mark()
-            r.game.submit("AGENT 聊天 我现在在什么维度？坐标和玩家名是什么？")
+            r.game.submit("AI 聊天 我现在在什么维度？坐标和玩家名是什么？")
             notice = r.logs.wait(
                 mark,
                 lambda i: "正在读取你的世界状态" in LogBuffer.line_blob(i),

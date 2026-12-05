@@ -15,6 +15,11 @@ MCBE AI Agent 是一个 Minecraft Bedrock Edition AI 聊天机器人服务器，
 独立审批流、写世界工具、模板/变量、MCP、Wiki、Trace 均已删除，不提供兼容层；新增能力按
 现有工具与业务方法契约扩展。
 
+聊天由 `AI <内容>` / `AI 聊天 <内容>` 或消息中的 `@ai` / `＠ai` 触发；普通聊天不送 AI。
+认证按玩家名持久化（JWT + `storage.tokens_file`），每次新连接从空会话开始，成功轮次以
+JSONL 追加到 `storage.conversations_dir`。旧 `AGENT *` 命令、连续模式、上下文开关与
+save/restore/delete 会话动作均已删除。
+
 ## Common Commands
 
 ```bash
@@ -40,13 +45,14 @@ McbeServer（mcbe-ws-sdk）
       ▼
 HostGatewayServer（services/gateway/）
   ├─ HostBusiness：host.chat.submit / host.session.request / host.events
-  ├─ HostCommandHandlers：游戏内命令
-  ├─ HostSessionStore：登录态 + 每玩家会话
+  ├─ HostCommandHandlers：游戏内命令（command_tree 编译结果）
+  ├─ HostSessionStore：每玩家运行时（认证 / active 会话 / provider）
+  ├─ Auth：ensure_authenticated（命令与 host.* 共用）
   └─ V2SnapshotGateway → server.v2.request("get_player_snapshot")
       ▼
 AgentApplication（services/agent/application.py）
   ├─ 每玩家串行队列 + 取消 + generation token
-  ├─ 历史加载 / 整轮裁剪 / 保存
+  ├─ ensure_session / JSONL 轮次追加 / 整轮裁剪
   └─ Agent 内核（run_stream_events）+ 工具集合
       ▼
 ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
@@ -56,10 +62,18 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 
 - **单一线协议**: 只有 MCBEWS/2。禁止 MCBEWS/1 双栈、V1 fallback、旧路由或旧 Addon 兼容。
 - **非阻塞钩子**: 钩子内禁止 await LLM 或桥 RTT；一律 `asyncio.create_task`。
-- **会话隔离**: 身份只用 `event.sender` / 显式 `player_name`；历史、锁、上下文按
+- **聊天触发**: `chat_mentions`（默认 `@ai` / `＠ai`，大小写不敏感）优先于命令树；清洗
+  后剥离最长聊天前缀再提交。没有提及或可识别命令的普通聊天不触发 Agent。
+- **按玩家认证**: `PlayerRuntime.authenticated` 属于玩家而不是连接；`#登录` 签发绑定
+  `sub=player_name` 的 JWT，重连后第一条消息自动恢复并滑动续期；`dev_mode` 自动认证。
+  命令与 `host.*` 业务都必须经过 `services/gateway/auth.py` 的 `ensure_authenticated`。
+- **会话生命周期**: 每次新连接 active 会话为空，第一次交互才创建；玩家内数字 ID 从 1
+  独立编号、只增不复用；`new` / `clear` 开新空会话，`resume <数字>` 切回旧会话。
+- **会话隔离**: 身份只用 `event.sender` / 显式 `player_name`；认证按
+  `(connection_id, player_name)` 归属玩家，历史、锁、上下文按
   `(connection_id, player_name, conversation_id)` 分桶。禁止用 `ConnectionState.player_name` 做业务分支。
-- **Gateway 与 Agent 分离**: Gateway 管连接、身份、路由、交付、分片；Agent 不导入 SDK DTO、
-  DDUI 类型或分片逻辑。
+- **Gateway 与 Agent 分离**: Gateway 管连接、身份、认证、路由、交付、分片；Agent 不导入
+  SDK DTO、DDUI 类型或分片逻辑。
 - **类型安全**: Pydantic 模型用于配置、事件、工具结果和会话结果，extra 字段默认拒绝。
 - **Provider 实例**: `config.json` 的 `providers` 是命名实例，实例名只是身份；每个实例显式声明
   `protocol`（`openai-chat-completions` / `openai-responses` / `anthropic-messages` /
@@ -70,8 +84,10 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 - 工具在 `services/agent/tools.py` 注册，内置只读工具 `get_player_snapshot`。新增只读能力
   直接扩展；写入、Shell、SubAgent、Code Mode 等有副作用或高权限能力必须先设计审批、超时与
   失败语义，不能作为普通工具直接暴露。
-- 上下文管理为整轮裁剪：保留 tool-call/result 配对，至少保留最新一轮；预算 =
-  `context_window - context_output_reserve_tokens - instructions`；不做自动摘要。
+- 上下文管理为整轮裁剪：从当前会话 JSONL 加载后，保留 tool-call/result 配对，至少保留最新
+  一轮；预算 = `context_window - context_output_reserve_tokens - instructions`；不做自动摘要。
+- 只有成功轮次追加 JSONL；失败、超时、取消不写历史，也不改变下一次成功轮次的上下文。
+  失败时保留 `partial_text` 并写入审计（状态 `error`）。
 - 成功只来自 `AgentRunResultEvent`；超时、取消、usage limit、异常都转成明确的终止状态。
 - 离线测试用 `FunctionModel`，不要请求真实付费 API。
 
@@ -95,22 +111,24 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | File | Purpose |
 |------|---------|
 | `cli.py` | 应用入口；组装 `SnapshotBinding` + `AgentApplication` + `HostGatewayServer` |
-| `config/settings.py` | Pydantic Settings；provider 实例、Agent/流控/存储/日志/Logfire 配置 |
-| `config/observability.py` | Logfire 初始化：Pydantic AI / httpx instrumentation、日志转发与隐私开关 |
-| `core/session.py` | 连接/玩家运行时标识与 conversation id 规范化 |
+| `config/settings.py` | Pydantic Settings；`command_tree` / `chat_mentions`、provider 实例、Agent/流控/存储/日志/Logfire 配置 |
+| `config/observability.py` | Logfire / 本地审计初始化、Pydantic AI / httpx instrumentation、日志转发与隐私开关 |
+| `core/session.py` | 连接/玩家运行时标识；认证与 active 会话在 `PlayerRuntime` |
 | `services/gateway/server.py` | `HostGatewayServer`：SDK Facade 生命周期 |
-| `services/gateway/hook.py` | `HostConnectionHook`：五个连接钩子（非阻塞） |
+| `services/gateway/hook.py` | `HostConnectionHook`：五个连接钩子（非阻塞）与 `@ai` 优先分发 |
 | `services/gateway/business.py` | `host.chat.submit` / `host.session.request` / `host.events` |
+| `services/gateway/auth.py` | `ensure_authenticated`：命令与 host.* 共用的按玩家认证/恢复 |
+| `services/gateway/settings_map.py` | `compile_command_tree`：层级命令树 → SDK 扁平命令表 |
 | `services/gateway/delivery.py` | 文本流增量合并与 tellraw 发送 |
-| `services/gateway/command_handlers.py` | 游戏内命令业务 |
-| `services/gateway/session_store.py` | 宿主会话 / 登录态 / 玩家桶 |
+| `services/gateway/command_handlers.py` | 游戏内命令业务（登录 / 聊天 / 会话 / 模型 / 帮助） |
+| `services/gateway/session_store.py` | 宿主连接与每玩家运行时（认证 / active 会话 / provider） |
 | `services/gateway/agent_gateway.py` | `V2SnapshotGateway`：get_player_snapshot 适配 |
-| `services/agent/application.py` | `AgentApplication`：队列、锁、取消、历史、会话管理 |
+| `services/agent/application.py` | `AgentApplication`：队列、锁、取消、`ensure_session`、会话管理 |
 | `services/agent/agent_core.py` | Pydantic AI Agent 构建与运行 |
 | `services/agent/providers.py` | `ModelRegistry`：四协议显式构造与客户端关闭 |
 | `services/agent/context.py` | 整轮上下文裁剪 |
 | `services/agent/tools.py` | `get_player_snapshot` 工具 |
-| `services/agent/history.py` | 对话历史存储（ModelMessagesTypeAdapter） |
+| `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表/历史读取 |
 | `services/agent/contracts.py` | `SnapshotGateway` 协议与晚绑定 `SnapshotBinding` |
 | `MCBE-AI-Agent-addon/` | 行为包 + 资源包（直接引用同 tag SDK TS 源） |
 | `docs/development.md` | 开发指南 |
@@ -130,17 +148,20 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 
 | Command | Description |
 |---------|-------------|
-| `#登录 <密码>` | 用户认证 |
-| `AGENT 聊天 <消息>` | 与 AI 对话 |
-| `AGENT 保存` | 保存当前对话历史 |
-| `AGENT 对话 <子命令>` | 管理对话（new/switch/clear/status/list/save/restore/delete/saved） |
-| `AGENT 连续模式 <开启/关闭/状态>` | 无需前缀自动触发 AI 聊天 |
-| `AGENT 上下文 <开启/关闭/状态>` | 管理对话上下文 |
-| `切换模型 <实例名|list>` | 切换 provider 实例 |
+| `#登录 <密码>` | 玩家级认证；同连接其他玩家不受影响，重连后自动恢复 |
+| `AI <内容>` / `AI 聊天 <内容>` | 与 AI 对话（根别名含 `Assistant`） |
+| `@ai <内容>` / `<内容> @ai` | 消息任意位置的提及触发聊天（大小写不敏感，`＠ai` 亦可） |
+| `AI 对话 <子命令>` | 管理对话：`new` / `clear` / `resume <数字>` / `list` |
+| `切换模型 <实例名\|list>` | 切换当前玩家的 provider 实例 |
 | `帮助` | 显示帮助信息 |
 
-模板、变量、MCP、广播、审批和 `运行命令` 等命令已删除；旧命令类型返回明确的
-「该功能已在架构重构中移除」错误，不会静默成功。
+会话动作别名：`new`（新建/新）、`clear`（清空/清除）、`resume`（恢复/切换/switch）、
+`list`（列表）；会话根别名含 `会话` / `conversation` / `conv`。`@ai` 优先于命令解析，
+`@ai AI 对话 list` 是聊天内容而不是命令。
+
+`AGENT 聊天`、`AGENT 对话`、`AGENT 保存`、`AGENT 连续模式`、`AGENT 上下文` 以及
+`save/restore/delete/status/saved` 均已删除；模板、变量、MCP、广播、审批和 `运行命令`
+也不再注册。旧配置中的这些条目会在编译期告警并忽略，不会静默执行。
 
 ## Configuration
 
@@ -155,8 +176,18 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 普通配置在 `config.json` 中维护，包括：`server`、`auth`、`providers`、`agent`、
 `flow_control`、`websocket`、`minecraft`、`storage`、`logging`、`logfire`、`dev_mode`。
 
+- `minecraft.command_tree`：层级命令树，节点 key 是稳定 ID，匹配只用 `aliases`；节点可带
+  `type` / `children`。支持的 `type` 由 `config/settings.py` 的 `SUPPORTED_COMMAND_TYPES`
+  限定，其他类型编译期告警并跳过。
+- `minecraft.chat_mentions`：聊天提及标记，默认 `["@ai", "＠ai"]`，大小写不敏感。
+- `storage.conversations_dir`：JSONL 会话根目录（默认 `data/conversations_v2`）；
+  `storage.tokens_file`：按玩家索引的 JWT 文件（默认 `data/tokens.json`，格式
+  `{"version": 2, "players": {...}}`）。
+- 旧的扁平 `minecraft.commands` 形态不再接受；启动错误会提示改用 `command_tree`。
+
 JSON 字符串可用 `${VAR}` 引用 `.env` 或进程环境变量；缺失或空值会导致启动失败并显示
-JSON 路径和变量名。旧版扁平 provider 配置（`deepseek_api_key` 等）不再接受。
+JSON 路径和变量名。旧版扁平 provider 配置（`deepseek_api_key` 等）不再接受。旧
+`tokens.json` 的 `{uuid, token}` 列表格式会被忽略，升级后需要重新 `#登录` 一次。
 
 ## Development Workflow (Git)
 
@@ -191,14 +222,18 @@ SDK 是独立仓库。发布顺序：先验证 SDK wheel（PyPI artifact、manif
 contract），再合并/发布 Host 与产品 Addon。本仓库不自动 push、tag 或上传 PyPI。
 
 真实 MCBE smoke 必须检查：`READY_V2` 后业务才执行、事件 `sender` 与 ScriptEvent
-source 可信、两玩家×两 conversation 的 CJK/emoji 与 461 字节预算、长 session 响应单帧或
-结构化超限错误、断线后 pending/task cleanup、旧 Addon/无 Addon 被拒绝。自动化测试不等于
-实机通过；未验证项必须如实标注"未实机验证"。
+source 可信、两名玩家各自的认证与 `AI` / `@ai` 聊天、`AI 对话 list/new/resume <数字>`
+与每次连接的新空会话、CJK/emoji 与 461 字节预算、长 session 响应单帧或结构化超限错误、
+断线后 pending/task cleanup、旧 Addon/无 Addon 被拒绝。重连后第一条消息应自动恢复登录。
+自动化测试不等于实机通过；未验证项必须如实标注"未实机验证"。
 
 ## Minecraft Connection
 
 ```
 /wsserver <服务器IP>:8080
 #登录 123456
-AGENT 聊天 你好
+AI 你好
+@ai 你好
+AI 对话 list
+AI 对话 resume 2
 ```

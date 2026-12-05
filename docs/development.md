@@ -24,16 +24,20 @@ ruff check .                           # 静态检查（以仓库配置为准）
 ```text
 原生聊天 / DDUI（产品 Addon，MCBEWS/2）
         ↕ mcbews:packet_v2 / stream/1
-Host Gateway（McbeServer + server.v2 + hook/sink）
+Host Gateway（McbeServer + server.v2 + hook/sink/auth）
         ↕ 宿主业务方法（聊天、会话、文本流、快照）
-AgentApplication（队列、每玩家串行、取消、历史）
+AgentApplication（每玩家队列、ensure_session、取消、JSONL 历史）
         ↕
 Agent 内核（Pydantic AI Agent + 四协议 Model registry + 上下文裁剪 + 工具注册）
         ↕
 SnapshotGateway → server.v2.request("get_player_snapshot")
 ```
 
-- Gateway 只管连接、身份、路由、交付和分片，不直接改历史。
+- Gateway 只管连接、身份、认证、路由、交付和分片，不直接改历史。
+- 认证按玩家隔离；命令与 `host.*` 业务共用
+  [`services/gateway/auth.py`](../services/gateway/auth.py) 的 `ensure_authenticated`。
+- 会话由 `AgentApplication` 拥有：每次新连接从空 active 会话开始，第一次交互才创建会话，
+  成功轮次追加到 JSONL。
 - Agent 不导入 SDK DTO、DDUI 类型或分片逻辑。
 - 线协议只有 MCBEWS/2；不保留 V1 双栈、V1 fallback 或旧 Addon 兼容。
 
@@ -42,14 +46,104 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | 路径 | 职责 |
 |------|------|
 | `cli.py` | 应用入口；组装 `HostGatewayServer` + `AgentApplication` |
-| `config/settings.py` | `config.json` 加载、provider 实例、Agent/流控/存储/Logfire 配置 |
-| `config/observability.py` | Logfire 初始化与 instrumentation（Pydantic AI / httpx / 日志） |
-| `core/session.py` | 连接/玩家运行时标识 |
-| `services/gateway/` | MCBEWS/2 适配：server / hook / business / delivery / sink / session store |
-| `services/agent/` | Model registry、上下文裁剪、工具、Agent 内核、AgentApplication、历史存储 |
-| `MCBE-AI-Agent-addon/` | Minecraft 行为包 + 资源包（构建见其 README） |
-| `tools/audit_viewer.py` | 本地审计平台：实时查看 Host 写入的真实 Agent trace |
-| `docs/` | 协议、部署、开发文档 |
+| `config/settings.py` | `config.json` 加载、`command_tree` / `chat_mentions`、provider 实例、Agent/流控/存储/Logfire 配置 |
+| `config/observability.py` | Logfire 初始化、审计接入与 instrumentation（Pydantic AI / httpx / 日志） |
+| `core/session.py` | 连接 / 玩家运行时标识；认证与 active 会话挂在玩家上 |
+| `services/gateway/` | MCBEWS/2 适配：server / hook / business / delivery / auth / session store |
+| `services/gateway/settings_map.py` | `compile_command_tree`：把层级命令树编译成 SDK `CommandRegistry` 的扁平表 |
+| `services/gateway/command_handlers.py` | 游戏内命令动作、帮助输出、会话与模型切换 |
+| `services/agent/` | Model registry、上下文裁剪、工具、Agent 内核、AgentApplication |
+| `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表与历史读取 |
+| `services/auth/jwt_handler.py` | 按玩家名签发 / 校验 / 持久化 / 滑动续期 JWT |
+| `MCBE-AI-Agent-addon/` | Minecraft 行为包 + 资源包（含 DDUI，构建见其 README） |
+| `tools/audit_viewer.py` | 本地审计平台：会话视图与请求详情 |
+| `data/conversations_v2/` | 按玩家分目录的 `.jsonl` 会话（不入库） |
+| `data/tokens.json` | 按玩家索引的 JWT 持久化文件（不入库） |
+| `docs/` | 协议、部署、开发、审计文档 |
+
+## 聊天触发与命令树
+
+游戏内命令由 `settings.minecraft.command_tree` 驱动，而不是旧的扁平 `commands` 字典：
+
+- 节点 key 是稳定 ID，不参与匹配；匹配只使用 `aliases`。
+- 节点可以带 `type`（动作叶）、`children`（命名空间），或两者都有。
+- `config/settings.py` 的 `SUPPORTED_COMMAND_TYPES` 是支持白名单；不在白名单的节点会在
+  编译期告警并跳过。
+- [`services/gateway/settings_map.py`](../services/gateway/settings_map.py) 的
+  `compile_command_tree` 递归展开 `根别名 × 子别名 × …`，按深度和 token 长度从深到长排序
+  后写入扁平表；重复前缀会让启动失败，避免静默覆盖。
+- 排序是硬约束：SDK `CommandRegistry` 按插入顺序返回第一个命中，`AI 对话` 必须排在
+  `AI 对话 new` 之后，否则子命令永远无法命中。
+
+`HostConnectionHook._dispatch` 的分发顺序：
+
+1. 消息包含 `minecraft.chat_mentions` 中的标记（默认 `@ai` / `＠ai`，大小写不敏感）时，
+   先去标记、再剥离最长聊天前缀，剩余内容作为聊天提交；结果为空时回复用法。
+2. 否则按命令树解析；`login` 是唯一未认证也可执行的动作。
+3. 既无提及也无命令的普通聊天不会触发 Agent，只会执行登录恢复。
+
+`@ai` 优先于命令：`@ai AI 对话 list` 是聊天内容 `对话 list`，不会执行会话命令。
+默认命令面是 `#登录`、`AI`（`聊天` / `对话` 子节点）、`切换模型`、`帮助`。
+
+新增命令时：
+
+1. 在 `config.example.json` 的 `command_tree` 和 `_default_command_tree()` 中同步节点；
+2. 在 `SUPPORTED_COMMAND_TYPES` 中加入新的 `type`；
+3. 在 `HostCommandHandlers.handle_command` 中分派并实现动作；
+4. 补相邻测试（编译、别名、冲突、权限）。
+
+## 登录与认证
+
+认证状态属于玩家，不属于 WebSocket 连接：
+
+- [`core/session.py`](../core/session.py) 的 `PlayerRuntime.authenticated` 记录当前连接的
+  玩家认证；`ConnectionRuntime` 不再持有 `authenticated`。
+- `#登录 <密码>` 成功后设置 `runtime.authenticated = True`，签发绑定 `sub=player_name`
+  的 JWT，并通过 `JWTHandler.remember` 写入 `storage.tokens_file`。
+- token 文件格式是 `{"version": 2, "players": {"<玩家名>": {"token": "...", "updated_at": "..."}}}`；
+  旧的 `{uuid, token}` 列表格式会告警并视为空，不做迁移。
+- `ensure_authenticated` 的顺序是：已认证 → `dev_mode` 自动认证 → 该玩家名存在且未过期的
+  token（自动认证并滑动续期）→ 要求登录。
+- 每个玩家的第一条消息（命令或聊天）都会走登录恢复，因此重连后不需要重新输入密码。
+- 新的 `host.*` 业务入口必须调用同一个 `ensure_authenticated`，不要按连接判断认证。
+
+## 会话与存储
+
+会话生命周期由 `AgentApplication` 与 `ConversationStore` 共同管理：
+
+- 新连接不继承 `"default"`；`active_conversation_id` 初始为空，玩家第一次交互时才
+  `ensure_session` 创建新会话。
+- 会话动作只保留 `list` / `new` / `clear` / `resume` / `history`：
+  - `new` 与 `clear` 都创建新的空 active 会话，旧会话保留；
+  - `resume <数字>` 按该玩家的数字 ID 切换；
+  - `history` 返回当前/指定会话最近若干轮的 user/assistant 文本，供 DDUI 同步。
+- 数字 ID 按玩家独立分配，从 `1` 开始、只增不复用；分配在存储层串行化。
+- 客户端（DDUI）传入的 `conversation_id` 不是聊天归属的权威来源；宿主使用当前 active
+  会话，只有显式 `resume` 才改变它。
+- 会话切换（聊天命令或 DDUI 请求）都会发布 `session.changed`。
+
+磁盘格式是每会话一个 JSONL：
+
+```text
+<storage.conversations_dir>/<safe_player>/<safe_conversation_id>.jsonl
+```
+
+第一行是会话头：
+
+```json
+{"kind":"meta","version":1,"player_name":"Alice","conversation_id":"c-1a2b3c4d","numeric_id":1,"title":"你好","created_at":"...","updated_at":"..."}
+```
+
+每个成功轮次追加一行：
+
+```json
+{"kind":"turn","version":1,"run_id":"...","timestamp":"...","user":"你好","assistant":"你好！","usage":{"i":12,"o":8},"messages":[...]}
+```
+
+- 只有 `outcome.success` 时追加；失败、超时、取消不写 JSONL，也不修改下一次成功轮次使用
+  的上下文。
+- 加载时跳过损坏或半截行，按顺序拼接 `turn.messages`；上下文裁剪只在内存 / prompt 中执行。
+- 旧的 `data/conversations_v2/**/*.json` 不读取、不迁移。
 
 ## 添加新的 LLM Provider 实例
 
@@ -75,7 +169,26 @@ Provider 实例写在 `config.json` 的 `providers` 下，字段为
 
 写入或高权限能力需要先设计审批、超时、失败与回退语义，再接入工具层。
 
+## 审计
+
+本地审计由 `config/observability.py` 接入，数据写入 `logfire.audit_db`（默认
+`data/audit.sqlite3`）。审计仍以「一轮 Agent run = 一条 request = 一个 trace」为粒度；
+前端在其上按 `(player, conversation)` 聚合出会话视图，并保留按请求查看的原始视图。
+失败轮次会记录错误码、错误消息和已流出的部分输出。
+
+数据模型、HTTP API、前端结构与测试说明见
+[`docs/audit-platform.md`](audit-platform.md)；启动方式：
+
+```bash
+python cli.py serve --audit          # Host + 审计前端
+python tools/audit_viewer.py         # 单独启动查看器
+```
+
 ## 测试
 
 - 离线确定性测试使用 `FunctionModel`；不要请求真实付费 API。
-- 真实 MCBE 验证必须在目标世界单独进行，未验证项要如实标注。
+- Gateway / 会话 / 认证测试使用 fake sink、fake registry、临时历史目录和临时 token 文件。
+- 审计测试覆盖 SQLite 写入、会话聚合 API、SSE 续传与前端静态页；不启动真实 MCBE。
+- 真实 MCBE 验证必须在目标世界单独进行。自动化测试不等于实机通过，未验证项要如实标注。
+- 涉及 Addon 时，在 `MCBE-AI-Agent-addon/` 运行 `pnpm test`、`pnpm protocol:check`、
+  `pnpm build`；实机冒烟脚本见 [`tools/smoke/README.md`](../tools/smoke/README.md)。

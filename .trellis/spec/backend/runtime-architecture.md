@@ -34,15 +34,20 @@ WebSocket 服务。
 
 `services/agent/application.py` 的 `AgentApplication` 是 Gateway 与 Agent 的唯一边界：
 
-- `submit(connection_id, player_name, conversation_id, text, sink, provider_name=None,
-  context_enabled=True)` 返回 `SubmitResult`（`ok` / `busy` / `rejected(reason)`）。
-  它只入队；同一玩家串行，不同玩家可并发。
-- 每次提交分配 generation token。切换/清除对话、取消或断线后，旧任务的结果会被丢弃，
+- `submit(connection_id, player_name, text, sink, provider_name=None)` 返回
+  `SubmitResult`（`ok` / `busy` / `rejected(reason)`）。它只入队；同一玩家串行，不同玩家
+  可并发。上下文始终开启，没有 `context_enabled` 参数。
+- `ensure_session(connection_id, player_name)` 在第一次交互时创建新会话，返回
+  `conversation_id`；新连接不继承旧会话，`active_conversation_id` 初始为 `None`。
+- 每次会话切换分配 generation token。切换/清除对话、取消或断线后，旧任务的结果会被丢弃，
   不能写回新对话。
 - 运行结果通过 `EventSink` 推送 `TextDelta` / `ToolStatus` / `RunCompleted` / `RunFailed`。
-- `session(...)` 处理 list/new/switch/save/restore/delete/clear/status/saved，并返回
-  `SessionResult`。
-- `cancel_connection` / `cancel_player` / `active_conversation` / `shutdown` 管理生命周期。
+- `session(...)` 只处理 `list` / `new` / `clear` / `resume` / `history`，返回
+  `SessionResult`；`resume` 接受完整 conversation id 或数字 ID。`save` / `restore` /
+  `delete` / `status` / `saved` / `switch` 已删除。
+- 成功轮次先追加 JSONL，再发 `text.done`；失败/超时/取消不追加。
+- `cancel_connection` / `cancel_player` / `active_conversation` / `shutdown` 管理生命周期，
+  并按连接+玩家清理 active 会话。
 
 ## Agent 运行契约
 
