@@ -27,16 +27,19 @@ from mcbe_ws_sdk import (
 
 from config.logging import get_logger
 from config.settings import Settings
-from core.session import DEFAULT_CONVERSATION_ID, normalize_conversation_id
+from services.auth.jwt_handler import JWTHandler
+from services.gateway.auth import ensure_authenticated
 from services.gateway.delivery import TextDelivery, make_tellraw_sender
 from services.gateway.events import EventBusRegistry
 from services.gateway.session_store import HostSessionStore
 
 logger = get_logger(__name__)
 
-SESSION_ACTIONS = frozenset(
-    {"list", "new", "switch", "save", "restore", "delete", "clear", "status", "saved"}
-)
+# The DDUI only drives these actions.  ``resume`` replaced the old
+# ``switch``; save/restore/delete/status/saved were removed with the session
+# lifecycle refactor.
+SESSION_ACTIONS = frozenset({"list", "new", "clear", "resume", "history"})
+_SESSION_CHANGE_ACTIONS = frozenset({"new", "clear", "resume"})
 
 
 def _error(code: str, message: str) -> dict[str, object]:
@@ -73,6 +76,7 @@ class HostBusiness:
         buses: EventBusRegistry,
         agent_app: Any,
         settings: Settings,
+        jwt_handler: JWTHandler,
         flow: FlowControlSettings,
         log_raw: bool = False,
     ) -> None:
@@ -83,6 +87,7 @@ class HostBusiness:
         self._buses = buses
         self._agent_app = agent_app
         self._settings = settings
+        self._jwt = jwt_handler
         self._flow = flow
         self._log_raw = log_raw
 
@@ -111,16 +116,33 @@ class HostBusiness:
         if not message:
             return _error("INVALID_PARAMS", "message is required")
 
-        session = self._sessions.get(connection_id)
-        if session is None:
+        if self._sessions.get(connection_id) is None:
             return _error("UNKNOWN_CONNECTION", "connection is not registered")
-        if not (session.authenticated or self._settings.dev_mode):
+        player = self._sessions.player(connection_id, player_name)
+        if not ensure_authenticated(
+            settings=self._settings,
+            jwt_handler=self._jwt,
+            runtime=player,
+            player_name=player_name,
+        ):
             return _error("UNAUTHORIZED", "login required")
 
-        player = session.player(player_name)
-        conversation_id = normalize_conversation_id(
-            _text(payload, "conversation_id") or player.active_conversation_id
-        )
+        # The host owns the active session; a client-supplied conversation_id
+        # is advisory only and must never select the conversation bucket.  The
+        # session is materialised before building the sink so text.done and the
+        # JSONL turn carry the same conversation id.
+        try:
+            conversation_id = await self._agent_app.ensure_session(
+                connection_id, player_name
+            )
+        except Exception:  # noqa: BLE001 - 存储失败不泄露路径
+            logger.warning(
+                "ensure_session_failed",
+                connection_id=str(connection_id),
+                player_name=player_name,
+            )
+            return _error("SESSION_ERROR", "无法创建对话，请稍后重试")
+        player.active_conversation_id = conversation_id
         sink = self._build_sink(connection_id, player_name, conversation_id)
 
         result = self._agent_app.submit(
@@ -130,7 +152,6 @@ class HostBusiness:
             text=message,
             sink=sink,
             provider_name=player.current_provider,
-            context_enabled=player.context_enabled,
         )
         return {
             "ok": True,
@@ -156,14 +177,24 @@ class HostBusiness:
         if action not in SESSION_ACTIONS:
             return _error("INVALID_PARAMS", f"unsupported session action: {action or '<empty>'}")
 
-        session = self._sessions.get(connection_id)
-        if session is None:
+        if self._sessions.get(connection_id) is None:
             return _error("UNKNOWN_CONNECTION", "connection is not registered")
-        if not (session.authenticated or self._settings.dev_mode):
+        player = self._sessions.player(connection_id, player_name)
+        if not ensure_authenticated(
+            settings=self._settings,
+            jwt_handler=self._jwt,
+            runtime=player,
+            player_name=player_name,
+        ):
             return _error("UNAUTHORIZED", "login required")
 
-        player = session.player(player_name)
-        conversation_id = _text(payload, "conversation_id") or None
+        # ``resume`` and ``history`` may explicitly target a conversation; the
+        # other actions operate on the host-owned active session.
+        conversation_id = (
+            _text(payload, "conversation_id") or None
+            if action in {"resume", "history"}
+            else None
+        )
         session_id = _text(payload, "session_id") or None
 
         result = await self._agent_app.session(
@@ -184,25 +215,40 @@ class HostBusiness:
             }
 
         data = result.data or {}
-        updated_conversation = data.get("conversation_id") or data.get(
-            "active_conversation_id"
-        )
-        if isinstance(updated_conversation, str) and updated_conversation:
-            player.active_conversation_id = normalize_conversation_id(updated_conversation)
-        elif action == "delete":
-            deleted = data.get("deleted_conversation_id")
-            if isinstance(deleted, str) and deleted == player.conversation():
-                player.active_conversation_id = DEFAULT_CONVERSATION_ID
-        self._publish(
-            connection_id,
-            {
-                "type": "session.changed",
-                "player_name": player_name,
-                "conversation_id": player.conversation(),
-                "data": data,
-            },
-        )
+        if action in _SESSION_CHANGE_ACTIONS:
+            updated = data.get("conversation_id")
+            if isinstance(updated, str) and updated:
+                player.active_conversation_id = updated
+            self._publish(
+                connection_id,
+                self._session_changed_event(player_name, data),
+            )
+        elif action == "list":
+            active = data.get("active_conversation_id")
+            if isinstance(active, str) and active:
+                player.active_conversation_id = active
+        # ``history`` never mutates the active session and never emits
+        # ``session.changed`` (that would make the DDUI re-sync in a loop).
         return {"ok": True, "action": action, "data": data}
+
+    @staticmethod
+    def _session_changed_event(
+        player_name: str, data: Mapping[str, object]
+    ) -> dict[str, object]:
+        event: dict[str, object] = {
+            "type": "session.changed",
+            "player_name": player_name,
+            "conversation_id": data.get("conversation_id"),
+            "data": dict(data),
+        }
+        # The Addon reads these both top-level and under ``data``.
+        numeric_id = data.get("numeric_id")
+        if numeric_id is not None:
+            event["numeric_id"] = numeric_id
+        title = data.get("title")
+        if isinstance(title, str) and title:
+            event["title"] = title
+        return event
 
     # -- stream ---------------------------------------------------------------
 

@@ -39,17 +39,23 @@ def make_session_lock_key(
 
 @dataclass
 class PlayerRuntime:
-    """单个玩家在一条连接上的最小运行时状态。"""
+    """单个玩家在一条连接上的最小运行时状态。
+
+    认证状态归属玩家而非连接：同一条 ``/wsserver`` 连接可能承载多名玩家，
+    一名玩家登录不能让另一名玩家自动通过认证。
+
+    ``active_conversation_id`` 初始为空：新连接不继承 ``default``，玩家第一次
+    交互时才由 ``AgentApplication.ensure_session`` 创建新会话。
+    """
 
     player_name: str
-    continuous_mode: bool = False
-    context_enabled: bool = True
+    authenticated: bool = False
     current_provider: str | None = None
-    active_conversation_id: str = DEFAULT_CONVERSATION_ID
+    active_conversation_id: str | None = None
     pending_runs: int = 0
 
-    def conversation(self) -> str:
-        return normalize_conversation_id(self.active_conversation_id)
+    def conversation(self) -> str | None:
+        return self.active_conversation_id
 
 
 @dataclass
@@ -57,7 +63,6 @@ class ConnectionRuntime:
     """一条 SDK 连接上的宿主状态。"""
 
     connection_id: UUID
-    authenticated: bool = False
     players: dict[str, PlayerRuntime] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 

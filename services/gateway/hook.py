@@ -11,6 +11,11 @@ The SDK calls these five hooks after protocol negotiation:
 
 Hooks never await the model or a bridge round-trip: ``AgentApplication.submit``
 enqueues work and returns immediately.  The agent streams results later.
+
+Chat is triggered by a ``chat_mentions`` marker (``@ai`` / full-width ``＠ai``,
+case-insensitive) anywhere in the message, or by a configured chat prefix such
+as ``AI`` / ``AI 聊天`` / ``Assistant chat``.  Ordinary chat that is neither a
+mention nor a recognised command never reaches the model.
 """
 
 from __future__ import annotations
@@ -38,7 +43,81 @@ from services.gateway.session_store import HostSessionStore
 logger = get_logger(__name__)
 
 _EXTERNAL_SENDERS = frozenset({"外部", "External", "external"})
-_AI_TAG = "@AI"
+
+
+def _matches_token(message: str, token: str) -> bool:
+    """Whole-word token match, mirroring the SDK ``CommandRegistry`` rule."""
+
+    if message == token:
+        return True
+    if not message.startswith(token):
+        return False
+    return len(message) > len(token) and message[len(token)].isspace()
+
+
+def chat_prefixes(settings: Settings) -> tuple[str, ...]:
+    """All chat-trigger prefixes, longest first.
+
+    The canonical shape is the ``ai`` root aliases plus the ``ai × chat`` child
+    combinations (``AI``, ``Assistant``, ``AI 聊天``, ``Assistant chat``, …).
+    If a custom tree has no ``ai`` root, every node typed ``chat`` contributes
+    its aliases so mentions still strip a sensible prefix.
+    """
+
+    tree = settings.minecraft.command_tree
+    prefixes: list[str] = []
+    root = tree.get("ai")
+    if root is not None:
+        prefixes.extend(root.aliases)
+        chat_child = root.children.get("chat")
+        if chat_child is not None:
+            prefixes.extend(
+                f"{root_alias} {chat_alias}"
+                for root_alias in root.aliases
+                for chat_alias in chat_child.aliases
+            )
+    else:
+        for node in tree.values():
+            if node.type == "chat":
+                prefixes.extend(node.aliases)
+
+    unique = dict.fromkeys(prefixes)
+    return tuple(sorted(unique, key=len, reverse=True))
+
+
+def find_mention(
+    message: str, mentions: list[str]
+) -> tuple[int, str] | None:
+    """Return ``(index, marker)`` of the earliest case-insensitive mention."""
+
+    lowered = message.lower()
+    best: tuple[int, str] | None = None
+    for mention in mentions:
+        if not mention:
+            continue
+        index = lowered.find(mention.lower())
+        if index < 0:
+            continue
+        if best is None or index < best[0] or (
+            index == best[0] and len(mention) > len(best[1])
+        ):
+            best = (index, mention)
+    return best
+
+
+def strip_mention(message: str, index: int, marker: str) -> str:
+    """Remove the first occurrence of ``marker`` at ``index`` and trim."""
+
+    return (message[:index] + message[index + len(marker) :]).strip()
+
+
+def strip_chat_prefix(message: str, prefixes: tuple[str, ...]) -> str:
+    """Strip the longest leading chat prefix that matches on a word boundary."""
+
+    for prefix in prefixes:  # already longest-first
+        if _matches_token(message, prefix):
+            return message[len(prefix) :].strip()
+    return message
 
 
 class HostConnectionHook(NoOpHook):
@@ -64,6 +143,7 @@ class HostConnectionHook(NoOpHook):
         self._snapshots = snapshots
         self._flow = flow
         self._log_raw = log_raw
+        self._chat_prefixes = chat_prefixes(settings)
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -136,14 +216,38 @@ class HostConnectionHook(NoOpHook):
         parsed: ParsedCommand | None,
     ) -> None:
         player_name = event.sender
+        message = event.message.strip()
 
+        # 1. A chat mention always wins over command parsing.  ``@ai AI 对话
+        # list`` becomes chat content ``对话 list``; it never runs the session
+        # command.
+        mention = find_mention(message, self._settings.minecraft.chat_mentions)
+        if mention is not None:
+            if not self._handlers.check_auth(state, player_name):
+                await self._handlers.reply_not_logged_in(
+                    state, player_name=player_name
+                )
+                return
+            content = strip_mention(message, *mention)
+            content = strip_chat_prefix(content, self._chat_prefixes)
+            if content:
+                await self._handlers.handle_chat(
+                    state, content, player_name=player_name
+                )
+            else:
+                await self._handlers.reply_chat_usage(
+                    state, player_name=player_name
+                )
+            return
+
+        # 2. Recognised commands.  ``login`` is the only unauthenticated action.
         if parsed is not None:
             if parsed.type == "login":
                 await self._handlers.handle_login(
                     state, parsed.content, player_name=player_name
                 )
                 return
-            if not self._handlers.check_auth(state):
+            if not self._handlers.check_auth(state, player_name):
                 await self._handlers.reply_not_logged_in(
                     state, player_name=player_name
                 )
@@ -156,27 +260,10 @@ class HostConnectionHook(NoOpHook):
             )
             return
 
-        if not self._handlers.check_auth(state):
-            return
-
-        message = event.message.strip()
-        if not message:
-            return
-
-        tag_index = message.upper().find(_AI_TAG)
-        if tag_index != -1:
-            content = message[tag_index + len(_AI_TAG) :].strip()
-            if content:
-                await self._handlers.handle_chat(
-                    state, content, player_name=player_name
-                )
-            return
-
-        session = self._sessions.get(state.id)
-        if session is not None and session.player(player_name).continuous_mode:
-            await self._handlers.handle_chat(
-                state, message, player_name=player_name
-            )
+        # 3. Ordinary chat never triggers the Agent.  Still run the restore
+        # path so a persisted token slides forward on the first message.
+        if message:
+            self._handlers.check_auth(state, player_name)
 
     # -- helpers --------------------------------------------------------------
 
@@ -197,13 +284,16 @@ class HostConnectionHook(NoOpHook):
             return f"成功连接 MCBE AI Agent v{__version__}（{provider}/{model}）"
 
     def _help_prefix(self) -> str:
-        for prefix, item in self._settings.minecraft.commands.items():
-            if isinstance(item, str):
-                if item == "help":
-                    return prefix
-            elif item.type == "help":
-                return prefix
+        for node in self._settings.minecraft.command_tree.values():
+            if node.type == "help":
+                return node.aliases[0]
         return "帮助"
 
 
-__all__ = ["HostConnectionHook"]
+__all__ = [
+    "HostConnectionHook",
+    "chat_prefixes",
+    "find_mention",
+    "strip_chat_prefix",
+    "strip_mention",
+]

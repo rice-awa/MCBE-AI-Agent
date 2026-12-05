@@ -1,7 +1,14 @@
-"""``AgentApplication``：队列、每玩家串行、取消与历史的所有者。
+"""``AgentApplication``：队列、每玩家串行、取消与会话历史的所有者。
 
-Gateway 只调用 ``submit`` / ``session`` / ``cancel_connection`` /
-``cancel_player``；本模块不导入 SDK DTO、DDUI 类型或分片逻辑。
+Gateway 只调用 ``submit`` / ``session`` / ``ensure_session`` /
+``cancel_connection`` / ``cancel_player``；本模块不导入 SDK DTO、DDUI 类型或
+分片逻辑。
+
+会话生命周期：
+
+* 新连接的玩家初始没有 active 会话；第一次聊天或 ``new`` 时创建。
+* 每轮只有 ``outcome.success`` 才追加到 JSONL，失败/超时/取消不写。
+* 上下文始终从会话历史加载，再按 token 预算整轮裁剪，不做自动摘要。
 """
 
 from __future__ import annotations
@@ -17,9 +24,8 @@ from pydantic_ai.models import Model
 
 from config.observability import record_request_finished, record_request_start
 from config.settings import ProviderConfig, Settings
-from core.session import DEFAULT_CONVERSATION_ID, normalize_conversation_id
 from services.agent.agent_core import RunOutcome, build_agent, run_agent, sanitize_error
-from services.agent.context import bound_turns, trim_history_with_model
+from services.agent.context import trim_history_with_model
 from services.agent.contracts import SnapshotGateway
 from services.agent.events import (
     EventSink,
@@ -27,19 +33,21 @@ from services.agent.events import (
     RunFailed,
     SessionResult,
     SubmitResult,
+    TextDelta,
 )
 from services.agent.history import ConversationStore
 from services.agent.providers import ModelRegistry
 from services.agent.tools import AgentDeps
 
 PlayerKey = tuple[UUID, str]
-RuntimeKey = tuple[UUID, str, str]
 ModelFactory = Callable[[ProviderConfig], Model]
 
 # Connection ids are never reused, so remembering every closed one would grow
 # without bound over a long-running world with frequent reconnects. Only recent
 # closures are needed to reject a submit that races teardown.
 _CLOSED_CONNECTION_MEMORY = 256
+_HISTORY_TURNS_FOR_DDUI = 20
+_SESSION_ACTIONS = frozenset({"list", "new", "clear", "resume", "history"})
 
 
 class AgentApplication:
@@ -60,7 +68,7 @@ class AgentApplication:
         self._agent = build_agent(settings)
 
         self._locks: dict[PlayerKey, asyncio.Lock] = {}
-        self._runtime: dict[RuntimeKey, list[Any]] = {}
+        self._session_locks: dict[PlayerKey, asyncio.Lock] = {}
         self._active: dict[PlayerKey, str] = {}
         self._generations: dict[PlayerKey, int] = defaultdict(int)
         self._pending: dict[PlayerKey, int] = defaultdict(int)
@@ -96,7 +104,6 @@ class AgentApplication:
         text: str,
         sink: EventSink,
         provider_name: str | None = None,
-        context_enabled: bool = True,
     ) -> SubmitResult:
         """立即返回受理/繁忙/拒绝；LLM 在后台任务中运行。"""
 
@@ -122,8 +129,12 @@ class AgentApplication:
         if self._pending[player_key] >= self._settings.agent.max_pending_per_player:
             return SubmitResult.busy()
 
-        conversation = normalize_conversation_id(
-            conversation_id or self.active_conversation(connection_id, player)
+        # 客户端传入的 conversation_id 只对直接调用者生效；gateway 会先
+        # ``ensure_session`` 再把宿主的 active 会话传进来。
+        conversation = (
+            (conversation_id or "").strip()
+            or self._active.get(player_key)
+            or self._new_conversation_id()
         )
         self._active[player_key] = conversation
         response_id = uuid4().hex
@@ -150,7 +161,6 @@ class AgentApplication:
                 config=config,
                 provider_name=resolved_provider,
                 generation=generation,
-                context_enabled=context_enabled,
                 response_id=response_id,
             )
         )
@@ -172,12 +182,18 @@ class AgentApplication:
         config: ProviderConfig,
         provider_name: str | None,
         generation: int,
-        context_enabled: bool,
         response_id: str,
     ) -> None:
         player_key: PlayerKey = (connection_id, player_name)
         provider_label = provider_name or self._settings.default_provider
         audit_finished = False
+        streamed: list[str] = []
+
+        async def capture_sink(event: Any) -> None:
+            if isinstance(event, TextDelta) and event.text:
+                streamed.append(event.text)
+            await self._emit(sink, event)
+
         try:
             async with self._lock_for(player_key):
                 if self._is_stale(player_key, generation):
@@ -189,10 +205,12 @@ class AgentApplication:
                     )
                     return
 
-                history = (
-                    await self._load_history(connection_id, player_name, conversation_id)
-                    if context_enabled
-                    else []
+                # 会话文件可能尚未落盘（submit 只分配了 id），运行前确保 meta 头存在。
+                conversation = await self.ensure_session(
+                    connection_id, player_name
+                )
+                history = await asyncio.to_thread(
+                    self._store.load, player_name, conversation
                 )
                 model = self._model_for(config, provider_name)
                 model_settings = self._model_settings(provider_name)
@@ -217,52 +235,47 @@ class AgentApplication:
                         snapshots=self._snapshots,
                     ),
                     settings=self._settings,
-                    sink=sink,
+                    sink=capture_sink,
                     player_name=player_name,
-                    conversation_id=conversation_id,
+                    conversation_id=conversation,
                     response_id=response_id,
                     provider_name=provider_label,
                 )
 
-                # 先落审计终态：无论结果是否因断线被丢弃，这次运行都已经结束。
+                # 先落审计终态：失败也保留已流出的部分输出。
                 record_request_finished(
                     request_id=response_id,
                     success=outcome.success,
-                    text=outcome.text,
-                    usage=outcome.usage,
+                    text=outcome.text if outcome.success else outcome.partial_text,
+                    usage=outcome.usage if outcome.success else None,
                     code=outcome.error_code,
                     message=outcome.error_message,
                 )
                 audit_finished = True
 
-                # 断线/取消后旧结果不得写回，也不得再发事件。
+                # 断线/取消/切换会话后旧结果不得写回，也不得再发事件。
                 if self._is_stale(player_key, generation):
                     return
 
                 if outcome.success:
-                    if context_enabled:
-                        bounded = bound_turns(
-                            [*trimmed, *outcome.messages],
-                            max_turns=self._settings.agent.max_history_turns,
-                        )
-                        await asyncio.to_thread(
-                            self._store.save,
-                            player_name,
-                            conversation_id,
-                            bounded,
-                        )
-                        self._runtime[
-                            (connection_id, player_name, conversation_id)
-                        ] = bounded
-                        # Cancellation may arrive while the save runs in a
-                        # worker thread; never publish a stale completion.
-                        if self._is_stale(player_key, generation):
-                            return
+                    # 只有成功的整轮才追加 JSONL；失败不修改历史。
+                    await asyncio.to_thread(
+                        self._store.append_turn,
+                        player_name,
+                        conversation,
+                        run_id=response_id,
+                        user=text,
+                        assistant=outcome.text,
+                        usage=outcome.usage,
+                        messages=outcome.messages,
+                    )
+                    if self._is_stale(player_key, generation):
+                        return
                     await self._emit(
                         sink,
                         RunCompleted(
                             player_name=player_name,
-                            conversation_id=conversation_id,
+                            conversation_id=conversation,
                             response_id=response_id,
                             text=outcome.text,
                             usage=dict(outcome.usage),
@@ -273,7 +286,7 @@ class AgentApplication:
                         sink,
                         RunFailed(
                             player_name=player_name,
-                            conversation_id=conversation_id,
+                            conversation_id=conversation,
                             response_id=response_id,
                             code=outcome.error_code or "LLM_ERROR",
                             message=outcome.error_message or "模型调用失败",
@@ -284,6 +297,7 @@ class AgentApplication:
                 record_request_finished(
                     request_id=response_id,
                     success=False,
+                    text="".join(streamed),
                     code="CANCELLED",
                     message="本次请求已取消",
                 )
@@ -292,7 +306,9 @@ class AgentApplication:
                     sink,
                     RunFailed(
                         player_name=player_name,
-                        conversation_id=conversation_id,
+                        conversation_id=self._active.get(
+                            player_key, conversation_id
+                        ),
                         response_id=response_id,
                         code="CANCELLED",
                         message="本次请求已取消",
@@ -304,6 +320,7 @@ class AgentApplication:
                 record_request_finished(
                     request_id=response_id,
                     success=False,
+                    text="".join(streamed),
                     code="LLM_ERROR",
                     message=sanitize_error(exc),
                 )
@@ -322,6 +339,45 @@ class AgentApplication:
             self._pending[player_key] = max(0, self._pending.get(player_key, 1) - 1)
 
     # -- 会话 -------------------------------------------------------------
+    async def ensure_session(self, connection_id: UUID, player_name: str) -> str:
+        """Return the connection's active conversation, creating it if needed."""
+
+        player = (player_name or "").strip()
+        if not player:
+            raise ValueError("player_name is required")
+        player_key: PlayerKey = (connection_id, player)
+        async with self._session_lock_for(player_key):
+            existing = self._active.get(player_key)
+            if existing and await asyncio.to_thread(
+                self._store.conversation_exists, player, existing
+            ):
+                return existing
+            if existing:
+                info = await asyncio.to_thread(
+                    self._store.create_conversation, player, existing
+                )
+            else:
+                info = await asyncio.to_thread(
+                    self._store.create_conversation, player
+                )
+            conversation = str(info["conversation_id"])
+            self._active[player_key] = conversation
+            return conversation
+
+    async def resolve_numeric(
+        self, player_name: str, numeric_id: int | str
+    ) -> str | None:
+        player = (player_name or "").strip()
+        try:
+            number = int(numeric_id)
+        except (TypeError, ValueError):
+            return None
+        if number <= 0:
+            return None
+        return await asyncio.to_thread(
+            self._store.resolve_numeric, player, number
+        )
+
     async def session(
         self,
         *,
@@ -331,6 +387,7 @@ class AgentApplication:
         conversation_id: str | None = None,
         session_id: str | None = None,
     ) -> SessionResult:
+        del session_id  # 仅保留旧调用签名；保存/恢复会话已移除
         action = (action or "").strip().lower()
         player = (player_name or "").strip()
         if not player:
@@ -339,11 +396,17 @@ class AgentApplication:
             return self._session_error(
                 action, "SHUTTING_DOWN", "application is shutting down"
             )
+        if action not in _SESSION_ACTIONS:
+            return self._session_error(
+                action,
+                "INVALID_ACTION",
+                f"unsupported session action: {action or '<empty>'}",
+            )
 
         player_key: PlayerKey = (connection_id, player)
-        active = self.active_conversation(connection_id, player)
         try:
             if action == "list":
+                active = self.active_conversation(connection_id, player)
                 conversations = await asyncio.to_thread(
                     self._store.list, player, active
                 )
@@ -356,146 +419,110 @@ class AgentApplication:
                     },
                 )
 
-            if action == "new":
-                conversation = f"c-{uuid4().hex[:8]}"
-                while await asyncio.to_thread(
-                    self._store.conversation_exists, player, conversation
-                ):
-                    conversation = f"c-{uuid4().hex[:8]}"
-                await asyncio.to_thread(
-                    self._store.save, player, conversation, []
-                )
-                self._runtime[(connection_id, player, conversation)] = []
-                self._active[player_key] = conversation
-                return SessionResult(
-                    ok=True, action=action, data={"conversation_id": conversation}
-                )
-
-            if action == "switch":
-                if not conversation_id:
-                    return self._session_error(
-                        action,
-                        "MISSING_CONVERSATION_ID",
-                        "conversation_id is required",
+            if action in {"new", "clear"}:
+                # 切换会丢弃旧任务结果；旧会话文件保持不变。
+                await self.cancel_player(connection_id, player)
+                async with self._session_lock_for(player_key):
+                    info = await asyncio.to_thread(
+                        self._store.create_conversation, player
                     )
-                conversation = normalize_conversation_id(conversation_id)
-                if not await asyncio.to_thread(
-                    self._store.conversation_exists, player, conversation
-                ):
-                    await asyncio.to_thread(
-                        self._store.save, player, conversation, []
-                    )
-                self._active[player_key] = conversation
-                return SessionResult(
-                    ok=True, action=action, data={"conversation_id": conversation}
-                )
-
-            if action == "save":
-                conversation = normalize_conversation_id(conversation_id or active)
-                data = await asyncio.to_thread(
-                    self._store.save_session,
-                    player,
-                    conversation,
-                    session_id,
-                    None,
-                )
-                return SessionResult(ok=True, action=action, data=dict(data))
-
-            if action == "restore":
-                if not session_id:
-                    return self._session_error(
-                        action, "MISSING_SESSION_ID", "session_id is required"
-                    )
-                resolved_session_id = session_id.strip()
-                if not await asyncio.to_thread(
-                    self._store.saved_exists, player, resolved_session_id
-                ):
-                    return self._session_error(
-                        action, "NOT_FOUND", "saved session not found"
-                    )
-                messages = await asyncio.to_thread(
-                    self._store.load_saved, player, resolved_session_id
-                )
-                conversation = normalize_conversation_id(conversation_id or active)
-                await asyncio.to_thread(
-                    self._store.save, player, conversation, messages
-                )
-                self._runtime[(connection_id, player, conversation)] = list(messages)
-                self._active[player_key] = conversation
+                    conversation = str(info["conversation_id"])
+                    self._active[player_key] = conversation
                 return SessionResult(
                     ok=True,
                     action=action,
                     data={
                         "conversation_id": conversation,
-                        "session_id": resolved_session_id,
-                        "message_count": len(messages),
+                        "numeric_id": info.get("numeric_id"),
+                        "title": info.get("title") or "",
                     },
                 )
 
-            if action == "delete":
-                if session_id:
-                    resolved_session_id = session_id.strip()
-                    await asyncio.to_thread(
-                        self._store.delete_saved, player, resolved_session_id
+            if action == "resume":
+                token = (conversation_id or "").strip()
+                if not token:
+                    return self._session_error(
+                        action,
+                        "MISSING_CONVERSATION_ID",
+                        "conversation_id is required",
                     )
+                resolved = await self._resolve_conversation(player, token)
+                if resolved is None:
+                    return self._session_error(
+                        action,
+                        "NOT_FOUND",
+                        "对话不存在，请用 AI 对话 list 查看",
+                    )
+                await self.cancel_player(connection_id, player)
+                self._active[player_key] = resolved
+                meta = await asyncio.to_thread(
+                    self._store.get_meta, player, resolved
+                )
+                data: dict[str, object] = {"conversation_id": resolved}
+                if meta is not None:
+                    data["numeric_id"] = meta.get("numeric_id")
+                    data["title"] = meta.get("title") or ""
+                return SessionResult(ok=True, action=action, data=data)
+
+            if action == "history":
+                requested = (conversation_id or "").strip()
+                conversation = requested or self.active_conversation(
+                    connection_id, player
+                )
+                if not conversation:
                     return SessionResult(
                         ok=True,
                         action=action,
-                        data={"deleted_session_id": resolved_session_id},
+                        data={
+                            "conversation_id": "",
+                            "numeric_id": None,
+                            "title": "",
+                            "messages": [],
+                        },
                     )
-                if conversation_id:
-                    conversation = normalize_conversation_id(conversation_id)
-                    await asyncio.to_thread(
-                        self._store.delete, player, conversation
+                if not await asyncio.to_thread(
+                    self._store.conversation_exists, player, conversation
+                ):
+                    return self._session_error(
+                        action,
+                        "NOT_FOUND",
+                        "对话不存在，请用 AI 对话 list 查看",
                     )
-                    self._runtime.pop(
-                        (connection_id, player, conversation), None
-                    )
-                    if self.active_conversation(connection_id, player) == conversation:
-                        self._active[player_key] = DEFAULT_CONVERSATION_ID
-                    return SessionResult(
-                        ok=True,
-                        action=action,
-                        data={"deleted_conversation_id": conversation},
-                    )
-                return self._session_error(
-                    action,
-                    "MISSING_TARGET",
-                    "session_id or conversation_id is required",
+                meta = await asyncio.to_thread(
+                    self._store.get_meta, player, conversation
                 )
-
-            if action == "clear":
-                conversation = normalize_conversation_id(conversation_id or active)
-                await asyncio.to_thread(
-                    self._store.clear, player, conversation
+                turns = await asyncio.to_thread(
+                    self._store.recent_turns,
+                    player,
+                    conversation,
+                    _HISTORY_TURNS_FOR_DDUI,
                 )
-                self._runtime[(connection_id, player, conversation)] = []
-                return SessionResult(
-                    ok=True,
-                    action=action,
-                    data={"conversation_id": conversation, "message_count": 0},
-                )
-
-            if action == "status":
-                messages = await self._load_history(
-                    connection_id, player, active
-                )
+                messages: list[dict[str, object]] = []
+                for turn in turns:
+                    user = str(turn.get("user") or "")
+                    assistant = str(turn.get("assistant") or "")
+                    timestamp = turn.get("timestamp")
+                    if user:
+                        messages.append(
+                            {"role": "user", "content": user, "created_at": timestamp}
+                        )
+                    if assistant:
+                        messages.append(
+                            {
+                                "role": "assistant",
+                                "content": assistant,
+                                "created_at": timestamp,
+                            }
+                        )
                 return SessionResult(
                     ok=True,
                     action=action,
                     data={
-                        "conversation_id": active,
-                        "message_count": len(messages),
-                        "is_active": True,
+                        "conversation_id": conversation,
+                        "numeric_id": None if meta is None else meta.get("numeric_id"),
+                        "title": "" if meta is None else meta.get("title") or "",
+                        "messages": messages,
                     },
-                )
-
-            if action == "saved":
-                sessions = await asyncio.to_thread(
-                    self._store.list_saved, player
-                )
-                return SessionResult(
-                    ok=True, action=action, data={"sessions": sessions}
                 )
         except Exception as exc:  # noqa: BLE001 - 不泄露文件路径或正文
             return self._session_error(action, "SESSION_ERROR", sanitize_error(exc))
@@ -535,10 +562,10 @@ class AgentApplication:
         self._purge_player(player_key)
 
     # -- 查询 -------------------------------------------------------------
-    def active_conversation(self, connection_id: UUID, player_name: str) -> str:
-        return self._active.get(
-            (connection_id, player_name), DEFAULT_CONVERSATION_ID
-        )
+    def active_conversation(
+        self, connection_id: UUID, player_name: str
+    ) -> str | None:
+        return self._active.get((connection_id, player_name))
 
     # -- 内部 -------------------------------------------------------------
     def _lock_for(self, player_key: PlayerKey) -> asyncio.Lock:
@@ -547,6 +574,26 @@ class AgentApplication:
             lock = asyncio.Lock()
             self._locks[player_key] = lock
         return lock
+
+    def _session_lock_for(self, player_key: PlayerKey) -> asyncio.Lock:
+        lock = self._session_locks.get(player_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[player_key] = lock
+        return lock
+
+    @staticmethod
+    def _new_conversation_id() -> str:
+        return f"c-{uuid4().hex[:8]}"
+
+    async def _resolve_conversation(
+        self, player_name: str, token: str
+    ) -> str | None:
+        if await asyncio.to_thread(
+            self._store.conversation_exists, player_name, token
+        ):
+            return token
+        return await self.resolve_numeric(player_name, token)
 
     def _remember_cancelled_connection(self, connection_id: UUID) -> None:
         if connection_id in self._cancelled_connections:
@@ -575,19 +622,6 @@ class AgentApplication:
             return None
         return self._registry.model_settings(provider_name)
 
-    async def _load_history(
-        self, connection_id: UUID, player_name: str, conversation_id: str
-    ) -> list[Any]:
-        key: RuntimeKey = (connection_id, player_name, conversation_id)
-        cached = self._runtime.get(key)
-        if cached is not None:
-            return list(cached)
-        messages = await asyncio.to_thread(
-            self._store.load, player_name, conversation_id
-        )
-        self._runtime[key] = list(messages)
-        return messages
-
     async def _emit(self, sink: EventSink, event: Any) -> None:
         try:
             await sink(event)
@@ -595,17 +629,14 @@ class AgentApplication:
             return
 
     def _player_keys_for_connection(self, connection_id: UUID) -> list[PlayerKey]:
-        keys: set[PlayerKey] = {
-            (key[0], key[1])
-            for key in self._runtime
-            if key[0] == connection_id
-        }
+        keys: set[PlayerKey] = set()
         for mapping in (
             self._active,
             self._generations,
             self._pending,
             self._tasks,
             self._locks,
+            self._session_locks,
         ):
             for key in mapping:
                 if key[0] == connection_id:
@@ -613,15 +644,9 @@ class AgentApplication:
         return list(keys)
 
     def _purge_player(self, player_key: PlayerKey) -> None:
-        connection_id, player_name = player_key
-        for key in [
-            key
-            for key in self._runtime
-            if key[0] == connection_id and key[1] == player_name
-        ]:
-            self._runtime.pop(key, None)
         self._active.pop(player_key, None)
         self._locks.pop(player_key, None)
+        self._session_locks.pop(player_key, None)
         self._generations.pop(player_key, None)
         self._pending.pop(player_key, None)
         self._tasks.pop(player_key, None)

@@ -76,6 +76,39 @@ def test_old_flat_provider_config_is_rejected(tmp_path, monkeypatch) -> None:
     assert "protocol" in result.output
 
 
+def test_old_flat_minecraft_commands_are_rejected(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["minecraft"] = {"commands": {"#登录": "login"}}
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code != 0
+    assert "commands" in result.output
+
+
+def test_example_config_uses_command_tree(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+
+    assert "command_tree" in data["minecraft"]
+    assert "commands" not in data["minecraft"]
+    assert data["minecraft"]["chat_mentions"] == ["@ai", "＠ai"]
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code == 0
+
+
 def test_settings_repr_does_not_leak_secrets() -> None:
     settings = Settings.model_validate(
         {

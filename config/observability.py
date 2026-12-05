@@ -210,6 +210,9 @@ def record_request_finished(
                 fields["input_tokens"] = int(usage.get("i", 0))
                 fields["output_tokens"] = int(usage.get("o", 0))
         else:
+            # 失败轮次不写会话历史，但已流出的部分输出仍要在审计里可见。
+            if text:
+                fields["output_text"] = truncate(text, MAX_TEXT_CHARS)
             fields["error_code"] = code or "LLM_ERROR"
             fields["error_message"] = message or "运行失败"
         store.upsert_request(request_id, fields)

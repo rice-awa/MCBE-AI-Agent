@@ -72,52 +72,70 @@
     "max_queue": 32
   },
   "minecraft": {
-    "commands": {
-      "#登录": "login",
-      "AGENT 聊天": {
+    "command_tree": {
+      "login": {
+        "aliases": ["#登录"],
+        "type": "login",
+        "description": "登录服务器",
+        "usage": "<密码>"
+      },
+      "ai": {
+        "aliases": ["AI", "Assistant"],
         "type": "chat",
-        "aliases": ["AGENT chat", "AI 聊天", "AI chat"],
         "description": "与 AI 对话",
-        "usage": "<内容>"
+        "usage": "<内容>",
+        "children": {
+          "chat": {
+            "aliases": ["聊天", "chat", "聊"],
+            "type": "chat",
+            "description": "与 AI 对话",
+            "usage": "<内容>"
+          },
+          "conversation": {
+            "aliases": ["对话", "会话", "conversation", "conv"],
+            "type": "conversation",
+            "description": "管理对话",
+            "usage": "<new|clear|resume|list>",
+            "children": {
+              "new": {
+                "aliases": ["new", "新建", "新"],
+                "type": "conversation.new",
+                "description": "新建对话"
+              },
+              "clear": {
+                "aliases": ["clear", "清空", "清除"],
+                "type": "conversation.clear",
+                "description": "清空当前对话"
+              },
+              "resume": {
+                "aliases": ["resume", "恢复", "切换", "switch"],
+                "type": "conversation.resume",
+                "description": "恢复指定对话",
+                "usage": "<编号>"
+              },
+              "list": {
+                "aliases": ["list", "列表"],
+                "type": "conversation.list",
+                "description": "列出对话"
+              }
+            }
+          }
+        }
       },
-      "AGENT 保存": {
-        "type": "save",
-        "aliases": ["AGENT save", "AI save"],
-        "description": "保存当前对话"
-      },
-      "AGENT 对话": {
-        "type": "conversation",
-        "aliases": ["AGENT conv", "AGENT conversation", "AI 对话", "AI conv"],
-        "description": "管理对话",
-        "usage": "<new/switch/clear/status/list/save/restore/delete>"
-      },
-      "AGENT 连续模式": {
-        "type": "continuous_mode",
-        "aliases": ["AGENT 连续", "AGENT continuous", "AGENT auto"],
-        "description": "开启/关闭连续 AI 聊天模式",
-        "usage": "<开启|关闭|状态>"
-      },
-      "AGENT 上下文": {
-        "type": "context",
-        "aliases": ["AGENT context", "AI 上下文", "AI context"],
-        "description": "管理上下文开关",
-        "usage": "<开启|关闭|状态>"
-      },
-      "切换模型": {
+      "model": {
+        "aliases": ["切换模型"],
         "type": "switch_model",
-        "aliases": ["switch", "模型"],
         "description": "切换 provider 实例",
         "usage": "<实例名|list>"
       },
-      "帮助": {
+      "help": {
+        "aliases": ["帮助"],
         "type": "help",
-        "aliases": ["help", "?"],
         "description": "显示帮助"
       }
     },
+    "chat_mentions": ["@ai", "＠ai"],
     "welcome_message_template": "-----------\n成功连接 MCBE AI Agent v{version}\n连接 ID: {connection_id}...\n当前模型: {provider}/{model}\n-----------\n使用 \"{help_command}\" 查看可用命令",
-    "context_enabled_text": "启用",
-    "context_disabled_text": "关闭",
     "error_prefix": "❌ 错误: ",
     "info_prefix": "ℹ ",
     "success_prefix": "✅ ",

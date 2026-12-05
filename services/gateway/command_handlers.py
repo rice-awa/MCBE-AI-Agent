@@ -1,18 +1,19 @@
 """In-game command handling for the Agent gateway.
 
-Only the commands that still have a product meaning are implemented:
+The command surface is driven by ``settings.minecraft.command_tree``: the SDK
+registry resolves command prefixes into typed actions, and this module maps
+those actions onto per-player runtime state and the ``AgentApplication``.
 
-``#登录``, ``AGENT 聊天``, ``AGENT 保存``, ``AGENT 对话``,
-``AGENT 连续模式``, ``AGENT 上下文``, ``切换模型`` and ``帮助``.
-
-Approval, templates, variables, MCP, wiki, broadcast and direct admin command
-execution were removed with the legacy agent.  Their old command types answer
-with an explicit "removed in the architecture refactor" error instead of
-silently succeeding.
+Supported actions: ``login``, ``chat``, ``conversation`` (plus the
+``conversation.new`` / ``conversation.clear`` / ``conversation.resume`` /
+``conversation.list`` leaves), ``switch_model`` and ``help``.  Old command
+types (templates, variables, MCP, broadcast, approvals, direct command
+execution, save/context/continuous mode) are no longer registered.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from mcbe_ws_sdk import FlowControlSettings
@@ -20,75 +21,75 @@ from mcbe_ws_sdk.command.registry import ParsedCommand
 from mcbe_ws_sdk.gateway.connection import ConnectionState
 
 from config.logging import get_logger
-from config.settings import Settings
-from core.session import (
-    DEFAULT_CONVERSATION_ID,
-    ConnectionRuntime,
-    PlayerRuntime,
-    normalize_conversation_id,
-)
+from config.settings import CommandNode, Settings
+from core.session import PlayerRuntime
 from services.auth.jwt_handler import JWTHandler
+from services.gateway.auth import ensure_authenticated
 from services.gateway.delivery import TextDelivery, make_tellraw_sender
 from services.gateway.events import EventBusRegistry
 from services.gateway.session_store import HostSessionStore
 
 logger = get_logger(__name__)
 
-REMOVED_COMMAND_TYPES = frozenset(
-    {
-        "template",
-        "setting",
-        "settings",
-        "variable",
-        "variables",
-        "mcp",
-        "wiki",
-        "mcwiki",
-        "broadcast",
-        "tool_approve",
-        "tool_deny",
-        "approve",
-        "deny",
-        "run_command",
-        "command",
-    }
-)
-
 _CONVERSATION_ALIASES = {
     "new": "new",
     "新建": "new",
     "新": "new",
-    "switch": "switch",
-    "切换": "switch",
     "clear": "clear",
-    "清除": "clear",
     "清空": "clear",
-    "status": "status",
-    "状态": "status",
+    "清除": "clear",
+    "resume": "resume",
+    "恢复": "resume",
+    "切换": "resume",
+    "switch": "resume",
     "list": "list",
     "列表": "list",
-    "save": "save",
-    "保存": "save",
-    "restore": "restore",
-    "恢复": "restore",
-    "delete": "delete",
-    "删除": "delete",
-    "saved": "saved",
 }
 
-_ON_VALUES = frozenset({"开启", "开", "on", "true", "1"})
-_OFF_VALUES = frozenset({"关闭", "关", "off", "false", "0"})
-_STATUS_VALUES = frozenset({"", "状态", "status"})
+_CONVERSATION_USAGE = "用法: AI 对话 <new|clear|resume|list>"
+_CHAT_USAGE = "用法: AI <内容> 或 @ai <内容>"
 
 
-def _toggle_value(content: str) -> bool | None:
-    """Return ``True``/``False`` for a toggle, ``None`` for status/unknown."""
-    value = content.strip().lower()
-    if value in _ON_VALUES:
-        return True
-    if value in _OFF_VALUES:
-        return False
-    return None
+# ---------------------------------------------------------------------------
+# Help rendering (canonical paths only, not every alias combination)
+# ---------------------------------------------------------------------------
+
+
+def _command_text(path: str, node: CommandNode) -> str:
+    usage = f" {node.usage}" if node.usage else ""
+    return f"{path}{usage}"
+
+
+def _render_node_help(path_parts: list[str], node: CommandNode) -> list[str]:
+    path = " ".join([*path_parts, node.aliases[0]])
+    lines: list[str] = []
+    subtree_children = [child for child in node.children.values() if child.children]
+    leaf_children = [child for child in node.children.values() if not child.children]
+
+    if node.type is not None:
+        parts = [_command_text(path, node)]
+        # A chat leaf directly under the chat root shares the root's line, e.g.
+        # ``AI <内容> / AI 聊天 <内容>``.
+        for child in leaf_children:
+            if child.type == "chat":
+                parts.append(_command_text(f"{path} {child.aliases[0]}", child))
+        description = f" - {node.description}" if node.description else ""
+        lines.append("• " + " / ".join(parts) + description)
+    elif leaf_children:
+        options = "|".join(child.aliases[0] for child in leaf_children)
+        description = f" - {node.description}" if node.description else ""
+        lines.append(f"• {path} <{options}>{description}")
+
+    for child in subtree_children:
+        lines.extend(_render_node_help([path], child))
+    return lines
+
+
+def render_command_help(tree: Mapping[str, CommandNode]) -> list[str]:
+    lines = ["可用命令:"]
+    for node in tree.values():
+        lines.extend(_render_node_help([], node))
+    return lines
 
 
 class HostCommandHandlers:
@@ -127,37 +128,43 @@ class HostCommandHandlers:
             await self.handle_login(state, content, player_name=player_name)
             return
 
-        if not self.check_auth(state):
+        if not self.check_auth(state, player_name):
             await self._reply(state, player_name, "请先登录", level="error")
             return
 
         if cmd_type == "chat":
             await self.handle_chat(state, content, player_name=player_name)
-        elif cmd_type == "save":
-            await self.handle_save(state, player_name=player_name)
         elif cmd_type == "conversation":
             await self.handle_conversation(state, content, player_name=player_name)
-        elif cmd_type == "continuous_mode":
-            await self.handle_continuous_mode(state, content, player_name=player_name)
-        elif cmd_type == "context":
-            await self.handle_context(state, content, player_name=player_name)
+        elif cmd_type.startswith("conversation."):
+            action = cmd_type.split(".", 1)[1]
+            await self.handle_conversation(
+                state, content, player_name=player_name, action=action
+            )
         elif cmd_type == "switch_model":
             await self.handle_switch_model(state, content, player_name=player_name)
         elif cmd_type == "help":
             await self.handle_help(state, player_name=player_name)
-        elif cmd_type == "chat_script":
-            # ScriptEvent delivery is gone; the command still means "chat".
-            await self.handle_chat(state, content, player_name=player_name)
         else:
-            await self.handle_removed_command(state, cmd_type, player_name=player_name)
+            logger.warning(
+                "unsupported_command_type",
+                command_type=cmd_type,
+                player_name=player_name,
+            )
+            await self._reply(
+                state, player_name, f"不支持的命令: {cmd_type}", level="error"
+            )
 
     # -- auth -----------------------------------------------------------------
 
-    def check_auth(self, state: ConnectionState) -> bool:
-        if self._settings.dev_mode:
-            return True
-        session = self._sessions.get(state.id)
-        return session is not None and session.authenticated
+    def check_auth(self, state: ConnectionState, player_name: str) -> bool:
+        runtime = self._player(state, player_name)
+        return ensure_authenticated(
+            settings=self._settings,
+            jwt_handler=self._jwt,
+            runtime=runtime,
+            player_name=player_name,
+        )
 
     async def handle_login(
         self, state: ConnectionState, password: str, *, player_name: str
@@ -169,13 +176,22 @@ class HostCommandHandlers:
         if not self._jwt.verify_password(password):
             await self._reply(state, player_name, "密码错误", level="error")
             return
-        self._session(state).authenticated = True
+
+        runtime = self._player(state, player_name)
+        runtime.authenticated = True
+        token = self._jwt.issue(player_name)
+        self._jwt.remember(player_name, token)
         await self._reply(state, player_name, "登录成功", level="success")
 
     async def reply_not_logged_in(
         self, state: ConnectionState, *, player_name: str
     ) -> None:
         await self._reply(state, player_name, "请先登录", level="error")
+
+    async def reply_chat_usage(
+        self, state: ConnectionState, *, player_name: str
+    ) -> None:
+        await self._reply(state, player_name, _CHAT_USAGE, level="error")
 
     # -- chat -----------------------------------------------------------------
 
@@ -188,7 +204,7 @@ class HostCommandHandlers:
         delivery: str = "tellraw",
     ) -> None:
         del delivery  # the Agent always streams through tellraw
-        if not self.check_auth(state):
+        if not self.check_auth(state, player_name):
             await self._reply(state, player_name, "请先登录", level="error")
             return
 
@@ -198,15 +214,24 @@ class HostCommandHandlers:
             return
 
         runtime = self._player(state, player_name)
-        sink = self._build_sink(state, player_name, runtime.conversation())
+        try:
+            conversation_id = await self._agent_app.ensure_session(
+                state.id, player_name
+            )
+        except Exception:  # noqa: BLE001 - 存储失败转为可行动提示
+            await self._reply(
+                state, player_name, "无法创建对话，请稍后重试", level="error"
+            )
+            return
+        runtime.active_conversation_id = conversation_id
+        sink = self._build_sink(state, player_name, conversation_id)
         result = self._agent_app.submit(
             connection_id=state.id,
             player_name=player_name,
-            conversation_id=runtime.conversation(),
+            conversation_id=conversation_id,
             text=message,
             sink=sink,
             provider_name=runtime.current_provider,
-            context_enabled=runtime.context_enabled,
         )
         if not result.accepted:
             await self._reply(
@@ -226,65 +251,48 @@ class HostCommandHandlers:
 
     # -- conversation management ----------------------------------------------
 
-    async def handle_save(
-        self, state: ConnectionState, *, player_name: str
-    ) -> None:
-        runtime = self._player(state, player_name)
-        result = await self._agent_app.session(
-            connection_id=state.id,
-            player_name=player_name,
-            action="save",
-            conversation_id=runtime.conversation(),
-        )
-        await self._reply_session(state, player_name, runtime, "save", result)
-
     async def handle_conversation(
-        self, state: ConnectionState, content: str, *, player_name: str
+        self,
+        state: ConnectionState,
+        content: str,
+        *,
+        player_name: str,
+        action: str | None = None,
     ) -> None:
         runtime = self._player(state, player_name)
-        parts = content.strip().split(maxsplit=1)
-        head = parts[0].lower() if parts else ""
-        raw_action = _CONVERSATION_ALIASES.get(head) if head else "status"
-        action = raw_action or "status"
-        if head and raw_action is None:
+        text = content.strip()
+
+        if action is None:
+            head, _, remainder = text.partition(" ")
+            mapped = _CONVERSATION_ALIASES.get(head.lower()) if head else None
+            if mapped is None:
+                await self._reply(
+                    state, player_name, _CONVERSATION_USAGE, level="error"
+                )
+                return
+            action = mapped
+            arg = remainder.strip()
+        else:
+            arg = text
+
+        if action == "resume" and not arg:
             await self._reply(
                 state,
                 player_name,
-                "用法: AGENT 对话 <new/switch/clear/status/list/save/restore/delete>",
+                "请提供对话编号（可用 AI 对话 list 查看）",
                 level="error",
             )
             return
 
-        arg = parts[1].strip() if len(parts) > 1 else ""
-        if action in {"switch", "restore", "delete"} and not arg:
-            await self._reply(state, player_name, "请提供对话 ID", level="error")
-            return
-
-        conversation_arg: str | None
-        session_arg: str | None = None
-        if action == "new" or action in {"list", "saved"}:
-            conversation_arg = None
-        elif action == "switch":
-            conversation_arg = arg
-        elif action == "restore":
-            # Restore a saved session into the currently active conversation.
-            conversation_arg = runtime.conversation()
-            session_arg = arg
-        elif action == "delete" and arg.startswith("s-"):
-            # Saved-session identifier rather than a conversation id.
-            conversation_arg = None
-            session_arg = arg
-        elif action == "delete":
-            conversation_arg = arg
-        else:  # clear / save / status
-            conversation_arg = runtime.conversation()
-
+        # Milestone 3 resolves numeric IDs to full conversation IDs; this layer
+        # only forwards the raw token and never invents storage logic.
+        conversation_arg = arg if action == "resume" else None
         result = await self._agent_app.session(
             connection_id=state.id,
             player_name=player_name,
             action=action,
             conversation_id=conversation_arg,
-            session_id=session_arg,
+            session_id=None,
         )
         await self._reply_session(state, player_name, runtime, action, result)
 
@@ -308,132 +316,88 @@ class HostCommandHandlers:
         data = result.data or {}
         updated = data.get("conversation_id")
         if isinstance(updated, str) and updated:
-            runtime.active_conversation_id = normalize_conversation_id(updated)
-        elif action == "delete":
-            deleted = data.get("deleted_conversation_id")
-            if isinstance(deleted, str) and deleted == runtime.conversation():
-                runtime.active_conversation_id = DEFAULT_CONVERSATION_ID
-        elif action in {"new", "switch", "restore", "clear"}:
-            runtime.active_conversation_id = normalize_conversation_id(
-                data.get("conversation_id") or runtime.active_conversation_id
-            )
+            runtime.active_conversation_id = updated
 
-        if action in {"list", "saved"}:
+        if action in {"new", "clear", "resume"}:
+            # 游戏内切换会话也要通知 DDUI；history/list 不发布，避免同步回环。
+            bus = self._buses.get(state.id)
+            if bus is not None:
+                event: dict[str, object] = {
+                    "type": "session.changed",
+                    "player_name": player_name,
+                    "conversation_id": runtime.active_conversation_id,
+                    "data": dict(data),
+                }
+                numeric_id = data.get("numeric_id")
+                if numeric_id is not None:
+                    event["numeric_id"] = numeric_id
+                title = data.get("title")
+                if isinstance(title, str) and title:
+                    event["title"] = title
+                bus.publish(event)
+
+        label = self._conversation_label(
+            runtime.active_conversation_id or "", data
+        )
+        if action == "list":
             await self._reply(state, player_name, self._format_conversations(data))
-        elif action == "status":
-            await self._reply(state, player_name, self._format_status(runtime))
         elif action == "clear":
-            await self._reply(state, player_name, "已清空当前对话", level="success")
-        elif action == "save":
-            await self._reply(state, player_name, "已保存当前对话", level="success")
-        elif action == "delete":
-            await self._reply(state, player_name, "已删除对话", level="success")
+            await self._reply(
+                state, player_name, f"已清空当前对话，已开始新对话: {label}", level="success"
+            )
         elif action == "new":
             await self._reply(
-                state,
-                player_name,
-                f"已新建对话: {runtime.conversation()}",
-                level="success",
+                state, player_name, f"已新建对话: {label}", level="success"
+            )
+        elif action == "resume":
+            await self._reply(
+                state, player_name, f"已切换到对话: {label}", level="success"
             )
         else:
-            await self._reply(
-                state,
-                player_name,
-                f"已切换到对话: {runtime.conversation()}",
-                level="success",
-            )
+            await self._reply(state, player_name, f"操作完成: {action}")
 
     @staticmethod
-    def _format_conversations(data: dict[str, object]) -> str:
+    def _conversation_label(conversation_id: str, data: Mapping[str, object]) -> str:
+        numeric = data.get("numeric_id")
+        if numeric is not None:
+            return f"#{numeric}"
+        return conversation_id
+
+    @staticmethod
+    def _format_conversations(data: Mapping[str, object]) -> str:
         items = data.get("conversations")
-        is_saved = False
         if not isinstance(items, list) or not items:
-            items = data.get("sessions")
-            is_saved = True
-        if not isinstance(items, list) or not items:
-            return "暂无存档" if is_saved else "暂无对话"
-        lines = ["存档列表:" if is_saved else "对话列表:"]
+            return "暂无对话"
+        lines = ["对话列表:"]
         for item in items:
-            if isinstance(item, dict):
-                ident = (
-                    item.get("session_id")
-                    or item.get("conversation_id")
-                    or item.get("id")
-                    or "?"
-                )
-                title = item.get("title") or ""
-                active = (
-                    " (当前)"
-                    if item.get("active") or item.get("is_active")
-                    else ""
-                )
-                lines.append(f"• {ident}{active} {title}".rstrip())
-            else:
+            if not isinstance(item, dict):
                 lines.append(f"• {item}")
+                continue
+            numeric = item.get("numeric_id")
+            ident = (
+                f"#{numeric}"
+                if numeric is not None
+                else item.get("conversation_id") or item.get("id") or "?"
+            )
+            active = " [当前]" if item.get("active") or item.get("is_active") else ""
+            title = item.get("title") or ""
+            details: list[str] = []
+            turns = item.get(
+                "message_count", item.get("turn_count", item.get("turns"))
+            )
+            if isinstance(turns, int):
+                details.append(f"{turns} 轮")
+            updated = item.get("updated_at", item.get("last_active_at"))
+            if isinstance(updated, str) and updated:
+                details.append(updated)
+            suffix = f" · {' · '.join(details)}" if details else ""
+            heading = f"• {ident}{active}"
+            if title:
+                heading += f" {title}"
+            lines.append(f"{heading}{suffix}".rstrip())
         return "\n".join(lines)
 
-    def _format_status(self, runtime: PlayerRuntime) -> str:
-        context_text = (
-            self._settings.minecraft.context_enabled_text
-            if runtime.context_enabled
-            else self._settings.minecraft.context_disabled_text
-        )
-        provider = runtime.current_provider or self._settings.providers.default
-        return (
-            f"当前对话: {runtime.conversation()}\n"
-            f"上下文: {context_text}\n"
-            f"模型实例: {provider}"
-        )
-
     # -- switches -------------------------------------------------------------
-
-    async def handle_continuous_mode(
-        self, state: ConnectionState, content: str, *, player_name: str
-    ) -> None:
-        runtime = self._player(state, player_name)
-        value = _toggle_value(content)
-        if value is None and content.strip().lower() not in _STATUS_VALUES:
-            await self._reply(
-                state, player_name, "用法: AGENT 连续模式 <开启/关闭/状态>", level="error"
-            )
-            return
-        if value is None:
-            status = "开启" if runtime.continuous_mode else "关闭"
-            await self._reply(state, player_name, f"连续模式: {status}")
-            return
-        runtime.continuous_mode = value
-        await self._reply(
-            state,
-            player_name,
-            f"连续模式已{'开启' if value else '关闭'}",
-            level="success",
-        )
-
-    async def handle_context(
-        self, state: ConnectionState, content: str, *, player_name: str
-    ) -> None:
-        runtime = self._player(state, player_name)
-        value = _toggle_value(content)
-        if value is None and content.strip().lower() not in _STATUS_VALUES:
-            await self._reply(
-                state, player_name, "用法: AGENT 上下文 <开启/关闭/状态>", level="error"
-            )
-            return
-        if value is None:
-            status = (
-                self._settings.minecraft.context_enabled_text
-                if runtime.context_enabled
-                else self._settings.minecraft.context_disabled_text
-            )
-            await self._reply(state, player_name, f"上下文: {status}")
-            return
-        runtime.context_enabled = value
-        text = (
-            self._settings.minecraft.context_enabled_text
-            if value
-            else self._settings.minecraft.context_disabled_text
-        )
-        await self._reply(state, player_name, f"上下文已{text}", level="success")
 
     async def handle_switch_model(
         self, state: ConnectionState, content: str, *, player_name: str
@@ -461,33 +425,13 @@ class HostCommandHandlers:
     async def handle_help(
         self, state: ConnectionState, *, player_name: str
     ) -> None:
-        lines = ["可用命令:"]
-        for prefix, item in self._settings.minecraft.commands.items():
-            if isinstance(item, str):
-                lines.append(f"• {prefix}")
-            else:
-                usage = f" {item.usage}" if item.usage else ""
-                description = f" - {item.description}" if item.description else ""
-                lines.append(f"• {prefix}{usage}{description}")
+        lines = render_command_help(self._settings.minecraft.command_tree)
         await self._reply(state, player_name, "\n".join(lines))
-
-    async def handle_removed_command(
-        self, state: ConnectionState, cmd_type: str, *, player_name: str
-    ) -> None:
-        await self._reply(
-            state,
-            player_name,
-            f"该功能已在架构重构中移除: {cmd_type}",
-            level="error",
-        )
 
     # -- helpers --------------------------------------------------------------
 
-    def _session(self, state: ConnectionState) -> ConnectionRuntime:
-        return self._sessions.require(state.id)
-
     def _player(self, state: ConnectionState, player_name: str) -> PlayerRuntime:
-        return self._session(state).player(player_name)
+        return self._sessions.player(state.id, player_name)
 
     def _build_sink(
         self, state: ConnectionState, player_name: str, conversation_id: str
@@ -538,5 +482,5 @@ class HostCommandHandlers:
 __all__ = [
     "HostCommandHandlers",
     "ParsedCommand",
-    "REMOVED_COMMAND_TYPES",
+    "render_command_help",
 ]

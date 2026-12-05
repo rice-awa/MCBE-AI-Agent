@@ -42,10 +42,18 @@ class RunOutcome:
     messages: list[ModelMessage] = field(default_factory=list)
     error_code: str | None = None
     error_message: str | None = None
+    partial_text: str = ""
 
     @classmethod
-    def failed(cls, code: str, message: str) -> RunOutcome:
-        return cls(success=False, error_code=code, error_message=message)
+    def failed(
+        cls, code: str, message: str, partial_text: str = ""
+    ) -> RunOutcome:
+        return cls(
+            success=False,
+            error_code=code,
+            error_message=message,
+            partial_text=partial_text,
+        )
 
 
 AGENT_NAME = "mcbe-ai-agent"
@@ -120,6 +128,12 @@ async def run_agent(
         metadata["provider_instance"] = provider_name
 
     final: AgentRunResult[str] | None = None
+    streamed: list[str] = []
+
+    def _capture(text: str) -> None:
+        if text:
+            streamed.append(text)
+
     try:
         async with agent.run_stream_events(
             prompt,
@@ -141,6 +155,7 @@ async def run_agent(
                 if isinstance(event, PartStartEvent):
                     part = getattr(event, "part", None)
                     if isinstance(part, TextPart) and part.content:
+                        _capture(part.content)
                         await _emit(
                             sink,
                             TextDelta(
@@ -153,6 +168,7 @@ async def run_agent(
                 elif isinstance(event, PartDeltaEvent):
                     delta = getattr(event, "delta", None)
                     if isinstance(delta, TextPartDelta) and delta.content_delta:
+                        _capture(delta.content_delta)
                         await _emit(
                             sink,
                             TextDelta(
@@ -193,16 +209,22 @@ async def run_agent(
         # 取消语义交给任务所有者；调用方据此决定是否发 RunFailed。
         raise
     except TimeoutError:
-        return RunOutcome.failed("TIMEOUT", "本次运行超时")
+        return RunOutcome.failed("TIMEOUT", "本次运行超时", "".join(streamed))
     except UsageLimitExceeded:
         return RunOutcome.failed(
-            "USAGE_LIMIT", "本轮请求次数或工具调用次数超过限制"
+            "USAGE_LIMIT",
+            "本轮请求次数或工具调用次数超过限制",
+            "".join(streamed),
         )
     except Exception as exc:  # noqa: BLE001 - 统一转为脱敏终态
-        return RunOutcome.failed("LLM_ERROR", sanitize_error(exc))
+        return RunOutcome.failed(
+            "LLM_ERROR", sanitize_error(exc), "".join(streamed)
+        )
 
     if final is None:
-        return RunOutcome.failed("NO_RESULT", "模型流结束但没有最终结果")
+        return RunOutcome.failed(
+            "NO_RESULT", "模型流结束但没有最终结果", "".join(streamed)
+        )
 
     return RunOutcome(
         success=True,
@@ -212,6 +234,7 @@ async def run_agent(
             "o": int(final.usage.output_tokens or 0),
         },
         messages=list(final.new_messages()),
+        partial_text="".join(streamed),
     )
 
 

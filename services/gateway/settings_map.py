@@ -7,6 +7,10 @@ frozen value objects; it never imports V1 profiles or addon bridge types.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
 from mcbe_ws_sdk import (
     CommandRegistry,
     DispatchSettings,
@@ -17,7 +21,10 @@ from mcbe_ws_sdk import (
     WebsocketTransportConfig,
 )
 
-from config.settings import Settings
+from config.logging import get_logger
+from config.settings import SUPPORTED_COMMAND_TYPES, CommandNode, Settings
+
+logger = get_logger(__name__)
 
 _DELAY_KINDS = frozenset({"tellraw", "scriptevent"})
 
@@ -58,9 +65,101 @@ def build_gateway_settings(settings: Settings) -> GatewaySettings:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _CompiledCommand:
+    """One command node expanded into every alias combination along its path."""
+
+    prefixes: tuple[str, ...]
+    type: str
+    description: str
+    usage: str | None
+    depth: int
+
+
+def _walk_command_node(
+    node: CommandNode,
+    parent_prefixes: tuple[str, ...],
+    path: tuple[str, ...],
+    depth: int,
+    collected: list[_CompiledCommand],
+) -> None:
+    if parent_prefixes:
+        prefixes = tuple(
+            f"{parent} {alias}" for parent in parent_prefixes for alias in node.aliases
+        )
+    else:
+        prefixes = tuple(node.aliases)
+
+    label = " ".join((*path, node.aliases[0]))
+    if node.type is not None:
+        if node.type in SUPPORTED_COMMAND_TYPES:
+            collected.append(
+                _CompiledCommand(
+                    prefixes=prefixes,
+                    type=node.type,
+                    description=node.description,
+                    usage=node.usage,
+                    depth=depth,
+                )
+            )
+        else:
+            # Old local configs may still carry removed command types; never
+            # register them, but keep their supported children if any.
+            logger.warning(
+                "command_node_type_unsupported",
+                command_type=node.type,
+                command=label,
+            )
+
+    for child in node.children.values():
+        _walk_command_node(
+            child,
+            prefixes,
+            (*path, node.aliases[0]),
+            depth + 1,
+            collected,
+        )
+
+
+def compile_command_tree(
+    tree: Mapping[str, CommandNode],
+) -> dict[str, dict[str, Any]]:
+    """Expand a hierarchical command tree into the SDK's flat prefix table.
+
+    Every ``root alias × child alias × …`` combination becomes its own primary
+    prefix.  Entries are ordered deepest-first and, within the same depth,
+    longest-first so the SDK's insertion-order matcher resolves
+    ``AI 对话 new`` before ``AI 对话`` and ``AI 对话`` before ``AI``.
+    Duplicate prefixes are a configuration error.
+    """
+
+    collected: list[_CompiledCommand] = []
+    for node in tree.values():
+        _walk_command_node(node, (), (), 1, collected)
+
+    collected.sort(
+        key=lambda item: (-item.depth, -max(len(prefix) for prefix in item.prefixes))
+    )
+
+    compiled: dict[str, dict[str, Any]] = {}
+    for item in collected:
+        for prefix in item.prefixes:
+            if prefix in compiled:
+                raise ValueError(f"duplicate command prefix: {prefix}")
+            compiled[prefix] = {
+                "type": item.type,
+                "aliases": [],
+                "description": item.description,
+                "usage": item.usage,
+            }
+    return compiled
+
+
 def build_command_registry(settings: Settings) -> CommandRegistry:
-    """Construct the SDK ``CommandRegistry`` from ``settings.minecraft.commands``."""
-    return CommandRegistry(commands_config=settings.minecraft.command_registry_config())
+    """Construct the SDK ``CommandRegistry`` from the compiled command tree."""
+    return CommandRegistry(
+        commands_config=compile_command_tree(settings.minecraft.command_tree)
+    )
 
 
 def build_message_surface(settings: Settings) -> MessageSurfaceConfig:
@@ -81,4 +180,5 @@ __all__ = [
     "build_command_registry",
     "build_gateway_settings",
     "build_message_surface",
+    "compile_command_tree",
 ]

@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from uuid import UUID
 
-from core.session import ConnectionRuntime, PlayerRuntime
+from core.session import DEFAULT_PLAYER_KEY, ConnectionRuntime, PlayerRuntime
 
 
 class HostSessionStore:
@@ -34,10 +34,7 @@ class HostSessionStore:
         existing = self._sessions.get(connection_id)
         if existing is not None:
             return existing
-        runtime = ConnectionRuntime(
-            connection_id=connection_id,
-            authenticated=self._dev_mode,
-        )
+        runtime = ConnectionRuntime(connection_id=connection_id)
         self._sessions[connection_id] = runtime
         return runtime
 
@@ -64,8 +61,21 @@ class HostSessionStore:
         return len(self._sessions)
 
     def player(self, connection_id: UUID, player_name: str) -> PlayerRuntime:
-        """Return the per-player runtime, creating the connection if needed."""
-        return self.require(connection_id).player(player_name)
+        """Return the per-player runtime, creating it if needed.
+
+        In ``dev_mode`` a player is authenticated as soon as the runtime is
+        created.  The flag lives on ``PlayerRuntime``; a connection is never
+        itself authenticated, so one player cannot authenticate another.
+        """
+        runtime = self.require(connection_id)
+        key = player_name.strip() or DEFAULT_PLAYER_KEY
+        existing = runtime.players.get(key)
+        if existing is not None:
+            return existing
+        player = runtime.player(player_name)
+        if self._dev_mode:
+            player.authenticated = True
+        return player
 
 
 __all__ = ["HostSessionStore"]

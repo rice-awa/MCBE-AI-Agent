@@ -291,6 +291,32 @@ def test_record_request_start_and_finish_write_real_rows(
         store.close()
 
 
+def test_record_request_finished_keeps_partial_output_on_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    monkeypatch.setattr(observability, "_audit_store", store)
+    try:
+        observability.record_request_start(
+            request_id="req-fail", player="Steve", prompt="坏"
+        )
+        observability.record_request_finished(
+            request_id="req-fail",
+            success=False,
+            text="部分",
+            code="LLM_ERROR",
+            message="模型调用失败",
+        )
+        request = store.get_request("req-fail")
+        assert request is not None
+        assert request["status"] == "error"
+        assert request["output_text"] == "部分"
+        assert request["error_code"] == "LLM_ERROR"
+        assert request["error_message"] == "模型调用失败"
+    finally:
+        store.close()
+
+
 def test_record_request_start_is_noop_without_audit_store() -> None:
     observability._audit_store = None
     observability.record_request_start(request_id="req-x", prompt="hi")

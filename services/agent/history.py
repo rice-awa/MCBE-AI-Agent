@@ -1,17 +1,22 @@
-"""新的对话历史存储（版本 2）。
+"""JSONL conversation storage.
 
 磁盘布局::
 
-    <root>/<safe_player>/<conversation_id>.json
-    <root>/<safe_player>/saved/<session_id>.json
+    <root>/<safe_player>/<safe_conversation_id>.jsonl
 
-文件形状::
+第一行是会话头::
 
-    {"version": 2, "player_name": ..., "conversation_id": ...,
-     "title": ..., "created_at": ..., "updated_at": ...,
-     "messages": [<ModelMessagesTypeAdapter JSON>]}
+    {"kind":"meta","version":1,"player_name":...,"conversation_id":...,
+     "numeric_id":1,"title":"","created_at":...,"updated_at":...}
 
-旧 history 路径/格式不读取、不迁移；版本不是 2 的文件一律视为不存在。
+之后每个成功轮次追加一行::
+
+    {"kind":"turn","version":1,"run_id":...,"timestamp":...,
+     "user":"...","assistant":"...","usage":{"i":0,"o":0},
+     "messages":[<ModelMessagesTypeAdapter JSON>]}
+
+旧 ``.json`` 文件不读取、不迁移。损坏/半截行在加载时跳过，不会让整个会话
+不可读。数字 ID 按玩家独立分配、只增不复用；分配过程在进程内串行化。
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,18 +32,17 @@ from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
 
-from pydantic_ai.messages import (
-    ModelMessage,
-    ModelMessagesTypeAdapter,
-    ModelRequest,
-    UserPromptPart,
-)
+from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 
-_FORMAT_VERSION = 2
+from config.logging import get_logger
+
+logger = get_logger(__name__)
+
+_FORMAT_VERSION = 1
 _TITLE_LIMIT = 30
 _MAX_SEGMENT_LENGTH = 120
+_MAX_RECENT_TURNS = 200
 
-_EntryList = list[dict[str, object]]
 _MessageList = list[ModelMessage]
 
 
@@ -59,51 +64,30 @@ def _safe_segment(value: str) -> str:
     return encoded
 
 
-def _short_id(value: str) -> str:
-    return value[:8] if len(value) > 8 else value
-
-
-def _content_text(content: object) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, (list, tuple)):
-        chunks: list[str] = []
-        for item in content:
-            if isinstance(item, str):
-                chunks.append(item)
-            else:
-                text = getattr(item, "text", None)
-                chunks.append(text if isinstance(text, str) else str(item))
-        return " ".join(chunks)
-    return ""
-
-
-def _first_user_text(messages: Sequence[ModelMessage]) -> str:
-    for message in messages:
-        if not isinstance(message, ModelRequest):
-            continue
-        for part in message.parts:
-            if isinstance(part, UserPromptPart):
-                text = _content_text(part.content).strip()
-                if text:
-                    return text.replace("\n", " ")
-    return ""
-
-
 def _truncate_title(text: str) -> str:
-    text = " ".join(text.split())
-    if len(text) <= _TITLE_LIMIT:
-        return text
-    return text[:_TITLE_LIMIT] + "…"
+    normalized = " ".join(text.split())
+    if len(normalized) <= _TITLE_LIMIT:
+        return normalized
+    return normalized[:_TITLE_LIMIT] + "…"
+
+
+def _parse_line(line: str) -> dict[str, Any] | None:
+    try:
+        raw = json.loads(line)
+    except ValueError:
+        return None
+    return raw if isinstance(raw, dict) else None
 
 
 class ConversationStore:
-    """新格式的对话与快照存储；所有方法都是同步文件操作。"""
+    """Versioned JSONL conversation store; all methods are synchronous file IO."""
 
     def __init__(self, root: Path) -> None:
         self._root = Path(root)
+        self._lock_guard = threading.Lock()
+        self._player_locks: dict[str, threading.Lock] = {}
 
-    # -- 路径 -------------------------------------------------------------
+    # -- paths ------------------------------------------------------------
     @property
     def root(self) -> Path:
         return self._root
@@ -115,219 +99,288 @@ class ConversationStore:
         return self._root / _safe_segment(player_name)
 
     def _conversation_path(self, player_name: str, conversation_id: str) -> Path:
-        return self._player_dir(player_name) / f"{_safe_segment(conversation_id)}.json"
+        return self._player_dir(player_name) / f"{_safe_segment(conversation_id)}.jsonl"
 
-    def _saved_dir(self, player_name: str) -> Path:
-        return self._player_dir(player_name) / "saved"
+    def _player_lock(self, player_name: str) -> threading.Lock:
+        key = _safe_segment(player_name)
+        with self._lock_guard:
+            lock = self._player_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._player_locks[key] = lock
+            return lock
 
-    def _saved_path(self, player_name: str, session_id: str) -> Path:
-        return self._saved_dir(player_name) / f"{_safe_segment(session_id)}.json"
-
-    def conversation_exists(self, player_name: str, conversation_id: str) -> bool:
-        return self._conversation_path(player_name, conversation_id).is_file()
-
-    # -- 读写 -------------------------------------------------------------
+    # -- raw line helpers -------------------------------------------------
     @staticmethod
-    def _load_doc(path: Path) -> tuple[dict[str, Any], list[ModelMessage]] | None:
+    def _read_lines(path: Path) -> list[str]:
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        if not isinstance(raw, dict) or raw.get("version") != _FORMAT_VERSION:
-            return None
-        raw_messages = raw.get("messages")
-        if not isinstance(raw_messages, list):
-            return None
-        try:
-            messages = ModelMessagesTypeAdapter.validate_python(raw_messages)
-        except Exception:  # noqa: BLE001 - 损坏文件视为不存在
-            return None
-        return raw, messages
+            with path.open("r", encoding="utf-8") as handle:
+                return handle.readlines()
+        except OSError:
+            return []
 
-    @staticmethod
-    def _write_doc(path: Path, doc: dict[str, Any]) -> None:
+    @classmethod
+    def _read_meta(cls, path: Path, lines: Sequence[str] | None = None) -> dict[str, Any] | None:
+        source = list(lines) if lines is not None else cls._read_lines(path)
+        if not source:
+            return None
+        raw = _parse_line(source[0])
+        if raw is None or raw.get("kind") != "meta" or raw.get("version") != _FORMAT_VERSION:
+            return None
+        return raw
+
+    def _write_lines(self, path: Path, lines: Sequence[str]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(path.name + ".tmp")
-        temporary.write_text(
-            json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        temporary.write_text("".join(lines), encoding="utf-8")
         os.replace(temporary, path)
 
-    def _derive_title(
-        self, messages: Sequence[ModelMessage], player_name: str, conversation_id: str
-    ) -> str:
-        text = _first_user_text(messages)
-        if text:
-            return _truncate_title(text)
+    def _conversation_ids(self, player_name: str) -> list[Path]:
         try:
-            count = len(list(self._player_dir(player_name).glob("*.json")))
+            return sorted(self._player_dir(player_name).glob("*.jsonl"))
         except OSError:
-            count = 0
-        return f"对话 {count + 1}"
-
-    # -- 对话 -------------------------------------------------------------
-    def load(self, player_name: str, conversation_id: str) -> list[ModelMessage]:
-        loaded = self._load_doc(self._conversation_path(player_name, conversation_id))
-        if loaded is None:
             return []
-        return loaded[1]
 
-    def save(
-        self,
-        player_name: str,
-        conversation_id: str,
-        messages: Sequence[ModelMessage],
-        title: str | None = None,
-    ) -> None:
-        path = self._conversation_path(player_name, conversation_id)
-        loaded = self._load_doc(path)
-        existing: dict[str, Any] = loaded[0] if loaded is not None else {}
+    def _next_numeric(self, player_name: str) -> int:
+        highest = 0
+        for path in self._conversation_ids(player_name):
+            meta = self._read_meta(path)
+            if meta is None:
+                continue
+            numeric = meta.get("numeric_id")
+            if isinstance(numeric, int) and numeric > highest:
+                highest = numeric
+        return highest + 1
+
+    def _new_meta(
+        self, player_name: str, conversation_id: str, numeric_id: int
+    ) -> dict[str, Any]:
         now = _now_iso()
-        resolved_title = (
-            title
-            or existing.get("title")
-            or self._derive_title(messages, player_name, conversation_id)
-        )
-        doc: dict[str, Any] = {
+        return {
+            "kind": "meta",
             "version": _FORMAT_VERSION,
             "player_name": player_name,
             "conversation_id": conversation_id,
-            "title": resolved_title,
-            "created_at": existing.get("created_at") or now,
+            "numeric_id": numeric_id,
+            "title": "",
+            "created_at": now,
             "updated_at": now,
-            "messages": ModelMessagesTypeAdapter.dump_python(
-                list(messages), mode="json"
-            ),
         }
-        self._write_doc(path, doc)
+
+    # -- conversations ----------------------------------------------------
+    def create_conversation(
+        self, player_name: str, conversation_id: str | None = None
+    ) -> dict[str, object]:
+        """Allocate a numeric id and write the meta header for a new conversation."""
+
+        with self._player_lock(player_name):
+            if conversation_id:
+                path = self._conversation_path(player_name, conversation_id)
+                meta = self._read_meta(path)
+                if meta is not None:
+                    return {
+                        "conversation_id": str(meta.get("conversation_id") or conversation_id),
+                        "numeric_id": meta.get("numeric_id"),
+                        "title": str(meta.get("title") or ""),
+                    }
+                resolved_id = conversation_id
+            else:
+                resolved_id = self._unique_conversation_id(player_name)
+
+            meta = self._new_meta(
+                player_name, resolved_id, self._next_numeric(player_name)
+            )
+            path = self._conversation_path(player_name, resolved_id)
+            self._write_lines(path, [json.dumps(meta, ensure_ascii=False) + "\n"])
+            return {
+                "conversation_id": resolved_id,
+                "numeric_id": meta["numeric_id"],
+                "title": "",
+            }
+
+    def _unique_conversation_id(self, player_name: str) -> str:
+        for _ in range(100):
+            candidate = f"c-{uuid4().hex[:8]}"
+            if not self._conversation_path(player_name, candidate).is_file():
+                return candidate
+        return f"c-{uuid4().hex}"
+
+    def append_turn(
+        self,
+        player_name: str,
+        conversation_id: str,
+        *,
+        run_id: str,
+        user: str,
+        assistant: str,
+        usage: dict[str, int] | None,
+        messages: Sequence[ModelMessage],
+    ) -> None:
+        """Append one successful turn; failures never call this method."""
+
+        with self._player_lock(player_name):
+            path = self._conversation_path(player_name, conversation_id)
+            lines = self._read_lines(path)
+            meta = self._read_meta(path, lines)
+            body = lines[1:] if lines else []
+            if meta is None:
+                meta = self._new_meta(
+                    player_name,
+                    conversation_id,
+                    self._next_numeric(player_name),
+                )
+
+            now = _now_iso()
+            if not meta.get("title") and user.strip():
+                meta["title"] = _truncate_title(user)
+            meta["updated_at"] = now
+
+            turn = {
+                "kind": "turn",
+                "version": _FORMAT_VERSION,
+                "run_id": run_id,
+                "timestamp": now,
+                "user": user,
+                "assistant": assistant,
+                "usage": {
+                    "i": int((usage or {}).get("i", 0)),
+                    "o": int((usage or {}).get("o", 0)),
+                },
+                "messages": ModelMessagesTypeAdapter.dump_python(
+                    list(messages), mode="json"
+                ),
+            }
+            new_lines = [json.dumps(meta, ensure_ascii=False) + "\n", *body]
+            new_lines.append(json.dumps(turn, ensure_ascii=False) + "\n")
+            self._write_lines(path, new_lines)
+
+    def load(self, player_name: str, conversation_id: str) -> _MessageList:
+        """Return all valid turn messages concatenated in file order."""
+
+        path = self._conversation_path(player_name, conversation_id)
+        lines = self._read_lines(path)
+        if not lines:
+            return []
+
+        messages: list[ModelMessage] = []
+        for line in lines[1:]:
+            raw = _parse_line(line)
+            if raw is None or raw.get("kind") != "turn":
+                if line.strip():
+                    logger.debug(
+                        "conversation_turn_skipped",
+                        player_name=player_name,
+                        conversation_id=conversation_id,
+                    )
+                continue
+            raw_messages = raw.get("messages")
+            if not isinstance(raw_messages, list):
+                continue
+            try:
+                messages.extend(
+                    ModelMessagesTypeAdapter.validate_python(raw_messages)
+                )
+            except Exception:  # noqa: BLE001 - 损坏轮次跳过，不拖垮整个会话
+                logger.debug(
+                    "conversation_turn_invalid",
+                    player_name=player_name,
+                    conversation_id=conversation_id,
+                )
+                continue
+        return messages
 
     def list(
         self,
         player_name: str,
         active_conversation_id: str | None = None,
-    ) -> _EntryList:
-        directory = self._player_dir(player_name)
-        try:
-            paths = sorted(directory.glob("*.json"))
-        except OSError:
-            return []
-
+    ) -> list[dict[str, object]]:
         entries: list[dict[str, object]] = []
-        for path in paths:
-            loaded = self._load_doc(path)
-            if loaded is None:
+        for path in self._conversation_ids(player_name):
+            lines = self._read_lines(path)
+            meta = self._read_meta(path, lines)
+            if meta is None:
                 continue
-            doc, messages = loaded
-            conversation_id = str(doc.get("conversation_id") or path.stem)
+            conversation_id = str(meta.get("conversation_id") or path.stem)
+            numeric_id = meta.get("numeric_id")
+            turn_count = 0
+            for line in lines[1:]:
+                raw = _parse_line(line)
+                if (
+                    raw is not None
+                    and raw.get("kind") == "turn"
+                    and isinstance(raw.get("messages"), list)
+                ):
+                    turn_count += 1
             entries.append(
                 {
                     "id": conversation_id,
-                    "short_id": _short_id(conversation_id),
-                    "title": str(
-                        doc.get("title")
-                        or self._derive_title(messages, player_name, conversation_id)
-                    ),
-                    "message_count": len(messages),
+                    "conversation_id": conversation_id,
+                    "numeric_id": numeric_id,
+                    "short_id": str(numeric_id) if numeric_id is not None else path.stem,
+                    "title": str(meta.get("title") or ""),
+                    "message_count": turn_count,
                     "is_active": conversation_id == active_conversation_id,
-                    "updated_at": doc.get("updated_at"),
+                    "updated_at": meta.get("updated_at"),
                 }
             )
         entries.sort(key=lambda entry: str(entry.get("updated_at") or ""), reverse=True)
         return entries
 
-    def delete(self, player_name: str, conversation_id: str) -> None:
-        try:
-            self._conversation_path(player_name, conversation_id).unlink(missing_ok=True)
-        except OSError:
-            return
-
-    def clear(self, player_name: str, conversation_id: str) -> None:
-        self.save(player_name, conversation_id, [])
-
-    # -- 已保存会话 -------------------------------------------------------
-    def save_session(
-        self,
-        player_name: str,
-        conversation_id: str,
-        session_id: str | None = None,
-        title: str | None = None,
-    ) -> dict[str, object]:
-        resolved_session_id = session_id or f"s-{uuid4().hex[:8]}"
-        messages = self.load(player_name, conversation_id)
-        path = self._saved_path(player_name, resolved_session_id)
-        loaded = self._load_doc(path)
-        existing: dict[str, Any] = loaded[0] if loaded is not None else {}
-        now = _now_iso()
-        resolved_title = (
-            title
-            or existing.get("title")
-            or self._derive_title(messages, player_name, conversation_id)
-        )
-        doc: dict[str, Any] = {
-            "version": _FORMAT_VERSION,
-            "player_name": player_name,
-            "conversation_id": conversation_id,
-            "session_id": resolved_session_id,
-            "title": resolved_title,
-            "created_at": existing.get("created_at") or now,
-            "updated_at": now,
-            "messages": ModelMessagesTypeAdapter.dump_python(
-                list(messages), mode="json"
-            ),
-        }
-        self._write_doc(path, doc)
+    def get_meta(
+        self, player_name: str, conversation_id: str
+    ) -> dict[str, object] | None:
+        path = self._conversation_path(player_name, conversation_id)
+        meta = self._read_meta(path)
+        if meta is None:
+            return None
         return {
-            "session_id": resolved_session_id,
-            "short_id": _short_id(resolved_session_id),
-            "conversation_id": conversation_id,
-            "title": resolved_title,
-            "message_count": len(messages),
-            "saved_at": now,
+            "conversation_id": str(meta.get("conversation_id") or conversation_id),
+            "numeric_id": meta.get("numeric_id"),
+            "title": str(meta.get("title") or ""),
+            "updated_at": meta.get("updated_at"),
         }
 
-    def list_saved(self, player_name: str) -> _EntryList:
-        directory = self._saved_dir(player_name)
-        try:
-            paths = sorted(directory.glob("*.json"))
-        except OSError:
-            return []
-
-        entries: list[dict[str, object]] = []
-        for path in paths:
-            loaded = self._load_doc(path)
-            if loaded is None:
+    def resolve_numeric(self, player_name: str, numeric_id: int) -> str | None:
+        for path in self._conversation_ids(player_name):
+            meta = self._read_meta(path)
+            if meta is None:
                 continue
-            doc, messages = loaded
-            session_id = str(doc.get("session_id") or path.stem)
-            entries.append(
+            if meta.get("numeric_id") == numeric_id:
+                return str(meta.get("conversation_id") or path.stem)
+        return None
+
+    def conversation_exists(self, player_name: str, conversation_id: str) -> bool:
+        return self._conversation_path(player_name, conversation_id).is_file()
+
+    def recent_turns(
+        self, player_name: str, conversation_id: str, limit: int
+    ) -> list[dict[str, object]]:
+        """Return the last ``limit`` turns without their full message payloads."""
+
+        if not isinstance(limit, int) or limit <= 0:
+            return []
+        limit = min(limit, _MAX_RECENT_TURNS)
+        turns: list[dict[str, object]] = []
+        for line in self._read_lines(
+            self._conversation_path(player_name, conversation_id)
+        )[1:]:
+            raw = _parse_line(line)
+            if (
+                raw is None
+                or raw.get("kind") != "turn"
+                or not isinstance(raw.get("messages"), list)
+            ):
+                continue
+            turns.append(
                 {
-                    "session_id": session_id,
-                    "short_id": _short_id(session_id),
-                    "conversation_id": doc.get("conversation_id"),
-                    "title": str(doc.get("title") or session_id),
-                    "message_count": len(messages),
-                    "saved_at": doc.get("updated_at"),
+                    "run_id": raw.get("run_id"),
+                    "timestamp": raw.get("timestamp"),
+                    "user": str(raw.get("user") or ""),
+                    "assistant": str(raw.get("assistant") or ""),
+                    "usage": raw.get("usage"),
                 }
             )
-        entries.sort(key=lambda entry: str(entry.get("saved_at") or ""), reverse=True)
-        return entries
-
-    def load_saved(
-        self, player_name: str, session_id: str
-    ) -> _MessageList:
-        loaded = self._load_doc(self._saved_path(player_name, session_id))
-        if loaded is None:
-            return []
-        return loaded[1]
-
-    def saved_exists(self, player_name: str, session_id: str) -> bool:
-        return self._saved_path(player_name, session_id).is_file()
-
-    def delete_saved(self, player_name: str, session_id: str) -> None:
-        try:
-            self._saved_path(player_name, session_id).unlink(missing_ok=True)
-        except OSError:
-            return
+        return turns[-limit:]
 
 
 __all__ = ["ConversationStore"]

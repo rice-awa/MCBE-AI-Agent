@@ -289,57 +289,119 @@ class StorageConfig(BaseModel):
     tokens_file: Path = Path("data/tokens.json")
 
 
-class MinecraftCommandConfig(BaseModel):
+SUPPORTED_COMMAND_TYPES = frozenset(
+    {
+        "login",
+        "chat",
+        "conversation",
+        "conversation.new",
+        "conversation.clear",
+        "conversation.resume",
+        "conversation.list",
+        "switch_model",
+        "help",
+    }
+)
+
+
+class CommandNode(BaseModel):
+    """One node in the hierarchical in-game command tree.
+
+    The dictionary key that holds a node is a stable identity and never takes
+    part in matching; only ``aliases`` do.  A node either carries a command
+    ``type`` (a leaf action) or children (a namespace), or both.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
-    type: str
-    aliases: list[str] = Field(default_factory=list)
+    aliases: list[str] = Field(min_length=1)
+    type: str | None = None
     description: str = ""
     usage: str | None = None
+    children: dict[str, CommandNode] = Field(default_factory=dict)
+
+    @field_validator("aliases")
+    @classmethod
+    def _valid_aliases(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for alias in value:
+            token = alias.strip()
+            if not token or len(token.split()) != 1:
+                raise ValueError("each alias must be a non-empty single token")
+            cleaned.append(token)
+        return cleaned
+
+    @model_validator(mode="after")
+    def _needs_type_or_children(self) -> CommandNode:
+        if self.type is None and not self.children:
+            raise ValueError("command node needs a type or children")
+        return self
 
 
-def _default_commands() -> dict[str, str | MinecraftCommandConfig]:
+CommandNode.model_rebuild()
+
+
+def _default_command_tree() -> dict[str, CommandNode]:
     return {
-        "#登录": MinecraftCommandConfig(
-            type="login", description="登录服务器", usage="<密码>"
+        "login": CommandNode(
+            aliases=["#登录"],
+            type="login",
+            description="登录服务器",
+            usage="<密码>",
         ),
-        "AGENT 聊天": MinecraftCommandConfig(
+        "ai": CommandNode(
+            aliases=["AI", "Assistant"],
             type="chat",
-            aliases=["AGENT chat", "AI 聊天", "AI chat"],
             description="与 AI 对话",
             usage="<内容>",
+            children={
+                "chat": CommandNode(
+                    aliases=["聊天", "chat", "聊"],
+                    type="chat",
+                    description="与 AI 对话",
+                    usage="<内容>",
+                ),
+                "conversation": CommandNode(
+                    aliases=["对话", "会话", "conversation", "conv"],
+                    type="conversation",
+                    description="管理对话",
+                    usage="<new|clear|resume|list>",
+                    children={
+                        "new": CommandNode(
+                            aliases=["new", "新建", "新"],
+                            type="conversation.new",
+                            description="新建对话",
+                        ),
+                        "clear": CommandNode(
+                            aliases=["clear", "清空", "清除"],
+                            type="conversation.clear",
+                            description="清空当前对话",
+                        ),
+                        "resume": CommandNode(
+                            aliases=["resume", "恢复", "切换", "switch"],
+                            type="conversation.resume",
+                            description="恢复指定对话",
+                            usage="<编号>",
+                        ),
+                        "list": CommandNode(
+                            aliases=["list", "列表"],
+                            type="conversation.list",
+                            description="列出对话",
+                        ),
+                    },
+                ),
+            },
         ),
-        "AGENT 保存": MinecraftCommandConfig(
-            type="save",
-            aliases=["AGENT save", "AI save"],
-            description="保存当前对话",
-        ),
-        "AGENT 对话": MinecraftCommandConfig(
-            type="conversation",
-            aliases=["AGENT conv", "AGENT conversation", "AI 对话", "AI conv"],
-            description="管理对话",
-            usage="<new/switch/clear/status/list/save/restore/delete>",
-        ),
-        "AGENT 连续模式": MinecraftCommandConfig(
-            type="continuous_mode",
-            aliases=["AGENT 连续", "AGENT continuous", "AGENT auto"],
-            description="开启/关闭连续 AI 聊天模式",
-            usage="<开启|关闭|状态>",
-        ),
-        "AGENT 上下文": MinecraftCommandConfig(
-            type="context",
-            aliases=["AGENT context", "AI 上下文", "AI context"],
-            description="管理上下文开关",
-            usage="<开启|关闭|状态>",
-        ),
-        "切换模型": MinecraftCommandConfig(
+        "model": CommandNode(
+            aliases=["切换模型"],
             type="switch_model",
-            aliases=["switch", "模型"],
             description="切换 provider 实例",
             usage="<实例名|list>",
         ),
-        "帮助": MinecraftCommandConfig(
-            type="help", aliases=["help", "?"], description="显示帮助"
+        "help": CommandNode(
+            aliases=["帮助"],
+            type="help",
+            description="显示帮助",
         ),
     }
 
@@ -347,9 +409,10 @@ def _default_commands() -> dict[str, str | MinecraftCommandConfig]:
 class MinecraftConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    commands: dict[str, str | MinecraftCommandConfig] = Field(
-        default_factory=_default_commands
+    command_tree: dict[str, CommandNode] = Field(
+        default_factory=_default_command_tree
     )
+    chat_mentions: list[str] = Field(default_factory=lambda: ["@ai", "＠ai"])
     welcome_message_template: str = (
         "-----------\n"
         "成功连接 MCBE AI Agent v{version}\n"
@@ -358,8 +421,6 @@ class MinecraftConfig(BaseModel):
         "-----------\n"
         '使用 "{help_command}" 查看可用命令'
     )
-    context_enabled_text: str = "启用"
-    context_disabled_text: str = "关闭"
     error_prefix: str = "❌ 错误: "
     info_prefix: str = "ℹ "
     success_prefix: str = "✅ "
@@ -368,37 +429,16 @@ class MinecraftConfig(BaseModel):
     success_color: str = "§a"
     agent_color: str = "§a"
 
-    def command_type(self, prefix: str) -> str | None:
-        item = self.commands.get(prefix)
-        if isinstance(item, str):
-            return item
-        if isinstance(item, MinecraftCommandConfig):
-            return item.type
-        return None
-
-    def command_description(self, cmd_type: str) -> tuple[str, str | None]:
-        for item in self.commands.values():
-            if isinstance(item, MinecraftCommandConfig) and item.type == cmd_type:
-                return item.description, item.usage
-            if isinstance(item, str) and item == cmd_type:
-                return "", None
-        return "", None
-
-    def command_registry_config(self) -> dict[str, Any]:
-        """Shape accepted by the SDK ``CommandRegistry``."""
-
-        result: dict[str, Any] = {}
-        for prefix, item in self.commands.items():
-            if isinstance(item, str):
-                result[prefix] = item
-            else:
-                result[prefix] = {
-                    "type": item.type,
-                    "aliases": item.aliases,
-                    "description": item.description,
-                    "usage": item.usage,
-                }
-        return result
+    @field_validator("chat_mentions")
+    @classmethod
+    def _valid_mentions(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for mention in value:
+            token = mention.strip()
+            if not token:
+                raise ValueError("chat_mentions entries must not be blank")
+            cleaned.append(token)
+        return cleaned
 
 
 class LoggingFilesConfig(BaseModel):
@@ -591,6 +631,10 @@ def load_settings(path: Path = CONFIG_FILE) -> Settings:
             '  "providers": {"default": "main", "main": {"protocol": '
             '"openai-chat-completions", "model": "...", "api_key": "${OPENAI_API_KEY}", '
             '"base_url": null, "timeout": 60, "context_window": 128000}}\n'
+            "In-game commands now use the hierarchical "
+            '"minecraft.command_tree" (nodes with "aliases" / "type" / '
+            '"children") plus "minecraft.chat_mentions"; the flat '
+            '"minecraft.commands" form is no longer accepted.\n'
             f"Underlying error: {exc}"
         ) from exc
 

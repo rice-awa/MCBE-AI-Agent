@@ -678,9 +678,57 @@ async def test_run_timeout_emits_timeout_failure(tmp_path: Path) -> None:
     failed = collector.terminals()[0]
     assert isinstance(failed, RunFailed)
     assert failed.code == "TIMEOUT"
-    # 超时不是成功，不能写入历史。
+    # 超时不是成功：会话头存在但没有任何 turn 行。
     store = ConversationStore(settings.storage.conversations_dir)
-    assert store.load("Alice", "default") == []
+    entries = store.list("Alice")
+    assert entries
+    assert all(entry["message_count"] == 0 for entry in entries)
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_failed_stream_is_not_written_and_next_turn_uses_last_success(
+    tmp_path: Path,
+) -> None:
+    seen: list[list[str]] = []
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        prompt = _last_user_text(messages)
+        if prompt == "坏":
+            yield "部分"
+            raise RuntimeError("stream failed")
+        seen.append(_user_texts(messages))
+        yield "ok"
+
+    settings = _settings(tmp_path)
+    app = AgentApplication(
+        settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
+    )
+    connection_id = uuid4()
+    for prompt in ("A1", "坏", "A2"):
+        collector = Collector()
+        app.submit(
+            connection_id=connection_id,
+            player_name="Alice",
+            conversation_id=None,
+            text=prompt,
+            sink=collector,
+        )
+        await collector.wait_terminal(1)
+        terminal = collector.terminals()[0]
+        if prompt == "坏":
+            assert isinstance(terminal, RunFailed)
+            assert terminal.code == "LLM_ERROR"
+
+    # 失败轮次不进入下一次 prompt，也不写 JSONL。
+    assert seen[-1] == ["A1", "A2"]
+    conversation = app.active_conversation(connection_id, "Alice")
+    assert conversation
+    store = ConversationStore(settings.storage.conversations_dir)
+    assert [entry["message_count"] for entry in store.list("Alice")] == [2]
+    assert _user_texts(store.load("Alice", conversation)) == ["A1", "A2"]
     await app.shutdown()
 
 
@@ -714,7 +762,7 @@ async def test_cancel_connection_discards_run_and_history(tmp_path: Path) -> Non
     # 被取消的连接不会收到成功或失败事件，也不会写回历史。
     assert collector.terminals() == []
     store = ConversationStore(settings.storage.conversations_dir)
-    assert store.load("Alice", "default") == []
+    assert all(entry["message_count"] == 0 for entry in store.list("Alice"))
 
     rejected = app.submit(
         connection_id=connection_id,
@@ -780,7 +828,9 @@ async def test_pending_limit_returns_busy(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_history_survives_application_restart(tmp_path: Path) -> None:
+async def test_new_connection_starts_fresh_and_resume_restores_history(
+    tmp_path: Path,
+) -> None:
     seen: list[list[str]] = []
 
     async def stream(
@@ -793,51 +843,68 @@ async def test_history_survives_application_restart(tmp_path: Path) -> None:
     first_app = AgentApplication(
         settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
     )
-    connection_id = uuid4()
+    first_connection = uuid4()
     collector = Collector()
     first_app.submit(
-        connection_id=connection_id,
+        connection_id=first_connection,
         player_name="Alice",
         conversation_id=None,
         text="A1",
         sink=collector,
     )
     await collector.wait_terminal(1)
+    old_conversation = first_app.active_conversation(first_connection, "Alice")
+    assert old_conversation
     await first_app.shutdown()
-    assert seen[-1] == ["A1"]
 
+    # A brand-new connection starts with a brand-new empty conversation; it
+    # does not inherit the previous connection's history.
     seen.clear()
     second_app = AgentApplication(
         settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
     )
+    second_connection = uuid4()
     second_collector = Collector()
     second_app.submit(
-        connection_id=uuid4(),
+        connection_id=second_connection,
         player_name="Alice",
         conversation_id=None,
         text="A2",
         sink=second_collector,
     )
     await second_collector.wait_terminal(1)
-    assert seen[0] == ["A1", "A2"]
+    assert seen[0] == ["A2"]
+    assert second_app.active_conversation(second_connection, "Alice") != old_conversation
 
-    # 第三轮验证 new_messages() 是追加而不是把整段历史重复写入。
+    # Explicit ``resume`` restores the old conversation and its history.
+    resumed = await second_app.session(
+        connection_id=second_connection,
+        player_name="Alice",
+        action="resume",
+        conversation_id=old_conversation,
+    )
+    assert resumed.ok
     seen.clear()
     third_collector = Collector()
     second_app.submit(
-        connection_id=uuid4(),
+        connection_id=second_connection,
         player_name="Alice",
         conversation_id=None,
         text="A3",
         sink=third_collector,
     )
     await third_collector.wait_terminal(1)
-    assert seen[0] == ["A1", "A2", "A3"]
+    assert seen[0] == ["A1", "A3"]
+
+    stored = ConversationStore(settings.storage.conversations_dir).load(
+        "Alice", old_conversation
+    )
+    assert _user_texts(stored) == ["A1", "A3"]
     await second_app.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_disk_history_is_bounded_by_max_turns(tmp_path: Path) -> None:
+async def test_jsonl_keeps_full_history(tmp_path: Path) -> None:
     async def stream(
         messages: list[ModelMessage], info: AgentInfo
     ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
@@ -859,12 +926,12 @@ async def test_disk_history_is_bounded_by_max_turns(tmp_path: Path) -> None:
         )
         await collector.wait_terminal(1)
 
-    stored = ConversationStore(settings.storage.conversations_dir).load(
-        "Alice", "default"
-    )
-    # 一轮 = 用户请求 + 模型响应。
-    assert len(stored) == 2
-    assert _user_texts(stored) == ["A3"]
+    conversation = app.active_conversation(connection_id, "Alice")
+    assert conversation
+    store = ConversationStore(settings.storage.conversations_dir)
+    # JSONL 保留完整轮次；max_history_turns 只在 prompt 预算里生效。
+    assert [entry["message_count"] for entry in store.list("Alice")] == [3]
+    assert _user_texts(store.load("Alice", conversation)) == ["A1", "A2", "A3"]
     await app.shutdown()
 
 
@@ -977,7 +1044,7 @@ async def test_snapshot_binding_unbound_then_bound(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_store_ignores_old_format_and_blocks_path_traversal(
+def test_jsonl_store_numbers_turns_and_ignores_old_json(
     tmp_path: Path,
 ) -> None:
     settings = _settings(tmp_path)
@@ -992,12 +1059,62 @@ def test_store_ignores_old_format_and_blocks_path_traversal(
     assert store.load("Alice", "default") == []
     assert store.list("Alice") == []
 
-    store.save("../escape", "../target", [])
-    files = list(root.rglob("*.json"))
+    first = store.create_conversation("Alice")
+    second = store.create_conversation("Alice")
+    assert first["numeric_id"] == 1
+    assert second["numeric_id"] == 2
+    assert store.resolve_numeric("Alice", 2) == second["conversation_id"]
+
+    turn_messages = [
+        ModelRequest(parts=[UserPromptPart(content="hi")]),
+        ModelResponse(parts=[TextPart(content="ok")]),
+    ]
+    store.append_turn(
+        "Alice",
+        str(first["conversation_id"]),
+        run_id="r1",
+        user="第一轮",
+        assistant="回答一",
+        usage={"i": 1, "o": 2},
+        messages=turn_messages,
+    )
+    store.append_turn(
+        "Alice",
+        str(second["conversation_id"]),
+        run_id="r2",
+        user="第二轮",
+        assistant="回答二",
+        usage={"i": 3, "o": 4},
+        messages=turn_messages,
+    )
+
+    # 损坏/半截行被跳过，不影响同一文件里的有效轮次。
+    first_path = root / "Alice" / f"{first['conversation_id']}.jsonl"
+    with first_path.open("a", encoding="utf-8") as handle:
+        handle.write("not json\n")
+        handle.write(
+            json.dumps({"kind": "turn", "version": 1, "messages": "nope"})
+            + "\n"
+        )
+
+    loaded = store.load("Alice", str(first["conversation_id"]))
+    assert _user_texts(loaded) == ["hi"]
+    entries = {entry["id"]: entry for entry in store.list("Alice")}
+    assert entries[str(first["conversation_id"])]["message_count"] == 1
+    assert entries[str(second["conversation_id"])]["message_count"] == 1
+    assert entries[str(second["conversation_id"])]["numeric_id"] == 2
+    recent = store.recent_turns("Alice", str(first["conversation_id"]), 1)
+    assert recent[0]["user"] == "第一轮"
+    assert "messages" not in recent[0]
+
+    # 路径穿越被编码为单层安全文件名。
+    escaped = store.create_conversation("../escape", "../target")
+    files = list(root.rglob("*.jsonl"))
     assert files
     for path in files:
         assert root in path.parents
-    assert not (root.parent / "target.json").exists()
+    assert not (root.parent / "target.jsonl").exists()
+    assert escaped["conversation_id"] == "../target"
 
 
 @pytest.mark.asyncio
@@ -1033,77 +1150,101 @@ async def test_session_actions_manage_conversations(tmp_path: Path) -> None:
     connection_id = uuid4()
     player = "Alice"
 
-    assert app.active_conversation(connection_id, player) == "default"
-
+    # 新连接没有默认会话。
+    assert app.active_conversation(connection_id, player) is None
     listed = await app.session(
         connection_id=connection_id, player_name=player, action="list"
     )
-    assert listed.ok
-    assert listed.data is not None
+    assert listed.ok and listed.data is not None
     assert listed.data["conversations"] == []
+    assert listed.data["active_conversation_id"] is None
 
     created = await app.session(
         connection_id=connection_id, player_name=player, action="new"
     )
     assert created.ok and created.data is not None
-    conversation_id = created.data["conversation_id"]
-    assert isinstance(conversation_id, str)
-    assert conversation_id.startswith("c-")
-    assert app.active_conversation(connection_id, player) == conversation_id
+    first_id = created.data["conversation_id"]
+    assert isinstance(first_id, str) and first_id.startswith("c-")
+    assert created.data["numeric_id"] == 1
+    assert app.active_conversation(connection_id, player) == first_id
+
+    second = await app.session(
+        connection_id=connection_id, player_name=player, action="new"
+    )
+    assert second.ok and second.data is not None
+    second_id = second.data["conversation_id"]
+    assert second.data["numeric_id"] == 2
 
     listed = await app.session(
         connection_id=connection_id, player_name=player, action="list"
     )
     assert listed.ok and listed.data is not None
     conversations = listed.data["conversations"]
-    assert isinstance(conversations, list)
-    assert conversations[0]["id"] == conversation_id
-    assert conversations[0]["is_active"] is True
+    assert {item["id"] for item in conversations} == {first_id, second_id}
+    active_entry = next(item for item in conversations if item["id"] == second_id)
+    assert active_entry["is_active"] is True
+    assert active_entry["numeric_id"] == 2
 
-    switched = await app.session(
+    # resume 同时接受数字 ID 与完整 conversation id。
+    resumed = await app.session(
         connection_id=connection_id,
         player_name=player,
-        action="switch",
-        conversation_id="default",
+        action="resume",
+        conversation_id="1",
     )
-    assert switched.ok
-    assert app.active_conversation(connection_id, player) == "default"
+    assert resumed.ok and resumed.data is not None
+    assert resumed.data["conversation_id"] == first_id
+    assert app.active_conversation(connection_id, player) == first_id
 
-    saved = await app.session(
+    resumed = await app.session(
         connection_id=connection_id,
         player_name=player,
-        action="save",
-        session_id="s1",
+        action="resume",
+        conversation_id=second_id,
     )
-    assert saved.ok
-    sessions = await app.session(
-        connection_id=connection_id, player_name=player, action="saved"
-    )
-    assert sessions.ok and sessions.data is not None
-    saved_entries = sessions.data["sessions"]
-    assert isinstance(saved_entries, list)
-    assert saved_entries[0]["session_id"] == "s1"
+    assert resumed.ok
+    assert app.active_conversation(connection_id, player) == second_id
 
-    restored = await app.session(
-        connection_id=connection_id,
-        player_name=player,
-        action="restore",
-        session_id="s1",
-    )
-    assert restored.ok
-
+    # clear 等价于 new：开新空会话，旧会话仍可找回。
     cleared = await app.session(
         connection_id=connection_id, player_name=player, action="clear"
     )
-    assert cleared.ok
+    assert cleared.ok and cleared.data is not None
+    third_id = cleared.data["conversation_id"]
+    assert cleared.data["numeric_id"] == 3
+    assert third_id not in {first_id, second_id}
+    assert app.active_conversation(connection_id, player) == third_id
 
-    deleted = await app.session(
+    # dispute: 空会话的 history 是 ok + 空 messages。
+    history = await app.session(
         connection_id=connection_id,
         player_name=player,
-        action="delete",
-        conversation_id=conversation_id,
+        action="history",
+        conversation_id=first_id,
     )
-    assert deleted.ok
+    assert history.ok and history.data is not None
+    assert history.data["conversation_id"] == first_id
+    assert history.data["messages"] == []
+
+    # 成功一轮后 history 返回 user/assistant 文本。
+    collector = Collector()
+    app.submit(
+        connection_id=connection_id,
+        player_name=player,
+        conversation_id=None,
+        text="你好",
+        sink=collector,
+    )
+    await collector.wait_terminal(1)
+    history = await app.session(
+        connection_id=connection_id,
+        player_name=player,
+        action="history",
+    )
+    assert history.ok and history.data is not None
+    roles = [message["role"] for message in history.data["messages"]]
+    assert roles == ["user", "assistant"]
+    assert history.data["messages"][0]["content"] == "你好"
 
     invalid = await app.session(
         connection_id=connection_id, player_name=player, action="bogus"
@@ -1112,8 +1253,17 @@ async def test_session_actions_manage_conversations(tmp_path: Path) -> None:
     assert invalid.error_code == "INVALID_ACTION"
 
     missing = await app.session(
-        connection_id=connection_id, player_name=player, action="switch"
+        connection_id=connection_id, player_name=player, action="resume"
     )
     assert missing.ok is False
     assert missing.error_code == "MISSING_CONVERSATION_ID"
+
+    not_found = await app.session(
+        connection_id=connection_id,
+        player_name=player,
+        action="resume",
+        conversation_id="99",
+    )
+    assert not_found.ok is False
+    assert not_found.error_code == "NOT_FOUND"
     await app.shutdown()

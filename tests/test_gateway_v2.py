@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+import jwt as pyjwt
 import pytest
 from mcbe_ws_sdk import (
     CapabilityContext,
@@ -26,10 +27,12 @@ from mcbe_ws_sdk import (
     StreamError,
     V2Bridge,
 )
+from mcbe_ws_sdk.protocol.minecraft import PlayerMessageEvent
+from pydantic import ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from config.settings import Settings
+from config.settings import CommandNode, MinecraftConfig, Settings
 from services.agent.contracts import SnapshotBinding, SnapshotStatus
 from services.agent.events import (
     RunCompleted,
@@ -39,15 +42,26 @@ from services.agent.events import (
     TextDelta,
     ToolStatus,
 )
+from services.auth.jwt_handler import JWTHandler
 from services.gateway.agent_gateway import V2SnapshotGateway
 from services.gateway.business import HostBusiness
-from services.gateway.command_handlers import HostCommandHandlers
+from services.gateway.command_handlers import HostCommandHandlers, render_command_help
 from services.gateway.delivery import TextDelivery
 from services.gateway.events import ConnectionEventBus, EventBusRegistry
-from services.gateway.hook import HostConnectionHook
+from services.gateway.hook import (
+    HostConnectionHook,
+    chat_prefixes,
+    find_mention,
+    strip_chat_prefix,
+    strip_mention,
+)
 from services.gateway.server import HostGatewayServer
 from services.gateway.session_store import HostSessionStore
-from services.gateway.settings_map import build_gateway_settings
+from services.gateway.settings_map import (
+    build_command_registry,
+    build_gateway_settings,
+    compile_command_tree,
+)
 
 # ---------------------------------------------------------------------------
 # Test doubles
@@ -55,11 +69,46 @@ from services.gateway.settings_map import build_gateway_settings
 
 
 class FakeJWT:
+    """In-memory stand-in for ``JWTHandler`` with the per-player API."""
+
     def __init__(self, password: str = "secret") -> None:
         self.password = password
+        self.tokens: dict[str, str] = {}
+        self.issued: list[str] = []
+        self.refreshed: list[str] = []
 
     def verify_password(self, provided: str) -> bool:
         return provided == self.password
+
+    def issue(self, player_name: str) -> str:
+        self.issued.append(player_name)
+        token = f"token-{player_name}-{len(self.issued)}"
+        self.tokens[player_name] = token
+        return token
+
+    def verify(self, player_name: str, token: str) -> bool:
+        return self.tokens.get(player_name) == token
+
+    def remember(self, player_name: str, token: str) -> None:
+        self.tokens[player_name] = token
+
+    def restore(self, player_name: str) -> str | None:
+        return self.tokens.get(player_name)
+
+    def refresh(self, player_name: str) -> str | None:
+        token = self.tokens.get(player_name)
+        if token is None:
+            return None
+        self.refreshed.append(player_name)
+        renewed = f"{token}-r"
+        self.tokens[player_name] = renewed
+        return renewed
+
+    def forget(self, player_name: str) -> None:
+        self.tokens.pop(player_name, None)
+
+    def cleanup_expired(self) -> int:
+        return 0
 
 
 class FakeAgentApp:
@@ -69,12 +118,15 @@ class FakeAgentApp:
         accepted: bool = True,
         reason: str = "ACCEPTED",
         session_result: SessionResult | None = None,
+        ensure_conversation: str = "c-ensure",
     ) -> None:
         self.accepted = accepted
         self.reason = reason
         self.session_result = session_result
+        self.ensure_conversation = ensure_conversation
         self.submits: list[dict[str, Any]] = []
         self.session_calls: list[dict[str, Any]] = []
+        self.ensured: list[tuple[UUID, str]] = []
         self.cancelled: list[UUID] = []
         self.started = False
         self.shutdown_called = False
@@ -84,6 +136,10 @@ class FakeAgentApp:
         if not self.accepted:
             return SubmitResult(accepted=False, reason=self.reason)
         return SubmitResult.ok("resp-1")
+
+    async def ensure_session(self, connection_id: UUID, player_name: str) -> str:
+        self.ensured.append((connection_id, player_name))
+        return self.ensure_conversation
 
     async def session(self, **kwargs: Any) -> SessionResult:
         self.session_calls.append(kwargs)
@@ -97,8 +153,10 @@ class FakeAgentApp:
     async def cancel_player(self, connection_id: UUID, player_name: str) -> None:
         return None
 
-    def active_conversation(self, connection_id: UUID, player_name: str) -> str:
-        return "default"
+    def active_conversation(
+        self, connection_id: UUID, player_name: str
+    ) -> str | None:
+        return self.ensure_conversation
 
     async def start(self) -> None:
         self.started = True
@@ -179,7 +237,7 @@ def _handlers(
     buses: EventBusRegistry,
     agent_app: FakeAgentApp,
     *,
-    jwt: FakeJWT | None = None,
+    jwt: FakeJWT | JWTHandler | None = None,
 ) -> HostCommandHandlers:
     return HostCommandHandlers(
         settings=settings,
@@ -189,6 +247,50 @@ def _handlers(
         agent_app=agent_app,
         flow=_flow(settings),
     )
+
+
+def _hook(
+    settings: Settings,
+    sessions: HostSessionStore,
+    buses: EventBusRegistry,
+    handlers: HostCommandHandlers,
+    agent_app: FakeAgentApp,
+) -> HostConnectionHook:
+    return HostConnectionHook(
+        settings=settings,
+        sessions=sessions,
+        buses=buses,
+        handlers=handlers,
+        agent_app=agent_app,
+        snapshots=FakeSnapshots(),  # type: ignore[arg-type]
+        flow=_flow(settings),
+    )
+
+
+async def _dispatch(
+    settings: Settings,
+    agent_app: FakeAgentApp,
+    message: str,
+    *,
+    sender: str = "Alice",
+    sessions: HostSessionStore | None = None,
+    jwt: FakeJWT | JWTHandler | None = None,
+) -> tuple[list[str], HostCommandHandlers, HostSessionStore, UUID]:
+    """Route one inbound message through the hook like the SDK would."""
+
+    if sessions is None:
+        sessions = HostSessionStore(dev_mode=settings.dev_mode)
+    buses = EventBusRegistry()
+    cid = uuid4()
+    sessions.create(cid)
+    sent: list[str] = []
+    state = _state(cid, sent)
+    handlers = _handlers(settings, sessions, buses, agent_app, jwt=jwt)
+    hook = _hook(settings, sessions, buses, handlers, agent_app)
+    registry = build_command_registry(settings)
+    event = PlayerMessageEvent(sender=sender, message=message)
+    await hook.on_player_message(state, event, registry.resolve_parsed(message))
+    return sent, handlers, sessions, cid
 
 
 # ---------------------------------------------------------------------------
@@ -202,19 +304,29 @@ def test_session_store_isolates_players():
     runtime = store.create(cid)
     alice = runtime.player("Alice")
     bob = runtime.player("Bob")
-    alice.context_enabled = False
     alice.current_provider = "backup"
-    assert bob.context_enabled is True
+    alice.active_conversation_id = "c-1"
     assert bob.current_provider is None
+    assert bob.active_conversation_id is None
     assert store.get(cid) is runtime
     assert store.remove(cid) is runtime
     assert store.get(cid) is None
 
 
-def test_session_store_seeds_authentication_from_dev_mode():
+def test_session_store_seeds_authentication_per_player_from_dev_mode():
     cid = uuid4()
-    assert HostSessionStore(dev_mode=True).create(cid).authenticated is True
-    assert HostSessionStore(dev_mode=False).create(cid).authenticated is False
+    dev = HostSessionStore(dev_mode=True)
+    assert dev.player(cid, "Alice").authenticated is True
+    assert dev.player(cid, "Bob").authenticated is True
+
+    normal = HostSessionStore(dev_mode=False)
+    assert normal.player(cid, "Alice").authenticated is False
+    assert normal.player(cid, "Bob").authenticated is False
+
+
+def test_connection_runtime_has_no_connection_level_authentication():
+    runtime = HostSessionStore(dev_mode=True).create(uuid4())
+    assert not hasattr(runtime, "authenticated")
 
 
 # ---------------------------------------------------------------------------
@@ -512,6 +624,8 @@ def _business(
     sessions: HostSessionStore,
     buses: EventBusRegistry,
     agent_app: FakeAgentApp,
+    *,
+    jwt: FakeJWT | JWTHandler | None = None,
 ) -> tuple[V2Bridge, HostBusiness]:
     v2 = V2Bridge()
     business = HostBusiness(
@@ -522,6 +636,7 @@ def _business(
         buses=buses,
         agent_app=agent_app,
         settings=settings,
+        jwt_handler=jwt or FakeJWT(),  # type: ignore[arg-type]
         flow=_flow(settings),
     )
     business.register()
@@ -534,7 +649,8 @@ async def test_chat_submit_capability_accepts_and_reports_busy():
     sessions = HostSessionStore()
     buses = EventBusRegistry()
     cid = uuid4()
-    sessions.create(cid).authenticated = True
+    sessions.create(cid)
+    sessions.player(cid, "Alice").authenticated = True
 
     app = FakeAgentApp()
     v2, _business_obj = _business(settings, sessions, buses, app)
@@ -549,8 +665,10 @@ async def test_chat_submit_capability_accepts_and_reports_busy():
     assert result["accepted"] is True
     assert result["response_id"] == "resp-1"
     assert app.submits[0]["player_name"] == "Alice"
-    assert app.submits[0]["conversation_id"] == "default"
+    assert app.submits[0]["conversation_id"] == "c-ensure"
     assert app.submits[0]["text"] == "你好"
+    assert app.ensured == [(cid, "Alice")]
+    assert sessions.player(cid, "Alice").active_conversation_id == "c-ensure"
 
     app.accepted = False
     app.reason = "BUSY"
@@ -669,18 +787,72 @@ async def test_session_request_propagates_failure():
     sessions.create(cid)
     app = FakeAgentApp(
         session_result=SessionResult(
-            ok=False, action="switch", error_code="NOT_FOUND", error_message="没有该对话"
+            ok=False, action="resume", error_code="NOT_FOUND", error_message="没有该对话"
         )
     )
     v2, _ = _business(settings, sessions, EventBusRegistry(), app)
 
     result = await v2.registry.dispatch(
         "host.session.request",
-        {"player_name": "Alice", "action": "switch", "conversation_id": "missing"},
+        {"player_name": "Alice", "action": "resume", "conversation_id": "missing"},
         context=CapabilityContext(connection_id=str(cid)),
     )
     assert result["ok"] is False
     assert result["error"]["code"] == "NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_session_request_history_returns_messages_without_changing_active():
+    settings = Settings(dev_mode=True)
+    sessions = HostSessionStore(dev_mode=True)
+    buses = EventBusRegistry()
+    cid = uuid4()
+    sessions.create(cid)
+    sessions.player(cid, "Alice").active_conversation_id = "c-active"
+    app = FakeAgentApp(
+        session_result=SessionResult(
+            ok=True,
+            action="history",
+            data={
+                "conversation_id": "c-1",
+                "numeric_id": 1,
+                "title": "你好",
+                "messages": [
+                    {"role": "user", "content": "你好", "created_at": "t1"},
+                    {"role": "assistant", "content": "你好！", "created_at": "t1"},
+                ],
+            },
+        )
+    )
+    v2, _ = _business(settings, sessions, buses, app)
+
+    bus = buses.get_or_create(cid)
+    items: list[dict[str, object]] = []
+
+    async def consume() -> None:
+        async for item in bus.subscribe():
+            items.append(item)
+
+    task = asyncio.create_task(consume())
+    await asyncio.sleep(0)
+
+    result = await v2.registry.dispatch(
+        "host.session.request",
+        {"player_name": "Alice", "action": "history", "conversation_id": "c-1"},
+        context=CapabilityContext(connection_id=str(cid)),
+    )
+    await asyncio.sleep(0)
+    bus.close()
+    await asyncio.wait_for(task, timeout=1)
+
+    assert result["ok"] is True
+    assert result["data"]["messages"][0]["role"] == "user"
+    assert app.session_calls[0]["action"] == "history"
+    assert app.session_calls[0]["conversation_id"] == "c-1"
+    # history is a read: it must not mutate the active session or emit an event
+    # that would make the DDUI re-sync in a loop.
+    assert sessions.player(cid, "Alice").active_conversation_id == "c-active"
+    assert items == []
 
 
 # ---------------------------------------------------------------------------
@@ -697,10 +869,12 @@ async def test_login_success_and_failure():
     sessions.create(cid)
     sent: list[str] = []
     state = _state(cid, sent)
-    handlers = _handlers(settings, sessions, buses, FakeAgentApp(), jwt=FakeJWT("pw"))
+    jwt = FakeJWT("pw")
+    handlers = _handlers(settings, sessions, buses, FakeAgentApp(), jwt=jwt)
 
     await handlers.handle_login(state, "pw", player_name="Alice")
-    assert sessions.get(cid).authenticated is True
+    assert sessions.player(cid, "Alice").authenticated is True
+    assert jwt.tokens["Alice"]
     assert any("登录成功" in line for line in _command_lines(sent))
 
     other = uuid4()
@@ -708,8 +882,27 @@ async def test_login_success_and_failure():
     sent.clear()
     state = _state(other, sent)
     await handlers.handle_login(state, "bad", player_name="Bob")
-    assert sessions.get(other).authenticated is False
+    assert sessions.player(other, "Bob").authenticated is False
+    assert "Bob" not in jwt.tokens
     assert any("密码错误" in line for line in _command_lines(sent))
+
+
+@pytest.mark.asyncio
+async def test_login_is_per_player_on_the_same_connection():
+    settings = Settings(dev_mode=False)
+    sessions = HostSessionStore()
+    buses = EventBusRegistry()
+    cid = uuid4()
+    sessions.create(cid)
+    sent: list[str] = []
+    state = _state(cid, sent)
+    handlers = _handlers(settings, sessions, buses, FakeAgentApp(), jwt=FakeJWT("pw"))
+
+    await handlers.handle_login(state, "pw", player_name="Alice")
+
+    assert handlers.check_auth(state, "Alice") is True
+    assert handlers.check_auth(state, "Bob") is False
+    assert sessions.player(cid, "Bob").authenticated is False
 
 
 @pytest.mark.asyncio
@@ -754,7 +947,7 @@ async def test_login_gate_blocks_commands_when_not_authenticated():
 
 
 @pytest.mark.asyncio
-async def test_removed_old_command_reports_explicitly():
+async def test_unsupported_command_type_is_rejected_not_registered():
     settings = Settings(dev_mode=True)
     sessions = HostSessionStore(dev_mode=True)
     buses = EventBusRegistry()
@@ -766,12 +959,57 @@ async def test_removed_old_command_reports_explicitly():
 
     await handlers.handle_command(state, "template", "default", player_name="Alice")
     lines = _command_lines(sent)
-    assert any("移除" in line for line in lines)
+    assert any("不支持" in line for line in lines)
     assert any("template" in line for line in lines)
 
 
 @pytest.mark.asyncio
-async def test_continuous_mode_and_switch_model_are_per_player():
+async def test_in_game_conversation_change_publishes_session_changed():
+    settings = Settings(dev_mode=True)
+    sessions = HostSessionStore(dev_mode=True)
+    buses = EventBusRegistry()
+    cid = uuid4()
+    sessions.create(cid)
+    sent: list[str] = []
+    state = _state(cid, sent)
+    app = FakeAgentApp(
+        session_result=SessionResult(
+            ok=True,
+            action="new",
+            data={"conversation_id": "c-2", "numeric_id": 2, "title": "新对话"},
+        )
+    )
+    handlers = _handlers(settings, sessions, buses, app)
+
+    bus = buses.get_or_create(cid)
+    items: list[dict[str, object]] = []
+
+    async def consume() -> None:
+        async for item in bus.subscribe():
+            items.append(item)
+
+    task = asyncio.create_task(consume())
+    await asyncio.sleep(0)
+
+    await handlers.handle_conversation(
+        state, "new", player_name="Alice", action="new"
+    )
+    await asyncio.sleep(0)
+    bus.close()
+    await asyncio.wait_for(task, timeout=1)
+
+    assert items[0]["type"] == "session.changed"
+    assert items[0]["player_name"] == "Alice"
+    assert items[0]["conversation_id"] == "c-2"
+    assert items[0]["numeric_id"] == 2
+    assert items[0]["title"] == "新对话"
+    assert items[0]["data"]["conversation_id"] == "c-2"  # type: ignore[index]
+    assert sessions.player(cid, "Alice").active_conversation_id == "c-2"
+    assert any("#2" in line for line in _command_lines(sent))
+
+
+@pytest.mark.asyncio
+async def test_switch_model_is_per_player():
     settings = Settings(dev_mode=True)
     sessions = HostSessionStore(dev_mode=True)
     buses = EventBusRegistry()
@@ -780,12 +1018,6 @@ async def test_continuous_mode_and_switch_model_are_per_player():
     sent: list[str] = []
     state = _state(cid, sent)
     handlers = _handlers(settings, sessions, buses, FakeAgentApp())
-
-    await handlers.handle_command(state, "continuous_mode", "开启", player_name="Alice")
-    runtime = sessions.get(cid)
-    assert runtime is not None
-    assert runtime.player("Alice").continuous_mode is True
-    assert runtime.player("Bob").continuous_mode is False
 
     await handlers.handle_command(state, "switch_model", "list", player_name="Alice")
     assert any("main" in line for line in _command_lines(sent))
@@ -796,6 +1028,465 @@ async def test_continuous_mode_and_switch_model_are_per_player():
     invalid_state = _state(invalid, sent)
     await handlers.handle_command(invalid_state, "switch_model", "nope", player_name="Alice")
     assert any("未知的模型实例" in line for line in _command_lines(sent))
+
+
+# ---------------------------------------------------------------------------
+# Command tree compilation
+# ---------------------------------------------------------------------------
+
+
+def _default_tree():
+    return Settings().minecraft.command_tree
+
+
+def test_command_tree_combines_every_alias_path():
+    compiled = compile_command_tree(_default_tree())
+
+    assert compiled["AI"]["type"] == "chat"
+    assert compiled["Assistant"]["type"] == "chat"
+    assert compiled["AI 聊天"]["type"] == "chat"
+    assert compiled["Assistant chat"]["type"] == "chat"
+    assert compiled["AI 对话"]["type"] == "conversation"
+    assert compiled["AI 对话 new"]["type"] == "conversation.new"
+    assert compiled["Assistant conversation 新建"]["type"] == "conversation.new"
+    assert compiled["AI conv 切换"]["type"] == "conversation.resume"
+    assert compiled["AI 会话 列表"]["type"] == "conversation.list"
+    assert compiled["#登录"]["type"] == "login"
+    assert compiled["切换模型"]["type"] == "switch_model"
+    assert compiled["帮助"]["type"] == "help"
+
+
+def test_command_tree_orders_deep_and_long_prefixes_first():
+    keys = list(compile_command_tree(_default_tree()))
+
+    assert keys.index("AI 对话 new") < keys.index("AI 对话")
+    assert keys.index("AI 对话") < keys.index("AI")
+    # Same depth: the node whose longest combination is longer goes first
+    # ("Assistant conversation" > "Assistant chat").
+    assert keys.index("AI 对话") < keys.index("AI 聊天")
+
+
+def test_command_tree_rejects_duplicate_prefixes():
+    tree = {
+        "first": CommandNode(aliases=["AI"], type="chat"),
+        "second": CommandNode(aliases=["AI"], type="help"),
+    }
+    with pytest.raises(ValueError, match="duplicate command prefix: AI"):
+        compile_command_tree(tree)
+
+
+def test_command_tree_skips_unsupported_types_but_keeps_supported_children():
+    unsupported = {"legacy": CommandNode(aliases=["模板"], type="template")}
+    assert compile_command_tree(unsupported) == {}
+
+    mixed = {
+        "legacy": CommandNode(
+            aliases=["旧"],
+            type="run_command",
+            children={
+                "kept": CommandNode(aliases=["帮助"], type="help"),
+            },
+        )
+    }
+    compiled = compile_command_tree(mixed)
+    assert compiled == {
+        "旧 帮助": {
+            "type": "help",
+            "aliases": [],
+            "description": "",
+            "usage": None,
+        }
+    }
+
+
+def test_default_registry_resolves_commands_by_specificity():
+    settings = Settings()
+    registry = build_command_registry(settings)
+
+    assert registry.resolve_parsed("AI 你好").type == "chat"
+    assert registry.resolve_parsed("AI 你好").content == "你好"
+    assert registry.resolve_parsed("AI 聊天 你好").type == "chat"
+    assert registry.resolve_parsed("AI 聊天 你好").content == "你好"
+    assert registry.resolve_parsed("AI 对话 list").type == "conversation.list"
+    assert registry.resolve_parsed("AI 对话 list").content == ""
+    assert registry.resolve_parsed("AI 对话 new").type == "conversation.new"
+    assert registry.resolve_parsed("Assistant conv list").type == "conversation.list"
+    assert registry.resolve_parsed("AI 对话 resume 2").type == "conversation.resume"
+    assert registry.resolve_parsed("AI 对话 resume 2").content == "2"
+    assert registry.resolve_parsed("AI 对话").type == "conversation"
+    assert registry.resolve_parsed("AI你好") is None
+
+
+def test_command_node_rejects_multi_token_alias():
+    with pytest.raises(ValidationError):
+        CommandNode(aliases=["AI 聊天"], type="chat")
+
+
+def test_command_node_requires_type_or_children():
+    with pytest.raises(ValidationError):
+        CommandNode(aliases=["空节点"])
+
+
+def test_command_node_rejects_unknown_fields():
+    with pytest.raises(ValidationError):
+        CommandNode(aliases=["AI"], type="chat", unknown=True)
+
+
+def test_default_settings_expose_command_tree_and_mentions():
+    minecraft = Settings().minecraft
+
+    assert set(minecraft.command_tree) == {"login", "ai", "model", "help"}
+    assert minecraft.chat_mentions == ["@ai", "＠ai"]
+    assert minecraft.command_tree["ai"].aliases == ["AI", "Assistant"]
+
+
+def test_minecraft_config_rejects_legacy_flat_commands():
+    with pytest.raises(ValidationError):
+        MinecraftConfig.model_validate({"commands": {"#登录": "login"}})
+
+
+# ---------------------------------------------------------------------------
+# Help rendering
+# ---------------------------------------------------------------------------
+
+
+def test_help_lists_canonical_command_paths():
+    lines = render_command_help(Settings().minecraft.command_tree)
+
+    assert lines == [
+        "可用命令:",
+        "• #登录 <密码> - 登录服务器",
+        "• AI <内容> / AI 聊天 <内容> - 与 AI 对话",
+        "• AI 对话 <new|clear|resume|list> - 管理对话",
+        "• 切换模型 <实例名|list> - 切换 provider 实例",
+        "• 帮助 - 显示帮助",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_handle_help_sends_canonical_list():
+    settings = Settings(dev_mode=True)
+    sessions = HostSessionStore(dev_mode=True)
+    buses = EventBusRegistry()
+    cid = uuid4()
+    sessions.create(cid)
+    sent: list[str] = []
+    state = _state(cid, sent)
+    handlers = _handlers(settings, sessions, buses, FakeAgentApp())
+
+    await handlers.handle_help(state, player_name="Alice")
+
+    output = "\n".join(_command_lines(sent))
+    assert "可用命令:" in output
+    assert "AI 对话 <new|clear|resume|list>" in output
+    assert "AGENT" not in output
+
+
+# ---------------------------------------------------------------------------
+# Chat trigger helpers
+# ---------------------------------------------------------------------------
+
+
+def test_chat_prefixes_are_longest_first():
+    prefixes = chat_prefixes(Settings())
+
+    assert prefixes[0] == "Assistant chat"
+    assert "AI" in prefixes
+    assert "AI 聊天" in prefixes
+    assert len(prefixes) == len(set(prefixes))
+
+
+def test_find_mention_is_case_and_width_insensitive():
+    mentions = ["@ai", "＠ai"]
+
+    assert find_mention("@AI hi", mentions) == (0, "@ai")
+    assert find_mention("@Ai hi", mentions) == (0, "@ai")
+    assert find_mention("hi ＠ai", mentions) == (3, "＠ai")
+    assert find_mention("hi @ai there @ai", mentions) == (3, "@ai")
+    assert find_mention("hi", mentions) is None
+
+
+def test_strip_helpers_clean_mention_and_longest_prefix():
+    mentions = ["@ai", "＠ai"]
+    prefixes = chat_prefixes(Settings())
+
+    index, marker = find_mention("AI @ai 你好", mentions)
+    without_mention = strip_mention("AI @ai 你好", index, marker)
+    assert without_mention.split() == ["AI", "你好"]
+    assert strip_chat_prefix(without_mention, prefixes) == "你好"
+    assert strip_chat_prefix("AI 你好", prefixes) == "你好"
+    assert strip_chat_prefix("AI 聊天 你好", prefixes) == "你好"
+    assert strip_chat_prefix("Assistant chat 你好", prefixes) == "你好"
+    assert strip_chat_prefix("AI 对话 list", prefixes) == "对话 list"
+    assert strip_chat_prefix("你好", prefixes) == "你好"
+
+
+# ---------------------------------------------------------------------------
+# Hook dispatch
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    [
+        "AI 你好",
+        "AI 聊天 你好",
+        "Assistant chat 你好",
+        "@ai 你好",
+        "@AI 你好",
+        "@Ai 你好",
+        "＠ai 你好",
+        "你好 @ai",
+        "AI @ai 你好",
+    ],
+)
+async def test_chat_trigger_forms_submit_same_content(message):
+    settings = Settings(dev_mode=True)
+    app = FakeAgentApp()
+
+    sent, _handlers_obj, _sessions, _cid = await _dispatch(settings, app, message)
+
+    assert [submit["text"] for submit in app.submits] == ["你好"]
+    assert _command_lines(sent) == []
+
+
+@pytest.mark.asyncio
+async def test_conversation_commands_route_through_the_registry():
+    settings = Settings(dev_mode=True)
+    app = FakeAgentApp()
+
+    sent, _handlers_obj, _sessions, _cid = await _dispatch(
+        settings, app, "AI 对话 list"
+    )
+
+    assert app.submits == []
+    assert [call["action"] for call in app.session_calls] == ["list"]
+    # The fake session store returns no conversations, so the host replies with
+    # an empty-list message rather than submitting to the Agent.
+    assert any("暂无对话" in line for line in _command_lines(sent))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "action", "conversation_id"),
+    [
+        ("AI 对话 new", "new", None),
+        ("AI 对话 clear", "clear", None),
+        ("AI 对话 list", "list", None),
+        ("AI 对话 resume 2", "resume", "2"),
+        ("AI 对话 恢复 3", "resume", "3"),
+        ("AI 对话 切换 4", "resume", "4"),
+        ("AI 对话 switch 5", "resume", "5"),
+        ("AI 会话 列表", "list", None),
+        ("Assistant conv resume 6", "resume", "6"),
+    ],
+)
+async def test_conversation_surface_routes_actions(
+    message, action, conversation_id
+):
+    settings = Settings(dev_mode=True)
+    app = FakeAgentApp()
+
+    await _dispatch(settings, app, message)
+
+    assert [call["action"] for call in app.session_calls] == [action]
+    assert app.session_calls[0]["conversation_id"] == conversation_id
+    assert app.submits == []
+
+
+@pytest.mark.asyncio
+async def test_bare_conversation_command_replies_usage():
+    settings = Settings(dev_mode=True)
+    app = FakeAgentApp()
+
+    sent, _handlers_obj, _sessions, _cid = await _dispatch(
+        settings, app, "AI 对话"
+    )
+
+    assert app.session_calls == []
+    assert any(
+        "用法: AI 对话 <new|clear|resume|list>" in line
+        for line in _command_lines(sent)
+    )
+
+
+@pytest.mark.asyncio
+async def test_removed_status_action_is_usage_not_a_session_call():
+    settings = Settings(dev_mode=True)
+    app = FakeAgentApp()
+
+    sent, _handlers_obj, _sessions, _cid = await _dispatch(
+        settings, app, "AI 对话 状态"
+    )
+
+    assert app.session_calls == []
+    assert any(
+        "用法: AI 对话 <new|clear|resume|list>" in line
+        for line in _command_lines(sent)
+    )
+
+
+@pytest.mark.asyncio
+async def test_mention_wins_over_conversation_command():
+    settings = Settings(dev_mode=True)
+    app = FakeAgentApp()
+
+    await _dispatch(settings, app, "@ai AI 对话 list")
+
+    assert [submit["text"] for submit in app.submits] == ["对话 list"]
+    assert app.session_calls == []
+
+
+@pytest.mark.asyncio
+async def test_mention_without_content_replies_usage():
+    settings = Settings(dev_mode=True)
+    app = FakeAgentApp()
+
+    sent, _handlers_obj, _sessions, _cid = await _dispatch(settings, app, "@ai")
+
+    assert app.submits == []
+    assert any("用法: AI <内容> 或 @ai <内容>" in line for line in _command_lines(sent))
+
+
+@pytest.mark.asyncio
+async def test_ordinary_chat_never_triggers_the_agent():
+    settings = Settings(dev_mode=True)
+    app = FakeAgentApp()
+
+    sent, _handlers_obj, _sessions, _cid = await _dispatch(
+        settings, app, "今天天气不错"
+    )
+
+    assert app.submits == []
+    assert app.session_calls == []
+    assert _command_lines(sent) == []
+
+
+@pytest.mark.asyncio
+async def test_no_space_ai_prefix_is_not_a_command():
+    settings = Settings(dev_mode=True)
+    app = FakeAgentApp()
+
+    sent, _handlers_obj, _sessions, _cid = await _dispatch(settings, app, "AI你好")
+
+    assert app.submits == []
+    assert _command_lines(sent) == []
+
+
+@pytest.mark.asyncio
+async def test_unauthenticated_mention_requires_login():
+    settings = Settings(dev_mode=False)
+    app = FakeAgentApp()
+
+    sent, _handlers_obj, _sessions, _cid = await _dispatch(settings, app, "@ai 你好")
+
+    assert app.submits == []
+    assert any("请先登录" in line for line in _command_lines(sent))
+
+
+@pytest.mark.asyncio
+async def test_unauthenticated_command_requires_login_but_login_is_allowed():
+    settings = Settings(dev_mode=False)
+    app = FakeAgentApp()
+
+    sent, _handlers_obj, _sessions, _cid = await _dispatch(
+        settings, app, "AI 对话 list", jwt=FakeJWT("secret")
+    )
+    assert app.session_calls == []
+    assert any("请先登录" in line for line in _command_lines(sent))
+
+    login_sent, _handlers_obj, _sessions, _cid = await _dispatch(
+        settings, app, "#登录 secret", jwt=FakeJWT("secret")
+    )
+    assert any("登录成功" in line for line in _command_lines(login_sent))
+
+
+# ---------------------------------------------------------------------------
+# Per-player login / persisted token
+# ---------------------------------------------------------------------------
+
+
+def _settings_with_tokens(tmp_path, *, dev_mode: bool = False) -> Settings:
+    settings = Settings(dev_mode=dev_mode)
+    settings.storage.tokens_file = tmp_path / "tokens.json"
+    return settings
+
+
+@pytest.mark.asyncio
+async def test_reconnect_restores_player_token_with_sliding_renewal(tmp_path):
+    settings = _settings_with_tokens(tmp_path)
+    jwt = JWTHandler(settings)
+
+    sessions = HostSessionStore()
+    cid = uuid4()
+    sessions.create(cid)
+    sent: list[str] = []
+    state = _state(cid, sent)
+    handlers = _handlers(settings, sessions, EventBusRegistry(), FakeAgentApp(), jwt=jwt)
+
+    await handlers.handle_login(state, settings.default_password, player_name="Alice")
+    first_token = jwt.restore("Alice")
+    assert first_token is not None
+    assert jwt.verify("Alice", first_token)
+
+    # A brand-new connection (new UUID) starts with no in-memory auth.
+    new_sessions = HostSessionStore()
+    new_cid = uuid4()
+    new_sessions.create(new_cid)
+    new_state = _state(new_cid, [])
+    new_handlers = _handlers(
+        settings, new_sessions, EventBusRegistry(), FakeAgentApp(), jwt=jwt
+    )
+
+    assert new_handlers.check_auth(new_state, "Alice") is True
+    renewed = jwt.restore("Alice")
+    assert renewed is not None and renewed != first_token
+    assert jwt.verify("Alice", renewed)
+    # Bob never logged in, so the persisted Alice token must not authenticate him.
+    assert new_handlers.check_auth(new_state, "Bob") is False
+
+
+@pytest.mark.asyncio
+async def test_expired_token_requires_login(tmp_path):
+    settings = _settings_with_tokens(tmp_path)
+    jwt = JWTHandler(settings)
+    past = pyjwt.encode(
+        {"sub": "Alice", "exp": 1, "iat": 1},
+        settings.jwt_secret,
+        algorithm=settings.jwt_algorithm,
+    )
+    jwt.remember("Alice", past)
+
+    # Reload from disk to prove the persisted file is what matters.
+    reloaded = JWTHandler(settings)
+    assert reloaded.restore("Alice") == past
+    assert reloaded.verify("Alice", past) is False
+
+    sessions = HostSessionStore()
+    cid = uuid4()
+    sessions.create(cid)
+    state = _state(cid, [])
+    handlers = _handlers(
+        settings, sessions, EventBusRegistry(), FakeAgentApp(), jwt=reloaded
+    )
+
+    assert handlers.check_auth(state, "Alice") is False
+    assert reloaded.cleanup_expired() == 1
+    assert reloaded.restore("Alice") is None
+
+
+@pytest.mark.asyncio
+async def test_dev_mode_authenticates_without_a_token():
+    settings = Settings(dev_mode=True)
+    sessions = HostSessionStore(dev_mode=True)
+    cid = uuid4()
+    sessions.create(cid)
+    state = _state(cid, [])
+    handlers = _handlers(settings, sessions, EventBusRegistry(), FakeAgentApp())
+
+    assert handlers.check_auth(state, "Alice") is True
+    assert sessions.player(cid, "Alice").authenticated is True
 
 
 # ---------------------------------------------------------------------------

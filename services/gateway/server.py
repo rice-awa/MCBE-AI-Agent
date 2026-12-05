@@ -100,6 +100,7 @@ class HostGatewayServer:
             buses=self._buses,
             agent_app=agent_app,
             settings=settings,
+            jwt_handler=jwt_handler,
             flow=self._flow,
             log_raw=self._log_raw,
         )
