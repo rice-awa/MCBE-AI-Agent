@@ -13,7 +13,9 @@ later through the ``EventSink`` handed to the application.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Mapping
+from contextlib import suppress
 from typing import Any
 from uuid import UUID
 
@@ -40,6 +42,14 @@ logger = get_logger(__name__)
 # lifecycle refactor.
 SESSION_ACTIONS = frozenset({"list", "new", "clear", "resume", "history"})
 _SESSION_CHANGE_ACTIONS = frozenset({"new", "clear", "resume"})
+
+# MCBEWS/2 fails a request stream once it waits 30 seconds for the next item.
+# ``host.events`` is a connection-scoped feed that is usually silent, so it
+# publishes a keepalive well inside that deadline; otherwise an idle DDUI loses
+# its stream and the addon reports the bridge as disconnected while the
+# WebSocket and chat channel remain healthy.
+_EVENTS_KEEPALIVE_SECONDS = 10.0
+_EVENTS_KEEPALIVE_ITEM: dict[str, object] = {"type": "heartbeat"}
 
 
 def _error(code: str, message: str) -> dict[str, object]:
@@ -264,8 +274,22 @@ class HostBusiness:
         bus = self._buses.get(connection_id)
         if bus is None:
             return
-        async for item in bus.subscribe():
-            yield item
+
+        async def keepalive() -> None:
+            while True:
+                await asyncio.sleep(_EVENTS_KEEPALIVE_SECONDS)
+                bus.publish(dict(_EVENTS_KEEPALIVE_ITEM))
+
+        task = asyncio.create_task(
+            keepalive(), name=f"host-events-keepalive:{connection_id}"
+        )
+        try:
+            async for item in bus.subscribe():
+                yield item
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
     # -- helpers --------------------------------------------------------------
 

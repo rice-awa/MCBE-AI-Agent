@@ -788,6 +788,38 @@ async def test_session_request_new_updates_active_conversation():
 
 
 @pytest.mark.asyncio
+async def test_events_stream_keeps_an_idle_connection_alive(monkeypatch):
+    settings = Settings(dev_mode=True)
+    sessions = HostSessionStore(dev_mode=True)
+    buses = EventBusRegistry()
+    cid = uuid4()
+    sessions.create(cid)
+    bus = buses.get_or_create(cid)
+    v2, _ = _business(settings, sessions, buses, FakeAgentApp())
+
+    monkeypatch.setattr("services.gateway.business._EVENTS_KEEPALIVE_SECONDS", 0.01)
+    handler = v2.streams.get("host.events")
+    assert handler is not None
+    stream = handler("host.events", {}, CapabilityContext(connection_id=str(cid)))
+
+    # MCBEWS/2 fails a stream that waits 30 s for its next item; the idle
+    # connection feed must emit keepalives instead of dying.
+    assert await asyncio.wait_for(anext(stream), timeout=1) == {"type": "heartbeat"}
+
+    bus.publish({"type": "notice", "message": "hello"})
+    for _ in range(10):
+        item = await asyncio.wait_for(anext(stream), timeout=1)
+        if item.get("type") == "notice":
+            assert item["message"] == "hello"
+            break
+        assert item == {"type": "heartbeat"}
+    else:  # pragma: no cover - the notice must arrive between keepalives
+        pytest.fail("business event never reached the stream")
+
+    await stream.aclose()
+
+
+@pytest.mark.asyncio
 async def test_session_request_propagates_failure():
     settings = Settings(dev_mode=True)
     sessions = HostSessionStore(dev_mode=True)

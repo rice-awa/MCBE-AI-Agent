@@ -113,13 +113,15 @@ export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
 | `tool.status` | `tool_name`、`state`（`started`/`completed`/`failed`） | 工具执行进度 |
 | `session.changed` | `player_name`、`conversation_id`、`numeric_id`、`title`、`data` | 会话切换；游戏内命令与 DDUI 请求都会发布 |
 | `notice` | `message`、`level` | 服务端提示，直接发给玩家 |
+| `heartbeat` | — | 空闲保活；Addon 忽略。MCBEWS/2 的流在 30s 内没有新 item 会以 `TIMEOUT` 关闭，Host 必须每 10s 至少发一项 |
 
 接收端约束：
 
 - `text.done` / `text.failed` 是终止事件；同一 `(player, conversation, response)` 只处理
   一次，迟到的 delta 不得复活已完成响应。
 - `usage` 只从 `text.done` 读取，并只记一次。
-- 流关闭时把所有活跃 UI 标记为 `disconnected`，但不丢弃已经写入的历史。
+- 流关闭时把所有活跃 UI 标记为 `disconnected`，但不丢弃已经写入的历史。空闲超时已由
+  `heartbeat` 排除，因此关闭即代表 endpoint 或连接真正失效。
 - `host.events` 是连接级流，玩家关闭面板后仍消费并写入该玩家的 DynamicProperty 历史。
 
 ## 能力面

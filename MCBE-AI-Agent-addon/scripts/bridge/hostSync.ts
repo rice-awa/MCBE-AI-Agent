@@ -563,6 +563,10 @@ export function handleHostEvent(item: unknown): void {
     case "notice":
       handleNotice(item);
       break;
+    // The host keeps the idle `host.events` stream alive with heartbeat items;
+    // they only refresh the SDK stream timer and carry no UI state.
+    case "heartbeat":
+      break;
     default:
       break;
   }
