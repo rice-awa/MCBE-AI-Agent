@@ -38,6 +38,8 @@
 - 实例名只是身份；第三方服务通过 `base_url` 接入，不要用实例名拼 `vendor:model` 字符串。
 - `profile` 是显式模型语义开关，目前只接受 `deepseek`，且只能用于 OpenAI 兼容协议；
   不按实例名或 `base_url` 猜测。
+- `model: "deepseek-chat"` 不支持思考，配置校验阶段直接拒绝；使用
+  `deepseek-v4-flash` 等支持思考的模型。
 - `default` 必须指向一个存在的实例。
 - 旧版扁平 provider 字段（`deepseek_api_key` 等）不再接受，必须迁移为实例格式。
 

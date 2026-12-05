@@ -13,7 +13,7 @@
     "default": "main",
     "main": {
       "protocol": "openai-chat-completions",
-      "model": "deepseek-chat",
+      "model": "deepseek-v4-flash",
       "api_key": "${DEEPSEEK_API_KEY}",
       "base_url": "https://api.deepseek.com",
       "timeout": 60,

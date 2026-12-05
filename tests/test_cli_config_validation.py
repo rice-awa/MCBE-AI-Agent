@@ -181,6 +181,22 @@ def test_profile_requires_openai_compatible_protocol() -> None:
         )
 
 
+def test_deepseek_chat_model_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="deepseek-chat"):
+        Settings.model_validate(
+            {
+                "providers": {
+                    "default": "main",
+                    "main": {
+                        "protocol": "openai-chat-completions",
+                        "model": "deepseek-chat",
+                        "profile": "deepseek",
+                    },
+                }
+            }
+        )
+
+
 def test_serve_fails_before_listening_when_prompt_dir_is_missing(
     tmp_path, monkeypatch
 ) -> None:

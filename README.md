@@ -124,7 +124,7 @@ DEEPSEEK_API_KEY=your-api-key-here
     "default": "main",
     "main": {
       "protocol": "openai-chat-completions",
-      "model": "deepseek-chat",
+      "model": "deepseek-v4-flash",
       "api_key": "${DEEPSEEK_API_KEY}",
       "base_url": "https://api.deepseek.com",
       "timeout": 60,
@@ -138,7 +138,8 @@ DEEPSEEK_API_KEY=your-api-key-here
 `${VAR}` 指向的变量缺失或为空时，启动会失败并显示对应 JSON 路径和变量名。
 `profile` 是显式的模型语义开关，目前只支持 `deepseek`，且只能用于 OpenAI 兼容协议；
 它让 pydantic-ai 使用 DeepSeek 的思考字段与回传规则。是否实际产生思考仍取决于模型
-ID（例如 `deepseek-flash` / V4 系列，`deepseek-chat` 默认不思考）。
+ID（例如 `deepseek-v4-flash` / V4 系列）。`deepseek-chat` 不支持思考，项目不再接受；
+配置该模型会在启动校验阶段直接报错。
 
 系统提示词不在 `config.json` 中：把 markdown 片段放进 `agent.prompt_dir`（默认
 `prompts/system`），启动时按文件名升序拼接。修改提示词后需要重启服务。

@@ -74,6 +74,8 @@ _THINKING_EFFORTS = frozenset(
 _OPENAI_PROTOCOLS = frozenset(
     {"openai-chat-completions", "openai-responses"}
 )
+# ``deepseek-chat`` 不支持思考，配 thinking 只会静默失效；项目不再接受该模型。
+_UNSUPPORTED_MODELS = frozenset({"deepseek-chat"})
 
 CONFIG_FILE = Path("config.json")
 DOTENV_FILE = Path(".env")
@@ -190,6 +192,15 @@ class ProviderConfig(BaseModel):
         if self.profile is not None and self.protocol not in _OPENAI_PROTOCOLS:
             raise ValueError(
                 "provider profile is only supported for OpenAI-compatible protocols"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _supported_model(self) -> ProviderConfig:
+        if self.model in _UNSUPPORTED_MODELS:
+            raise ValueError(
+                f"{self.model} is not supported; "
+                "use a thinking-capable model such as deepseek-v4-flash"
             )
         return self
 
