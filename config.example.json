@@ -153,7 +153,8 @@
     "send_logs": true,
     "capture_content": false,
     "capture_http_bodies": false,
-    "base_url": null
+    "base_url": null,
+    "audit_db": "data/audit.sqlite3"
   },
   "dev_mode": false
 }

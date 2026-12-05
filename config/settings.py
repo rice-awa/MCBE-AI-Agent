@@ -441,6 +441,10 @@ class LogfireConfig(BaseModel):
     capture_content: bool = False
     capture_http_bodies: bool = False
     base_url: str | None = None
+    # 本地审计平台：把真实 Agent trace 追加写入 SQLite，供
+    # ``tools/audit_viewer.py`` 实时查看。设为 null 关闭；环境变量
+    # ``MCBE_AUDIT_DB`` 可临时覆盖路径。
+    audit_db: str | None = "data/audit.sqlite3"
 
     @field_validator("service_name")
     @classmethod
@@ -456,6 +460,14 @@ class LogfireConfig(BaseModel):
         if value is None:
             return None
         value = value.strip().rstrip("/")
+        return value or None
+
+    @field_validator("audit_db")
+    @classmethod
+    def _normalize_audit_db(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
         return value or None
 
 

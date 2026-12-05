@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 from pydantic_ai import ModelSettings
 from pydantic_ai.models import Model
 
+from config.observability import record_request_finished, record_request_start
 from config.settings import ProviderConfig, Settings
 from core.session import DEFAULT_CONVERSATION_ID, normalize_conversation_id
 from services.agent.agent_core import RunOutcome, build_agent, run_agent, sanitize_error
@@ -129,6 +130,16 @@ class AgentApplication:
         generation = self._generations[player_key]
         self._pending[player_key] += 1
 
+        # 受理即写一条 running 请求，让本地审计平台实时看到排队/运行中的请求。
+        record_request_start(
+            request_id=response_id,
+            player=player,
+            conversation=conversation,
+            provider=resolved_provider or self._settings.default_provider,
+            model=config.model,
+            prompt=prompt,
+        )
+
         task = asyncio.get_running_loop().create_task(
             self._run(
                 connection_id=connection_id,
@@ -165,9 +176,17 @@ class AgentApplication:
         response_id: str,
     ) -> None:
         player_key: PlayerKey = (connection_id, player_name)
+        provider_label = provider_name or self._settings.default_provider
+        audit_finished = False
         try:
             async with self._lock_for(player_key):
                 if self._is_stale(player_key, generation):
+                    record_request_finished(
+                        request_id=response_id,
+                        success=False,
+                        code="CANCELLED",
+                        message="本次请求已取消",
+                    )
                     return
 
                 history = (
@@ -202,7 +221,19 @@ class AgentApplication:
                     player_name=player_name,
                     conversation_id=conversation_id,
                     response_id=response_id,
+                    provider_name=provider_label,
                 )
+
+                # 先落审计终态：无论结果是否因断线被丢弃，这次运行都已经结束。
+                record_request_finished(
+                    request_id=response_id,
+                    success=outcome.success,
+                    text=outcome.text,
+                    usage=outcome.usage,
+                    code=outcome.error_code,
+                    message=outcome.error_message,
+                )
+                audit_finished = True
 
                 # 断线/取消后旧结果不得写回，也不得再发事件。
                 if self._is_stale(player_key, generation):
@@ -249,6 +280,13 @@ class AgentApplication:
                         ),
                     )
         except asyncio.CancelledError:
+            if not audit_finished:
+                record_request_finished(
+                    request_id=response_id,
+                    success=False,
+                    code="CANCELLED",
+                    message="本次请求已取消",
+                )
             if not self._is_stale(player_key, generation):
                 await self._emit(
                     sink,
@@ -262,6 +300,13 @@ class AgentApplication:
                 )
             raise
         except Exception as exc:  # noqa: BLE001 - 转为脱敏终态
+            if not audit_finished:
+                record_request_finished(
+                    request_id=response_id,
+                    success=False,
+                    code="LLM_ERROR",
+                    message=sanitize_error(exc),
+                )
             if not self._is_stale(player_key, generation):
                 await self._emit(
                     sink,

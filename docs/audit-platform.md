@@ -1,0 +1,153 @@
+# 本地审计平台
+
+把每次 Agent 运行（`host.chat.submit` 或游戏内 `AGENT 聊天` 触发的 `run_agent`）
+的 trace、输入/输出消息、工具调用、token 用量、耗时与错误持久化到本地 SQLite，
+并提供一个实时 Web UI。数据默认只留在本机，不需要 `LOGFIRE_TOKEN`，也不占用
+产品端口 `8080`。
+
+平台没有内置示例数据源：列表里的每一条记录都来自 Host 进程写入的真实请求。
+
+## 快速开始
+
+```bash
+# 终端 1：启动 Host（默认把真实 trace 写入 data/audit.sqlite3）
+python cli.py serve
+
+# 终端 2：启动查看器
+python tools/audit_viewer.py
+```
+
+打开 <http://127.0.0.1:8765>。在游戏里发一条 `AGENT 聊天 你好`，请求会在受理时
+立即以 `running` 状态出现，结束后更新为 `ok` / `error`，SSE 会自动刷新。
+
+常用参数：
+
+```bash
+python tools/audit_viewer.py \
+  --host 127.0.0.1 \
+  --port 8765 \
+  --db data/audit.sqlite3
+```
+
+`--db` 必须与 Host 使用的数据库一致；默认两边都是 `data/audit.sqlite3`。
+
+## 审计写入
+
+审计是默认开启的，由 `config.json` 控制：
+
+```json
+"logfire": {
+  "audit_db": "data/audit.sqlite3"
+}
+```
+
+- `audit_db` 设为 `null` 可关闭本地审计；
+- 环境变量 `MCBE_AUDIT_DB` 优先于配置，可临时切换数据库路径；设为空白可临时关闭；
+- 即使 `logfire.enabled` 为 `false`，本地审计仍会工作（此时不会上传任何数据）。
+
+接入后 `config/observability.py` 会向 Logfire 的
+`additional_span_processors` 追加一个 `BatchSpanProcessor`（250ms 调度），
+不会在 Agent 事件循环里同步写盘。Host 在受理请求时额外写一条 `running` 行，
+因此长耗时请求不必等 span 结束才可见。
+
+**隐私说明**
+
+- 审计需要消息正文，因此开启审计时会自动启用 `include_content=True`。
+  正文只写入本地 SQLite。
+- 如果同时配置了 `LOGFIRE_TOKEN`，同一份 trace（含正文）也会上传到 Logfire。
+  需要纯本地时设置 `logfire.send_to_logfire: "never"` 或移除 token。
+- API 只监听 `127.0.0.1`（可用 `--host` 修改），没有远程鉴权，不要直接暴露到公网。
+
+## 数据模型
+
+SQLite 三张表（`tools/audit/store.py`）：
+
+| 表 | 主键 | 内容 |
+|----|------|------|
+| `requests` | `id`（= `gen_ai.agent.call.id` / 宿主 `response_id`） | 玩家、会话、provider 实例、模型、状态、开始/结束时间、耗时、输入/输出 token、错误、输入预览、最终输出、完整消息 JSON、根 span 属性 |
+| `spans` | `(trace_id, span_id)` | trace 树：parent、名称、kind、scope、operation、状态、纳秒起止、属性 JSON、事件 JSON |
+| `events` | 自增 `seq` | 请求变更流；SSE 用它做增量推送与断线续传 |
+
+请求状态：
+
+- `running`：Host 已受理（或已看到子 span），根 span 尚未结束；
+- `ok`：运行成功并产生最终结果；
+- `error`：运行失败或被取消（错误类型/消息写入 `error_code` / `error_message`）；
+- `incomplete`：根 span 结束但没有最终结果（仅作为兜底，不会覆盖已写入的终态）。
+
+其他约定：
+
+- trace 归并依据 `gen_ai.agent.call.id`；无 call id 的 span（如 httpx）仍存档，
+  但不单独生成请求。
+- `scope` 以 `logfire` 开头的内部配置 span 会被忽略。
+- 文本字段有截断上限（消息 200k 字符、span 属性 400k 字符），避免单条记录撑爆数据库。
+- provider 优先显示 Host 传入的 provider 实例名（`main` / `gemini` 等）；
+  缺失时退回 instrumentation 的 `gen_ai.provider.name`。
+
+## HTTP API
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/` | 单页前端 |
+| GET | `/api/health` | 健康检查 |
+| GET | `/api/meta` | 数据库路径、facets（玩家/provider/模型）、统计 |
+| GET | `/api/stats` | 总数、成功/失败/运行中/未完成、平均与 P95 耗时、token 合计 |
+| GET | `/api/requests` | 分页列表；参数 `limit` `offset` `player` `status` `provider` `q` `min_duration_ms` `max_duration_ms` `since` `until` |
+| GET | `/api/requests/{id}` | 详情：`request` + `spans` + `events` + `messages` + `tools` + `chats` |
+| GET | `/api/requests/{id}/spans` | 单独取 trace span |
+| GET | `/api/requests/{id}/events` | 请求的变更事件 |
+| GET | `/api/traces/{trace_id}` | 按 trace 查询请求与 span |
+| GET | `/api/events` | SSE 增量流；支持 `Last-Event-ID` 头或 `last_seq` 参数续传 |
+
+SSE 每 350ms 轮询 `events` 表，心跳 10 秒；事件帧带自增 `id`，浏览器断线重连时
+自动携带 `Last-Event-ID`，不会丢事件。跨进程同样有效，因为事件流存在 SQLite 里。
+
+## 前端
+
+参考 Langfuse / LangSmith / Jaeger 的信息架构，单文件
+`tools/audit/static/index.html`（无构建链、无外部资源）：
+
+- 左侧：请求列表 + 状态 chip、玩家、时间范围、全文搜索；新请求通过 SSE 插入并高亮。
+- 右侧五个分区：
+  - **Overview**：请求元信息卡片 + trace 瀑布图（按 operation 着色，点击展开 span 属性/事件）；
+  - **Messages**：按 role 渲染对话与 tool call/result；
+  - **Tools**：工具名、状态、耗时、参数与结果；
+  - **Usage**：token 汇总与每次模型调用明细；
+  - **Raw JSON**：完整详情，可复制。
+- 深色/浅色主题（跟随系统，可手动切换并记住）；窄屏自动上下堆叠。
+- 所有动态文本都用 `textContent` / DOM API 写入，不使用用户数据拼接 `innerHTML`。
+
+## 测试
+
+```bash
+pytest
+```
+
+覆盖：
+
+- `tests/test_audit_store.py`：持久化、筛选分页、统计、事件游标、span 归属、终态保护；
+- `tests/test_audit_exporter.py`：用真实 SDK `ReadableSpan` 验证成功/失败映射、
+  消息与 token、工具计数、幂等、忽略 logfire span；
+- `tests/test_audit_api.py`：JSON API、静态页、404、SSE `Last-Event-ID` 续传；
+- `tests/test_audit_integration.py`：产品启动配置下真实 span 落库，以及
+  `AgentApplication` 受理即写 `running`、结束写终态；
+- `tests/test_observability.py`：审计默认开启、环境变量覆盖、关闭开关、失败降级。
+
+## 文件
+
+| 文件 | 作用 |
+|------|------|
+| `tools/audit_viewer.py` | 启动入口 |
+| `tools/audit/store.py` | SQLite schema 与读写 |
+| `tools/audit/span_mapping.py` | `ReadableSpan` -> 请求/span 记录 |
+| `tools/audit/exporter.py` | `SpanExporter` + `BatchSpanProcessor` 工厂 |
+| `tools/audit/server.py` | stdlib HTTP API + SSE |
+| `tools/audit/static/index.html` | 单页前端 |
+| `config/observability.py` | 审计默认接入、请求开始/结束记录 |
+
+## 限制
+
+- 仅本地单机使用，无登录/鉴权。
+- 不做自动清理/保留策略；长期运行请自行归档或删除 `data/audit.sqlite3`。
+- 真实 MCBE 客户端流量尚未在本机实机验证；数据通路已用离线 `FunctionModel`
+  与 `tests/test_audit_integration.py` 验证，接入真实服务后用查看器确认请求出现即可。

@@ -78,6 +78,9 @@ async def _run(settings: Settings) -> None:
         await app.start()
     finally:
         await app.stop()
+        from config.observability import shutdown_logfire
+
+        shutdown_logfire()
 
 
 @click.group()
@@ -209,7 +212,7 @@ def test_provider(provider_name: str | None) -> None:
     async def _check() -> None:
         from pydantic_ai import Agent
 
-        from config.observability import setup_logfire
+        from config.observability import setup_logfire, shutdown_logfire
         from services.agent.providers import ModelRegistry
 
         setup_logfire(settings)
@@ -221,6 +224,7 @@ def test_provider(provider_name: str | None) -> None:
             click.echo(f"✅ {name}: {result.output}")
         finally:
             await registry.shutdown()
+            shutdown_logfire()
 
     asyncio.run(_check())
 

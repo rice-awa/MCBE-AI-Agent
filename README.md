@@ -222,7 +222,7 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 | `minecraft.commands` | 游戏内命令定义 | 见示例 |
 | `storage.conversations_dir` | 对话历史目录 | `data/conversations_v2` |
 | `logging.*` | 级别、文件、原始日志开关 | `INFO`；raw log 默认 `false` |
-| `logfire.*` | Logfire 追踪/日志上传与隐私开关 | 启用；无 token 时不上传 |
+| `logfire.*` | Logfire 上传与本地审计（`audit_db`）开关 | 启用；本地审计写 `data/audit.sqlite3` |
 | `dev_mode` | 开发模式（跳过登录） | `false` |
 
 ### `.env`
@@ -242,12 +242,21 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 
 没有 token 时服务照常启动，只是不上传遥测。默认不采集对话内容、工具参数和 HTTP
 正文（`logfire.capture_content` / `logfire.capture_http_bodies` 默认 `false`）；
-`websocket.raw` 与 `llm.raw` 原始日志不会进入 Logfire。需要自托管实例时设置
-`logfire.base_url`；完全关闭设置 `logfire.enabled: false`。
+开启本地审计时会自动采集正文并只写入本地 SQLite。`websocket.raw` 与 `llm.raw`
+原始日志不会进入 Logfire。需要自托管实例时设置 `logfire.base_url`；完全关闭设置
+`logfire.enabled: false`。
 
-没有账号也想本地看 trace 结构，可运行 `python tools/logfire_viewer.py`：它用
-FunctionModel 跑一次离线 Agent（含 `get_player_snapshot` 工具调用），在
-<http://127.0.0.1:8765> 展示 trace 树，不会上传任何数据。
+本地审计平台默认开启，不需要 `LOGFIRE_TOKEN`：`logfire.audit_db`（默认
+`data/audit.sqlite3`）会接收每次真实 Agent 运行的 trace、消息、工具调用、token
+与耗时。Host 和查看器分别运行即可实时刷新：
+
+```bash
+python cli.py serve          # 真实请求写入 data/audit.sqlite3
+python tools/audit_viewer.py # http://127.0.0.1:8765
+```
+
+把 `logfire.audit_db` 设为 `null` 可关闭本地审计；`MCBE_AUDIT_DB` 可临时覆盖路径。
+详见 [本地审计平台](docs/audit-platform.md)。
 
 ### 代码中访问配置
 
@@ -338,5 +347,6 @@ tail -f logs/app.log
 ## 文档
 
 - [开发指南](docs/development.md)
+- [本地审计平台](docs/audit-platform.md)
 - [Termux 部署](docs/termux.md)
 - [协作与 Git 规范](AGENTS.md)

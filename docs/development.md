@@ -48,7 +48,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | `services/gateway/` | MCBEWS/2 适配：server / hook / business / delivery / sink / session store |
 | `services/agent/` | Model registry、上下文裁剪、工具、Agent 内核、AgentApplication、历史存储 |
 | `MCBE-AI-Agent-addon/` | Minecraft 行为包 + 资源包（构建见其 README） |
-| `tools/logfire_viewer.py` | 本地 Logfire trace 查看器（离线 FunctionModel 演示，不上传） |
+| `tools/audit_viewer.py` | 本地审计平台：实时查看 Host 写入的真实 Agent trace |
 | `docs/` | 协议、部署、开发文档 |
 
 ## 添加新的 LLM Provider 实例

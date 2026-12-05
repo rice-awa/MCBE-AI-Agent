@@ -13,6 +13,9 @@ PyJWT>=2.8
 structlog>=24.0
 # 可观测性：trace / 日志上传；没有 LOGFIRE_TOKEN 时自动跳过上传。
 logfire>=6.0
+# 本地审计平台直接使用 SpanExporter / BatchSpanProcessor / ReadableSpan；
+# logfire 已传递依赖它，这里显式声明为直接依赖。
+opentelemetry-sdk>=1.20
 
 # Development dependencies
 pytest>=8.0

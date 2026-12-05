@@ -106,11 +106,18 @@ async def run_agent(
     player_name: str = "",
     conversation_id: str = "",
     response_id: str = "",
+    provider_name: str = "",
 ) -> RunOutcome:
     """流式运行一次 Agent，返回唯一终态。
 
     每轮使用独立的 ``UsageLimits``，不把跨轮累计用量当作单轮预算。
     """
+
+    metadata: dict[str, str] = {}
+    if player_name:
+        metadata["player_name"] = player_name
+    if provider_name:
+        metadata["provider_instance"] = provider_name
 
     final: AgentRunResult[str] | None = None
     try:
@@ -123,7 +130,7 @@ async def run_agent(
             # 让 Logfire 的 trace 与宿主 response_id / 会话一一对应，便于审计。
             run_id=response_id or None,
             conversation_id=conversation_id or None,
-            metadata={"player_name": player_name} if player_name else None,
+            metadata=metadata or None,
             usage_limits=UsageLimits(
                 request_limit=settings.agent.request_limit,
                 tool_calls_limit=settings.agent.tool_calls_limit,
