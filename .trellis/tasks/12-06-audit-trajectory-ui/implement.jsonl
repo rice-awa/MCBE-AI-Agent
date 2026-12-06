@@ -1,0 +1,6 @@
+{"file": ".trellis/tasks/12-06-audit-trajectory-ui/design.md", "reason": "轨迹数据契约（Step / SSE 帧 / API 加法）、拼装规则、动效规范、文件所有权"}
+{"file": ".trellis/tasks/12-06-audit-trajectory-ui/implement.md", "reason": "并行批次、每个代理的改动文件、harness 用法、评审门"}
+{"file": ".trellis/tasks/12-06-audit-trajectory-ui/prd.md", "reason": "需求 R1-R8、硬约束、验收标准"}
+{"file": "tools/audit/web/src/types.ts", "reason": "前后端唯一数据契约，组件与后端都按它对齐"}
+{"file": ".trellis/spec/backend/index.md", "reason": "后端编码规范入口"}
+{"file": "docs/audit-platform.md", "reason": "现有审计平台的数据模型 / API / 写入路径说明（改造前的基线）"}
