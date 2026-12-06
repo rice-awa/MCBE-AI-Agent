@@ -59,7 +59,8 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | `prompts/system.md` | 系统提示词单文件（启动时读取一次，不热重载） |
 | `services/auth/jwt_handler.py` | 按玩家名签发 / 校验 / 持久化 / 滑动续期 JWT |
 | `MCBE-AI-Agent-addon/` | Minecraft 行为包 + 资源包（含 DDUI，构建见其 README） |
-| `tools/audit_viewer.py` | 本地审计平台：会话视图与请求详情 |
+| `tools/audit_viewer.py` | 本地审计平台启动入口：轨迹界面、请求详情与 SSE |
+| `tools/audit/trajectory.py` | 纯函数：请求 + span + 消息 → 有序轨迹步骤 |
 | `data/conversations_v2/` | 按玩家分目录的 `.jsonl` 会话（不入库） |
 | `data/tokens.json` | 按玩家索引的 JWT 持久化文件（不入库） |
 | `docs/` | 使用与部署指南（Termux、审计平台） |
@@ -185,8 +186,11 @@ pydantic-ai 内置的 `DeepSeekProvider`（自带思考字段与 `reasoning_cont
 
 本地审计由 `config/observability.py` 接入，数据写入 `logfire.audit_db`（默认
 `data/audit.sqlite3`）。审计仍以「一轮 Agent run = 一条 request = 一个 trace」为粒度；
-前端在其上按 `(player, conversation)` 聚合出会话视图，并保留按请求查看的原始视图。
-失败轮次会记录错误码、错误消息和已流出的部分输出。
+`tools/audit/trajectory.py` 在其上纯函数拼出有序轨迹步骤（`user` / `model` / `think` /
+`tool` / `sub` / `answer` / `error`），前端按 `(player, conversation)` 聚合会话、按轮次展示
+账本，并在右侧抽屉里查看单步详情。工具调用与正文增量以步骤级事件（`record_step_event`）
+在 span 结束前就通过 SSE 推出；失败轮次会记录错误码、错误消息和已流出的部分输出，
+取消统一落 `CANCELLED`。
 
 数据模型、HTTP API、前端结构与测试说明见
 [`docs/audit-platform.md`](../audit-platform.md)；启动方式：
@@ -200,7 +204,10 @@ python tools/audit_viewer.py         # 单独启动查看器
 
 - 离线确定性测试使用 `FunctionModel`；不要请求真实付费 API。
 - Gateway / 会话 / 认证测试使用 fake sink、fake registry、临时历史目录和临时 token 文件。
-- 审计测试覆盖 SQLite 写入、会话聚合 API、SSE 续传与前端静态页；不启动真实 MCBE。
+- 审计测试覆盖 SQLite 写入、会话聚合 API、SSE 续传、步骤事件、轨迹拼装与前端静态页；
+  不启动真实 MCBE。前端另有 `cd tools/audit/web && pnpm typecheck && pnpm build`，CI
+  （`ci-audit-web.yml`）还会校验提交的 `static/index.html` 与源码构建一致；Python 侧由
+  `ci-python.yml` 跑 `ruff check` 与 `pytest`。
 - 真实 MCBE 验证必须在目标世界单独进行。自动化测试不等于实机通过，未验证项要如实标注。
 - 涉及 Addon 时，在 `MCBE-AI-Agent-addon/` 运行 `pnpm test`、`pnpm protocol:check`、
   `pnpm build`；实机冒烟脚本见 [`tools/smoke/README.md`](../../tools/smoke/README.md)。
