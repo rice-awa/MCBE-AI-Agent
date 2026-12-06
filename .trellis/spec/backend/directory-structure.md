@@ -13,7 +13,7 @@ MCBE-AI-Agent/
 │   ├── gateway/                   # MCBEWS/2 宿主适配层、命令、交付、快照网关
 │   └── auth/                      # JWT 认证
 ├── tests/                         # Python pytest（离线）
-├── docs/                          # 开发与部署说明
+├── docs/                          # 使用与部署指南；开发文档在 docs/dev/
 ├── MCBE-AI-Agent-addon/           # 独立的 Minecraft TypeScript Addon 工程
 ├── tools/check_sdk_wheel.py       # SDK wheel / MCBEWS/2 契约检查
 ├── config.example.json            # 普通配置模板

@@ -3,7 +3,7 @@
 MCBE AI Agent 的 Minecraft Bedrock 侧组件：提供脚本桥接（Script Bridge）与游戏内聊天 UI，通过 WebSocket 与 Python 服务端（`/wsserver`）通信。
 
 完整的系统说明、安装与使用文档见仓库根目录 [README](../README.md) 与
-[docs/development.md](../docs/development.md)。
+[docs/dev/development.md](../docs/dev/development.md)。
 
 ## 功能
 
@@ -18,10 +18,11 @@ MCBE AI Agent 的 Minecraft Bedrock 侧组件：提供脚本桥接（Script Brid
 `scripts/check-sdk.mjs`（`pnpm protocol:check`）只校验该源码可用，不同步协议资产。
 
 连接必须完成协商进入 `READY_V2` 后业务才执行；旧 MCBEWS/1 路由会被拒绝且无业务副作用。
-产品能力面包括宿主业务方法（聊天提交、会话管理、文本事件流）与 SDK 默认的
-`get_player_snapshot`；未启用的写世界/背包能力（如 `run_world_command`、
-`get_inventory_snapshot`）返回显式拒绝，不产生世界副作用。DDUI 状态是玩家 DynamicProperty
-的 per-conversation 格式，版本为 `2`。
+产品能力面包括宿主业务方法（聊天提交、会话管理、文本事件流）、SDK 默认的
+`get_player_snapshot` / `get_inventory_snapshot`，以及产品注册的 `run_world_command`、
+`get_look_block`、`find_entities`。命令策略由宿主决定；Addon 只执行宿主发来的命令。
+方块写入能力仍未注册。DDUI 状态是玩家 DynamicProperty 的 per-conversation 格式，
+版本为 `2`。
 
 `host.events` 流按连接消费，面板关闭后仍写入历史；重连时重新绑定并重开流，不重放旧请求。
 
@@ -50,7 +51,7 @@ pnpm local-deploy
 发布前真实 MCBE smoke 需覆盖：`READY_V2` 后业务才执行、共享连接下的两名玩家、
 CJK+emoji 分片、`get_player_snapshot` 往返、断线重连不重放，以及旧 Addon/无 Addon 被拒绝。
 自动化测试不等于实机通过。协议细节以 `mcbe-ws-sdk` 的 MCBEWS/2 文档和本仓库
-`docs/development.md` 为准。
+`docs/dev/development.md` 为准。
 
 ## 版本
 

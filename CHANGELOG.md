@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### 🤖 Agent 工具
+
+- 新增 `run_command`（`executor="server"` 走原生命令通道，`"addon"` 走
+  `run_world_command`）、`get_look_block`、`get_inventory_snapshot`、`find_entities`。
+- 新增 Wiki 工具 `wiki_search` / `wiki_get_page`，页面内容按 `offset` 分页读取。
+- 命令策略移到宿主：`agent.command_denylist` 由 `command_policy.py` 检查，SDK 与 Addon
+  不再内置命令过滤。
+- 升级 `mcbe-ws-sdk` 到 `0.4.0`（破坏性变更：`run_world_command` 移除 allowlist/denylist）。
+
 ### 🔭 可观测性
 
 - 接入 Pydantic Logfire：Agent 运行、工具调用与 LLM 请求自动形成 trace，并关联
@@ -12,6 +21,11 @@
   从 `.env` 读取，没有 token 时服务正常启动且不上传遥测。
 - 默认不采集对话内容、工具参数与 HTTP 正文；`websocket.raw` / `llm.raw` 原始日志
   被过滤，不会进入 Logfire。
+
+### 📚 文档
+
+- 开发文档迁到 `docs/dev/`（开发指南、工具迁移、评审记录、冒烟提示词）；
+  `docs/` 保留面向使用者的部署与使用指南。
 
 ## [2.6.0] - 2026-12-02
 

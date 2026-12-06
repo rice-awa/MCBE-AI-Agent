@@ -187,17 +187,17 @@ Anthropic 官方建议复杂提示可使用 XML，但同时指出随着模型能
 
 ### 5.1 玩家消息与会话身份
 
-Gateway 从当前事件取得 `player_name`，构造 `ChatRequest` 时显式携带连接、玩家、provider、conversation、审批模式和 correlation IDs；它没有使用连接级 `ConnectionState.player_name` 做业务判断。[`services/gateway/command_handlers.py:118-153`](../../services/gateway/command_handlers.py#L118-L153)
+Gateway 从当前事件取得 `player_name`，构造 `ChatRequest` 时显式携带连接、玩家、provider、conversation、审批模式和 correlation IDs；它没有使用连接级 `ConnectionState.player_name` 做业务判断。[`services/gateway/command_handlers.py:118-153`](../../../services/gateway/command_handlers.py#L118-L153)
 
-`ChatRequest` 将 `player_name`、`conversation_id`、`run_id`、`trace_id`、`attempt_id` 和审批恢复材料定义为正式字段。[`models/messages.py:30-57`](../../models/messages.py#L30-L57) `MessageBroker` 的文档与实现把历史按 `(连接, 玩家, 对话)` 分桶，把串行锁按 `(连接, 玩家)` 分桶，并用每连接响应队列将 Agent 与 WebSocket 解耦。[`core/queue.py:57-86`](../../core/queue.py#L57-L86) [`core/queue.py:451-484`](../../core/queue.py#L451-L484)
+`ChatRequest` 将 `player_name`、`conversation_id`、`run_id`、`trace_id`、`attempt_id` 和审批恢复材料定义为正式字段。[`models/messages.py:30-57`](../../../models/messages.py#L30-L57) `MessageBroker` 的文档与实现把历史按 `(连接, 玩家, 对话)` 分桶，把串行锁按 `(连接, 玩家)` 分桶，并用每连接响应队列将 Agent 与 WebSocket 解耦。[`core/queue.py:57-86`](../../../core/queue.py#L57-L86) [`core/queue.py:451-484`](../../../core/queue.py#L451-L484)
 
 这一身份模型符合项目共享约定，应保留。任何后续会话、模板、工具、审批、Trace 和下行修改都必须继续显式传递当前事件的 `player_name` / `sender`。
 
 ### 5.2 Worker 与依赖注入
 
-Worker 从 Broker 取出请求，加载或恢复对应玩家/对话的历史，清理孤立 tool-call/tool-return，并在每次运行构造 `AgentDependencies`。依赖中显式绑定玩家、conversation、provider、`run_command`、`send_to_game`、Addon Bridge、run/attempt 和 Trace 上下文。[`services/agent/worker.py:559-617`](../../services/agent/worker.py#L559-L617) [`services/agent/worker.py:618-647`](../../services/agent/worker.py#L618-L647) [`models/agent.py:163-186`](../../models/agent.py#L163-L186)
+Worker 从 Broker 取出请求，加载或恢复对应玩家/对话的历史，清理孤立 tool-call/tool-return，并在每次运行构造 `AgentDependencies`。依赖中显式绑定玩家、conversation、provider、`run_command`、`send_to_game`、Addon Bridge、run/attempt 和 Trace 上下文。[`services/agent/worker.py:559-617`](../../../services/agent/worker.py#L559-L617) [`services/agent/worker.py:618-647`](../../../services/agent/worker.py#L618-L647) [`models/agent.py:163-186`](../../../models/agent.py#L163-L186)
 
-随后 Worker 执行对话压缩，按流式/非流式模式调用 Agent，并把工具调用、工具结果、内容、错误和审批事件转成带玩家身份的响应对象。[`services/agent/worker.py:661-689`](../../services/agent/worker.py#L661-L689) [`services/agent/worker.py:890-938`](../../services/agent/worker.py#L890-L938)
+随后 Worker 执行对话压缩，按流式/非流式模式调用 Agent，并把工具调用、工具结果、内容、错误和审批事件转成带玩家身份的响应对象。[`services/agent/worker.py:661-689`](../../../services/agent/worker.py#L661-L689) [`services/agent/worker.py:890-938`](../../../services/agent/worker.py#L890-L938)
 
 ### 5.3 提示词实际组合
 
@@ -210,31 +210,31 @@ Worker 从 Broker 取出请求，加载或恢复对应玩家/对话的历史，�
 5. 把没有被模板消费的 `custom_*` 变量追加到末尾；
 6. 追加版本化信任约束。
 
-对应实现见 [`services/agent/prompt.py:311-397`](../../services/agent/prompt.py#L311-L397)。动态构造函数从 `AgentDependencies` 取得当前玩家、provider 和上下文信息。[`services/agent/prompt.py:400-443`](../../services/agent/prompt.py#L400-L443)
+对应实现见 [`services/agent/prompt.py:311-397`](../../../services/agent/prompt.py#L311-L397)。动态构造函数从 `AgentDependencies` 取得当前玩家、provider 和上下文信息。[`services/agent/prompt.py:400-443`](../../../services/agent/prompt.py#L400-L443)
 
-Agent 使用 `@agent.system_prompt` 注册这个函数，同时挂载运行时 Harness capability、history processor、toolsets 和 instrumentation。[`services/agent/core.py:322-358`](../../services/agent/core.py#L322-L358) 当前 instrumentation 开启时明确关闭 prompt/completion 正文采集，这是正确的隐私默认值。[`services/agent/core.py:70-85`](../../services/agent/core.py#L70-L85)
+Agent 使用 `@agent.system_prompt` 注册这个函数，同时挂载运行时 Harness capability、history processor、toolsets 和 instrumentation。[`services/agent/core.py:322-358`](../../../services/agent/core.py#L322-L358) 当前 instrumentation 开启时明确关闭 prompt/completion 正文采集，这是正确的隐私默认值。[`services/agent/core.py:70-85`](../../../services/agent/core.py#L70-L85)
 
 ### 5.4 工具目录、schema 与运行时 Harness
 
-工具目录为内置工具定义意图、风险、适用/禁用场景、参数约束、预览策略、来源、MCP server、schema hash 和副作用标志。[`services/agent/harness/catalog.py:29-77`](../../services/agent/harness/catalog.py#L29-L77) 提示层从目录投影决策树和工具卡片，注册层把目录说明前缀追加到 PydanticAI 工具描述。[`services/agent/harness/prompting.py:35-74`](../../services/agent/harness/prompting.py#L35-L74) [`services/agent/tools.py:83-105`](../../services/agent/tools.py#L83-L105)
+工具目录为内置工具定义意图、风险、适用/禁用场景、参数约束、预览策略、来源、MCP server、schema hash 和副作用标志。[`services/agent/harness/catalog.py:29-77`](../../../services/agent/harness/catalog.py#L29-L77) 提示层从目录投影决策树和工具卡片，注册层把目录说明前缀追加到 PydanticAI 工具描述。[`services/agent/harness/prompting.py:35-74`](../../../services/agent/harness/prompting.py#L35-L74) [`services/agent/tools.py:83-105`](../../../services/agent/tools.py#L83-L105)
 
-模型通过 PydanticAI 原生工具调用产生 tool call；运行时 Harness 负责动态暴露、策略判断、参数冻结、审批、幂等、执行、审计和 Trace。命令工具先匹配硬拒绝根和审批根；其他 HIGH/DANGEROUS 工具默认审批；MCP 工具只有在 allowlist 中才暴露，并仍需审批。[`services/agent/harness/execution.py:376-505`](../../services/agent/harness/execution.py#L376-L505)
+模型通过 PydanticAI 原生工具调用产生 tool call；运行时 Harness 负责动态暴露、策略判断、参数冻结、审批、幂等、执行、审计和 Trace。命令工具先匹配硬拒绝根和审批根；其他 HIGH/DANGEROUS 工具默认审批；MCP 工具只有在 allowlist 中才暴露，并仍需审批。[`services/agent/harness/execution.py:376-505`](../../../services/agent/harness/execution.py#L376-L505)
 
-审批恢复保留原始 run/trace ID、生成新 attempt ID，并带回原消息历史和 DeferredToolResults。[`services/gateway/command_handlers.py:1330-1367`](../../services/gateway/command_handlers.py#L1330-L1367) 运行时 Harness 还对 call ID、冻结参数和幂等键做关联，这些都是值得保留的设计。
+审批恢复保留原始 run/trace ID、生成新 attempt ID，并带回原消息历史和 DeferredToolResults。[`services/gateway/command_handlers.py:1330-1367`](../../../services/gateway/command_handlers.py#L1330-L1367) 运行时 Harness 还对 call ID、冻结参数和幂等键做关联，这些都是值得保留的设计。
 
 ### 5.5 MCP
 
-项目支持 stdio、SSE 和 streamable HTTP MCP。MCP 工具集与内置 FunctionToolset 一起交给 PydanticAI，随后由同一运行时 Harness 做暴露和审批。当前 allowlist 只按工具名判断，目录虽预留 `mcp_server` / `schema_hash`，但没有形成强绑定。[`services/agent/harness/catalog.py:35-47`](../../services/agent/harness/catalog.py#L35-L47) [`services/agent/harness/execution.py:437-505`](../../services/agent/harness/execution.py#L437-L505)
+项目支持 stdio、SSE 和 streamable HTTP MCP。MCP 工具集与内置 FunctionToolset 一起交给 PydanticAI，随后由同一运行时 Harness 做暴露和审批。当前 allowlist 只按工具名判断，目录虽预留 `mcp_server` / `schema_hash`，但没有形成强绑定。[`services/agent/harness/catalog.py:35-47`](../../../services/agent/harness/catalog.py#L35-L47) [`services/agent/harness/execution.py:437-505`](../../../services/agent/harness/execution.py#L437-L505)
 
-stdio 构造路径显式复制 `os.environ` 后再覆盖 server-specific env；同一模式在两个兼容入口重复存在。[`services/agent/mcp.py:252-270`](../../services/agent/mcp.py#L252-L270) [`services/agent/mcp.py:523-542`](../../services/agent/mcp.py#L523-L542)
+stdio 构造路径显式复制 `os.environ` 后再覆盖 server-specific env；同一模式在两个兼容入口重复存在。[`services/agent/mcp.py:252-270`](../../../services/agent/mcp.py#L252-L270) [`services/agent/mcp.py:523-542`](../../../services/agent/mcp.py#L523-L542)
 
 ### 5.6 上下文、错误、观测与下行
 
-`ContextBuilder` 对历史做 token 粗估、成对保留 tool call/result、截断长工具结果、包装历史摘要，并在模型窗口元数据缺失时使用有限 fallback，而不是无限发送。[`services/agent/context.py:28-43`](../../services/agent/context.py#L28-L43) [`services/agent/context.py:500-537`](../../services/agent/context.py#L500-L537) [`services/agent/context.py:541-585`](../../services/agent/context.py#L541-L585)
+`ContextBuilder` 对历史做 token 粗估、成对保留 tool call/result、截断长工具结果、包装历史摘要，并在模型窗口元数据缺失时使用有限 fallback，而不是无限发送。[`services/agent/context.py:28-43`](../../../services/agent/context.py#L28-L43) [`services/agent/context.py:500-537`](../../../services/agent/context.py#L500-L537) [`services/agent/context.py:541-585`](../../../services/agent/context.py#L541-L585)
 
-命令回调明确区分成功、失败、断线和超时外部状态未知。[`services/agent/tool_results.py:40-90`](../../services/agent/tool_results.py#L40-L90) [`services/agent/worker.py:2040-2075`](../../services/agent/worker.py#L2040-L2075) 结构化 `ToolResult` 进一步表达 error kind、retryable、external state unknown 和内部诊断摘要。[`services/agent/tool_results.py:93-191`](../../services/agent/tool_results.py#L93-L191)
+命令回调明确区分成功、失败、断线和超时外部状态未知。[`services/agent/tool_results.py:40-90`](../../../services/agent/tool_results.py#L40-L90) [`services/agent/worker.py:2040-2075`](../../../services/agent/worker.py#L2040-L2075) 结构化 `ToolResult` 进一步表达 error kind、retryable、external state unknown 和内部诊断摘要。[`services/agent/tool_results.py:93-191`](../../../services/agent/tool_results.py#L93-L191)
 
-响应通过类型化 GatewayOutbound 和 `BrokerResponseBridge` 交给 SDK `McbeOutboundDelivery` / `McbewsV1Delivery`，长文本分片没有在业务调用点重复实现。[`services/gateway/broker_bridge.py:61-89`](../../services/gateway/broker_bridge.py#L61-L89) [`services/gateway/broker_bridge.py:190-230`](../../services/gateway/broker_bridge.py#L190-L230)
+响应通过类型化 GatewayOutbound 和 `BrokerResponseBridge` 交给 SDK `McbeOutboundDelivery` / `McbewsV1Delivery`，长文本分片没有在业务调用点重复实现。[`services/gateway/broker_bridge.py:61-89`](../../../services/gateway/broker_bridge.py#L61-L89) [`services/gateway/broker_bridge.py:190-230`](../../../services/gateway/broker_bridge.py#L190-L230)
 
 ## 6. 值得保留的设计
 
@@ -272,17 +272,17 @@ stdio 构造路径显式复制 `os.environ` 后再覆盖 server-specific env；�
 
 ### F01 / P0：结构化工具失败在生产路径被提前字符串化
 
-**证据。** 注册完成后 `_stringify_tool_results` 把所有工具函数返回值无条件变成 `str(result)`，生产路径明确调用它。[`services/agent/tools.py:91-105`](../../services/agent/tools.py#L91-L105) [`services/agent/tools.py:1262-1266`](../../services/agent/tools.py#L1262-L1266) 但 `ToolResult` 中的状态、错误类型、可重试性和外部状态未知字段只存在于结构化对象。[`services/agent/tool_results.py:93-191`](../../services/agent/tool_results.py#L93-L191)
+**证据。** 注册完成后 `_stringify_tool_results` 把所有工具函数返回值无条件变成 `str(result)`，生产路径明确调用它。[`services/agent/tools.py:91-105`](../../../services/agent/tools.py#L91-L105) [`services/agent/tools.py:1262-1266`](../../../services/agent/tools.py#L1262-L1266) 但 `ToolResult` 中的状态、错误类型、可重试性和外部状态未知字段只存在于结构化对象。[`services/agent/tool_results.py:93-191`](../../../services/agent/tool_results.py#L93-L191)
 
-运行时 Harness 收尾只有在 `isinstance(raw_result, ToolResult)` 时才按真实状态处理；字符串分支会写入幂等缓存，`success` 初始值也保持为 true。[`services/agent/harness/execution.py:1479-1578`](../../services/agent/harness/execution.py#L1479-L1578)
+运行时 Harness 收尾只有在 `isinstance(raw_result, ToolResult)` 时才按真实状态处理；字符串分支会写入幂等缓存，`success` 初始值也保持为 true。[`services/agent/harness/execution.py:1479-1578`](../../../services/agent/harness/execution.py#L1479-L1578)
 
-**离线复现。** 使用真实 `register_agent_tools + HarnessCapability + TestModel`，让底层命令返回明确失败：模型看到失败文本，但顶层审计状态为 success，内部字符串启发式又识别为 failure。若命令响应超时，本应得到 `external_state_unknown=true`，却可能被当成成功缓存。[`services/agent/worker.py:2057-2063`](../../services/agent/worker.py#L2057-L2063)
+**离线复现。** 使用真实 `register_agent_tools + HarnessCapability + TestModel`，让底层命令返回明确失败：模型看到失败文本，但顶层审计状态为 success，内部字符串启发式又识别为 failure。若命令响应超时，本应得到 `external_state_unknown=true`，却可能被当成成功缓存。[`services/agent/worker.py:2057-2063`](../../../services/agent/worker.py#L2057-L2063)
 
 **建议。** 让生产工具保持 `ToolResult` 到 `_finish_tool_execution`；只在模型返回边界调用 `materialize_tool_result`。建立真实注册组合测试，分别断言 success、明确 failure、retryable transient、denied、cancelled、timeout unknown 的模型输出、幂等、审计和 Trace 一致。
 
 ### F02 / P0：stdio MCP 子进程继承完整父进程环境
 
-**证据。** 两条 stdio 构造路径都执行 `merged_env = dict(os.environ)` 并传给 `MCPServerStdio`。[`services/agent/mcp.py:252-270`](../../services/agent/mcp.py#L252-L270) [`services/agent/mcp.py:523-542`](../../services/agent/mcp.py#L523-L542) PydanticAI 1.94.0 源码明确其默认是不继承父进程环境，只有显式传 env 才继承。[PydanticAI v1.94 MCP source](https://github.com/pydantic/pydantic-ai/blob/v1.94.0/pydantic_ai_slim/pydantic_ai/mcp.py#L989-L1024)
+**证据。** 两条 stdio 构造路径都执行 `merged_env = dict(os.environ)` 并传给 `MCPServerStdio`。[`services/agent/mcp.py:252-270`](../../../services/agent/mcp.py#L252-L270) [`services/agent/mcp.py:523-542`](../../../services/agent/mcp.py#L523-L542) PydanticAI 1.94.0 源码明确其默认是不继承父进程环境，只有显式传 env 才继承。[PydanticAI v1.94 MCP source](https://github.com/pydantic/pydantic-ai/blob/v1.94.0/pydantic_ai_slim/pydantic_ai/mcp.py#L989-L1024)
 
 **影响。** 被配置并启动的 stdio MCP 包可以读取整个服务进程环境。即使 server 本身可信，其依赖供应链或后续更新也扩大了 API key、JWT secret、WebSocket password 等凭据暴露面。
 
@@ -290,7 +290,7 @@ stdio 构造路径显式复制 `os.environ` 后再覆盖 server-specific env；�
 
 ### F03 / P1：动态系统提示词在已有历史时不重新求值
 
-**证据。** 当前使用裸 `@agent.system_prompt`，没有 `dynamic=True`。[`services/agent/core.py:350-353`](../../services/agent/core.py#L350-L353) PydanticAI 1.94.0 默认 `dynamic=False`；提供非空 `message_history` 且其中已有 system prompt 时，框架沿用历史而不重新解析该函数。[PydanticAI v1.94 Agent source](https://github.com/pydantic/pydantic-ai/blob/v1.94.0/pydantic_ai_slim/pydantic_ai/agent/__init__.py)、[PydanticAI Message history](https://pydantic.dev/docs/ai/core-concepts/message-history)
+**证据。** 当前使用裸 `@agent.system_prompt`，没有 `dynamic=True`。[`services/agent/core.py:350-353`](../../../services/agent/core.py#L350-L353) PydanticAI 1.94.0 默认 `dynamic=False`；提供非空 `message_history` 且其中已有 system prompt 时，框架沿用历史而不重新解析该函数。[PydanticAI v1.94 Agent source](https://github.com/pydantic/pydantic-ai/blob/v1.94.0/pydantic_ai_slim/pydantic_ai/agent/__init__.py)、[PydanticAI Message history](https://pydantic.dev/docs/ai/core-concepts/message-history)
 
 **离线复现。** 连续两轮改变依赖值，装饰器函数只调用一次，第二轮仍使用第一轮 prompt。因此后续轮次的模板、自定义变量、provider/model、server time 和上下文使用信息可能陈旧。
 
@@ -298,67 +298,67 @@ stdio 构造路径显式复制 `os.environ` 后再覆盖 server-specific env；�
 
 ### F04 / P1：部分模板静默丢弃基础系统提示词
 
-`default` 模板包含 `{system_prompt}`，`concise` 和 `detailed` 均不包含；`detailed` 还允许 Markdown，与默认基础提示“尽量不要使用 markdown”冲突。[`services/agent/prompt.py:52-87`](../../services/agent/prompt.py#L52-L87) [`config/settings.py:784-786`](../../config/settings.py#L784-L786)
+`default` 模板包含 `{system_prompt}`，`concise` 和 `detailed` 均不包含；`detailed` 还允许 Markdown，与默认基础提示“尽量不要使用 markdown”冲突。[`services/agent/prompt.py:52-87`](../../../services/agent/prompt.py#L52-L87) [`config/settings.py:784-786`](../../../config/settings.py#L784-L786)
 
 模板是表现层选择，不应决定管理员基础策略是否存在。建议将稳定基础层在模板外统一拼接，或在模板注册时强制校验必要槽位。用 sentinel system prompt 遍历内置和自定义模板，断言基础层恰好出现一次。
 
 ### F05 / P1：上下文预算低估实际提示与工具开销
 
-默认系统提示预留 800 tokens，工具 schema 按每项 200 tokens、未给 tool_count 时按 8 项计算。[`services/agent/context.py:35-43`](../../services/agent/context.py#L35-L43) [`services/agent/context.py:335-354`](../../services/agent/context.py#L335-L354) 本地测量却有 21 个内置工具；运行时 Harness 提示约 4,816 字、工具描述约 8,999 字、参数 schema 约 6,513 字，未含协议开销已约 20,328 字。MCP 工具还未计入。
+默认系统提示预留 800 tokens，工具 schema 按每项 200 tokens、未给 tool_count 时按 8 项计算。[`services/agent/context.py:35-43`](../../../services/agent/context.py#L35-L43) [`services/agent/context.py:335-354`](../../../services/agent/context.py#L335-L354) 本地测量却有 21 个内置工具；运行时 Harness 提示约 4,816 字、工具描述约 8,999 字、参数 schema 约 6,513 字，未含协议开销已约 20,328 字。MCP 工具还未计入。
 
-模型元数据关闭或不可用时，provider 配置统一回退 128k，真实小窗口兼容模型可能被高估。[`config/settings.py:969-977`](../../config/settings.py#L969-L977)
+模型元数据关闭或不可用时，provider 配置统一回退 128k，真实小窗口兼容模型可能被高估。[`config/settings.py:969-977`](../../../config/settings.py#L969-L977)
 
 建议在每轮 `prepare_tools` 后基于实际 system prompt、实际可见 ToolDefinition 和 provider tokenizer/count API 计算预算；无法精确计数时以实际序列化字符做保守估算。输入前硬检查最终请求，而不是只裁剪历史。
 
 ### F06 / P1：命令审批对未知根默认允许
 
-目录把 `run_minecraft_command` 标为 HIGH，但策略先处理少量 hard deny/approval roots；如果命令根没有命中审批列表，就直接返回 ALLOW。[`services/agent/harness/catalog.py:80-90`](../../services/agent/harness/catalog.py#L80-L90) [`services/agent/harness/execution.py:393-435`](../../services/agent/harness/execution.py#L393-L435) 默认审批根只有 `clear/clone/damage/fill/kill/replaceitem/setblock/structure/summon`。[`config/settings.py:860-873`](../../config/settings.py#L860-L873) 测试还明确断言 `give` 和 `time` 自动允许。[`tests/test_runtime_harness_execution.py:701-727`](../../tests/test_runtime_harness_execution.py#L701-L727)
+目录把 `run_minecraft_command` 标为 HIGH，但策略先处理少量 hard deny/approval roots；如果命令根没有命中审批列表，就直接返回 ALLOW。[`services/agent/harness/catalog.py:80-90`](../../../services/agent/harness/catalog.py#L80-L90) [`services/agent/harness/execution.py:393-435`](../../../services/agent/harness/execution.py#L393-L435) 默认审批根只有 `clear/clone/damage/fill/kill/replaceitem/setblock/structure/summon`。[`config/settings.py:860-873`](../../../config/settings.py#L860-L873) 测试还明确断言 `give` 和 `time` 自动允许。[`tests/test_runtime_harness_execution.py:701-727`](../../../tests/test_runtime_harness_execution.py#L701-L727)
 
 风险不只来自传统“破坏性命令”。`tp`、`gamemode`、`effect`、`execute`、`event` 或服务器扩展命令都可能有高影响。建议改成显式安全命令根 allowlist；未知根默认审批，危险根硬拒绝。策略应基于解析后的根和子命令，而不是单纯字符串前缀。
 
 ### F07 / P1：外部状态未知的方块计划可再次恢复
 
-Addon Bridge 已正确把写操作超时映射为 `external_state_unknown=true` 且 `retryable=false`。[`services/agent/block_ops/bridge.py:218-245`](../../services/agent/block_ops/bridge.py#L218-L245) 但 `execute_block_plan` 只在成功时把 plan 标记为 executed；失败允许再次恢复。[`services/agent/block_ops/tools_impl.py:150-193`](../../services/agent/block_ops/tools_impl.py#L150-L193)
+Addon Bridge 已正确把写操作超时映射为 `external_state_unknown=true` 且 `retryable=false`。[`services/agent/block_ops/bridge.py:218-245`](../../../services/agent/block_ops/bridge.py#L218-L245) 但 `execute_block_plan` 只在成功时把 plan 标记为 executed；失败允许再次恢复。[`services/agent/block_ops/tools_impl.py:150-193`](../../../services/agent/block_ops/tools_impl.py#L150-L193)
 
 如果世界已经修改但响应丢失，再次恢复可能重复 place/fill。建议把 external state unknown 作为“不可自动重放终态”缓存，并要求玩家重新查询世界或创建新计划。测试应模拟“实际修改后抛超时”，验证同 plan 再次 resume 不发送第二次请求。
 
 ### F08 / P1：审批批次与 Broker 入队不是事务
 
-当一批审批全部决定后，PendingApprovalStore 先弹出整个批次。[`services/agent/harness/approvals.py:365-392`](../../services/agent/harness/approvals.py#L365-L392) Gateway 随后提交 Broker；若 `QueueFull`，只返回繁忙错误，没有恢复 pending 批次。[`services/gateway/command_handlers.py:1366-1388`](../../services/gateway/command_handlers.py#L1366-L1388)
+当一批审批全部决定后，PendingApprovalStore 先弹出整个批次。[`services/agent/harness/approvals.py:365-392`](../../../services/agent/harness/approvals.py#L365-L392) Gateway 随后提交 Broker；若 `QueueFull`，只返回繁忙错误，没有恢复 pending 批次。[`services/gateway/command_handlers.py:1366-1388`](../../../services/gateway/command_handlers.py#L1366-L1388)
 
 建议采用 prepare/commit 状态，只有 Broker 接受后才移除；或在 QueueFull 时原子回滚。测试应把队列填满，验证原 owner 仍可重试，同批 ID 不会重复执行。
 
 ### F09 / P1：结构化审计较克制，但普通日志仍记录正文
 
-Agent debug 日志记录完整用户 prompt；Worker info 日志记录完整工具参数和结果。[`services/agent/core.py:1061-1067`](../../services/agent/core.py#L1061-L1067) [`services/agent/worker.py:890-933`](../../services/agent/worker.py#L890-L933) 这与工具审计“有界预览、敏感字段、正文默认关闭”的方向不一致。
+Agent debug 日志记录完整用户 prompt；Worker info 日志记录完整工具参数和结果。[`services/agent/core.py:1061-1067`](../../../services/agent/core.py#L1061-L1067) [`services/agent/worker.py:890-933`](../../../services/agent/worker.py#L890-L933) 这与工具审计“有界预览、敏感字段、正文默认关闭”的方向不一致。
 
 建议建立统一日志 processor：字段级 allowlist、长度上限、敏感键脱敏、未知大对象只记录类型/大小/hash。开发环境如需全文，应显式 opt-in 且醒目标注。用 caplog 注入 token、Bearer、玩家私密文本和超长结果，断言所有 logger/Trace/audit 输出都不含原文。
 
 ### F10 / P1：不可信数据包装只覆盖部分历史材料
 
-长工具结果超过 800 字才包装并截断；短 tool-return 保持原文。[`services/agent/context.py:541-560`](../../services/agent/context.py#L541-L560) 摘要是否已包装的判断只要正文任意位置出现 `factual_hints_only` 等 marker 就直接放行，恶意摘要可以伪造 marker。[`services/agent/context.py:247-268`](../../services/agent/context.py#L247-L268)
+长工具结果超过 800 字才包装并截断；短 tool-return 保持原文。[`services/agent/context.py:541-560`](../../../services/agent/context.py#L541-L560) 摘要是否已包装的判断只要正文任意位置出现 `factual_hints_only` 等 marker 就直接放行，恶意摘要可以伪造 marker。[`services/agent/context.py:247-268`](../../../services/agent/context.py#L247-L268)
 
 XML 不能修复这个问题。应把工具结果、检索内容和历史摘要统一建模为带 source/trust/type 的应用对象，再由 provider adapter 序列化；marker 只作为展示，不作为安全判断。至少增加短恶意工具结果、闭合标签、正文伪造 marker 和历史恢复的注入测试。[Anthropic Mitigate prompt injections](https://platform.claude.com/docs/en/test-and-evaluate/strengthen-guardrails/mitigate-jailbreaks)
 
 ### F11 / P1：模板变量是 raw 插值且可无限追加
 
-所有变量按字典顺序执行 `str.replace`，未使用的 `custom_*` 直接追加到 system prompt；没有长度、换行或占位符限制。[`services/agent/prompt.py:367-395`](../../services/agent/prompt.py#L367-L395) 这不会直接突破运行时 Harness 的硬权限，但可覆盖软策略、伪造分段、膨胀上下文并进入日志。
+所有变量按字典顺序执行 `str.replace`，未使用的 `custom_*` 直接追加到 system prompt；没有长度、换行或占位符限制。[`services/agent/prompt.py:367-395`](../../../services/agent/prompt.py#L367-L395) 这不会直接突破运行时 Harness 的硬权限，但可覆盖软策略、伪造分段、膨胀上下文并进入日志。
 
-建议把管理员配置、运行时身份、玩家自定义数据分成不同 typed sections；对玩家变量设置单项/总量上限和允许字符，序列化时转义。连接级兼容 API 还会回退匿名桶，应标记为 deprecated 并确保 Gateway 主路径不调用。[`services/agent/prompt.py:143-154`](../../services/agent/prompt.py#L143-L154) [`services/agent/prompt.py:292-309`](../../services/agent/prompt.py#L292-L309)
+建议把管理员配置、运行时身份、玩家自定义数据分成不同 typed sections；对玩家变量设置单项/总量上限和允许字符，序列化时转义。连接级兼容 API 还会回退匿名桶，应标记为 deprecated 并确保 Gateway 主路径不调用。[`services/agent/prompt.py:143-154`](../../../services/agent/prompt.py#L143-L154) [`services/agent/prompt.py:292-309`](../../../services/agent/prompt.py#L292-L309)
 
 ### F12 / P1：模型可见工具提示与实际暴露工具不一致
 
-运行时 Harness prompt 从完整目录渲染所有卡片，而 `PolicyEngine.is_tool_exposed` 会按 Addon capability 动态隐藏 block tools；MCP allowlist 工具可以暴露，却没有对应目录卡片和 server/schema 信息。[`services/agent/harness/prompting.py:42-63`](../../services/agent/harness/prompting.py#L42-L63) [`services/agent/harness/execution.py:500-525`](../../services/agent/harness/execution.py#L500-L525)
+运行时 Harness prompt 从完整目录渲染所有卡片，而 `PolicyEngine.is_tool_exposed` 会按 Addon capability 动态隐藏 block tools；MCP allowlist 工具可以暴露，却没有对应目录卡片和 server/schema 信息。[`services/agent/harness/prompting.py:42-63`](../../../services/agent/harness/prompting.py#L42-L63) [`services/agent/harness/execution.py:500-525`](../../../services/agent/harness/execution.py#L500-L525)
 
 建议以本轮 `prepare_tools` 的实际输出为唯一投影输入：只为可见工具生成短卡片，并把 MCP 工具绑定 `(server, tool, schema_hash)`。工具描述负责 what/when/parameters/side effects，system prompt 只保留决策原则，减少重复 token。
 
 ### F13-F16 / P2：长期一致性与评测缺口
 
-- Trace API 的 GET/DELETE 没有认证；默认 host 是 loopback，但配置可改。非 loopback 时应拒绝启动或要求 token。[`services/agent/trace_api.py:28-55`](../../services/agent/trace_api.py#L28-L55) [`services/agent/trace_api.py:110-120`](../../services/agent/trace_api.py#L110-L120) [`config/settings.py:880-886`](../../config/settings.py#L880-L886)
-- 目录测试名为“all registered tools”，实际只把 `list_tool_names()` 与自身投影比较，没有实例化真实 Agent。[`tests/test_runtime_harness_catalog.py:25-45`](../../tests/test_runtime_harness_catalog.py#L25-L45) 应比较真实注册名、ToolDefinition schema 与目录 schema hash。
-- MCP 状态摘要读取 `info.tools` 数量，但工具发现信息没有形成稳定可观测契约；allowlist 也只按名称。[`services/agent/mcp.py:86-100`](../../services/agent/mcp.py#L86-L100)
-- 流式迭代若没有 `is_complete` 但已有文本，会返回 success，却没有从 active run salvage all/new messages；可能导致文本成功但历史没有落盘。[`services/agent/worker.py:1397-1420`](../../services/agent/worker.py#L1397-L1420)
-- 现有测试擅长 deterministic 控制流、玩家隔离、审批和 tool-pair 清洗，但生产注册组合测试依赖测试专用 unwrap/wrap，恰好绕开了 F01。[`tests/test_agent_tools.py:41-84`](../../tests/test_agent_tools.py#L41-L84)
+- Trace API 的 GET/DELETE 没有认证；默认 host 是 loopback，但配置可改。非 loopback 时应拒绝启动或要求 token。[`services/agent/trace_api.py:28-55`](../../../services/agent/trace_api.py#L28-L55) [`services/agent/trace_api.py:110-120`](../../../services/agent/trace_api.py#L110-L120) [`config/settings.py:880-886`](../../../config/settings.py#L880-L886)
+- 目录测试名为“all registered tools”，实际只把 `list_tool_names()` 与自身投影比较，没有实例化真实 Agent。[`tests/test_runtime_harness_catalog.py:25-45`](../../../tests/test_runtime_harness_catalog.py#L25-L45) 应比较真实注册名、ToolDefinition schema 与目录 schema hash。
+- MCP 状态摘要读取 `info.tools` 数量，但工具发现信息没有形成稳定可观测契约；allowlist 也只按名称。[`services/agent/mcp.py:86-100`](../../../services/agent/mcp.py#L86-L100)
+- 流式迭代若没有 `is_complete` 但已有文本，会返回 success，却没有从 active run salvage all/new messages；可能导致文本成功但历史没有落盘。[`services/agent/worker.py:1397-1420`](../../../services/agent/worker.py#L1397-L1420)
+- 现有测试擅长 deterministic 控制流、玩家隔离、审批和 tool-pair 清洗，但生产注册组合测试依赖测试专用 unwrap/wrap，恰好绕开了 F01。[`tests/test_agent_tools.py:41-84`](../../../tests/test_agent_tools.py#L41-L84)
 
 ## 9. 目标参考架构
 

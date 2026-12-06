@@ -13,7 +13,7 @@ Script API 的启动、MCBEWS/2 宿主业务调用、游戏内 DDUI、DynamicPro
   Node.js 20+、pnpm 9 和构建/打包命令。
 - 确认 `mcbe-ws-sdk` 与产品 Addon 来自同一发布 tag；产品代码只从
   `scripts/bridge/sdk.ts` 引用 SDK 导出。
-- 阅读 [`docs/development.md`](../../../docs/development.md) 的架构速览，确认
+- 阅读 [`docs/dev/development.md`](../../../docs/dev/development.md) 的架构速览，确认
   `host.chat.submit` / `host.session.request` / `host.events` / `get_player_snapshot`
   的边界。
 - 判断改动属于启动、宿主客户端、事件投影、UI 状态还是构建，并只加载对应指南。

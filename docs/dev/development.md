@@ -1,6 +1,6 @@
 # 开发指南
 
-面向本仓库开发者的指南。协作与 Git 规范见 [`AGENTS.md`](../AGENTS.md)。
+面向本仓库开发者的指南。协作与 Git 规范见 [`AGENTS.md`](../../AGENTS.md)。
 
 ## 环境准备
 
@@ -35,7 +35,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 
 - Gateway 只管连接、身份、认证、路由、交付和分片，不直接改历史。
 - 认证按玩家隔离；命令与 `host.*` 业务共用
-  [`services/gateway/auth.py`](../services/gateway/auth.py) 的 `ensure_authenticated`。
+  [`services/gateway/auth.py`](../../services/gateway/auth.py) 的 `ensure_authenticated`。
 - 会话由 `AgentApplication` 拥有：每次新连接从空 active 会话开始，第一次交互才创建会话，
   成功轮次追加到 JSONL。
 - Agent 不导入 SDK DTO、DDUI 类型或分片逻辑。
@@ -61,7 +61,8 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | `tools/audit_viewer.py` | 本地审计平台：会话视图与请求详情 |
 | `data/conversations_v2/` | 按玩家分目录的 `.jsonl` 会话（不入库） |
 | `data/tokens.json` | 按玩家索引的 JWT 持久化文件（不入库） |
-| `docs/` | 协议、部署、开发、审计文档 |
+| `docs/` | 使用与部署指南（Termux、审计平台） |
+| `docs/dev/` | 开发文档：开发指南、工具迁移、评审记录、冒烟提示词 |
 
 ## 聊天触发与命令树
 
@@ -71,7 +72,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 - 节点可以带 `type`（动作叶）、`children`（命名空间），或两者都有。
 - `config/settings.py` 的 `SUPPORTED_COMMAND_TYPES` 是支持白名单；不在白名单的节点会在
   编译期告警并跳过。
-- [`services/gateway/settings_map.py`](../services/gateway/settings_map.py) 的
+- [`services/gateway/settings_map.py`](../../services/gateway/settings_map.py) 的
   `compile_command_tree` 递归展开 `根别名 × 子别名 × …`，按深度和 token 长度从深到长排序
   后写入扁平表；重复前缀会让启动失败，避免静默覆盖。
 - 排序是硬约束：SDK `CommandRegistry` 按插入顺序返回第一个命中，`AI 对话` 必须排在
@@ -98,7 +99,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 
 认证状态属于玩家，不属于 WebSocket 连接：
 
-- [`core/session.py`](../core/session.py) 的 `PlayerRuntime.authenticated` 记录当前连接的
+- [`core/session.py`](../../core/session.py) 的 `PlayerRuntime.authenticated` 记录当前连接的
   玩家认证；`ConnectionRuntime` 不再持有 `authenticated`。
 - `#登录 <密码>` 成功后设置 `runtime.authenticated = True`，签发绑定 `sub=player_name`
   的 JWT，并通过 `JWTHandler.remember` 写入 `storage.tokens_file`。
@@ -182,7 +183,7 @@ pydantic-ai 内置的 `DeepSeekProvider`（自带思考字段与 `reasoning_cont
 失败轮次会记录错误码、错误消息和已流出的部分输出。
 
 数据模型、HTTP API、前端结构与测试说明见
-[`docs/audit-platform.md`](audit-platform.md)；启动方式：
+[`docs/audit-platform.md`](../audit-platform.md)；启动方式：
 
 ```bash
 python cli.py serve --audit          # Host + 审计前端
@@ -196,4 +197,4 @@ python tools/audit_viewer.py         # 单独启动查看器
 - 审计测试覆盖 SQLite 写入、会话聚合 API、SSE 续传与前端静态页；不启动真实 MCBE。
 - 真实 MCBE 验证必须在目标世界单独进行。自动化测试不等于实机通过，未验证项要如实标注。
 - 涉及 Addon 时，在 `MCBE-AI-Agent-addon/` 运行 `pnpm test`、`pnpm protocol:check`、
-  `pnpm build`；实机冒烟脚本见 [`tools/smoke/README.md`](../tools/smoke/README.md)。
+  `pnpm build`；实机冒烟脚本见 [`tools/smoke/README.md`](../../tools/smoke/README.md)。

@@ -65,7 +65,7 @@ MCBE-AI-Agent/
 ├── prompts/system.md          # 系统提示词（启动时加载一次）
 ├── MCBE-AI-Agent-addon/       # Minecraft 行为包 + 资源包工程（含 DDUI）
 ├── tests/                     # 离线测试（FunctionModel，不调用付费 API）
-├── docs/                      # 开发指南、部署文档、审计平台
+├── docs/                      # 使用/部署指南；开发文档在 docs/dev/
 ├── data/                      # JSONL 对话历史、tokens.json、审计数据库（不入库）
 ├── _version.py                # 版本唯一真源
 └── config.example.json        # 配置模板
@@ -95,7 +95,7 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-宿主固定依赖 `mcbe-ws-sdk==0.3.1`，从 PyPI 安装已发布的 wheel。不要在仓库里用 nested
+宿主固定依赖 `mcbe-ws-sdk==0.4.0`，从 PyPI 安装已发布的 wheel。不要在仓库里用 nested
 editable checkout 代替发布验证。
 
 ### 3. 初始化配置
@@ -302,6 +302,9 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 | `agent.run_timeout` / `request_timeout` | 超时（秒） | `180` / `90` |
 | `agent.agent_retries` | Agent 重试次数 | `3` |
 | `agent.max_pending_per_player` | 每玩家排队上限 | `4` |
+| `agent.wiki_base_url` / `agent.wiki_timeout_seconds` | Wiki 服务地址与请求超时 | `https://mcwiki.rice-awa.top` / `10` |
+| `agent.wiki_max_chars` | 单次 `wiki_get_page` 返回字符上限 | `8000` |
+| `agent.command_denylist` | 宿主命令 denylist（大小写不敏感，前导 `/` 会被忽略） | 见示例 |
 | `flow_control.*` | 出站长文本分片与刷新节奏 | 见示例 |
 | `websocket.*` | ping / 队列 / 大小限制 | 见示例 |
 | `minecraft.command_tree` | 层级命令树：稳定节点 ID + `aliases` / `type` / `children` | 见示例 |
@@ -385,9 +388,11 @@ pnpm local-deploy           # 部署到本地 Minecraft 开发目录
 > 可信桥接玩家 `MCBEWS_BRIDGE` 也不会生成。
 
 产品 Addon 的能力面包括宿主业务方法（`host.chat.submit`、`host.session.request`、
-`host.events` 流）与 SDK 默认的 `get_player_snapshot`；未启用的写世界/背包能力（如
-`run_world_command`、`get_inventory_snapshot`）返回显式拒绝，不产生世界副作用。连接必须
-进入 `READY_V2` 后业务才执行，旧 MCBEWS/1 路由会被拒绝且无业务副作用。
+`host.events` 流）、SDK 默认的 `get_player_snapshot` / `get_inventory_snapshot`，以及产品
+注册的 `run_world_command`、`get_look_block`、`find_entities`。命令策略由宿主决定：
+`services/agent/command_policy.py` 在调用前检查 `agent.command_denylist`，命中时不会发送到
+游戏。方块写入能力仍未注册。连接必须进入 `READY_V2` 后业务才执行，旧 MCBEWS/1 路由会被
+拒绝且无业务副作用。
 
 DDUI 以宿主为会话权威：打开面板时通过 `host.session.request` 的 `list` / `history` 同步
 当前 active 会话与最近轮次；游戏内切换会话会发布 `session.changed`，面板收到后更新 active
@@ -446,7 +451,8 @@ tail -f logs/app.log
 
 ## 文档
 
-- [开发指南](docs/development.md)
+- [开发文档](docs/dev/development.md)
+- [Agent 工具迁移记录](docs/dev/agent-tools-migration.md)
 - [本地审计平台](docs/audit-platform.md)
 - [Termux 部署](docs/termux.md)
 - [协作与 Git 规范](AGENTS.md)

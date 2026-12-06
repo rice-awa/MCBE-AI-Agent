@@ -58,6 +58,16 @@
   `true` 时才请求可读思考摘要（映射到 `ModelSettings.thinking_summary`）。它不是界面显示
   开关，与 `show_thinking` 相互独立。
 
+## Agent 世界与 Wiki 工具配置
+
+- `agent.wiki_base_url`（默认 `https://mcwiki.rice-awa.top`）必须以 `http://` 或
+  `https://` 开头；`wiki_timeout_seconds` 必须大于 0；`wiki_max_chars` 至少 500。
+  Wiki 服务不可用时工具返回 `unavailable`，不阻塞聊天。
+- `agent.command_denylist` 是宿主侧命令策略的唯一配置来源，默认沿用旧 SDK 列表。校验时
+  去除空白、统一小写并去掉前导 `/`；空白项会被拒绝。SDK 与 Addon 不做命令过滤。
+- 这两个配置由 `services/agent/application.py` 注入 `AgentDeps`；新增字段时同步更新
+  `config.example.json`、本文件与 `README.md` 的配置表。
+
 ## 游戏内命令树与聊天触发
 
 `minecraft` 配置使用层级 `command_tree`，不再接受扁平 `commands`：
@@ -133,6 +143,6 @@
   缺失配置。
 - 旧 `data/conversations`、Task Harness、Trace、MCP 等配置已删除；提供明确的未知字段错误
   即可，不恢复兼容读取。
-- `mcbe-ws-sdk==0.3.1` 是当前依赖；发布门禁使用 `tools/check_sdk_wheel.py` 验证 wheel
+- `mcbe-ws-sdk==0.4.0` 是当前依赖；发布门禁使用 `tools/check_sdk_wheel.py` 验证 wheel
   metadata、MCBEWS/2 符号和已删除的 MCBEWS/1 符号，不得用 nested editable checkout 掩盖
   缺失 API。

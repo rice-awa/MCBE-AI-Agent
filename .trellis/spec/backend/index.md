@@ -14,7 +14,7 @@ Addon 的 TypeScript 代码见 [`../addon/index.md`](../addon/index.md)，Python
 开始涉及服务端的任务前，先阅读：
 
 1. [`CLAUDE.md`](../../../CLAUDE.md)，确认 SDK、多人会话、流控和 Agent 约束。
-2. [`docs/development.md`](../../../docs/development.md)，确认目录与 provider 配置方式。
+2. [`docs/dev/development.md`](../../../docs/dev/development.md)，确认目录与 provider 配置方式。
 3. 本索引中与改动路径对应的指南。
 
 涉及玩家消息、会话、上下文、模型切换或下行消息时，先标出当前事件的 `sender` /

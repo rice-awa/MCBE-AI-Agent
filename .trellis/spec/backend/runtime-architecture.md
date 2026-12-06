@@ -73,14 +73,20 @@ WebSocket 服务。
 - 长文本发送统一经过 `services/gateway/delivery.py` 或 SDK `McbeOutboundDelivery`。
 - 不在调用点重新计算 `commandLine` 字节预算，不复制 tellraw / scriptevent 分片逻辑。
 - `command_line_byte_budget=461` 是 empirical 兼容预算，不是官方上限。
-- 不直接修改安装的 SDK 源码；SDK 契约不足时记录到任务文档，并形成独立 SDK 变更。
+- 不直接修改安装的 SDK 源码；SDK 契约不足时在独立 SDK 仓库形成变更并发布，再升级主仓库依赖。
 
-## 快照工具链路
+## 世界工具链路
 
 `get_player_snapshot` 由 Addon 以 `registerCapability` 注册，Host 通过
-`V2SnapshotGateway` 调用 `server.v2.request(...)`。结果必须区分
-`available` / `unavailable` / `unsupported` / `error` 等状态，并原样交给模型，
+`V2SnapshotGateway` 调用 `server.v2.request(...)`。`get_look_block`、
+`get_inventory_snapshot`、`find_entities` 与 `run_world_command` 由
+`V2WorldGateway` 调用；其中服务端命令走 `ConnectionState.command_client`，Addon
+命令走 `server.v2.request("run_world_command", ...)`。结果必须区分
+`ok` / `unavailable` / `not_executed` / `failed` / `unknown` 等状态，并原样交给模型，
 不要预格式化成聊天文本。
+
+命令策略在宿主工具层执行：`services/agent/command_policy.py` 读取
+`agent.command_denylist`，命中时不发送请求。SDK 与 Addon 不做命令过滤。
 
 参考实现：[`services/gateway/server.py`](../../../services/gateway/server.py)、
 [`services/gateway/business.py`](../../../services/gateway/business.py)、

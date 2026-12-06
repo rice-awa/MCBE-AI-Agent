@@ -8,7 +8,7 @@ MCBE AI Agent 是一个 Minecraft Bedrock Edition AI 聊天机器人服务器，
 
 - **Python**: 3.11+
 - **框架**: `pydantic-ai==2.77.0`, `pydantic>=2.0`
-- **SDK**: `mcbe-ws-sdk==0.3.1`（MCBEWS/2 线协议；只消费公开 API，不修改 SDK 源码）
+- **SDK**: `mcbe-ws-sdk==0.4.0`（MCBEWS/2 线协议；SDK 变更在独立仓库完成并发布，主仓库只消费公开 API）
 - **主要依赖**: click, httpx, httpx2, PyJWT, structlog, websockets
 
 架构由 MCBEWS/2 传输层与 Pydantic AI Agent 内核组成。旧 MCBEWS/1、Runtime Harness、
@@ -81,9 +81,13 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 
 ## Agent 约束
 
-- 工具在 `services/agent/tools.py` 注册，内置只读工具 `get_player_snapshot`。新增只读能力
-  直接扩展；写入、Shell、SubAgent、Code Mode 等有副作用或高权限能力必须先设计审批、超时与
-  失败语义，不能作为普通工具直接暴露。
+- 工具在 `services/agent/agent_core.py` 的 `build_agent` 注册：内置只读工具
+  `get_player_snapshot`、`get_look_block`、`get_inventory_snapshot`、`find_entities`，
+  命令工具 `run_command`（`server` / `addon` 两种执行通道），以及 `wiki_search` /
+  `wiki_get_page`。新增只读能力直接扩展；写入、Shell、SubAgent、Code Mode 等有副作用或
+  高权限能力必须先设计审批、超时与失败语义，不能作为普通工具直接暴露。
+- `run_command` 的命令策略在宿主侧执行：`services/agent/command_policy.py` 读取
+  `agent.command_denylist`，命中时不发送请求。SDK 与 Addon 不做命令过滤。
 - 系统提示词来自 `agent.system_prompt_file`（默认 `prompts/system.md`）指定的单个文件，
   启动时读取一次；文件缺失、不是文件或空白时 `serve` 在监听前退出。Agent 构造与上下文
   裁剪必须共用同一份文本，不热重载。
@@ -135,11 +139,16 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `services/agent/providers.py` | `ModelRegistry`：四协议显式构造、provider vendor / `DeepSeekProvider` 与客户端关闭 |
 | `services/agent/prompts.py` | `load_system_prompt`：加载 `agent.system_prompt_file` 指定的单个文件 |
 | `services/agent/context.py` | 整轮上下文裁剪 |
-| `services/agent/tools.py` | `get_player_snapshot` 工具 |
+| `services/agent/tools.py` | `AgentDeps` 与 `get_player_snapshot` 工具 |
+| `services/agent/tools_command.py` | `run_command` 工具（server / addon） |
+| `services/agent/tools_world.py` | `get_look_block` / `get_inventory_snapshot` / `find_entities` |
+| `services/agent/tools_wiki.py` | `wiki_search` / `wiki_get_page` 工具 |
+| `services/agent/command_policy.py` | 宿主命令 denylist 解析与检查 |
+| `services/agent/wiki.py` | Wiki HTTP 客户端与不可用占位实现 |
 | `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表/历史读取 |
 | `services/agent/contracts.py` | `SnapshotGateway` 协议与晚绑定 `SnapshotBinding` |
 | `MCBE-AI-Agent-addon/` | 行为包 + 资源包（直接引用同 tag SDK TS 源） |
-| `docs/development.md` | 开发指南 |
+| `docs/dev/development.md` | 开发指南 |
 
 ## Supported Providers
 
@@ -192,6 +201,10 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
 - `agent.thinking`：`true` / `false` / `minimal` / `low` / `medium` / `high` / `xhigh` /
   `max`，默认 `true`；`agent.show_thinking` 只控制游戏内灰色思考输出，默认 `false`，不参与
   模型请求；`agent.thinking_summary` 默认 `null`，显式 `true` 才请求可读思考摘要。
+- `agent.wiki_base_url` / `agent.wiki_timeout_seconds` / `agent.wiki_max_chars`：Wiki 检索
+  服务地址、超时与单页返回字符上限；Wiki 不可用时工具返回 `unavailable`，不影响聊天。
+- `agent.command_denylist`：宿主命令 denylist，默认沿用旧 SDK 列表；大小写不敏感，前导
+  `/` 会被忽略，命中时不发送请求。
 - `providers.<name>.vendor`：仅 `deepseek`，且只能用于 OpenAI 兼容协议。
 - `minecraft.command_tree`：层级命令树，节点 key 是稳定 ID，匹配只用 `aliases`；节点可带
   `type` / `children`。支持的 `type` 由 `config/settings.py` 的 `SUPPORTED_COMMAND_TYPES`
