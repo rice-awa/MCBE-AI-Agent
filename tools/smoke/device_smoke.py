@@ -153,12 +153,12 @@ def build_config(argv: list[str] | None = None) -> Config:
                         help="跳过 development 包部署（仍在世界内聊天）")
     parser.add_argument("--evidence-dir", default=os.environ.get("SMOKE_EVIDENCE_DIR"),
                         help="证据目录；默认 smoke-evidence/<YYYYMMDD-HHMM>")
-    parser.add_argument("--launch-wait", type=float, default=25.0,
-                        help="启动 MC 后等主菜单的秒数（默认 25）")
-    parser.add_argument("--screen-wait", type=float, default=8.0,
-                        help="点 Play 后等世界列表的秒数（默认 8）")
-    parser.add_argument("--world-wait", type=float, default=30.0,
-                        help="点世界卡片后等加载的秒数（默认 30）")
+    parser.add_argument("--launch-wait", type=float, default=90.0,
+                        help="启动 MC 到世界可点的最长等待（默认 90；慢设备启动常超 2 分钟）")
+    parser.add_argument("--screen-wait", type=float, default=15.0,
+                        help="点 Play 后等世界列表的秒数（默认 15）")
+    parser.add_argument("--world-wait", type=float, default=90.0,
+                        help="点世界卡片后等世界加载的最长等待（默认 90）")
     parser.add_argument("--enter-timeout", type=float, default=120.0,
                         help="/wsserver 连接等待上限（默认 120）")
     parser.add_argument("--reply-timeout", type=float, default=120.0,
@@ -231,17 +231,22 @@ class Device(Adb):
                         timeout=timeout, check=check).stdout.strip()
 
     def su_bytes(self, command: str, *, timeout: float = 60) -> bytes:
+        """以 root 读取二进制输出。
+
+        ``su -c`` 在部分设备上会分配 pty，把 ``0x0A`` 展开成 ``0x0D 0x0A``（level.dat
+        因此无法解析），所以统一在设备侧 base64 编码、宿主机再解码。
+        """
         exe = shutil.which("adb") or "adb"
         base = [exe] + (["-s", self.serial] if self.serial else [])
         proc = subprocess.run(
-            base + ["exec-out", f"su -c {shlex.quote(command)}"],
+            base + ["exec-out", f"su -c {shlex.quote(command + ' | base64')}"],
             capture_output=True,
             timeout=timeout,
         )
         if proc.returncode != 0:
             tail = (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()[:300]
             raise SmokeError(f"su 读取失败: {command!r}: {tail}")
-        return proc.stdout
+        return base64.b64decode(proc.stdout)
 
     def push_bytes(self, data: bytes, remote: str) -> None:
         tmp = Path(f"/tmp/mcbe-smoke-{os.getpid()}.bin")
@@ -380,10 +385,25 @@ def _manifest(pack_dir: Path) -> dict[str, Any]:
     return json.loads((pack_dir / "manifest.json").read_text(encoding="utf-8"))
 
 
+STAGING_ROOT = "/data/local/tmp/mcbe_smoke"
+
+
+def _prepare_staging(device: Device) -> str:
+    """重建 ``adb push`` 用的 staging 根目录。
+
+    ``adb push`` 以 shell 身份写入；目录若由 ``su`` 创建（root:root 0755）会被拒绝，
+    所以先用 root 清掉历史残留，再交给 shell 建目录。
+    """
+    device.su(f"rm -rf {shlex.quote(STAGING_ROOT)}")
+    device.shell("mkdir", "-p", STAGING_ROOT)
+    return STAGING_ROOT
+
+
 def _deploy_pack(device: Device, source: Path, remote_name: str, dev_dir: str,
                  app_uid: str) -> None:
-    remote_tmp = f"/data/local/tmp/mcbe_smoke/{remote_name}"
-    device.su(f"rm -rf {shlex.quote(remote_tmp)} && mkdir -p {shlex.quote(remote_tmp)}")
+    remote_tmp = f"{STAGING_ROOT}/{remote_name}"
+    device.su(f"rm -rf {shlex.quote(remote_tmp)}")
+    device.shell("mkdir", "-p", remote_tmp)
     device.run("push", f"{source}/.", f"{remote_tmp}/", timeout=120)
     dest = f"{dev_dir}/{remote_name}"
     device.su(
@@ -403,6 +423,7 @@ def deploy_packs(device: Device, layout: Layout, cfg: Config, evidence: Path) ->
     work = evidence / "deploy"
     _extract(packages / "MCBE-AI-Agent_bp.mcpack", work / "bp")
     _extract(packages / "MCBE-AI-Agent_rp.mcpack", work / "rp")
+    _prepare_staging(device)
     bp_manifest = _manifest(work / "bp")
     rp_manifest = _manifest(work / "rp")
 
@@ -445,7 +466,7 @@ def _merge_pack_json(device: Device, world_dir: str, filename: str, pack_id: str
              if not (isinstance(item, dict) and item.get("pack_id") == pack_id)]
     items.append({"pack_id": pack_id, "version": version})
     payload = json.dumps(items, ensure_ascii=False).encode("utf-8")
-    tmp = f"/data/local/tmp/mcbe_smoke/{filename}.new"
+    tmp = f"{STAGING_ROOT}/{filename}.new"
     device.push_bytes(payload, tmp)
     device.su(
         f"cp {shlex.quote(tmp)} {shlex.quote(path)} && "
@@ -599,7 +620,7 @@ def _patch_level_dat(device: Device, world_dir: str, evidence: Path) -> None:
     if not changes:
         print("[PASS] level.dat 已是 gametest + cheats")
         return
-    tmp = "/data/local/tmp/mcbe_smoke/level.dat.new"
+    tmp = f"{STAGING_ROOT}/level.dat.new"
     device.push_bytes(patched, tmp)
     uid = device.su(f"stat -c %u {shlex.quote(world_dir)}").strip()
     device.su(
@@ -795,23 +816,52 @@ def launch_game(device: Device) -> None:
                  "android.intent.category.LAUNCHER", "1", check=False)
 
 
-def enter_world(device: Device, cfg: Config, game: Game) -> None:
+def _world_open(device: Device, world_dir: str) -> bool:
+    """MCBE 打开世界后会在 ``/proc/<pid>/fd`` 持有该世界目录下的 LevelDB 文件。"""
+    pid = device.shell("pidof", MCBE_PACKAGE, check=False).strip()
+    if not pid:
+        return False
+    out = device.su(
+        f"ls -l /proc/{pid.split()[0]}/fd 2>/dev/null | grep -c -- {shlex.quote(world_dir)}",
+        check=False,
+    )
+    try:
+        return int(out.strip() or "0") > 0
+    except ValueError:
+        return False
+
+
+def enter_world(device: Device, cfg: Config, game: Game, world_dir: str) -> None:
     launch_game(device)
-    print(f"[INFO] 等待主菜单 {cfg.launch_wait:.0f}s")
-    time.sleep(cfg.launch_wait)
-    if _login_activity(device):
-        raise EnvBlocked(
-            "Minecraft 正在等待 Microsoft/Xbox 登录。Android 版进入世界必须登录；"
-            "请在设备上完成登录（或修复该 APK 的许可证校验）后重试。"
-        )
-    if _license_denied(device):
-        print("[WARN] logcat 出现 MinecraftLicenseCheckerCallback: denied；"
-              "若世界点不开，先修复许可证/登录。")
-    game.tap(cfg.play_button)
-    time.sleep(cfg.screen_wait)
-    game.tap(cfg.world_card)
-    print(f"[INFO] 等待世界加载 {cfg.world_wait:.0f}s")
-    time.sleep(cfg.world_wait)
+    deadline = time.monotonic() + cfg.launch_wait
+    print(f"[INFO] 启动 MC，最长等待 {cfg.launch_wait:.0f}s 直至世界可点")
+    while time.monotonic() < deadline:
+        if _login_activity(device):
+            raise EnvBlocked(
+                "Minecraft 正在等待 Microsoft/Xbox 登录。Android 版进入世界必须登录；"
+                "请在设备上完成登录（或修复该 APK 的许可证校验）后重试。"
+            )
+        if _license_denied(device):
+            print("[WARN] logcat 出现 MinecraftLicenseCheckerCallback: denied；"
+                  "若世界点不开，先修复许可证/登录。")
+        # 慢设备启动可能超过 2 分钟：先点「游戏」，再点世界卡片，反复直到世界真正打开。
+        game.tap(cfg.play_button)
+        time.sleep(cfg.screen_wait)
+        game.tap(cfg.world_card)
+        world_deadline = time.monotonic() + cfg.world_wait
+        while time.monotonic() < world_deadline:
+            if _world_open(device, world_dir):
+                print("[PASS] 世界已打开")
+                return
+            time.sleep(2)
+        print("[INFO] 尚未进入世界，重试点击")
+    if _world_open(device, world_dir):
+        print("[PASS] 世界已打开")
+        return
+    raise EnvBlocked(
+        f"{cfg.launch_wait:.0f}s 内没有进入世界。常见原因：Xbox 未登录、世界卡片坐标不对"
+        "（用 --play-button / --world-card 覆盖）、或设备过慢。"
+    )
 
 
 def connect_server(device: Device, cfg: Config, endpoint: str, game: Game) -> None:
@@ -1037,7 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
         game = Game(device, chat_key=cfg.chat_key, slash_key=cfg.slash_key)
         game.prepare_ime()
         if cfg.enter_world:
-            enter_world(device, cfg, game)
+            enter_world(device, cfg, game, layout.world_dir)
         else:
             print("[INFO] --in-world：跳过启动/导航")
         connect_server(device, cfg, endpoint, game)
