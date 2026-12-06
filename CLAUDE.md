@@ -203,8 +203,10 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
   模型请求；`agent.thinking_summary` 默认 `null`，显式 `true` 才请求可读思考摘要。
 - `agent.wiki_base_url` / `agent.wiki_timeout_seconds` / `agent.wiki_max_chars`：Wiki 检索
   服务地址、超时与单页返回字符上限；Wiki 不可用时工具返回 `unavailable`，不影响聊天。
-- `agent.command_denylist`：宿主命令 denylist，默认沿用旧 SDK 列表；大小写不敏感，前导
-  `/` 会被忽略，命中时不发送请求。
+- `agent.command_denylist`：宿主命令 denylist，默认只拦截基岩版服务器与权限管理命令
+  （`stop` / `reload` / `kick` / `op` / `deop` / `permission` / `allowlist` /
+  `whitelist`）；大小写不敏感，前导 `/` 会被忽略，命中时不发送请求。基岩版没有
+  Java 的 `ban` / `ban-ip`（封禁靠 `allowlist` + `kick`）。
 - `providers.<name>.vendor`：仅 `deepseek`，且只能用于 OpenAI 兼容协议。
 - `minecraft.command_tree`：层级命令树，节点 key 是稳定 ID，匹配只用 `aliases`；节点可带
   `type` / `children`。支持的 `type` 由 `config/settings.py` 的 `SUPPORTED_COMMAND_TYPES`

@@ -157,7 +157,8 @@ def test_agent_world_tool_defaults() -> None:
     assert settings.agent.wiki_timeout_seconds == 10.0
     assert settings.agent.wiki_max_chars == 8000
     assert "stop" in settings.agent.command_denylist
-    assert "setblock" in settings.agent.command_denylist
+    assert "allowlist" in settings.agent.command_denylist
+    assert "setblock" not in settings.agent.command_denylist
 
 
 @pytest.mark.parametrize("value", ["", "ftp://example.com", "mcwiki.rice-awa.top"])
