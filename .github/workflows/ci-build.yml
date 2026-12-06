@@ -37,6 +37,12 @@ jobs:
           ref: refs/tags/v0.4.1
           path: mcbe-ws-sdk
 
+      # SDK 的 TS 源直接 import @minecraft/server / @minecraft/server-gametest，
+      # 类型声明来自 SDK addon 自己的 node_modules（npm lockfile）。
+      - name: Install SDK addon types
+        working-directory: ./mcbe-ws-sdk/addon
+        run: npm ci --ignore-scripts
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
