@@ -10,6 +10,7 @@ import {
   persistTheme,
   readStoredTheme,
   systemTheme,
+  transitionThemeToDocument,
   type ThemeMode,
 } from "./theme";
 import "./styles/tokens.css";
@@ -32,11 +33,11 @@ function Root() {
   const themeConfig = useMemo(() => auditThemeConfig(mode), [mode]);
 
   const toggleTheme = () => {
-    setMode((previous) => {
-      const next: ThemeMode = previous === "dark" ? "light" : "dark";
-      persistTheme(next);
-      return next;
-    });
+    const next: ThemeMode = mode === "dark" ? "light" : "dark";
+    persistTheme(next);
+    // 先把 <html> 的颜色过渡挂起来，再让 antd 跟着换主题。
+    transitionThemeToDocument(next);
+    setMode(next);
   };
 
   return (

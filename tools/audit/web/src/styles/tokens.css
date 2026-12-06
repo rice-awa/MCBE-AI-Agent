@@ -16,8 +16,10 @@
 
   /* 尺寸 */
   --topbar-h: 48px;
+  /* 侧栏 / 详情抽屉的默认宽度；实际值由 App 写在 .audit-app 上（可拖动 + 持久化，
+     区间见 hooks/usePanelWidths.ts）。 */
   --side-w: 300px;
-  --insp-w: 400px;
+  --drawer-w: 480px;
   --row-h: 38px;
   --turn-head-h: 30px;
   --strip-h: 50px;
@@ -96,6 +98,18 @@ body,
 #root {
   height: 100%;
   margin: 0;
+}
+
+/* 切换主题的那一小段时间（由 theme.ts 的 transitionThemeToDocument 挂 class）：
+   全页颜色一起过渡。class 撤掉后恢复原样，所以平时仍然是「高频交互瞬时」。
+   绝不写 transition: all——按属性列出。 */
+html.audit-theme-switching,
+html.audit-theme-switching *,
+html.audit-theme-switching *::before,
+html.audit-theme-switching *::after {
+  transition-property: background-color, border-color, color, box-shadow, fill, stroke;
+  transition-duration: var(--dur-base);
+  transition-timing-function: var(--ease-out);
 }
 
 body {

@@ -11,6 +11,12 @@
   response 在事件发出前就已 resolve）。本次是纯 Python 修复，SDK Addon 与 pack 版本
   `1.1.2` 未变，已安装的部署不需要重新导入包。
 
+### 🎮 游戏内命令
+
+- 新增 `#stop` / `#停止`：取消本玩家正在运行或排队的请求。走 `AgentApplication.request_stop`，
+  不递增 generation、不清 active 会话、不等待任务结束，被取消的轮次仍向自己的 sink 发终态；
+  审计记为 `error_code=CANCELLED`。别名带 `#` 前缀，避免裸 `stop` 吞掉正常聊天。
+
 ### 🤖 Agent 工具
 
 - 新增 `run_command`（`executor="server"` 走原生命令通道，`"addon"` 走
@@ -35,6 +41,30 @@
   从 `.env` 读取，没有 token 时服务正常启动且不上传遥测。
 - 默认不采集对话内容、工具参数与 HTTP 正文；`websocket.raw` / `llm.raw` 原始日志
   被过滤，不会进入 Logfire。
+
+### 🛠 审计平台
+
+- 新增 `tools/audit/trajectory.py`：纯函数把「一条请求 + 它的 span + 它的消息」拼成有序轨迹
+  步骤（`user` / `model` / `think` / `tool` / `sub` / `answer` / `error`），步骤 id 为
+  `${request_id}:${kind}:${key}`；超长字段按值截断为 `{__truncated__, ...}`，不丢步骤。
+- 新增步骤级审计事件（`step.tool_started` / `step.tool_finished` / `step.text` / `step.error`，
+  由 `config/observability.py` 的 `record_step_event` 写入），工具调用与正文增量在 span 结束前
+  即可出现在前端；SSE 轮询间隔从 350ms 降到 150ms。
+- 新增 `GET /api/requests/{id}/trajectory`；`/api/sessions` 增加 `q` 筛选与 `running_count`；
+  会话详情与轨迹响应带 `server_time`，运行中步骤的右端不再用浏览器时钟推算。
+- 审计前端重做为轨迹界面：三区布局（会话列表 / 账本 / 详情抽屉），时间概览条支持
+  等宽、按时长、真实三种投影，详情为可拖拽宽度的抽屉，支持键盘 ↑↓ 选择、Esc 关闭与
+  deep link 恢复；颜色 token、动效曲线与 `prefers-reduced-motion` 统一收敛到 `tokens.css`。
+- Store 修正：非终态轮次不再用权威快照覆盖本地运行中步骤，SSE 增量按步骤 id 与
+  `call_id` 合并，轮次状态以 `ok` / `error` / `incomplete` 为终态。
+
+### 🧪 CI
+
+- 新增 `.github/workflows/ci-python.yml`：Python 3.11 下安装依赖、`ruff check
+  config services tools tests cli.py` 与 `pytest -q`。
+- 新增 `.github/workflows/ci-audit-web.yml`：pnpm 冻结安装、`pnpm typecheck`、`pnpm build`，
+  并校验提交的 `tools/audit/static/index.html` 与源码构建结果一致、产物不含外链
+  `<script src>` / `<link rel="stylesheet">`。
 
 ### 📚 文档
 

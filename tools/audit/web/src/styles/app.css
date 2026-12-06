@@ -1,5 +1,5 @@
 /*
- * 外壳与布局：顶栏 / 会话列表 / 会话头 / 请求表 / 跟随尾部 / 空态。
+ * 外壳与布局：顶栏 / 会话列表 / 会话头 / 请求表 / 跟随尾部 / 空态 / 面板拖动把柄。
  * 账本、概览条、inspector 的样式在各自的 CSS 文件里（ledger.css / strip.css /
  * inspector.css），共享原子在 atoms.css；颜色、尺寸、动效曲线一律取 tokens.css。
  */
@@ -14,24 +14,32 @@
   overflow: hidden;
 }
 
+/* 只有两列：详情不再是常驻列，而是浮在右侧的抽屉（inspector.css）。
+   `--side-w` / `--drawer-w` 由 App 写在 .audit-app 上（可拖动 + 持久化）。 */
 .audit-body {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: var(--side-w) minmax(0, 1fr) var(--insp-w);
+  grid-template-columns: var(--side-w) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
 }
 
-.audit-body--no-insp {
-  grid-template-columns: var(--side-w) minmax(0, 1fr) 0;
-}
-
 .audit-side {
+  position: relative;
+  display: flex;
+  flex-direction: column;
   background: var(--surface);
   border-right: 1px solid var(--border);
-  overflow: auto;
   min-width: 0;
   min-height: 0;
+}
+
+/* 滚动容器单独一层：拖动把柄要挂在 .audit-side 的右边缘外侧 3px，
+   不能被列表自己的 overflow 裁掉。 */
+.audit-side__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
 }
 
 .audit-main {
@@ -43,14 +51,16 @@
   background: var(--bg);
 }
 
-.audit-insp {
-  background: var(--surface);
-  border-left: 1px solid var(--border);
+/* 视图切换（会话 ↔ 全部请求）的一次淡入：复用 atoms.css 的 audit-enter，
+   只把时长降到 --dur-fast。整块内容换掉，不做双层交叉淡入（那要同时挂两棵树）。
+   fill-mode 只用 backwards：动画结束后不保留任何值——保留 transform 会让
+   .audit-view 变成 position:fixed 的包含块，把浮层（tooltip）带偏。 */
+.audit-view {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
+  animation: audit-enter var(--dur-fast) var(--ease-out) backwards;
 }
 
 /* App 拥有滚动容器（跟随尾部在这里）；Ledger 只渲染内容。 */
@@ -134,6 +144,7 @@
 }
 
 .audit-seg {
+  position: relative;
   display: inline-flex;
   padding: 2px;
   border-radius: 7px;
@@ -141,18 +152,39 @@
   flex: none;
 }
 
+/* 选中指示块：两个按钮等宽，所以 translateX(100%) 正好落到第二个按钮上。
+   屏幕内移动用 --ease-in-out / --dur-base。 */
+.audit-seg::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc(50% - 2px);
+  border-radius: 5px;
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  transition: transform var(--dur-base) var(--ease-in-out);
+}
+
+.audit-seg[data-active="requests"]::before {
+  transform: translateX(100%);
+}
+
 .audit-seg button {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 56px;
   padding: 3px 10px;
   border-radius: 5px;
   font-size: 12px;
   color: var(--text-2);
   white-space: nowrap;
+  transition: color var(--dur-fast) var(--ease-out);
 }
 
 .audit-seg button.on {
-  background: var(--surface);
   color: var(--text);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
 .audit-search {
@@ -553,21 +585,59 @@
   }
 }
 
-/* ── 响应式 ───────────────────────────────────────────────────────────── */
-/* ≤1180：inspector 变成覆盖层（Inspector 自己渲染遮罩与面板），侧栏保留。 */
-@media (max-width: 1180px) {
-  .audit-body,
-  .audit-body--no-insp {
-    grid-template-columns: var(--side-w) minmax(0, 1fr) 0;
-  }
+/* ── 面板拖动把柄（ResizeHandle） ───────────────────────────────────── */
+/* 6px 命中区跨在面板边界的 1px 边框上：3px 在面板内、3px 压在邻栏的空白上，
+   不抢账本行的点击。指示线只在 hover / 聚焦 / 拖动时出现——常驻一条线是噪音。 */
+.audit-resize {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  z-index: 3;
+  cursor: col-resize;
+  /* 触屏 / 手写笔：不要让滚动手势抢走 pointermove */
+  touch-action: none;
+}
 
-  .audit-insp {
-    width: 0;
-    border: 0;
-    background: none;
-    overflow: visible;
+.audit-resize--left {
+  right: -3px;
+}
+
+.audit-resize--right {
+  left: -3px;
+}
+
+.audit-resize::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 2px;
+  background: transparent;
+}
+
+/* 拖动期间：统一光标 + 禁止选中（挂在 <html> 上，覆盖整个视口） */
+html.audit-resizing,
+html.audit-resizing body {
+  cursor: col-resize;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .audit-resize:hover::after {
+    background: var(--border-strong);
   }
 }
+
+.audit-resize:focus-visible::after,
+html.audit-resizing .audit-resize::after {
+  background: var(--brand);
+}
+
+/* ── 响应式 ───────────────────────────────────────────────────────────── */
+/* ≤1180：抽屉带遮罩（App 传 scrim=true），网格不变——抽屉本来就不占列。 */
 
 /* ≤860：侧栏收进 Drawer（antd），顶栏收紧。 */
 @media (max-width: 860px) {
@@ -575,9 +645,8 @@
     display: inline-flex;
   }
 
-  .audit-body,
-  .audit-body--no-insp {
-    grid-template-columns: minmax(0, 1fr) 0;
+  .audit-body {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .audit-side {
@@ -613,5 +682,10 @@
     animation: none;
     opacity: 0.35;
     transform: scale(1.8);
+  }
+
+  /* 指示块瞬时跳过去，不做位移 */
+  .audit-seg::before {
+    transition: none;
   }
 }

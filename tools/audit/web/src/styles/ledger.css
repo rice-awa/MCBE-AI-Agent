@@ -3,7 +3,9 @@
  *
  * - Ledger **不建滚动容器**：滚动容器与跟随尾部归 App，轮次头 `position: sticky` 相对它。
  * - 颜色 / 圆角 / 阴影 / 动效曲线与时长一律取 tokens.css；这里只声明组件自己的列宽几何。
- * - hover / 选行 / 折叠展开 / 键盘操作**不做动画**（design.md §7），只有新行进入有动效。
+ * - 动效只有三处：新行进入（keyframes）、折叠手风琴（grid-template-rows）、
+ *   行底色（background-color，--dur-fast）。↑↓ 键盘选中的那一次提交瞬时；轮次头的
+ *   hover / 折叠箭头不做动画。
  * - 列宽用容器查询收窄：账本所在的那一列变窄（而不是视口变窄）时同样生效。
  */
 
@@ -110,7 +112,22 @@
 }
 
 /* ── 行 ─────────────────────────────────────────────────────────────── */
+
+/* 折叠手风琴：grid-template-rows 1fr → 0fr（height 之外唯一允许的布局属性过渡）。
+   内容始终挂载，所以收起时给内部加 inert（见 Ledger.tsx）。 */
+.audit-turn__wrap {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows var(--dur-base) var(--ease-in-out);
+}
+
+.audit-turn--folded .audit-turn__wrap {
+  grid-template-rows: 0fr;
+}
+
 .audit-turn__body {
+  min-height: 0;
+  overflow: hidden;
   margin-left: 17px;
   border-left: 2px solid var(--border-strong);
 }
@@ -130,6 +147,13 @@
   padding-right: var(--ledger-pad-r);
   border-bottom: 1px solid var(--border-soft);
   cursor: pointer;
+  /* hover / 选中的底色过渡：只动颜色、--dur-fast，属于「几乎看不见」那一档。 */
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+/* ↑↓ 键盘选中的那一次提交必须瞬时（App 传 selectBy="keyboard"）。 */
+.audit-ledger[data-select-by="keyboard"] .audit-row {
+  transition: none;
 }
 
 .audit-row__idx {
@@ -300,10 +324,14 @@
   }
 }
 
-/* ── 减少动效：保留透明度，去掉位移 ─────────────────────────────────── */
+/* ── 减少动效：保留透明度，去掉位移与手风琴的高度动画 ───────────────── */
 @media (prefers-reduced-motion: reduce) {
   /* audit-enter 在 atoms.css 的 reduced-motion 块里已去掉 transform；这里再兜一次 */
   .audit-row--fresh {
     transform: none;
+  }
+
+  .audit-turn__wrap {
+    transition: none;
   }
 }

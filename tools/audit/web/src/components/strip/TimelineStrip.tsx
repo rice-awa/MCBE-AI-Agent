@@ -16,7 +16,9 @@ import {
   useState,
   type MouseEvent as ReactMouseEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import { Duration, KindTag } from "../atoms";
+import { useFadeOnChange } from "../../hooks/useFadeOnChange";
 import { fmtClock, fmtSeconds, fmtTokens } from "../../format";
 import type { StripMode, TrajectoryStep, TrajectoryTurn } from "../../types";
 import "../../styles/strip.css";
@@ -364,6 +366,9 @@ export function TimelineStrip({
 
   const [tip, setTip] = useState<{ open: boolean; target: TipTarget | null }>({ open: false, target: null });
 
+  // 投影切换：画布整体交叉淡入，不去动画每根条的几何（那会让人读错时间轴）。
+  const canvasFade = useFadeOnChange(mode);
+
   useEffect(() => {
     layoutRef.current = layout;
     cbRef.current = { onModeChange, onRangeChange };
@@ -581,7 +586,7 @@ export function TimelineStrip({
             ))}
           </div>
           <div
-            className="strip-canvas"
+            className={`strip-canvas${canvasFade}`}
             ref={canvasRef}
             role="img"
             aria-label={`时间概览条：${turns.length} 轮，${layout.marks.length} 个可画步骤。拖选区间可过滤账本。`}
@@ -633,15 +638,20 @@ export function TimelineStrip({
         <div className="strip-empty">暂无轨迹</div>
       )}
 
-      <div className="strip-tip" ref={tipRef} aria-hidden="true">
-        <div className={`strip-tip-body${tip.open ? " is-open" : ""}`}>
-          {tip.target?.kind === "step" ? (
-            <StepTip step={tip.target.step} />
-          ) : tip.target?.kind === "wait" ? (
-            <WaitTip sec={tip.target.sec} />
-          ) : null}
-        </div>
-      </div>
+      {/* 浮层挂到 body：概览条在 .audit-view 里，那一层的 transform（淡入动画）
+          会把 position:fixed 变成相对它定位，tooltip 就会漂走。 */}
+      {createPortal(
+        <div className="strip-tip" ref={tipRef} aria-hidden="true">
+          <div className={`strip-tip-body${tip.open ? " is-open" : ""}`}>
+            {tip.target?.kind === "step" ? (
+              <StepTip step={tip.target.step} />
+            ) : tip.target?.kind === "wait" ? (
+              <WaitTip sec={tip.target.sec} />
+            ) : null}
+          </div>
+        </div>,
+        document.body,
+      )}
     </div>
   );
 }

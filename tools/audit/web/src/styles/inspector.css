@@ -1,8 +1,10 @@
 /*
- * 右侧 inspector 面板（src/components/inspector/*）。
+ * 右侧 inspector 抽屉（src/components/inspector/*）。
  * 颜色 / 间距 / 圆角 / 阴影 / 动效曲线与时长全部取自 styles/tokens.css，不写裸色值。
- * 动效严格按 design.md §7：tab 切换、hover 不做动画；换步骤只做一次 opacity 淡入；
- * 覆盖层才做位移（--ease-drawer）与遮罩淡入。
+ *
+ * 动效（design.md §7 + 本轮修订）：只有抽屉开合做位移（--ease-drawer / --dur-base），
+ * 遮罩只做 opacity；抽屉内部切换（换行 / 换 tab）与 hover 都不做动画——内容里有语法
+ * 着色的 JSON，淡入会让高亮闪一下。宽屏没有遮罩，账本在抽屉背后仍然可见可点。
  */
 
 .audit-insp {
@@ -10,13 +12,12 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  height: 100%;
   background: var(--surface);
   border-left: 1px solid var(--border);
   color: var(--text);
 }
 
-/* ── 窄屏覆盖层 ─────────────────────────────────────────────────────── */
+/* ── 抽屉（宽屏浮动 / 窄屏带遮罩） ──────────────────────────────────── */
 
 .audit-insp--overlay {
   position: fixed;
@@ -24,7 +25,11 @@
   right: 0;
   bottom: 0;
   z-index: var(--z-overlay);
-  width: min(var(--insp-w), 92vw);
+  /* 高度必须由 top/bottom 决定：这里如果写 height:100%，它是相对视口算的，
+     抽屉会从 topbar 往下再伸一个视口高，底部 48px 被吞掉。 */
+  height: auto;
+  /* 宽度来自 .audit-app 上的 --drawer-w（可拖动），窄屏再夹到视口的 92%。 */
+  width: min(var(--drawer-w), 92vw);
   box-shadow: var(--shadow-overlay);
   transform: translateX(100%);
   visibility: hidden;
@@ -98,12 +103,12 @@
 }
 
 /* 窄屏：标题在 kind 标签右侧换行，不被长 ID 挤成省略号 */
-.audit-insp--overlay .audit-insp-head {
+.audit-insp--narrow .audit-insp-head {
   flex-wrap: wrap;
   row-gap: 4px;
 }
 
-.audit-insp--overlay .audit-insp-title {
+.audit-insp--narrow .audit-insp-title {
   flex: 1 1 180px;
 }
 
@@ -141,20 +146,8 @@
   padding: 12px 14px 24px;
 }
 
-/* 换步骤时的一次淡入：只动 opacity。tab 切换不换 key，所以不重放。 */
-.audit-insp-fade {
-  animation: audit-insp-fade var(--dur-fast) var(--ease-out) both;
-}
-
-@keyframes audit-insp-fade {
-  from {
-    opacity: 0;
-  }
-
-  to {
-    opacity: 1;
-  }
-}
+/* 抽屉内部切换（换行 / 换 tab）不做动画：内容里有语法着色的 JSON，
+   淡入会让高亮闪一下。只有抽屉自身的开合做位移（见 .audit-insp--overlay）。 */
 
 .audit-insp-sec + .audit-insp-sec,
 .audit-insp-kv + .audit-insp-sec {
@@ -249,31 +242,6 @@
   display: flex;
   justify-content: flex-end;
   margin-bottom: 6px;
-}
-
-/* ── 空态 ───────────────────────────────────────────────────────────── */
-
-.audit-insp-empty {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 24px;
-  text-align: center;
-  color: var(--text-3);
-  font-size: 12px;
-  line-height: 1.6;
-}
-
-.audit-insp-empty p {
-  margin: 0;
-}
-
-.audit-insp-empty-keys {
-  font-family: var(--mono);
-  font-size: 11.5px;
 }
 
 /* ── hover：触屏门控，无动画 ─────────────────────────────────────────── */
