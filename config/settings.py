@@ -406,7 +406,7 @@ class WebSocketConfig(BaseModel):
 
     ping_interval: int = 30
     ping_timeout: int = 15
-    close_timeout: int = 15
+    close_timeout: int = 5
     max_size: int = 10 * 1024 * 1024
     max_queue: int = 32
 

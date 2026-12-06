@@ -111,7 +111,7 @@
   "websocket": {
     "ping_interval": 30,
     "ping_timeout": 15,
-    "close_timeout": 15,
+    "close_timeout": 5,
     "max_size": 10485760,
     "max_queue": 32
   },
