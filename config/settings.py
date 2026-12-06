@@ -268,6 +268,45 @@ def _default_providers() -> ProvidersConfig:
 # ---------------------------------------------------------------------------
 
 
+DEFAULT_COMMAND_DENYLIST: tuple[str, ...] = (
+    "stop",
+    "reload",
+    "kick",
+    "op",
+    "deop",
+    "execute",
+    "script",
+    "gamemode",
+    "setblock",
+    "fill",
+    "clone",
+    "function",
+    "permission",
+    "whitelist",
+    "allowlist",
+    "ban",
+    "ban-ip",
+    "pardon",
+    "pardon-ip",
+    "save",
+    "save-all",
+    "save-off",
+    "save-on",
+    "setmaxplayers",
+    "alwaysday",
+    "daylock",
+    "difficulty",
+    "gamerule",
+    "tickingarea",
+    "structure",
+    "camera",
+    "inputpermission",
+    "transfer",
+    "connect",
+    "changesetting",
+)
+
+
 class AgentConfig(BaseModel):
     """Agent 的运行配置。"""
 
@@ -287,6 +326,33 @@ class AgentConfig(BaseModel):
     request_timeout: float = Field(default=90.0, gt=0)
     agent_retries: int = Field(default=3, ge=0)
     max_pending_per_player: int = Field(default=4, ge=1)
+    wiki_base_url: str = "https://mcwiki.rice-awa.top"
+    wiki_timeout_seconds: float = Field(default=10.0, gt=0)
+    wiki_max_chars: int = Field(default=8000, ge=500)
+    command_denylist: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_COMMAND_DENYLIST)
+    )
+
+    @field_validator("wiki_base_url")
+    @classmethod
+    def _valid_wiki_base_url(cls, value: str) -> str:
+        url = value.strip().rstrip("/")
+        if not url.startswith(("http://", "https://")):
+            raise ValueError("wiki_base_url must start with http:// or https://")
+        return url
+
+    @field_validator("command_denylist")
+    @classmethod
+    def _normalize_command_denylist(cls, value: list[str]) -> list[str]:
+        if not isinstance(value, list):
+            raise ValueError("command_denylist must be a list of command names")
+        normalized: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("command_denylist entries must be non-empty strings")
+            token = item.strip().lower()
+            normalized.append(token[1:] if token.startswith("/") else token)
+        return normalized
 
     @field_validator("system_prompt_file", mode="before")
     @classmethod

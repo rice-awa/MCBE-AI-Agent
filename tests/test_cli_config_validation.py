@@ -150,6 +150,35 @@ def test_agent_prompt_and_thinking_defaults() -> None:
     assert settings.agent.show_thinking is False
 
 
+def test_agent_world_tool_defaults() -> None:
+    settings = Settings()
+
+    assert settings.agent.wiki_base_url == "https://mcwiki.rice-awa.top"
+    assert settings.agent.wiki_timeout_seconds == 10.0
+    assert settings.agent.wiki_max_chars == 8000
+    assert "stop" in settings.agent.command_denylist
+    assert "setblock" in settings.agent.command_denylist
+
+
+@pytest.mark.parametrize("value", ["", "ftp://example.com", "mcwiki.rice-awa.top"])
+def test_invalid_wiki_base_url_is_rejected(value: str) -> None:
+    with pytest.raises(ValidationError, match="wiki_base_url"):
+        Settings.model_validate({"agent": {"wiki_base_url": value}})
+
+
+def test_command_denylist_is_normalized() -> None:
+    settings = Settings.model_validate(
+        {"agent": {"command_denylist": ["/OP", " SetBlock "]}}
+    )
+
+    assert settings.agent.command_denylist == ["op", "setblock"]
+
+
+def test_blank_command_denylist_entry_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="command_denylist"):
+        Settings.model_validate({"agent": {"command_denylist": ["stop", "   "]}})
+
+
 @pytest.mark.parametrize("value", ["", "foo", 3])
 def test_invalid_thinking_value_fails(value: object) -> None:
     with pytest.raises(ValidationError, match="thinking"):

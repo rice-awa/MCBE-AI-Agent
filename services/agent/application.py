@@ -28,7 +28,12 @@ from config.observability import record_request_finished, record_request_start
 from config.settings import ProviderConfig, Settings
 from services.agent.agent_core import RunOutcome, build_agent, run_agent, sanitize_error
 from services.agent.context import bound_turns, trim_history_with_model
-from services.agent.contracts import SnapshotGateway
+from services.agent.contracts import (
+    SnapshotGateway,
+    WikiGateway,
+    WorldBinding,
+    WorldGateway,
+)
 from services.agent.events import (
     EventSink,
     RunCompleted,
@@ -41,6 +46,7 @@ from services.agent.history import ConversationStore
 from services.agent.prompts import load_system_prompt
 from services.agent.providers import ModelRegistry
 from services.agent.tools import AgentDeps
+from services.agent.wiki import UnavailableWikiGateway
 
 logger = get_logger(__name__)
 
@@ -64,9 +70,13 @@ class AgentApplication:
         snapshots: SnapshotGateway,
         *,
         model_factory: ModelFactory | None = None,
+        world: WorldGateway | None = None,
+        wiki: WikiGateway | None = None,
     ) -> None:
         self._settings = settings
         self._snapshots = snapshots
+        self._world = world if world is not None else WorldBinding()
+        self._wiki = wiki if wiki is not None else UnavailableWikiGateway()
         self._store = ConversationStore(settings.storage.conversations_dir)
         self._model_factory = model_factory
         self._registry = None if model_factory is not None else ModelRegistry(settings)
@@ -102,6 +112,9 @@ class AgentApplication:
         self._connection_tasks.clear()
         if self._registry is not None:
             await self._registry.shutdown()
+        close_wiki = getattr(self._wiki, "aclose", None)
+        if close_wiki is not None:
+            await close_wiki()
 
     # -- 提交 -------------------------------------------------------------
     def submit(
@@ -251,6 +264,11 @@ class AgentApplication:
                         connection_id=connection_id,
                         player_name=player_name,
                         snapshots=self._snapshots,
+                        world=self._world,
+                        wiki=self._wiki,
+                        command_denylist=tuple(
+                            self._settings.agent.command_denylist
+                        ),
                     ),
                     settings=self._settings,
                     sink=capture_sink,

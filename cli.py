@@ -18,8 +18,9 @@ from _version import __version__
 from config.logging import get_logger, setup_logging
 from config.settings import CONFIG_FILE, DOTENV_FILE, Settings, get_settings, load_settings
 from services.agent.application import AgentApplication
-from services.agent.contracts import SnapshotBinding
+from services.agent.contracts import SnapshotBinding, WorldBinding
 from services.agent.prompts import PromptConfigurationError
+from services.agent.wiki import HttpWikiGateway
 from services.auth.jwt_handler import JWTHandler
 from services.gateway.server import HostGatewayServer
 
@@ -33,12 +34,20 @@ class Application:
         self.settings = settings or get_settings()
         self.jwt_handler = JWTHandler(self.settings)
         self.snapshot_binding = SnapshotBinding()
-        self.agent_app = AgentApplication(self.settings, self.snapshot_binding)
+        self.world_binding = WorldBinding()
+        self.wiki = HttpWikiGateway(self.settings)
+        self.agent_app = AgentApplication(
+            self.settings,
+            self.snapshot_binding,
+            world=self.world_binding,
+            wiki=self.wiki,
+        )
         self.ws_server = HostGatewayServer(
             self.settings,
             self.jwt_handler,
             self.agent_app,
             self.snapshot_binding,
+            self.world_binding,
         )
         self._shutdown_event = asyncio.Event()
 

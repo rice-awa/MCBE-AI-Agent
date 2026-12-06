@@ -12,7 +12,14 @@ from uuid import UUID
 
 from pydantic_ai import RunContext
 
-from services.agent.contracts import PlayerSnapshotOutcome, SnapshotGateway, SnapshotStatus
+from config.settings import DEFAULT_COMMAND_DENYLIST
+from services.agent.contracts import (
+    PlayerSnapshotOutcome,
+    SnapshotGateway,
+    SnapshotStatus,
+    WikiGateway,
+    WorldGateway,
+)
 
 
 @dataclass(slots=True)
@@ -22,6 +29,11 @@ class AgentDeps:
     connection_id: UUID
     player_name: str
     snapshots: SnapshotGateway
+    world: WorldGateway
+    wiki: WikiGateway
+    # Fail closed: a run path that forgets to inject settings still gets the
+    # default denylist instead of an unrestricted command channel.
+    command_denylist: tuple[str, ...] = DEFAULT_COMMAND_DENYLIST
 
 
 async def get_player_snapshot(ctx: RunContext[AgentDeps]) -> dict[str, object]:

@@ -33,8 +33,9 @@ from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from config.observability import setup_logfire
 from config.settings import LogfireConfig, Settings
 from services.agent.agent_core import build_agent, run_agent
-from services.agent.contracts import PlayerSnapshotOutcome, SnapshotStatus
+from services.agent.contracts import PlayerSnapshotOutcome, SnapshotStatus, WorldBinding
 from services.agent.tools import AgentDeps
+from services.agent.wiki import UnavailableWikiGateway
 
 
 class Snapshots:
@@ -80,7 +81,13 @@ async def main():
         model_settings=None,
         prompt="我在哪",
         history=[],
-        deps=AgentDeps(connection_id=uuid4(), player_name="Alex", snapshots=Snapshots()),
+        deps=AgentDeps(
+            connection_id=uuid4(),
+            player_name="Alex",
+            snapshots=Snapshots(),
+            world=WorldBinding(),
+            wiki=UnavailableWikiGateway(),
+        ),
         settings=settings,
         sink=None,
         player_name="Alex",

@@ -11,6 +11,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -24,6 +25,7 @@ from mcbe_ws_sdk import (
     RemoteCallError,
     RequestClosedError,
     RequestTimeoutError,
+    SendQueueFullError,
     StreamError,
     V2Bridge,
 )
@@ -33,7 +35,13 @@ from pydantic import ValidationError
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config.settings import CommandNode, MinecraftConfig, Settings
-from services.agent.contracts import SnapshotBinding, SnapshotStatus
+from services.agent.contracts import (
+    CommandExecutor,
+    CommandStatus,
+    SnapshotBinding,
+    SnapshotStatus,
+    WorldBinding,
+)
 from services.agent.events import (
     RunCompleted,
     RunFailed,
@@ -44,7 +52,7 @@ from services.agent.events import (
     ToolStatus,
 )
 from services.auth.jwt_handler import JWTHandler
-from services.gateway.agent_gateway import V2SnapshotGateway
+from services.gateway.agent_gateway import V2SnapshotGateway, V2WorldGateway
 from services.gateway.business import HostBusiness
 from services.gateway.command_handlers import HostCommandHandlers, render_command_help
 from services.gateway.delivery import TextDelivery
@@ -703,6 +711,207 @@ async def test_snapshot_gateway_never_raises_on_unexpected_error():
 
     outcome = await V2SnapshotGateway(Exploding()).fetch_player_snapshot(uuid4(), "Alice")
     assert outcome.status is SnapshotStatus.FAILED
+
+
+class FakeCommandManager:
+    """Minimal ``ConnectionManager`` surface for the native command channel."""
+
+    def __init__(self, state: Any = None) -> None:
+        self.state = state
+
+    def get_connection(self, connection_id: UUID) -> Any:
+        return self.state
+
+
+class FakeCommandClient:
+    def __init__(self, *, response: Any = None, error: Exception | None = None) -> None:
+        self.response = response
+        self.error = error
+        self.commands: list[str] = []
+
+    async def run(self, command: str) -> Any:
+        self.commands.append(command)
+        if self.error is not None:
+            raise self.error
+        return self.response
+
+
+@pytest.mark.asyncio
+async def test_world_gateway_maps_read_queries_and_failures():
+    cid = uuid4()
+    bridge = FakeBridge(result={"result": {"ok": True, "payload": {"hit": False}}})
+    gateway = V2WorldGateway(bridge, FakeCommandManager())
+
+    outcome = await gateway.fetch_look_block(
+        cid,
+        "Alice",
+        max_distance=8,
+        include_liquid_blocks=True,
+        include_passable_blocks=False,
+    )
+    assert outcome.status is SnapshotStatus.OK
+    assert outcome.target == "Alice"
+    assert bridge.requests[0] == (
+        cid,
+        "get_look_block",
+        {
+            "target": "Alice",
+            "max_distance": 8,
+            "include_liquid_blocks": True,
+            "include_passable_blocks": False,
+        },
+    )
+
+    await gateway.fetch_inventory(cid, "Alice")
+    assert bridge.requests[1][1:] == ("get_inventory_snapshot", {"target": "Alice"})
+
+    timeout = V2WorldGateway(
+        FakeBridge(error=RequestTimeoutError("r", 5)), FakeCommandManager()
+    )
+    assert (
+        await timeout.find_entities(
+            cid, "Alice", entity_type="minecraft:zombie", radius=16
+        )
+    ).status is SnapshotStatus.UNKNOWN
+
+    unsupported = V2WorldGateway(
+        FakeBridge(error=RemoteCallError("r", code="UNSUPPORTED_METHOD")),
+        FakeCommandManager(),
+    )
+    assert (
+        await unsupported.fetch_inventory(cid, "Alice")
+    ).status is SnapshotStatus.UNAVAILABLE
+
+    invalid = V2WorldGateway(
+        FakeBridge(error=RemoteCallError("r", code="INVALID_PARAMS", message="bad")),
+        FakeCommandManager(),
+    )
+    invalid_outcome = await invalid.fetch_inventory(cid, "Alice")
+    assert invalid_outcome.status is SnapshotStatus.NOT_EXECUTED
+    assert invalid_outcome.message == "bad"
+
+    blank_bridge = FakeBridge(result={"result": {"ok": True, "payload": {}}})
+    blank = await V2WorldGateway(blank_bridge, FakeCommandManager()).fetch_inventory(
+        cid, "   "
+    )
+    assert blank.status is SnapshotStatus.NOT_EXECUTED
+    assert blank_bridge.requests == []
+
+
+@pytest.mark.asyncio
+async def test_world_gateway_addon_command_channel():
+    cid = uuid4()
+    bridge = FakeBridge(
+        result={"result": {"ok": True, "payload": {"output": "完成", "successCount": 2}}}
+    )
+    gateway = V2WorldGateway(bridge, FakeCommandManager())
+
+    outcome = await gateway.run_command(
+        cid, "Alice", command="say hi", executor=CommandExecutor.ADDON
+    )
+    assert outcome.status is CommandStatus.OK
+    assert outcome.output == "完成"
+    assert outcome.success_count == 2
+    assert bridge.requests[0] == (
+        cid,
+        "run_world_command",
+        {"command": "say hi", "player": "Alice"},
+    )
+
+    rejected = V2WorldGateway(
+        FakeBridge(
+            result={
+                "result": {
+                    "ok": False,
+                    "payload": {"output": "未找到在线玩家：Alice", "successCount": 0},
+                }
+            }
+        ),
+        FakeCommandManager(),
+    )
+    rejected_outcome = await rejected.run_command(
+        cid, "Alice", command="say hi", executor=CommandExecutor.ADDON
+    )
+    assert rejected_outcome.status is CommandStatus.FAILED
+    assert "未找到在线玩家" in rejected_outcome.message
+
+    invalid = V2WorldGateway(
+        FakeBridge(
+            result={"result": {"ok": False, "error": {"code": "INVALID_PARAMS", "message": "bad"}}}
+        ),
+        FakeCommandManager(),
+    )
+    invalid_outcome = await invalid.run_command(
+        cid, "Alice", command="say hi", executor=CommandExecutor.ADDON
+    )
+    assert invalid_outcome.status is CommandStatus.NOT_EXECUTED
+    assert invalid_outcome.message == "bad"
+
+
+@pytest.mark.asyncio
+async def test_world_gateway_native_command_channel():
+    cid = uuid4()
+
+    class Response:
+        body = {"statusCode": 0, "statusMessage": "done", "successCount": 1}
+
+    client = FakeCommandClient(response=Response())
+    gateway = V2WorldGateway(
+        FakeBridge(), FakeCommandManager(state=SimpleNamespace(command_client=client))
+    )
+    outcome = await gateway.run_command(
+        cid, "Alice", command="time set day", executor=CommandExecutor.SERVER
+    )
+    assert outcome.status is CommandStatus.OK
+    assert outcome.output == "done"
+    assert outcome.success_count == 1
+    assert client.commands == ["time set day"]
+
+    class FailedResponse:
+        body = {"statusCode": 1, "statusMessage": "syntax error"}
+
+    failed = V2WorldGateway(
+        FakeBridge(),
+        FakeCommandManager(
+            state=SimpleNamespace(command_client=FakeCommandClient(response=FailedResponse()))
+        ),
+    )
+    failed_outcome = await failed.run_command(
+        cid, "Alice", command="bad", executor=CommandExecutor.SERVER
+    )
+    assert failed_outcome.status is CommandStatus.FAILED
+    assert failed_outcome.message == "syntax error"
+
+    missing = await V2WorldGateway(FakeBridge(), FakeCommandManager()).run_command(
+        cid, "Alice", command="say hi", executor=CommandExecutor.SERVER
+    )
+    assert missing.status is CommandStatus.UNAVAILABLE
+
+    timed_out = V2WorldGateway(
+        FakeBridge(),
+        FakeCommandManager(
+            state=SimpleNamespace(
+                command_client=FakeCommandClient(error=RequestTimeoutError("r", 5))
+            )
+        ),
+    )
+    timeout_outcome = await timed_out.run_command(
+        cid, "Alice", command="say hi", executor=CommandExecutor.SERVER
+    )
+    assert timeout_outcome.status is CommandStatus.UNKNOWN
+
+    rejected = V2WorldGateway(
+        FakeBridge(),
+        FakeCommandManager(
+            state=SimpleNamespace(
+                command_client=FakeCommandClient(error=SendQueueFullError("queue full"))
+            )
+        ),
+    )
+    rejected_outcome = await rejected.run_command(
+        cid, "Alice", command="say hi", executor=CommandExecutor.SERVER
+    )
+    assert rejected_outcome.status is CommandStatus.NOT_EXECUTED
 
 
 # ---------------------------------------------------------------------------
@@ -1705,15 +1914,23 @@ async def test_connected_creates_state_and_notifies_addon():
 async def test_host_gateway_server_binds_snapshot_gateway():
     settings = Settings(dev_mode=True)
     binding = SnapshotBinding()
-    gateway_server = HostGatewayServer(settings, FakeJWT(), FakeAgentApp(), binding)
+    world_binding = WorldBinding()
+    gateway_server = HostGatewayServer(
+        settings, FakeJWT(), FakeAgentApp(), binding, world_binding
+    )
 
     assert gateway_server.snapshot_gateway is gateway_server.snapshots
+    assert isinstance(gateway_server.world_gateway, V2WorldGateway)
 
     outcome = await binding.fetch_player_snapshot(uuid4(), "Alice")
     assert outcome.status is SnapshotStatus.UNAVAILABLE
     # The bound gateway reports the SDK/unavailable path; the unbound binding
     # would report "世界能力尚未就绪" instead.
     assert "世界快照能力当前不可用" in outcome.message
+
+    world_outcome = await world_binding.fetch_inventory(uuid4(), "Alice")
+    assert world_outcome.status is SnapshotStatus.UNAVAILABLE
+    assert "背包快照能力当前不可用" in world_outcome.message
 
 
 # ---------------------------------------------------------------------------

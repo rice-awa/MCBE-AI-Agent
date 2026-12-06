@@ -16,9 +16,9 @@ from mcbe_ws_sdk import McbeServer, V2Bridge
 
 from config.logging import get_logger
 from config.settings import Settings
-from services.agent.contracts import SnapshotBinding
+from services.agent.contracts import SnapshotBinding, WorldBinding
 from services.auth.jwt_handler import JWTHandler
-from services.gateway.agent_gateway import V2SnapshotGateway
+from services.gateway.agent_gateway import V2SnapshotGateway, V2WorldGateway
 from services.gateway.business import HostBusiness
 from services.gateway.command_handlers import HostCommandHandlers
 from services.gateway.events import EventBusRegistry
@@ -43,6 +43,7 @@ class HostGatewayServer:
         jwt_handler: JWTHandler,
         agent_app: Any,
         snapshot_binding: SnapshotBinding,
+        world_binding: WorldBinding,
     ) -> None:
         self._settings = settings
         self._jwt = jwt_handler
@@ -92,6 +93,10 @@ class HostGatewayServer:
             surface=self._surface,
             v2=self._v2,
         )
+        # Native commands need the manager owned by the SDK server, so the
+        # world gateway is constructed after ``McbeServer`` exists.
+        self._world = V2WorldGateway(self._v2, self._server.manager)
+        world_binding.bind(self._world)
         self._business = HostBusiness(
             registry=self._v2.registry,
             streams=self._v2.streams,
@@ -138,6 +143,11 @@ class HostGatewayServer:
     def snapshot_gateway(self) -> V2SnapshotGateway:
         """The gateway bound into the Agent application's ``SnapshotBinding``."""
         return self._snapshots
+
+    @property
+    def world_gateway(self) -> V2WorldGateway:
+        """The gateway bound into the Agent application's ``WorldBinding``."""
+        return self._world
 
     # -- lifetime -------------------------------------------------------------
 
