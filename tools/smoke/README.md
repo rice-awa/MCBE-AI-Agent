@@ -98,3 +98,101 @@ python tools/smoke/run_smoke.py --keep-server --phase serve,connect
   不删除或重排已有会话。
 - 主脚本不读取 PNG；截图统一交给截图子代理判读。
 - 密码从 `.env` 读取后只用于发送登录命令，不打印；登录步骤不保存截图证据。
+
+---
+
+## 真机 development-pack 冒烟（`device_smoke.py`）
+
+`device_smoke.py` 面向 **真机 + 内部存储 development 包**，把“改完 Addon 直接重跑 →
+重新部署 → 进世界 → 发文本 → 测首字延迟”固化成一条命令。它和 `run_smoke.py` 的分工：
+
+- `run_smoke.py`：模拟器上的完整命令 / 流控 / 异常矩阵。
+- `device_smoke.py`：真机热部署、世界实验开关、自动进入世界、单轮聊天延迟。
+
+### 前置条件
+
+- `adb` 可连（无线 5555 或 USB），设备有 **Magisk/root `su`**。
+- Minecraft 已登录 Xbox。Android 版进入世界必须登录；未登录时世界列表可浏览但点卡片
+  不会进入，脚本会以 `BLOCKED`（退出码 2）结束。
+- 世界已存在；默认取唯一世界，或用 `--world-name` 按 `levelname.txt` 选择。
+- 仓库已 `python cli.py init`，`.env` 中有可用 provider key。
+- `config.json` 建议开启 `logging.enable_ws_raw_log = true`，脚本据此计算首字延迟。
+
+### 用法
+
+```bash
+# 完整循环：构建 -> 部署 development 包 -> 开实验/作弊 -> 启动游戏 -> 进世界 -> 聊天
+python tools/smoke/device_smoke.py --adb-connect 192.168.41.119:5555 --enter-world
+
+# 人已经在世界里：只连 Host 并发文本（不 force-stop、不点击、默认不部署）
+python tools/smoke/device_smoke.py --serial 192.168.41.119:5555 --in-world
+
+# 只重新构建/部署，不启动 Host 和游戏
+python tools/smoke/device_smoke.py --serial 192.168.41.119:5555 --deploy-only
+
+# 复用用户已经开着的 8080 Host
+python tools/smoke/device_smoke.py --serial 192.168.41.119:5555 --in-world \
+    --no-start-host --port 8080
+```
+
+默认 Host 端口是 **8081**，避免和常见的 8080 冲突；`--port` / `--no-start-host` 可覆盖。
+
+### 参数
+
+| 参数 | 说明 |
+|------|------|
+| `--serial` | adb serial；无线调试时通常是 `IP:5555` |
+| `--adb-connect IP:5555` | 先执行 `adb connect`，未给 `--serial` 时直接使用该地址 |
+| `--host-ip` | 设备访问宿主机的 IP；默认先试 `adb reverse`，失败再用 LAN IP |
+| `--port` | Host 端口，默认 `8081` |
+| `--no-start-host` | 复用已有 Host；真实认证模式下需要先 `#登录` |
+| `--keep-host` | 结束后保留脚本启动的 Host |
+| `--world-name` / `--world-dir` | 多世界时按 `levelname.txt` 或绝对路径选择 |
+| `--in-world` | 跳过启动/导航与部署（避免写运行中的世界）；更新包先跑 `--deploy-only` |
+| `--deploy-only` | 只构建/部署/开实验，不启动 Host 和游戏 |
+| `--skip-build` / `--skip-deploy` | 复用现有构建产物 / 跳过包部署 |
+| `--message` | 自定义聊天内容，可重复；默认 `AI 你好`、`@ai 你好` |
+| `--play-button` / `--world-card` | 主菜单「游戏」与世界卡片坐标，默认 `959,464` / `860,563` |
+| `--launch-wait` / `--screen-wait` / `--world-wait` | 主菜单 / 世界列表 / 世界加载等待秒数 |
+| `--enter-timeout` / `--reply-timeout` | `/wsserver` 连接与单条回复的超时 |
+| `--dry-run` | 只打印计划 |
+
+### 它做了什么
+
+1. `pnpm mcaddon:production` 构建 BP/RP（`--deploy-only` 或默认的 `--enter-world`）。
+2. 把两个 mcpack 解包，经 `adb push` + `su` 写入
+   `/data/user/0/com.mojang.minecraftpe/games/com.mojang/development_{behavior,resource}_packs/`，
+   修正 owner / SELinux context。
+3. 幂等修改世界 `level.dat`：`experiments.gametest=1`（1.21.120+ 的 Beta APIs 键）、
+   两个实验标记置 1、`commandsEnabled=1`（`/wsserver` 需要作弊）。
+4. 把自己的 pack UUID 合并进世界的 `world_*_packs.json`，原文件备份到证据目录。
+5. 启动 Host、点「游戏」→ 世界卡片、发 `/wsserver <host>:<port>`；用设备
+   `/proc/net/tcp` 的 ESTABLISHED 连接判断已连上，不靠截图。
+6. 发送 `AI 你好` / `@ai 你好`，从 `logs/websocket.log` 的 tellraw 时间戳计算首字与总耗时。
+   首字从「回车键按下」起算；日志按本轮 `connection_id` 过滤，避免共享日志里其他玩家
+   的回复干扰。检测到 `请先登录` 时判 FAIL，而不是把登录提示当成 AI 回复。
+
+### 热重启
+
+改完 `MCBE-AI-Agent-addon/scripts` 或 `mcbe-ws-sdk/addon/scripts` 后跑默认的
+`--enter-world` 即可：重新部署 development 包 + 重启世界/游戏，不需要重新安装
+`.mcaddon`。也可以先 `--deploy-only`，手动重进世界，再用 `--in-world` 只做连接和聊天。
+
+### 首字延迟与截图
+
+发送文本到第一条 tellraw 之间**不截图、不做 OCR**；脚本只用 Host 日志和设备 TCP 表。
+视觉确认（世界是否加载、弹窗）交给截图子代理或人工，避免干扰首字延迟测量。
+
+### 已知阻塞
+
+- 未登录 Xbox / 许可证校验失败（logcat `MinecraftLicenseCheckerCallback: denied reason:
+  RETRY`）时，世界卡片点击不会进入世界；脚本会阻塞退出，并提示先完成登录。
+- `/wsserver` 需要作弊；脚本会修改测试世界的 `commandsEnabled`，会禁用该世界成就。
+- `--deploy-only` 不会关游戏；执行前先退出世界，或直接用默认的 `--enter-world`（会先
+  force-stop 再部署）。`--in-world` 默认跳过部署，避免写正在运行的世界。
+- 设备上的 `adb reverse` 在 USB+TCP 双传输时可能报 “more than one device/emulator”；
+  脚本会自动退回宿主机 LAN IP 连接。
+
+### 退出码
+
+`0` 全部 PASS；`1` 有 FAIL；`2` 环境阻塞（无 su / 无世界 / 未登录 / 端口占用）。

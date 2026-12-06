@@ -1,0 +1,1070 @@
+#!/usr/bin/env python3
+"""真机 MCBE 冒烟脚本：development 包热部署 + 自动进世界 + 聊天延迟。
+
+与 ``run_smoke.py`` 的分工：
+
+- ``run_smoke.py``：模拟器上的完整命令 / 流控 / 异常矩阵。
+- ``device_smoke.py``：面向真机内部存储的 ``development_*_packs``，负责构建、
+  热部署、开启世界实验开关、自动进入世界、发送文本并测首字延迟。
+
+典型用法::
+
+    # 一次完整循环：构建 -> 部署 development 包 -> 重启游戏 -> 进世界 -> 聊天
+    python tools/smoke/device_smoke.py --adb-connect 192.168.41.119:5555 --enter-world
+
+    # 代码已部署、人已经手动进了世界：只连服务器并聊天
+    python tools/smoke/device_smoke.py --serial 192.168.41.119:5555 --in-world
+
+    # 只改 Addon / 只重新部署，不启动游戏
+    python tools/smoke/device_smoke.py --serial 192.168.41.119:5555 --deploy-only
+
+    # 复用已经开着的 Host（例如 8080），不自己起进程
+    python tools/smoke/device_smoke.py --serial 192.168.41.119:5555 --in-world \\
+        --no-start-host --port 8080
+
+前置条件：
+
+- adb 可连；设备有 Magisk/root ``su``（写 ``/data/user/0/com.mojang.minecraftpe``）。
+- Minecraft 已登录 Xbox（Android 版进入世界必须登录；未登录时世界卡片可浏览但
+  点击不会进入，脚本会以环境阻塞退出）。
+- 世界已存在；默认取唯一世界，或 ``--world-name`` 匹配 ``levelname.txt``。
+- ``config.json`` / ``.env`` 已就绪；``logging.enable_ws_raw_log`` 建议为 true。
+
+退出码：``0`` 全部通过；``1`` 有失败；``2`` 环境阻塞（未登录 / 无 su / 无世界）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+import zipfile
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from run_smoke import (  # noqa: E402 - 同目录工具复用
+    Adb,
+    EnvBlocked,
+    SmokeError,
+    load_json_config,
+    poll_until,
+    port_open,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ADDON_DIR = REPO_ROOT / "MCBE-AI-Agent-addon"
+MCBE_PACKAGE = "com.mojang.minecraftpe"
+ADB_IME = "com.android.adbkeyboard/.AdbIME"
+ADB_IME_PACKAGE = "com.android.adbkeyboard"
+DEFAULT_EVIDENCE_ROOT = REPO_ROOT / "smoke-evidence"
+DEV_BP_NAME = "MCBE-AI-Agent_bp"
+DEV_RP_NAME = "MCBE-AI-Agent_rp"
+
+PASS = "PASS"
+FAIL = "FAIL"
+SKIP = "SKIP"
+
+
+# ---------------------------------------------------------------------------
+# 配置
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Config:
+    serial: str
+    adb_connect: str | None
+    host_ip: str | None
+    port: int
+    no_start_host: bool
+    keep_host: bool
+    world_name: str | None
+    world_dir: str | None
+    enter_world: bool
+    deploy_only: bool
+    skip_build: bool
+    skip_deploy: bool
+    evidence_dir: Path
+    launch_wait: float
+    screen_wait: float
+    world_wait: float
+    enter_timeout: float
+    reply_timeout: float
+    play_button: tuple[int, int]
+    world_card: tuple[int, int]
+    chat_key: int
+    slash_key: int
+    messages: list[str]
+    dry_run: bool
+
+
+def _point(value: str) -> tuple[int, int]:
+    x, _, y = value.partition(",")
+    return int(x), int(y)
+
+
+def build_config(argv: list[str] | None = None) -> Config:
+    parser = argparse.ArgumentParser(
+        description="真机 MCBE development-pack 冒烟：自动进世界 + 聊天延迟。",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--serial", default=os.environ.get("SMOKE_SERIAL")
+                        or os.environ.get("ANDROID_SERIAL"),
+                        help="adb serial；也可用 SMOKE_SERIAL / ANDROID_SERIAL")
+    parser.add_argument("--adb-connect", default=os.environ.get("SMOKE_ADB_CONNECT"),
+                        help="先执行 adb connect，如 192.168.41.119:5555")
+    parser.add_argument("--host-ip", default=os.environ.get("SMOKE_HOST_IP"),
+                        help="设备访问宿主机的 IP；默认先试 adb reverse，失败再用宿主机 LAN IP")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("SMOKE_PORT") or "8081"),
+                        help="Host 端口（默认 8081，避开常被占用的 8080）")
+    parser.add_argument("--no-start-host", action="store_true",
+                        default=os.environ.get("SMOKE_NO_START_HOST", "").lower() in {"1", "true", "yes"},
+                        help="复用已在运行的 Host，不自己启动")
+    parser.add_argument("--keep-host", action="store_true",
+                        help="脚本结束后保留自己启动的 Host")
+    parser.add_argument("--world-name", default=os.environ.get("SMOKE_WORLD_NAME"),
+                        help="按 levelname.txt 选择世界；默认取唯一世界")
+    parser.add_argument("--world-dir", default=os.environ.get("SMOKE_WORLD_DIR"),
+                        help="直接指定世界目录（绝对路径）")
+    parser.add_argument("--enter-world", dest="enter_world", action="store_true", default=True,
+                        help="自动启动游戏并进入世界（默认）")
+    parser.add_argument("--in-world", dest="enter_world", action="store_false",
+                        help="跳过启动/导航，假设人已经在世界里")
+    parser.add_argument("--deploy-only", action="store_true",
+                        help="只构建/部署/开实验，不启动 Host 和游戏")
+    parser.add_argument("--skip-build", action="store_true",
+                        default=os.environ.get("SMOKE_SKIP_BUILD", "").lower() in {"1", "true", "yes"})
+    parser.add_argument("--skip-deploy", action="store_true",
+                        help="跳过 development 包部署（仍在世界内聊天）")
+    parser.add_argument("--evidence-dir", default=os.environ.get("SMOKE_EVIDENCE_DIR"),
+                        help="证据目录；默认 smoke-evidence/<YYYYMMDD-HHMM>")
+    parser.add_argument("--launch-wait", type=float, default=25.0,
+                        help="启动 MC 后等主菜单的秒数（默认 25）")
+    parser.add_argument("--screen-wait", type=float, default=8.0,
+                        help="点 Play 后等世界列表的秒数（默认 8）")
+    parser.add_argument("--world-wait", type=float, default=30.0,
+                        help="点世界卡片后等加载的秒数（默认 30）")
+    parser.add_argument("--enter-timeout", type=float, default=120.0,
+                        help="/wsserver 连接等待上限（默认 120）")
+    parser.add_argument("--reply-timeout", type=float, default=120.0,
+                        help="单条聊天回复等待上限（默认 120）")
+    parser.add_argument("--play-button", type=_point, default=(959, 464),
+                        help="主菜单「游戏」中心坐标，默认 959,464")
+    parser.add_argument("--world-card", type=_point, default=(860, 563),
+                        help="世界卡片主体中心坐标，默认 860,563")
+    parser.add_argument("--chat-key", type=int, default=50,
+                        help="打开普通聊天框的 keycode（默认 50 / KEYCODE_T）")
+    parser.add_argument("--slash-key", type=int, default=76,
+                        help="打开斜杠命令的 keycode（默认 76 / KEYCODE_SLASH）")
+    parser.add_argument("--message", action="append", default=[],
+                        help="自定义聊天内容，可重复；默认 AI 你好 与 @ai 你好")
+    parser.add_argument("--dry-run", action="store_true", help="只打印计划")
+    args = parser.parse_args(argv)
+
+    evidence = Path(args.evidence_dir) if args.evidence_dir else (
+        DEFAULT_EVIDENCE_ROOT / datetime.now().strftime("%Y%m%d-%H%M")
+    )
+    if not evidence.is_absolute():
+        evidence = REPO_ROOT / evidence
+
+    messages = args.message or ["AI 你好", "@ai 你好"]
+    # --in-world 时游戏正在运行，写 level.dat / world_*_packs.json 不安全；
+    # 需要更新包时先单独跑 --deploy-only，再重新进入世界。
+    skip_deploy = args.skip_deploy or not args.enter_world
+    return Config(
+        serial=args.serial or "",
+        adb_connect=args.adb_connect,
+        host_ip=args.host_ip,
+        port=args.port,
+        no_start_host=args.no_start_host,
+        keep_host=args.keep_host,
+        world_name=args.world_name,
+        world_dir=args.world_dir,
+        enter_world=args.enter_world,
+        deploy_only=args.deploy_only,
+        skip_build=args.skip_build,
+        skip_deploy=skip_deploy,
+        evidence_dir=evidence,
+        launch_wait=args.launch_wait,
+        screen_wait=args.screen_wait,
+        world_wait=args.world_wait,
+        enter_timeout=args.enter_timeout,
+        reply_timeout=args.reply_timeout,
+        play_button=args.play_button,
+        world_card=args.world_card,
+        chat_key=args.chat_key,
+        slash_key=args.slash_key,
+        messages=messages,
+        dry_run=args.dry_run,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 设备与布局
+# ---------------------------------------------------------------------------
+
+
+class Device(Adb):
+    """在 ``run_smoke.Adb`` 上增加 root / 二进制读取。"""
+
+    def __init__(self, serial: str) -> None:
+        super().__init__(serial)
+        self.ime_before: str | None = None
+
+    def su(self, command: str, *, check: bool = True, timeout: float = 60) -> str:
+        return self.run("shell", f"su -c {shlex.quote(command)}",
+                        timeout=timeout, check=check).stdout.strip()
+
+    def su_bytes(self, command: str, *, timeout: float = 60) -> bytes:
+        exe = shutil.which("adb") or "adb"
+        base = [exe] + (["-s", self.serial] if self.serial else [])
+        proc = subprocess.run(
+            base + ["exec-out", f"su -c {shlex.quote(command)}"],
+            capture_output=True,
+            timeout=timeout,
+        )
+        if proc.returncode != 0:
+            tail = (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()[:300]
+            raise SmokeError(f"su 读取失败: {command!r}: {tail}")
+        return proc.stdout
+
+    def push_bytes(self, data: bytes, remote: str) -> None:
+        tmp = Path(f"/tmp/mcbe-smoke-{os.getpid()}.bin")
+        tmp.write_bytes(data)
+        try:
+            self.run("push", str(tmp), remote, timeout=60)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+@dataclass
+class Layout:
+    root: str
+    app_uid: str
+    world_dir: str
+    world_name: str
+
+
+def resolve_serial(cfg: Config) -> str:
+    if cfg.adb_connect:
+        proc = subprocess.run(
+            [shutil.which("adb") or "adb", "connect", cfg.adb_connect],
+            capture_output=True, text=True, timeout=30,
+        )
+        if proc.returncode != 0 or "connected" not in (proc.stdout + proc.stderr).lower():
+            raise EnvBlocked(f"adb connect {cfg.adb_connect} 失败: "
+                             f"{(proc.stderr or proc.stdout).strip()[:200]}")
+        if not cfg.serial:
+            return cfg.adb_connect
+    if cfg.serial:
+        return cfg.serial
+    devices = Adb("").devices()
+    if not devices:
+        raise EnvBlocked("adb devices 没有在线设备")
+    return devices[0]["serial"]
+
+
+def _su_ok(device: Device) -> bool:
+    try:
+        return device.su("id", check=False).startswith("uid=0")
+    except Exception:
+        return False
+
+
+def _read_remote_text(device: Device, path: str) -> str:
+    return device.su(f"cat {shlex.quote(path)}").strip()
+
+
+def detect_layout(device: Device, cfg: Config) -> Layout:
+    if not _su_ok(device):
+        raise EnvBlocked(
+            "设备没有可用的 root su。development_*_packs 位于 "
+            "/data/user/0/com.mojang.minecraftpe，必须有 Magisk/root 才能写入。"
+        )
+    candidates = [
+        f"/data/user/0/{MCBE_PACKAGE}/games/com.mojang",
+        f"/sdcard/Android/data/{MCBE_PACKAGE}/files/games/com.mojang",
+        "/sdcard/games/com.mojang",
+    ]
+    root = ""
+    for candidate in candidates:
+        if device.su(f"test -d {shlex.quote(candidate)} && echo ok",
+                     check=False).endswith("ok"):
+            root = candidate
+            break
+    if not root:
+        raise EnvBlocked("找不到 com.mojang 数据目录")
+    app_uid = device.su(f"stat -c %u {shlex.quote(root)}").strip()
+    worlds = device.su(f"ls {shlex.quote(root + '/minecraftWorlds')}", check=False)
+    world_dirs = [line.strip() for line in worlds.splitlines() if line.strip()]
+    if cfg.world_dir:
+        world_dir = cfg.world_dir
+        world_name = _read_remote_text(device, f"{world_dir}/levelname.txt")
+    elif not world_dirs:
+        raise EnvBlocked("没有找到任何世界；请先在设备上创建/导入世界")
+    else:
+        found: list[tuple[str, str]] = []
+        for name in world_dirs:
+            path = f"{root}/minecraftWorlds/{name}"
+            title = device.su(f"cat {shlex.quote(path + '/levelname.txt')}",
+                              check=False).strip()
+            found.append((path, title))
+        if cfg.world_name:
+            matches = [(p, t) for p, t in found if t == cfg.world_name]
+            if not matches:
+                raise EnvBlocked(f"找不到名为 {cfg.world_name!r} 的世界；"
+                                 f"现有: {[t for _, t in found]}")
+            world_dir, world_name = matches[0]
+        elif len(found) == 1:
+            world_dir, world_name = found[0]
+        else:
+            raise EnvBlocked(f"设备上有多个世界，请用 --world-name 选择: "
+                             f"{[t for _, t in found]}")
+    return Layout(root=root, app_uid=app_uid, world_dir=world_dir, world_name=world_name)
+
+
+# ---------------------------------------------------------------------------
+# 构建与部署
+# ---------------------------------------------------------------------------
+
+
+def build_addon(cfg: Config, evidence: Path) -> Path:
+    packages = ADDON_DIR / "dist" / "packages"
+    if cfg.skip_build:
+        print("[SKIP] 构建（--skip-build）")
+        return packages
+    if not (ADDON_DIR / "node_modules").exists():
+        raise EnvBlocked(f"{ADDON_DIR}/node_modules 不存在；先执行 pnpm install")
+    log = evidence / "build.log"
+    evidence.mkdir(parents=True, exist_ok=True)
+    with log.open("w", encoding="utf-8") as handle:
+        proc = subprocess.run(
+            ["pnpm", "mcaddon:production"],
+            cwd=ADDON_DIR, stdout=handle, stderr=subprocess.STDOUT, text=True, timeout=900,
+        )
+    if proc.returncode != 0:
+        tail = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-15:]
+        raise SmokeError("pnpm mcaddon:production 失败:\n" + "\n".join(tail))
+    bp = packages / "MCBE-AI-Agent_bp.mcpack"
+    rp = packages / "MCBE-AI-Agent_rp.mcpack"
+    if not bp.exists() or not rp.exists():
+        raise SmokeError(f"构建产物缺失: {bp} / {rp}")
+    print(f"[PASS] 构建 {bp.name} + {rp.name}")
+    return packages
+
+
+def _extract(mcpack: Path, target: Path) -> None:
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True)
+    with zipfile.ZipFile(mcpack) as archive:
+        archive.extractall(target)
+
+
+def _manifest(pack_dir: Path) -> dict[str, Any]:
+    return json.loads((pack_dir / "manifest.json").read_text(encoding="utf-8"))
+
+
+def _deploy_pack(device: Device, source: Path, remote_name: str, dev_dir: str,
+                 app_uid: str) -> None:
+    remote_tmp = f"/data/local/tmp/mcbe_smoke/{remote_name}"
+    device.su(f"rm -rf {shlex.quote(remote_tmp)} && mkdir -p {shlex.quote(remote_tmp)}")
+    device.run("push", f"{source}/.", f"{remote_tmp}/", timeout=120)
+    dest = f"{dev_dir}/{remote_name}"
+    device.su(
+        f"rm -rf {shlex.quote(dest)} && mkdir -p {shlex.quote(dest)} && "
+        f"cp -a {shlex.quote(remote_tmp)}/. {shlex.quote(dest)}/ && "
+        f"chown -R {app_uid}:{app_uid} {shlex.quote(dest)} && "
+        f"chmod -R u+rwX,go-rwx {shlex.quote(dest)} && "
+        f"restorecon -R {shlex.quote(dest)} 2>/dev/null || true"
+    )
+
+
+def deploy_packs(device: Device, layout: Layout, cfg: Config, evidence: Path) -> dict[str, Any]:
+    packages = build_addon(cfg, evidence)
+    if cfg.skip_deploy:
+        print("[SKIP] development 包部署（--skip-deploy）")
+        return {}
+    work = evidence / "deploy"
+    _extract(packages / "MCBE-AI-Agent_bp.mcpack", work / "bp")
+    _extract(packages / "MCBE-AI-Agent_rp.mcpack", work / "rp")
+    bp_manifest = _manifest(work / "bp")
+    rp_manifest = _manifest(work / "rp")
+
+    _deploy_pack(device, work / "bp", DEV_BP_NAME,
+                 f"{layout.root}/development_behavior_packs", layout.app_uid)
+    _deploy_pack(device, work / "rp", DEV_RP_NAME,
+                 f"{layout.root}/development_resource_packs", layout.app_uid)
+    print(f"[PASS] development 包已写入 {layout.root}")
+
+    bp_id = bp_manifest["header"]["uuid"]
+    bp_ver = bp_manifest["header"]["version"]
+    rp_id = rp_manifest["header"]["uuid"]
+    rp_ver = rp_manifest["header"]["version"]
+
+    _merge_pack_json(device, layout.world_dir, "world_behavior_packs.json", bp_id, bp_ver,
+                     layout.app_uid, evidence)
+    _merge_pack_json(device, layout.world_dir, "world_resource_packs.json", rp_id, rp_ver,
+                     layout.app_uid, evidence)
+    _patch_level_dat(device, layout.world_dir, evidence)
+    return {
+        "bp_id": bp_id, "bp_version": bp_ver,
+        "rp_id": rp_id, "rp_version": rp_ver,
+    }
+
+
+def _merge_pack_json(device: Device, world_dir: str, filename: str, pack_id: str,
+                     version: list[int], app_uid: str, evidence: Path) -> None:
+    path = f"{world_dir}/{filename}"
+    original = b""
+    with contextlib.suppress(SmokeError):
+        original = device.su_bytes(f"cat {shlex.quote(path)}")
+    backup = evidence / "deploy" / f"{filename}.orig"
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    backup.write_bytes(original)
+    try:
+        items = json.loads(original.decode("utf-8")) if original.strip() else []
+    except json.JSONDecodeError:
+        items = []
+    items = [item for item in items
+             if not (isinstance(item, dict) and item.get("pack_id") == pack_id)]
+    items.append({"pack_id": pack_id, "version": version})
+    payload = json.dumps(items, ensure_ascii=False).encode("utf-8")
+    tmp = f"/data/local/tmp/mcbe_smoke/{filename}.new"
+    device.push_bytes(payload, tmp)
+    device.su(
+        f"cp {shlex.quote(tmp)} {shlex.quote(path)} && "
+        f"chown {app_uid}:{app_uid} {shlex.quote(path)} && "
+        f"chmod u+rw,go-rwx {shlex.quote(path)} && "
+        f"restorecon {shlex.quote(path)} 2>/dev/null || true"
+    )
+    print(f"[PASS] 激活世界包 {filename}")
+
+
+# ---------------------------------------------------------------------------
+# level.dat：开启 gametest（Beta APIs）与 cheats
+# ---------------------------------------------------------------------------
+
+
+def patch_level_dat(data: bytes) -> tuple[bytes, list[str]]:
+    """幂等启用 ``gametest`` 实验与 ``commandsEnabled``。
+
+    Bedrock 1.21.120+ 的 Beta APIs 实验 NBT 键是 ``gametest``（不是 ``beta_apis``）。
+    ``/wsserver`` 需要作弊，因此同时置 ``commandsEnabled=1``。
+    """
+    if len(data) < 12 or data[8] != 0x0A:
+        raise SmokeError("level.dat 不是预期的 little-endian NBT")
+    version, nbt_len = struct.unpack_from("<II", data, 0)
+    if version != 10 or nbt_len != len(data) - 8:
+        raise SmokeError(f"level.dat 头异常: version={version} nbt_len={nbt_len} "
+                         f"file={len(data)}")
+    if struct.unpack_from("<H", data, 9)[0] != 0:
+        raise SmokeError("level.dat 根标签名非空，拒绝修改")
+    buf = bytearray(data)
+    changes: list[str] = []
+
+    def u16(offset: int) -> int:
+        return struct.unpack_from("<H", buf, offset)[0]
+
+    def read_str(offset: int) -> tuple[str, int]:
+        length = u16(offset)
+        return bytes(buf[offset + 2:offset + 2 + length]).decode("utf-8", "replace"), \
+            offset + 2 + length
+
+    def payload_end(offset: int, tag: int) -> int:
+        if tag == 1:
+            return offset + 1
+        if tag == 2:
+            return offset + 2
+        if tag == 3:
+            return offset + 4
+        if tag == 4:
+            return offset + 8
+        if tag == 5:
+            return offset + 4
+        if tag == 6:
+            return offset + 8
+        if tag == 7:
+            return offset + 4 + struct.unpack_from("<i", buf, offset)[0]
+        if tag == 8:
+            return offset + 2 + u16(offset)
+        if tag == 9:
+            element = buf[offset]
+            count = struct.unpack_from("<i", buf, offset + 1)[0]
+            pos = offset + 5
+            for _ in range(count):
+                pos = payload_end(pos, element)
+            return pos
+        if tag == 10:
+            pos = offset
+            while buf[pos] != 0:
+                child_tag = buf[pos]
+                _, pos = read_str(pos + 1)
+                pos = payload_end(pos, child_tag)
+            return pos + 1
+        if tag == 11:
+            return offset + 4 + 4 * struct.unpack_from("<i", buf, offset)[0]
+        if tag == 12:
+            return offset + 4 + 8 * struct.unpack_from("<i", buf, offset)[0]
+        raise SmokeError(f"未知 NBT tag {tag}")
+
+    def children(payload_pos: int) -> tuple[list[tuple[str, int, int, int, int]], int]:
+        pos = payload_pos
+        out: list[tuple[str, int, int, int, int]] = []
+        while buf[pos] != 0:
+            tag = buf[pos]
+            name, value_pos = read_str(pos + 1)
+            end = payload_end(value_pos, tag)
+            out.append((name, tag, pos, value_pos, end))
+            pos = end
+        return out, pos
+
+    root_children, _ = children(11)
+    root_by = {name: (tag, header, value, end)
+               for name, tag, header, value, end in root_children}
+
+    def insert_byte(name: str, end_offset: int) -> None:
+        encoded = name.encode("utf-8")
+        tag = b"\x01" + struct.pack("<H", len(encoded)) + encoded + b"\x01"
+        buf[end_offset:end_offset] = tag
+        changes.append(f"add {name}=1")
+
+    experiments = root_by.get("experiments")
+    if experiments is None:
+        raise SmokeError("level.dat 缺少 experiments 复合标签，无法安全开启 gametest")
+    exp_tag, _, exp_value, _ = experiments
+    if exp_tag != 10:
+        raise SmokeError("level.dat experiments 不是 compound")
+
+    # 先改已存在的 root 偏移，再向 experiments 插入；避免插入造成偏移漂移。
+    if "commandsEnabled" in root_by:
+        tag, _, value, _ = root_by["commandsEnabled"]
+        if tag != 1:
+            raise SmokeError("level.dat commandsEnabled 不是 byte")
+        if buf[value] != 1:
+            buf[value] = 1
+            changes.append("commandsEnabled=1")
+    else:
+        _, root_end = children(11)
+        insert_byte("commandsEnabled", root_end)
+
+    flags = ("experiments_ever_used", "saved_with_toggled_experiments")
+    exp_children, exp_end = children(exp_value)
+    exp_by = {name: (tag, header, value, end)
+              for name, tag, header, value, end in exp_children}
+    for name in flags:
+        if name in exp_by:
+            tag, _, value, _ = exp_by[name]
+            if tag != 1:
+                raise SmokeError(f"level.dat {name} 不是 byte")
+            if buf[value] != 1:
+                buf[value] = 1
+                changes.append(f"{name}=1")
+        else:
+            insert_byte(name, exp_end)
+            exp_children, exp_end = children(exp_value)
+            exp_by = {name: (tag, header, value, end)
+                      for name, tag, header, value, end in exp_children}
+    if "gametest" not in exp_by:
+        # exp_end 是 experiments 复合标签终止符（0x00）的偏移；插在它之前。
+        insert_byte("gametest", exp_end)
+    if not changes:
+        return data, []
+    nbt = bytes(buf[8:])
+    return struct.pack("<II", 10, len(nbt)) + nbt, changes
+
+
+def _patch_level_dat(device: Device, world_dir: str, evidence: Path) -> None:
+    path = f"{world_dir}/level.dat"
+    original = device.su_bytes(f"cat {shlex.quote(path)}")
+    backup = evidence / "deploy" / "level.dat.orig"
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    backup.write_bytes(original)
+    patched, changes = patch_level_dat(original)
+    if not changes:
+        print("[PASS] level.dat 已是 gametest + cheats")
+        return
+    tmp = "/data/local/tmp/mcbe_smoke/level.dat.new"
+    device.push_bytes(patched, tmp)
+    uid = device.su(f"stat -c %u {shlex.quote(world_dir)}").strip()
+    device.su(
+        f"cp {shlex.quote(tmp)} {shlex.quote(path)} && "
+        f"chown {uid}:{uid} {shlex.quote(path)} && "
+        f"chmod u+rw,go-rwx {shlex.quote(path)} && "
+        f"restorecon {shlex.quote(path)} 2>/dev/null || true"
+    )
+    print(f"[PASS] level.dat 已更新: {', '.join(changes)}")
+
+
+# ---------------------------------------------------------------------------
+# Host 与网络
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Host:
+    proc: subprocess.Popen[str] | None
+    log: Path
+    log_handle: Any = None
+
+    def stop(self) -> None:
+        if self.proc is None:
+            return
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+        if self.log_handle is not None:
+            self.log_handle.close()
+
+
+def start_host(cfg: Config, evidence: Path) -> Host:
+    log_path = evidence / "server.log"
+    if cfg.no_start_host:
+        if not port_open(cfg.port):
+            raise EnvBlocked(f"--no-start-host 但端口 {cfg.port} 没有监听")
+        print(f"[PASS] 复用已有 Host 127.0.0.1:{cfg.port}")
+        return Host(proc=None, log=log_path)
+    if port_open(cfg.port):
+        raise EnvBlocked(f"端口 {cfg.port} 已被占用；复用请加 --no-start-host")
+    evidence.mkdir(parents=True, exist_ok=True)
+    python = REPO_ROOT / ".venv" / "bin" / "python"
+    exe = str(python) if python.exists() else sys.executable
+    handle = log_path.open("w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [exe, "-u", "cli.py", "serve", "--dev", "--host", "0.0.0.0",
+         "--port", str(cfg.port)],
+        cwd=REPO_ROOT, stdout=handle, stderr=subprocess.STDOUT, text=True,
+        start_new_session=True,
+    )
+
+    def ready() -> bool:
+        if proc.poll() is not None:
+            return False
+        return port_open(cfg.port) and "server_listening" in log_path.read_text(
+            encoding="utf-8", errors="replace")
+
+    if not poll_until(lambda: True if ready() else None, 60, interval=0.5,
+                      description="Host 启动"):
+        handle.close()
+        if proc.poll() is None:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        tail = log_path.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-10:]
+        raise SmokeError("Host 未在 60s 内就绪:\n" + "\n".join(tail))
+    print(f"[PASS] Host 0.0.0.0:{cfg.port} (pid={proc.pid})")
+    return Host(proc=proc, log=log_path, log_handle=handle)
+
+
+def prepare_endpoint(device: Device, cfg: Config) -> str:
+    if cfg.host_ip:
+        return f"{cfg.host_ip}:{cfg.port}"
+    # 优先 adb reverse；真机 USB+TCP 双传输时设备侧可能报多设备，退回 LAN IP。
+    proc = device.run("reverse", f"tcp:{cfg.port}", f"tcp:{cfg.port}",
+                      check=False, timeout=15)
+    if proc.returncode == 0:
+        print(f"[PASS] adb reverse tcp:{cfg.port} -> 127.0.0.1:{cfg.port}")
+        return f"127.0.0.1:{cfg.port}"
+    print("[WARN] adb reverse 不可用，改用宿主机 LAN IP")
+    device_ip = cfg.adb_connect or cfg.serial
+    ip = device_ip.split(":", 1)[0] if device_ip and device_ip[0].isdigit() else ""
+    if ip:
+        route = subprocess.run(["ip", "route", "get", ip], capture_output=True, text=True,
+                               timeout=10).stdout
+        match = re.search(r"\bsrc\s+(\S+)", route)
+        if match:
+            return f"{match.group(1)}:{cfg.port}"
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("8.8.8.8", 80))
+        return f"{probe.getsockname()[0]}:{cfg.port}"
+    finally:
+        probe.close()
+
+
+def _tcp_established(device: Device, port: int) -> bool:
+    table = device.shell("cat", "/proc/net/tcp", "/proc/net/tcp6", check=False)
+    needle = f":{port:04X}"
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and fields[3] == "01" and fields[2].endswith(needle):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 游戏输入
+# ---------------------------------------------------------------------------
+
+
+class Game:
+    def __init__(self, device: Device, *, chat_key: int = 50,
+                 slash_key: int = 76) -> None:
+        self.device = device
+        self.adb_keyboard = False
+        self.ime_before: str | None = None
+        self.connection_id: str | None = None
+        self.chat_key = chat_key
+        self.slash_key = slash_key
+
+    def prepare_ime(self) -> None:
+        self.ime_before = self.device.shell(
+            "settings", "get", "secure", "default_input_method", check=False
+        ).strip() or None
+        packages = self.device.shell("pm", "list", "packages", check=False)
+        if f"package:{ADB_IME_PACKAGE}" not in packages:
+            print("[SKIP] ADBKeyboard 未安装；只能发送 ASCII")
+            return
+        self.device.shell("ime", "enable", ADB_IME, check=False)
+        self.device.shell("ime", "set", ADB_IME, check=False)
+        current = self.device.shell(
+            "settings", "get", "secure", "default_input_method", check=False
+        ).lower()
+        self.adb_keyboard = "adbkeyboard" in current
+        if self.adb_keyboard:
+            print("[PASS] ADBKeyboard 已启用（CJK/emoji 可用）")
+        else:
+            print("[SKIP] ADBKeyboard 切换失败；只能发送 ASCII")
+
+    def restore_ime(self) -> None:
+        if self.ime_before:
+            with contextlib.suppress(Exception):
+                self.device.shell("ime", "set", self.ime_before, check=False)
+
+    def key(self, code: int) -> None:
+        self.device.shell("input", "keyevent", str(code))
+
+    def tap(self, point: tuple[int, int]) -> None:
+        self.device.shell("input", "tap", str(point[0]), str(point[1]))
+
+    def type_text(self, text: str) -> None:
+        if self.adb_keyboard:
+            encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            self.device.shell("am", "broadcast", "-a", "ADB_INPUT_B64",
+                              "--es", "msg", encoded)
+        else:
+            escaped = text.replace(" ", "%s")
+            self.device.shell("input", "text", escaped)
+
+    def submit(self, text: str, *, slash: bool) -> float:
+        """输入并回车，返回按下回车后的本地时间戳（首字延迟从这里起算）。"""
+        self.key(self.slash_key if slash else self.chat_key)
+        time.sleep(0.8)
+        self.type_text(text)
+        time.sleep(0.35)
+        self.key(66)
+        return time.time()
+
+
+# ---------------------------------------------------------------------------
+# 导航与连接
+# ---------------------------------------------------------------------------
+
+
+def _login_activity(device: Device) -> bool:
+    out = device.shell("dumpsys", "activity", "activities", check=False)
+    return "WebKitWebViewController" in out or "BrowserLaunchActivity" in out
+
+
+def _license_denied(device: Device) -> bool:
+    out = device.shell("logcat", "-d", "-t", "300", check=False)
+    return "MinecraftLicenseCheckerCallback: denied" in out
+
+
+def launch_game(device: Device) -> None:
+    device.shell("am", "force-stop", MCBE_PACKAGE, check=False)
+    time.sleep(1)
+    device.shell("monkey", "-p", MCBE_PACKAGE, "-c",
+                 "android.intent.category.LAUNCHER", "1", check=False)
+
+
+def enter_world(device: Device, cfg: Config, game: Game) -> None:
+    launch_game(device)
+    print(f"[INFO] 等待主菜单 {cfg.launch_wait:.0f}s")
+    time.sleep(cfg.launch_wait)
+    if _login_activity(device):
+        raise EnvBlocked(
+            "Minecraft 正在等待 Microsoft/Xbox 登录。Android 版进入世界必须登录；"
+            "请在设备上完成登录（或修复该 APK 的许可证校验）后重试。"
+        )
+    if _license_denied(device):
+        print("[WARN] logcat 出现 MinecraftLicenseCheckerCallback: denied；"
+              "若世界点不开，先修复许可证/登录。")
+    game.tap(cfg.play_button)
+    time.sleep(cfg.screen_wait)
+    game.tap(cfg.world_card)
+    print(f"[INFO] 等待世界加载 {cfg.world_wait:.0f}s")
+    time.sleep(cfg.world_wait)
+
+
+def connect_server(device: Device, cfg: Config, endpoint: str, game: Game) -> None:
+    host_port = cfg.port
+    deadline = time.monotonic() + cfg.enter_timeout
+    started = _iso_now()
+    attempt = 0
+    while time.monotonic() < deadline:
+        attempt += 1
+        if _tcp_established(device, host_port):
+            print(f"[PASS] 已连接 {endpoint}（第 {attempt} 次尝试）")
+            time.sleep(1.5)
+            game.connection_id = _latest_connection_id(started)
+            return
+        if _login_activity(device):
+            raise EnvBlocked("连接前弹出了 Xbox 登录页；请先完成登录。")
+        # 清空可能残留的聊天输入，再重新提交 /wsserver。
+        for _ in range(16):
+            game.key(67)
+        game.submit(f"wsserver {endpoint}", slash=True)
+        print(f"[INFO] 已发送 /wsserver {endpoint}（第 {attempt} 次），等待连接")
+        time.sleep(8)
+    raise EnvBlocked(
+        f"{cfg.enter_timeout:.0f}s 内没有连上 {endpoint}。常见原因：世界未进入、"
+        "Xbox 未登录、`/wsserver` 未执行。请确认世界已加载后加 --in-world 重试。"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 回复与延迟
+# ---------------------------------------------------------------------------
+
+
+def _log_dir() -> Path:
+    logging_cfg = load_json_config().get("logging") or {}
+    log_dir = Path(logging_cfg.get("log_dir") or "logs")
+    return log_dir if log_dir.is_absolute() else REPO_ROOT / log_dir
+
+
+def _raw_log_path() -> Path:
+    logging_cfg = load_json_config().get("logging") or {}
+    files = logging_cfg.get("files") or {}
+    return _log_dir() / (files.get("websocket_raw") or "websocket.log")
+
+
+def _latest_connection_id(since: str) -> str | None:
+    """从共享 app.log 找 ``since`` 之后最新的 connection_id。
+
+    Host 可能不是本脚本启动的，app.log 会被多个进程写入；用时间窗口取最新一条，
+    后续 tellraw 再按 connection_id 过滤，避免把用户并发聊天的回复算进延迟。
+    """
+    path = _log_dir() / "app.log"
+    if not path.exists():
+        return None
+    pattern = re.compile(
+        r"^(\S+) \[info\] connection_created \[[^\]]+\] connection_id=(\S+)"
+    )
+    found: str | None = None
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            match = pattern.match(line)
+            if match and match.group(1) >= since:
+                found = match.group(2)
+    return found
+
+
+def _iso_now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _events_since(path: Path, since: str) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    if not path.exists():
+        return events
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(item, dict):
+                continue
+            timestamp = item.get("timestamp")
+            if isinstance(timestamp, str) and timestamp >= since:
+                events.append(item)
+    return events
+
+
+def wait_reply(since: str, timeout: float,
+               quiet: float = 2.5,
+               connection_id: str | None = None) -> tuple[float, float, str, int] | None:
+    """返回 (首个 tellraw 时间, 最后一个 tellraw 时间, 文本, chunk 数)。
+
+    原始 websocket 日志只记录 outbound tellraw，没有 ``text.done``。首字用第一条
+    tellraw，总耗时用最后一个 chunk；连续 ``quiet`` 秒没有新 chunk 视为本轮结束。
+    传入 ``connection_id`` 时只统计该连接，避免把共享日志里其他玩家的回复算进来。
+    """
+    path = _raw_log_path()
+    start = time.monotonic()
+    first_ts: float | None = None
+    last_ts: float | None = None
+    last_change = start
+    text = ""
+    chunk_count = 0
+    while time.monotonic() - start < timeout:
+        tellraws = [event for event in _events_since(path, since)
+                    if event.get("event") == "websocket_response_sent"
+                    and event.get("command_type") == "tellraw"
+                    and (connection_id is None
+                         or event.get("connection_id") == connection_id)]
+        if tellraws:
+            stamps = [event.get("timestamp") for event in tellraws]
+            if all(isinstance(stamp, str) for stamp in stamps):
+                parsed = [datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+                          for stamp in stamps]  # type: ignore[union-attr]
+                text = "".join(str(event.get("command_line") or "") for event in tellraws)
+                chunk_count = max(chunk_count, len(tellraws))
+                if first_ts is None:
+                    first_ts = parsed[0]
+                if last_ts is None or parsed[-1] > last_ts:
+                    last_ts = parsed[-1]
+                    last_change = time.monotonic()
+        if (first_ts is not None and last_ts is not None
+                and time.monotonic() - last_change >= quiet):
+            return first_ts, last_ts, text, chunk_count
+        time.sleep(0.3)
+    if first_ts is None or last_ts is None:
+        return None
+    return first_ts, last_ts, text, chunk_count
+
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+
+
+def run_case(device: Device, game: Game, cfg: Config, case: str) -> dict[str, Any]:
+    slash = case.startswith("/")
+    out: dict[str, Any] = {"case": case, "status": FAIL}
+    if not game.adb_keyboard and any(ord(ch) > 127 for ch in case):
+        out["status"] = SKIP
+        out["detail"] = "ADBKeyboard 未安装，跳过 CJK"
+        print(f"[SKIP] {case} — ADBKeyboard 未安装")
+        return out
+    since = _iso_now()
+    t0 = game.submit(case[1:] if slash else case, slash=slash)
+    reply = wait_reply(since, cfg.reply_timeout, connection_id=game.connection_id)
+    if reply is None:
+        out["detail"] = f"{cfg.reply_timeout:.0f}s 内没有 tellraw 回复"
+        print(f"[FAIL] {case} — {out['detail']}")
+        return out
+    first_ts, last_ts, text, chunks = reply
+    if "请先登录" in text:
+        out["detail"] = "Host 返回未登录提示；换 --dev Host 或先 #登录"
+        print(f"[FAIL] {case} — {out['detail']}")
+        return out
+    first_ms = max(0.0, (first_ts - t0) * 1000)
+    total_ms = max(first_ms, (last_ts - t0) * 1000)
+    out.update({
+        "status": PASS,
+        "first_token_ms": round(first_ms, 1),
+        "total_ms": round(total_ms, 1),
+        "chunks": chunks,
+    })
+    print(f"[PASS] {case} — 首字 {first_ms:.0f}ms，总 {total_ms:.0f}ms")
+    return out
+
+
+def print_plan(cfg: Config) -> None:
+    print("计划：")
+    print(f"  serial       : {cfg.serial or cfg.adb_connect or '<第一个在线设备>'}"
+          f"{' (adb connect)' if cfg.adb_connect else ''}")
+    print(f"  host         : 0.0.0.0:{cfg.port}"
+          f"{' (复用已有)' if cfg.no_start_host else ''}")
+    print(f"  世界         : {cfg.world_name or '<唯一世界>'}")
+    build = "构建 + " if not cfg.skip_build and not cfg.skip_deploy else ""
+    deploy = "部署 + " if not cfg.skip_deploy else ""
+    print(f"  流程         : {build}{deploy}"
+          f"{'自动进世界 + ' if cfg.enter_world else ''}聊天")
+    print(f"  消息         : {cfg.messages}")
+    print(f"  证据目录     : {cfg.evidence_dir}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    cfg = build_config(argv)
+    if cfg.dry_run:
+        print_plan(cfg)
+        return 0
+    cfg.evidence_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        serial = resolve_serial(cfg)
+        device = Device(serial)
+        device.run("get-state", timeout=15)
+    except (EnvBlocked, SmokeError) as exc:
+        print(f"[BLOCKED] {exc}", file=sys.stderr)
+        return 2
+    print(f"[PASS] adb 设备 {serial}")
+
+    results: dict[str, Any] = {"serial": serial, "port": cfg.port,
+                               "cases": [], "deployed": {}}
+    host: Host | None = None
+    game: Game | None = None
+    try:
+        layout = detect_layout(device, cfg)
+        print(f"[PASS] 数据根 {layout.root} / 世界 {layout.world_name}")
+        results["world"] = layout.world_name
+        results["world_dir"] = layout.world_dir
+        if not cfg.skip_deploy:
+            results["deployed"] = deploy_packs(device, layout, cfg, cfg.evidence_dir)
+        elif not cfg.enter_world:
+            print("[SKIP] --in-world：跳过部署（避免改运行中的世界）；"
+                  "需要更新先跑 --deploy-only")
+        else:
+            print("[SKIP] development 包部署（--skip-deploy）")
+        if cfg.deploy_only:
+            print("[DONE] --deploy-only")
+            return 0
+
+        host = start_host(cfg, cfg.evidence_dir)
+        endpoint = prepare_endpoint(device, cfg)
+        print(f"[INFO] 游戏内连接地址 {endpoint}")
+
+        game = Game(device, chat_key=cfg.chat_key, slash_key=cfg.slash_key)
+        game.prepare_ime()
+        if cfg.enter_world:
+            enter_world(device, cfg, game)
+        else:
+            print("[INFO] --in-world：跳过启动/导航")
+        connect_server(device, cfg, endpoint, game)
+
+        for message in cfg.messages:
+            results["cases"].append(run_case(device, game, cfg, message))
+    except EnvBlocked as exc:
+        print(f"[BLOCKED] {exc}", file=sys.stderr)
+        results["blocked"] = str(exc)
+        return 2
+    except SmokeError as exc:
+        print(f"[FAIL] {exc}", file=sys.stderr)
+        results["error"] = str(exc)
+        return 1
+    finally:
+        if game is not None:
+            game.restore_ime()
+        if host is not None and not cfg.keep_host:
+            host.stop()
+        (cfg.evidence_dir / "results.json").write_text(
+            json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    if not results["cases"]:
+        print("[FAIL] 没有执行任何聊天用例", file=sys.stderr)
+        return 1
+    return 0 if all(case.get("status") == PASS for case in results["cases"]) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
