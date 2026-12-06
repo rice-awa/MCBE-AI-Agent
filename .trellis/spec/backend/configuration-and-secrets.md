@@ -4,36 +4,160 @@
 
 运行时配置分成两层：
 
-- `config.json` 保存普通应用配置，模板是 [`config.example.json`](../../../config.example.json)。服务启动和 `python cli.py info` 依赖它。
-- `.env` 保存密钥、密码等敏感值，模板是 [`.env.example`](../../../.env.example)。`config.json` 中通过 `${VAR}` 引用这些值；`.env` 和 `config.json` 都不提交。
+- `config.json` 保存普通应用配置，模板是 [`config.example.json`](../../../config.example.json)。
+- `.env` 保存密钥、密码等敏感值，模板是 [`.env.example`](../../../.env.example)。
+  `config.json` 中通过 `${VAR}` 引用这些值；`.env` 和 `config.json` 都不提交。
 
-[`config/settings.py`](../../../config/settings.py) 负责读取 JSON、加载 `.env`/进程环境变量、解析 `${VAR}`、校验必填路径并构造 Pydantic `Settings`。进程环境变量覆盖同名 dotenv 值，但普通配置不应因此迁移到新的 `.env` 字段。
+[`config/settings.py`](../../../config/settings.py) 负责读取 JSON、加载 `.env` / 进程环境
+变量、解析 `${VAR}`、校验必填路径并构造 Pydantic `Settings`。进程环境变量覆盖同名 dotenv
+值。所有配置模型默认 `extra="forbid"`：拼错的字段会在启动时失败，而不是被静默忽略。
+
+## Provider 实例
+
+`providers` 是命名实例字典：
+
+```json
+{
+  "providers": {
+    "default": "main",
+    "main": {
+      "protocol": "openai-chat-completions",
+      "model": "deepseek-v4-flash",
+      "api_key": "${DEEPSEEK_API_KEY}",
+      "base_url": "https://api.deepseek.com",
+      "timeout": 60,
+      "context_window": 128000,
+      "vendor": "deepseek"
+    }
+  }
+}
+```
+
+- `protocol` 只接受 `openai-chat-completions` / `openai-responses` /
+  `anthropic-messages` / `google-generate-content`。
+- 实例名只是身份；第三方服务通过 `base_url` 接入，不要用实例名拼 `vendor:model` 字符串。
+- `vendor` 是显式模型语义开关，目前只接受 `deepseek`，且只能用于 OpenAI 兼容协议；
+  它选择 pydantic-ai 内置的 `DeepSeekProvider`（自带思考字段与 `reasoning_content`
+  回传规则），不再手动传 ModelProfile；不按实例名或 `base_url` 猜测。旧 `profile`
+  字段不再接受。
+- `model: "deepseek-chat"` 不支持思考，配置校验阶段直接拒绝；使用
+  `deepseek-v4-flash` 等支持思考的模型。
+- `default` 必须指向一个存在的实例。
+- 旧版扁平 provider 字段（`deepseek_api_key` 等）不再接受，必须迁移为实例格式。
+
+## Agent 提示词与思考
+
+- `agent.system_prompt_file`（默认 `prompts/system.md`）指定系统提示词单文件，启动时读取
+  一次；文件缺失、不是文件或为空白时 `serve` 在监听前退出。旧 `agent.instructions` /
+  `agent.prompt_dir` 不再接受。
+- `agent.thinking` 接受 `true` / `false` / `minimal` / `low` / `medium` / `high` /
+  `xhigh` / `max`，映射到 pydantic-ai `ModelSettings.thinking`。
+- `agent.show_thinking` 默认 `false`；它只控制是否以灰色 tellraw 把思考内容输出到游戏内，
+  不参与模型请求，不发布诊断事件，也不改变 JSONL 中保存的消息。
+- `agent.thinking_summary` 默认 `null`，表示不传递该参数、交给 provider 默认；只有显式
+  `true` 时才请求可读思考摘要（映射到 `ModelSettings.thinking_summary`）。它不是界面显示
+  开关，与 `show_thinking` 相互独立。
+
+## Agent 世界与 Wiki 工具配置
+
+- `agent.wiki_base_url`（默认 `https://mcwiki.rice-awa.top`）必须以 `http://` 或
+  `https://` 开头；`wiki_timeout_seconds` 必须大于 0；`wiki_max_chars` 至少 500。
+  Wiki 服务不可用时工具返回 `unavailable`，不阻塞聊天。
+- `agent.command_denylist` 是宿主侧命令策略的唯一配置来源，默认沿用旧 SDK 列表。校验时
+  去除空白、统一小写并去掉前导 `/`；空白项会被拒绝。SDK 与 Addon 不做命令过滤。
+- 这两个配置由 `services/agent/application.py` 注入 `AgentDeps`；新增字段时同步更新
+  `config.example.json`、本文件与 `README.md` 的配置表。
+
+## Agent 工具开关
+
+- `agent.enabled_tools`（默认 `null`）与 `agent.disabled_tools`（默认 `[]`）是配置期工具
+  开关，改 `config.json` 后重启生效；不做游戏内运行时（按玩家）开关。
+- 解析规则：两者都为空时注册 `TOOL_REGISTRY` 中的全部工具；`disabled_tools` 从全集中剔除；
+  `enabled_tools` 存在时以它为准（`disabled_tools` 被忽略并记录 warning）；`enabled_tools`
+  为 `[]` 表示不注册任何工具。输出顺序按 `TOOL_REGISTRY` 顺序，不按配置书写顺序；重复项折叠。
+- Settings 只做形状规范化（条目必须是非空字符串，去首尾空白），**不**校验工具名是否存在，
+  以免 `config/` 反向依赖 `services/`。工具名由
+  `services/agent/tools/manager.py` 的 `ToolManager.from_settings` 在启动边界校验：未知工具名
+  抛 `ToolConfigurationError`（消息含字段名、未知名与全部可用名），`serve` 在监听前以非零码
+  退出。
+- 存在被禁用工具时，管理器给出一行"本次未启用"说明并追加到系统提示词；该字符串仍同时用于
+  Agent 构造与上下文预算。`prompts/system.md` 文件本身不改。
+
+## 游戏内命令树与聊天触发
+
+`minecraft` 配置使用层级 `command_tree`，不再接受扁平 `commands`：
+
+```json
+{
+  "minecraft": {
+    "command_tree": {
+      "login": {"aliases": ["#登录"], "type": "login", "usage": "<密码>"},
+      "ai": {
+        "aliases": ["AI", "Assistant"],
+        "type": "chat",
+        "usage": "<内容>",
+        "children": {
+          "chat": {"aliases": ["聊天", "chat", "聊"], "type": "chat"},
+          "conversation": {
+            "aliases": ["对话", "会话", "conversation", "conv"],
+            "type": "conversation",
+            "children": {
+              "new": {"aliases": ["new", "新建", "新"], "type": "conversation.new"},
+              "clear": {"aliases": ["clear", "清空", "清除"], "type": "conversation.clear"},
+              "resume": {"aliases": ["resume", "恢复", "切换", "switch"], "type": "conversation.resume"},
+              "list": {"aliases": ["list", "列表"], "type": "conversation.list"}
+            }
+          }
+        }
+      },
+      "model": {"aliases": ["切换模型"], "type": "switch_model"},
+      "help": {"aliases": ["帮助"], "type": "help"}
+    },
+    "chat_mentions": ["@ai", "＠ai"]
+  }
+}
+```
+
+- 节点 key 是稳定 ID，不参与匹配；`aliases` 必须是非空单 token。
+- `services/gateway/settings_map.py:compile_command_tree()` 递归展开
+  `根别名 × 子别名 × …`，按 `(-depth, -token_length)` 排序后交给 SDK
+  `CommandRegistry`；重复前缀在启动时抛错，不允许静默覆盖。
+- `type` 只允许 `SUPPORTED_COMMAND_TYPES`（login / chat / conversation /
+  conversation.new|clear|resume|list / switch_model / help）；旧 `template`、`variable`、
+  `mcp`、`broadcast`、`approve`、`run_command` 在编译期 warning 后跳过，不注册。
+- `chat_mentions` 中的任一标记在消息任意位置出现（大小写不敏感）即优先进入聊天，优先于
+  命令解析；清洗后为空则回复用法。
+
+## 认证 token 文件
+
+`storage.tokens_file` 使用按玩家名索引的 v2 格式：
+
+```json
+{"version": 2, "players": {"Alice": {"token": "...", "updated_at": "..."}}}
+```
+
+- 写入使用临时文件 + `os.replace` 原子替换。
+- 根为 list 的旧 `{uuid, token}` 格式记录 warning 后视为空，不迁移；升级后需要重新登录一次。
+- JWT payload 必须带 `sub=player_name`；校验签名、过期时间与 `sub`，并支持滑动续期。
 
 ## 新增配置字段
 
-新增普通配置时按以下顺序完成：
-
 1. 在 `config.example.json` 写入可运行的默认值和正确的嵌套路径。
 2. 在 `config/settings.py` 的对应 Pydantic 模型中声明类型、默认值和验证规则。
-3. 如果 Settings 会映射给 SDK，在 `services/gateway/settings_map.py` 中显式转换，保留 SDK 与宿主的边界。
-4. 增加 `tests/test_json_settings.py` 或相邻测试，覆盖默认值、缺失字段、环境变量引用和非法值。
-5. 在 `CLAUDE.md` / `README.md` 的配置表中补充用户可见字段；密钥只写变量名，不写真实值。
+3. 如果 Settings 会映射给 SDK，在 `services/gateway/settings_map.py` 中显式转换。
+4. 增加相邻测试，覆盖默认值、缺失字段、环境变量引用和非法值
+   （参考 [`tests/test_cli_config_validation.py`](../../../tests/test_cli_config_validation.py)）。
+5. 在 `README.md` / `CLAUDE.md` 的配置表中补充用户可见字段；密钥只写变量名。
 
-新增敏感字段只放 `.env.example` 和配置引用中，不要把 API key、JWT secret、WebSocket 密码、完整凭据或 token 写入 Python 默认值、日志、Trace 或审计记录。
+新增敏感字段只放 `.env.example` 和配置引用中，不要把 API key、JWT secret、WebSocket
+密码、完整凭据或 token 写入 Python 默认值或日志。
 
 ## 兼容和迁移
 
-- `addon.protocol.*` 是 deprecated/ignored 配置/文档镜像；运行时线协议固定为 MCBEWS/1，
-  所有 wire/schema/framing 值来自 SDK `0.2.1` manifest，旧 `mcbeai` 值不得重新启用旧协议。
-  兼容读取可以产生 deprecation 诊断，但不能覆盖 SDK profile。
-- `flow_control.ai_resp*` 等旧键如仍需读取，应在设置迁移边界映射到 `text_resp*`，不要让调用点同时维护两套字段。
-- 配置错误要在启动边界快速失败，并指出 JSON 路径和环境变量名；不要等到第一次聊天或第一次桥调用时才暴露缺失配置。
-
-参考测试：[`tests/test_json_settings.py`](../../../tests/test_json_settings.py)、[`tests/test_cli_config_validation.py`](../../../tests/test_cli_config_validation.py)、[`tests/test_gateway_settings_map.py`](../../../tests/test_gateway_settings_map.py)。
-
-## SDK 发布门禁
-
-Host 的依赖约束为 `mcbe-ws-sdk>=0.2.1,<0.3.0`。发布顺序必须是先合并/发布 SDK `v0.2.1` 并
-验证 PyPI wheel artifact，再合并 Host/Add-on；默认 root contract workflow 从构建 wheel 的
-隔离环境运行，不得用 nested editable checkout 掩盖缺失 API。真实 MCBE sender/source、ToolPlayer
-owner、Unicode/461 字节、长 session 与 approval 断线清理属于发布前手工 smoke，而非默认 pytest。
+- 配置错误要在启动边界快速失败，并指出 JSON 路径和环境变量名；不要等到第一次聊天才暴露
+  缺失配置。
+- 旧 `data/conversations`、Task Harness、Trace、MCP 等配置已删除；提供明确的未知字段错误
+  即可，不恢复兼容读取。
+- `mcbe-ws-sdk==0.4.0` 是当前依赖；发布门禁使用 `tools/check_sdk_wheel.py` 验证 wheel
+  metadata、MCBEWS/2 符号和已删除的 MCBEWS/1 符号，不得用 nested editable checkout 掩盖
+  缺失 API。

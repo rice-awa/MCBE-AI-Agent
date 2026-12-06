@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { buildAgentChatCommand, isUiTriggerItem } from "../../scripts/ui/commands";
+import { isUiTriggerItem } from "../../scripts/ui/commands";
 import { appendHistoryItem, clearHistory, getHistoryPage, summarizeHistoryItem } from "../../scripts/ui/history";
 import { createAgentUiStateV2, DEFAULT_AGENT_UI_SETTINGS_V2, DEFAULT_AGENT_UI_STATS } from "../../scripts/ui/state";
 import { loadAgentUiState, saveAgentUiState } from "../../scripts/ui/storage";
@@ -22,11 +22,9 @@ describe("agent ui state", () => {
       "mcbeai:ui_state": JSON.stringify({
         version: 1,
         settings: {
-          autoSaveHistory: false,
           maxHistoryItems: 20,
-          showToolEvents: false,
+          showToolEvents: true,
           responsePreviewLength: 80,
-          defaultDelivery: "scriptevent",
         },
         history: [
           {
@@ -50,7 +48,7 @@ describe("agent ui state", () => {
 
     const state = loadAgentUiState(player);
 
-    expect(state.settings.defaultDelivery).toBe("scriptevent");
+    expect(state.settings.showToolEvents).toBe(true);
     expect(state.conversations.default.history).toHaveLength(1);
     expect(state.conversations.default.history[0].role).toBe("user");
     expect(state.stats.openCount).toBe(3);
@@ -96,6 +94,39 @@ describe("agent ui state", () => {
     expect(state.stats.localHistoryCount).toBe(1);
   });
 
+  it("round-trips totalMessages and fills missing stats with defaults", () => {
+    const player = createFakePlayer({
+      "mcbeai:ui_state": JSON.stringify({
+        version: 2,
+        activeConversationId: "default",
+        conversations: [{ id: "default", shortLabel: "", title: "", history: [], lastActiveAt: 1 }],
+        conversationOrder: ["default"],
+        settings: {},
+        stats: { openCount: 4, totalMessages: 7 },
+      }),
+    });
+
+    const state = loadAgentUiState(player);
+
+    expect(state.stats.openCount).toBe(4);
+    expect(state.stats.totalMessages).toBe(7);
+    // Fields absent from the persisted object keep the defaults instead of
+    // being overwritten with `undefined`.
+    expect(state.stats.totalInputTokens).toBe(0);
+    expect(state.stats.roundTokensCombined).toBe(0);
+  });
+
+  it("round-trips the host numeric conversation id", () => {
+    const player = createFakePlayer();
+    const state = createAgentUiStateV2();
+    state.conversations.default.numericId = 2;
+
+    expect(saveAgentUiState(player, state).ok).toBe(true);
+    const loaded = loadAgentUiState(player);
+
+    expect(loaded.conversations.default.numericId).toBe(2);
+  });
+
   it("persists only the compact versioned UI state (v2)", () => {
     const player = createFakePlayer();
     const state = createAgentUiStateV2();
@@ -128,10 +159,6 @@ describe("agent UI commands", () => {
   it("only opens the UI for command blocks", () => {
     expect(isUiTriggerItem("minecraft:command_block")).toBe(true);
     expect(isUiTriggerItem("minecraft:compass")).toBe(false);
-  });
-
-  it("builds the existing chat command text from user input", () => {
-    expect(buildAgentChatCommand("  你好 AI  ")).toBe("AGENT 聊天 你好 AI");
   });
 });
 

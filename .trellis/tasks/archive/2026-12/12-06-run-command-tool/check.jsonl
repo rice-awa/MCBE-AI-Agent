@@ -1,0 +1,3 @@
+{"file": "spec/backend/error-handling.md", "reason": "核对命令被拒绝时不发送请求，发送前拒绝映射为 not_executed"}
+{"file": "spec/backend/configuration-and-secrets.md", "reason": "核对 denylist 配置的归一化与空项拒绝"}
+{"file": "spec/backend/quality-guidelines.md", "reason": "核对策略与命令通道的离线测试覆盖，包括分段绕过"}

@@ -1,0 +1,39 @@
+"""Agent 工具包：工具定义、共享依赖与工具管理器。
+
+按职责分模块：``deps``（``AgentDeps``）、``world``、``command``、``wiki``
+（工具实现）、``manager``（注册表与启用/禁用）。工具函数在
+``manager.TOOL_REGISTRY`` 登记，由 ``ToolManager`` 交给 ``build_agent``。
+"""
+
+from services.agent.tools.command import run_command
+from services.agent.tools.deps import AgentDeps
+from services.agent.tools.manager import (
+    TOOL_REGISTRY,
+    ToolConfigurationError,
+    ToolFunc,
+    ToolManager,
+    ToolSpec,
+)
+from services.agent.tools.wiki import wiki_get_page, wiki_search
+from services.agent.tools.world import (
+    find_entities,
+    get_inventory_snapshot,
+    get_look_block,
+    get_player_snapshot,
+)
+
+__all__ = [
+    "TOOL_REGISTRY",
+    "AgentDeps",
+    "ToolConfigurationError",
+    "ToolFunc",
+    "ToolManager",
+    "ToolSpec",
+    "find_entities",
+    "get_inventory_snapshot",
+    "get_look_block",
+    "get_player_snapshot",
+    "run_command",
+    "wiki_get_page",
+    "wiki_search",
+]

@@ -1,0 +1,12 @@
+{"file": ".trellis/spec/backend/session-and-identity.md", "reason": "按玩家认证、连接级与玩家级状态边界、会话隔离约束"}
+{"file": ".trellis/spec/backend/runtime-architecture.md", "reason": "Hook、HostBusiness、CommandHandlers、AgentApplication 的异步边界与所有权"}
+{"file": ".trellis/spec/backend/configuration-and-secrets.md", "reason": "command_tree、chat_mentions、token 文件路径与旧配置拒绝策略"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "流式失败、取消、超时的终态与失败数据回滚"}
+{"file": ".trellis/spec/backend/logging-and-observability.md", "reason": "部分输出、失败审计与日志脱敏"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "pytest、离线契约测试与相邻测试要求"}
+{"file": ".trellis/spec/addon/bridge-protocol.md", "reason": "host.session.request history/list/resume 契约与错误语义"}
+{"file": ".trellis/spec/addon/state-testing-and-build.md", "reason": "DDUI 状态同步、DynamicProperty 回退、Vitest 与构建"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Host、Addon、审计与命令树配置的跨层一致性检查"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "避免重复的命令解析、会话查询和 JSONL 读取逻辑"}
+{"file": "docs/audit-platform.md", "reason": "现有审计数据模型、API 和前端信息架构，作为会话视图改造基线"}
+{"file": "docs/development.md", "reason": "当前目录职责、命令/会话/审计文档更新范围"}

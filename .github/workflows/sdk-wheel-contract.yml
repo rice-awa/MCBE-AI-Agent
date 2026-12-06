@@ -6,7 +6,7 @@ on:
     paths:
       - ".github/workflows/sdk-wheel-contract.yml"
       - "requirements.txt"
-      - "tests/test_sdk_dependency.py"
+      - "tests/**"
       - "tools/check_sdk_wheel.py"
       - "docs/**"
       - "README*"
@@ -19,7 +19,7 @@ on:
     paths:
       - ".github/workflows/sdk-wheel-contract.yml"
       - "requirements.txt"
-      - "tests/test_sdk_dependency.py"
+      - "tests/**"
       - "tools/check_sdk_wheel.py"
       - "docs/**"
       - "README*"
@@ -30,9 +30,9 @@ on:
   workflow_dispatch:
     inputs:
       sdk_ref:
-        description: "SDK ref to build (release gate defaults to v0.2.1)"
+        description: "SDK ref to build (release gate defaults to v0.4.1)"
         required: false
-        default: "refs/tags/v0.2.1"
+        default: "refs/tags/v0.4.1"
 
 permissions:
   contents: read
@@ -50,13 +50,13 @@ jobs:
         uses: actions/checkout@v7
 
       # The SDK is a separate repository and is intentionally not installed
-      # from an editable checkout.  The v0.2.1 tag is a release gate: the Host
+      # from an editable checkout.  The v0.4.1 tag is a release gate: the Host
       # contract must stay red until that artifact is published by the SDK repo.
       - name: Checkout SDK release source
         uses: actions/checkout@v7
         with:
           repository: rice-awa/mcbe-ws-sdk
-          ref: ${{ inputs.sdk_ref || 'refs/tags/v0.2.1' }}
+          ref: ${{ inputs.sdk_ref || 'refs/tags/v0.4.1' }}
           path: mcbe-ws-sdk
 
       - name: Set up Python
@@ -81,9 +81,9 @@ jobs:
             --wheel "$SDK_DIST"/*.whl \
             --source-root "$GITHUB_WORKSPACE"
 
-      - name: Run public, codec and Host-facing contract tests
+      - name: Run Host test suite against the built SDK wheel
         shell: bash
         run: |
           set -euo pipefail
           CONTRACT_VENV="$RUNNER_TEMP/mcbe-host-contract"
-          "$CONTRACT_VENV/bin/python" -m pytest -q tests/test_sdk_dependency.py
+          "$CONTRACT_VENV/bin/python" -m pytest -q tests

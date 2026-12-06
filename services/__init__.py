@@ -1,5 +1,4 @@
-"""服务层模块"""
+"""服务层模块。
 
-from . import agent, auth, gateway
-
-__all__ = ["agent", "auth", "gateway"]
+子包按需导入，避免无关依赖在导入一个子模块时被连带加载。
+"""

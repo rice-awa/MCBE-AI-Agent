@@ -2,98 +2,95 @@
 
 ## 主链路
 
-当前服务端的主链路是：
-
 ```text
-Minecraft /wsserver
-  → mcbe-ws-sdk McbeServerFacade
-  → services/gateway/hook.py
-  → MessageBroker（入站 PriorityQueue）
-  → AgentWorker
-  → PydanticAI Agent / tools / AddonBridgeService
-  → MessageBroker（按 connection_id 的响应队列）
-  → BrokerResponseBridge
-  → McbeOutboundDelivery / McbewsV1Delivery
-  → Minecraft tellraw、scriptevent 或 mcbews:text_resp
+Minecraft /wsserver（原生聊天或 DDUI）
+  → mcbe-ws-sdk McbeServer（MCBEWS/2：negotiate_v2 / packet_v2 / stream/1）
+  → services/gateway/hook.py（五个连接钩子）
+  → HostCommandHandlers（游戏内命令）或 HostBusiness（host.* 业务方法）
+  → AgentApplication.submit(...)（只入队，立即返回 SubmitResult）
+  → 每玩家串行队列 → run_agent(...)（Pydantic AI run_stream_events）
+  → EventSink（TextDelta / ToolStatus / RunCompleted / RunFailed）
+  → services/gateway/delivery.py（合并增量、按句/长度刷新）
+  → McbeOutboundDelivery / tellraw + host.events 流
 ```
 
-`services/gateway/server.py` 是组装点：创建 SDK settings、Addon bridge、命令注册表、会话存储、响应桥、Hook 和 Sink，然后启动 Facade 生命周期。新增组件应接入已有组装点，不要在业务模块中另起一套 WebSocket 服务。
+`services/gateway/server.py` 是组装点：创建 SDK settings、`V2Bridge`、命令注册表、
+`HostSessionStore`、`EventBusRegistry`、`V2SnapshotGateway`、Hook、Sink 和 `HostBusiness`，
+然后启动 `McbeServer` 生命周期。新增组件应接入已有组装点，不要在业务模块中另起一套
+WebSocket 服务。
 
-## 入站与 Worker
+## 钩子与业务方法
 
-- `HostConnectionHook` 负责连接生命周期、事件识别和命令路由。钩子内不得等待 LLM 请求或 Addon bridge RTT；耗时工作应入 `MessageBroker`，或用 `asyncio.create_task` 启动受控后台任务。
-- `MessageBroker.submit_request()` 把请求包装为带优先级和序号的 `QueueItem`；`AgentWorker` 负责消费、按玩家获取锁、调用 Agent 并将响应送回连接队列。
-- 队列是 WebSocket 与 Agent 的解耦边界。不要从 Hook 直接调用 Agent，也不要让 Agent 直接持有 WebSocket 连接对象。
-- Worker 和 Gateway 都有幂等的 start/stop 逻辑；停止时要取消任务、等待取消完成，并清理 session、pending command、bridge loop、Addon client 和 Broker connection。
-- 单次 Agent 执行（`_execute_single_request`）已从 `AgentWorker` 生命周期中独立。`AgentWorker` 只负责队列消费、按玩家取锁、提交执行上下文，并基于 `ExecutionResult` 决定收尾动作（终态追踪、标题生成）。执行核心（模型获取、流式处理、工具调用、审批挂起、异常/取消/超时处理、历史提交）收敛到 `_execute_single_request` 单一观察入口。
+- `HostConnectionHook` 实现 `on_connected` / `on_disconnected` / `on_player_message` /
+  `on_command_response` / `on_error`。钩子内不得等待 LLM 或桥 RTT；耗时工作交给
+  `AgentApplication.submit`（入队）或 `asyncio.create_task` 启动的受控后台任务。
+- `HostBusiness` 注册三个 MCBEWS/2 业务入口：
+  `host.chat.submit`、`host.session.request`（能力请求）与 `host.events`（stream/1）。
+  处理器只做身份校验、参数校验与入队，绝不 await 模型。
+- `on_disconnected` 取消该连接的 Agent 任务、关闭事件总线并移除会话；停止时还要取消
+  后台任务并等待清理完成。
 
-### ExecutionResult 契约
+## AgentApplication 契约
 
-`ExecutionResult`（`services/agent/worker.py`）是 `_execute_single_request` 与 `_process_request_locked` 之间的返回值契约：
+`services/agent/application.py` 的 `AgentApplication` 是 Gateway 与 Agent 的唯一边界：
 
-```python
-@dataclass
-class ExecutionResult:
-    status: Literal[
-        "success",           # 正常完成，含空内容（无输出）
-        "approval_pending",  # 工具审批挂起，含 pending_tool_call_id
-        "partial",           # 异常中断但部分内容已保存
-        "timeout",           # 流结束无 is_complete 且无内容
-        "cancelled",         # asyncio.CancelledError
-        "exception",         # 不可恢复异常，含 error_type（如 "mcp_timeout"）
-        "disconnected",      # 连接断开（预留，尚无代码路径产生）
-    ]
-    content: str = ""
-    pending_tool_call_id: str | None = None
-    tool_call_id: str | None = None
-    error_type: str | None = None
-```
+- `submit(connection_id, player_name, text, sink, provider_name=None)` 返回
+  `SubmitResult`（`ok` / `busy` / `rejected(reason)`）。它只入队；同一玩家串行，不同玩家
+  可并发。上下文始终开启，没有 `context_enabled` 参数。
+- `ensure_session(connection_id, player_name)` 在第一次交互时创建新会话，返回
+  `conversation_id`；新连接不继承旧会话，`active_conversation_id` 初始为 `None`。
+- 每次会话切换分配 generation token。切换/清除对话、取消或断线后，旧任务的结果会被丢弃，
+  不能写回新对话。
+- 运行结果通过 `EventSink` 推送 `TextDelta` / `ToolStatus` / `RunCompleted` / `RunFailed`。
+- `session(...)` 只处理 `list` / `new` / `clear` / `resume` / `history`，返回
+  `SessionResult`；`resume` 接受完整 conversation id 或数字 ID。`save` / `restore` /
+  `delete` / `status` / `saved` / `switch` 已删除。
+- 成功轮次先追加 JSONL，再发 `text.done`；失败/超时/取消不追加。
+- `cancel_connection` / `cancel_player` / `active_conversation` / `shutdown` 管理生命周期，
+  并按连接+玩家清理 active 会话。
 
-`_process_request_locked` 根据 `result.status` 分发收尾：
-- `success` → 终态成功追踪
-- `approval_pending` → `trace.suspended`（挂起追踪）
-- `partial` → 已保存部分结果，`trace.failed`
-- `timeout` / `cancelled` / `exception` / `disconnected` → `trace.failed` 或 `trace.cancelled`
+## Agent 运行契约
 
-`_execute_single_request` 内部不直接调用 `trace` 或审计；所有横切收尾由 `_process_request_locked` 在收到 `ExecutionResult` 后统一执行。
+`services/agent/agent_core.py`：
 
-参考实现：[`core/queue.py`](../../../core/queue.py)、[`services/agent/worker.py`](../../../services/agent/worker.py)（`ExecutionResult`、`_execute_single_request`、`_process_request_locked`）、[`services/gateway/hook.py`](../../../services/gateway/hook.py)、[`services/gateway/server.py`](../../../services/gateway/server.py)。
+- `build_agent(settings, *, instructions, tools)` 构造 `Agent[AgentDeps, str]`：instructions、
+  工具集合（来自 `ToolManager.functions()`）、重试次数；instructions 由
+  `services/agent/prompts.py` 在启动时从 `agent.system_prompt_file` 指定的单个文件加载一次，
+  `AgentApplication` 再把管理器的"本次未启用"说明（如果有）拼到同一字符串后面，Agent 构造与
+  上下文裁剪共用这一份文本。工具定义在 `services/agent/tools/` 包内，由 `TOOL_REGISTRY`
+  登记，新增工具沿用相同契约（宿主绑定身份、结构化结果、区分失败与结果未知）。
+- `run_agent(...)` 使用 `agent.run_stream_events(...)`，每次运行创建独立的 `UsageLimits`。
+  只有最终 `AgentRunResultEvent` 算成功；取消、超时、usage limit 和异常分别映射到明确的
+  `RunOutcome` 终止状态，不得伪造成成功。`agent.show_thinking` 开启时思考增量映射为
+  `ThinkingDelta`，只交给 Gateway 的游戏内 tellraw，不发布 DDUI 事件。
+- 上下文在运行前由 `services/agent/context.py` 整轮裁剪：保留 tool-call/result 配对，
+  至少保留最新一轮；预算 = `context_window - context_output_reserve_tokens - instructions`。
+  `Model.count_tokens` 可用时使用真实计数，否则使用保守估算；不做自动摘要。
 
 ## SDK 适配边界
 
-`mcbe-ws-sdk` 拥有 WebSocket 生命周期、mcbews v1 线协议、下行分片和 delivery。宿主仓库只在 `services/gateway/` 实现业务适配：命令处理、会话映射、Broker 响应转换和配置映射。
+`mcbe-ws-sdk` 拥有 WebSocket 生命周期、MCBEWS/2 编解码、协商、流分片和 delivery。宿主
+只在 `services/gateway/` 实现业务适配。
 
-SDK manifest 分别定义兼容线 `MCBEWS/1`、capability request schema `2`、session schema `1`、
-text response framing `1` 和 DDUI persistence `2`；这些版本轴不能混用。Session response 是
-单帧原子消息，超过实测 command budget 时由 SDK 编码 `SESSION_RESPONSE_TOO_LARGE`，不得走通用
-分片器。`commandLine` 的默认 `461` 字节是 empirical 兼容预算，不是官方上限。
+- 长文本发送统一经过 `services/gateway/delivery.py` 或 SDK `McbeOutboundDelivery`。
+- 不在调用点重新计算 `commandLine` 字节预算，不复制 tellraw / scriptevent 分片逻辑。
+- `command_line_byte_budget=461` 是 empirical 兼容预算，不是官方上限。
+- 不直接修改安装的 SDK 源码；SDK 契约不足时在独立 SDK 仓库形成变更并发布，再升级主仓库依赖。
 
-- 长文本发送统一经过 `BrokerResponseBridge` 或 SDK 的 `McbeOutboundDelivery` / `McbewsV1Delivery`。
-- 不在调用点重新计算 `commandLine` 字节预算，不复制 tellraw、scriptevent 或 `text_resp` 分片逻辑。
-- 不直接修改安装的 SDK 源码；若 SDK 契约确实不足，应形成独立 SDK 变更并在本仓库更新依赖/适配测试。
+## 世界工具链路
 
-### Python → Addon Token 用量契约
+`get_player_snapshot` 由 Addon 以 `registerCapability` 注册，Host 通过
+`V2SnapshotGateway` 调用 `server.v2.request(...)`。`get_look_block`、
+`get_inventory_snapshot`、`find_entities` 与 `run_world_command` 由
+`V2WorldGateway` 调用；其中服务端命令走 `ConnectionState.command_client`，Addon
+命令走 `server.v2.request("run_world_command", ...)`。结果必须区分
+`ok` / `unavailable` / `not_executed` / `failed` / `unknown` 等状态，并原样交给模型，
+不要预格式化成聊天文本。
 
-`BrokerResponseBridge._ai_sync` 在出口处把 PydanticAI 的完整 usage dict（含 `cache_*`/`details`/`requests` 等字段，
-约 286 字节）精磨为 addon 所需的 compact 格式 `{"i": <input_tokens>, "o": <output_tokens>}`
-（约 17 字节），再传给 `McbewsV1Delivery.send_response(usage=compact_usage)`。
+命令策略在宿主工具层执行：`services/agent/command_policy.py` 读取
+`agent.command_denylist`，命中时不发送请求。SDK 与 Addon 不做命令过滤。
 
-关键约束：
-- **出口精磨**：精简发生在 `broker_bridge._ai_sync`，不改变 `worker.py` 的 usage 结构（trace/audit/日志仍需完整 usage）。
-- **兼容 None**：usage 为 None 或缺 `input_tokens`/`output_tokens` 字段时，`u` 字段不写入 frame（`send_response(usage=None)`）。
-- **别名兼容**：同时检查 `input_tokens`/`request_tokens` 和 `output_tokens`/`response_tokens` 两套字段名。
-- **SDK 交付**：SDK `encode_text_response_commands` 的 `encode_frame` 闭包在 `index == total` 时把 `usage` 写入 `frame["u"]`，
-  确保 token 统计在最后一帧到达。
-- **Byte budget**：compact 格式 17 字节 vs 完整格式 286 字节，消除了长 `conversation_id` 场景下
-  `mcbews:text_resp` 最后一帧超 461 字节预算的风险。
-- 若未来 addon 需要更多 token 字段（如 `cache_read_tokens`），应扩展 compact 格式而非回退到完整 dict。`_compact_usage` 在 `broker_bridge.py` 是模块级独立函数，便于增强。
-
-实现参考：`services/gateway/broker_bridge.py` `_compact_usage()`。
-
-审批仍复用 `mcbews:text_resp` 的 `role="approval"`，但必须显式携带 `player_name`、
-`conversation_id` 和 approval correlation；未知 role 在进入 history 前拒绝。发送 approval frame
-的辅助 task 必须按 connection 跟踪，并在 `BrokerResponseBridge.stop()`/断线时取消、等待和清理。
-
-## Harness、审计和 Trace
-
-运行时 Harness 的工具提示、审批/拒绝、工具审计和 Trace 属于 Agent 运行路径的横切能力：工具定义在 `services/agent/tools.py`，执行与审批在 `services/agent/harness/`，事件记录在 `services/agent/trace.py`。它们不能改变工具的成功/失败语义来"顺便记录日志"；写入失败应降级为计数或告警而不阻塞主路径。
+参考实现：[`services/gateway/server.py`](../../../services/gateway/server.py)、
+[`services/gateway/business.py`](../../../services/gateway/business.py)、
+[`services/agent/application.py`](../../../services/agent/application.py)、
+[`services/agent/agent_core.py`](../../../services/agent/agent_core.py)。

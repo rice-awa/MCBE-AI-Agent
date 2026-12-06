@@ -1,0 +1,4 @@
+{"file": ".trellis/tasks/12-06-audit-trajectory-ui/prd.md", "reason": "验收标准 AC1-AC10，逐条核对"}
+{"file": ".trellis/tasks/12-06-audit-trajectory-ui/design.md", "reason": "§7 动效规范与 §4 API 契约是检查依据"}
+{"file": "tools/audit/web/src/types.ts", "reason": "契约漂移检查：后端返回与前端类型是否一致"}
+{"file": "docs/audit-platform.md", "reason": "文档是否与改造后的信息架构 / API / 数据模型一致"}

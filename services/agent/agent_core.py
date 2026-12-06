@@ -1,0 +1,478 @@
+"""Pydantic AI Agent 内核。
+
+只使用 Pydantic AI 的 Core API：静态短指令、工具集合、``run_stream_events``。
+成功只由最终的 ``AgentRunResultEvent`` 决定；早到的文本或流结束都不算成功。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from pydantic_ai import (
+    Agent,
+    AgentRunResult,
+    AgentRunResultEvent,
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
+    ModelSettings,
+    PartDeltaEvent,
+    PartStartEvent,
+    TextPart,
+    TextPartDelta,
+    ThinkingPart,
+    ThinkingPartDelta,
+    UsageLimits,
+)
+from pydantic_ai.exceptions import AgentRunError, ModelHTTPError, UsageLimitExceeded
+from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models import Model
+
+from config.settings import Settings
+from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
+from services.agent.tools import AgentDeps, ToolManager
+
+logger = logging.getLogger(__name__)
+
+#: 步骤级审计回调：``(event_type, payload)``，同步、不 await、不抛异常。
+AuditStepSink = Callable[[str, Mapping[str, Any]], None]
+
+#: 思考 / 正文增量合并窗口（秒）；避免每个 token 一条审计事件。
+STEP_TEXT_FLUSH_SECONDS = 0.15
+
+#: 单调时钟；测试里可以替换成假时钟验证合并窗口。
+_monotonic = time.monotonic
+
+
+@dataclass(slots=True)
+class RunOutcome:
+    """一次 Agent 运行的唯一终态。"""
+
+    success: bool
+    text: str = ""
+    usage: dict[str, int] = field(default_factory=lambda: {"i": 0, "o": 0})
+    messages: list[ModelMessage] = field(default_factory=list)
+    error_code: str | None = None
+    error_message: str | None = None
+    partial_text: str = ""
+
+    @classmethod
+    def failed(
+        cls, code: str, message: str, partial_text: str = ""
+    ) -> RunOutcome:
+        return cls(
+            success=False,
+            error_code=code,
+            error_message=message,
+            partial_text=partial_text,
+        )
+
+
+AGENT_NAME = "mcbe-ai-agent"
+
+
+def build_agent(
+    settings: Settings, *, instructions: str, tools: ToolManager
+) -> Agent[AgentDeps, str]:
+    """构造无状态 Agent；Model 与运行期设置都在每次运行传入。
+
+    工具集合完全由 ``ToolManager`` 给出；本函数不维护工具清单。
+    """
+
+    return Agent(
+        name=AGENT_NAME,
+        deps_type=AgentDeps,
+        output_type=str,
+        instructions=instructions,
+        tools=tools.functions(),
+        retries=settings.agent.agent_retries,
+    )
+
+
+def sanitize_error(exc: BaseException) -> str:
+    """把异常压成不含 key、鉴权头或响应正文的短消息。"""
+
+    if isinstance(exc, ModelHTTPError):
+        return f"模型请求失败：HTTP {exc.status_code}"
+    if isinstance(exc, UsageLimitExceeded):
+        return "本轮请求次数或工具调用次数超过限制"
+    if isinstance(exc, TimeoutError):
+        return "本次运行超时"
+    if isinstance(exc, AgentRunError):
+        return "模型调用失败"
+    return f"内部错误：{type(exc).__name__}"
+
+
+_TOOL_DETAIL_MAX_CHARS = 60
+#: 工具执行通道：``run_command`` 的 ``executor`` 是权威来源，其余按已注册工具名归类。
+_HTTP_TOOL_NAMES = frozenset({"wiki_search", "wiki_get_page"})
+_ADDON_TOOL_NAMES = frozenset(
+    {
+        "get_player_snapshot",
+        "get_look_block",
+        "get_inventory_snapshot",
+        "find_entities",
+    }
+)
+
+
+def _tool_channel(name: str, args: object) -> str | None:
+    if isinstance(args, dict):
+        executor = args.get("executor")
+        if isinstance(executor, str) and executor in ("server", "addon"):
+            return executor
+    if name in _HTTP_TOOL_NAMES:
+        return "http"
+    if name in _ADDON_TOOL_NAMES:
+        return "addon"
+    return None
+
+
+def _tool_args_detail(part: object) -> str | None:
+    """把一个工具调用的参数压成单行紧凑 JSON，过长时截断。"""
+    args = getattr(part, "args", None)
+    if isinstance(args, dict):
+        text = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+    elif isinstance(args, str):
+        text = args.strip()
+        if not text:
+            return None
+        with contextlib.suppress(json.JSONDecodeError):
+            text = json.dumps(
+                json.loads(text), ensure_ascii=False, separators=(",", ":")
+            )
+    else:
+        return None
+    if not text or text == "{}":
+        return None
+    if len(text) > _TOOL_DETAIL_MAX_CHARS:
+        text = text[:_TOOL_DETAIL_MAX_CHARS].rstrip() + "…"
+    return text
+
+
+def _coerce_text(output: object) -> str:
+    if output is None:
+        return ""
+    return output if isinstance(output, str) else str(output)
+
+
+async def _emit(sink: EventSink | None, event: object) -> None:
+    if sink is None:
+        return
+    try:
+        await sink(event)  # type: ignore[arg-type]
+    except Exception:  # noqa: BLE001 - 呈现失败不改变运行终态
+        return
+
+
+def _audit_emit(
+    audit: AuditStepSink | None, event_type: str, payload: Mapping[str, Any]
+) -> None:
+    """把一条步骤级事件交给审计回调；同步、绝不抛异常。"""
+
+    if audit is None:
+        return
+    try:
+        audit(event_type, payload)
+    except Exception:  # noqa: BLE001 - 审计不能让 Agent 轮次失败
+        logger.debug("audit_step_event_failed type=%s", event_type, exc_info=True)
+
+
+def _audit_args(part: object) -> Any:
+    """工具参数：dict 原样给，JSON 字符串尽量解析成对象。"""
+
+    args = getattr(part, "args", None)
+    if isinstance(args, str):
+        text = args.strip()
+        if text:
+            with contextlib.suppress(json.JSONDecodeError):
+                return json.loads(text)
+        return args or None
+    return args
+
+
+def _audit_result(part: object) -> Any:
+    content = getattr(part, "content", None)
+    if isinstance(content, str):
+        text = content.strip()
+        if text and text[0] in "[{":
+            with contextlib.suppress(json.JSONDecodeError):
+                return json.loads(text)
+    return content
+
+
+class _StepTextBuffer:
+    """按 ~150ms 合并思考 / 正文增量，避免每个 token 一条审计事件。"""
+
+    def __init__(self, audit: AuditStepSink | None) -> None:
+        self._audit = audit
+        self._pending: dict[tuple[str, int], list[str]] = {}
+        self._last_flush = _monotonic()
+
+    def add(self, kind: str, index: int, delta: str) -> None:
+        if self._audit is None or not delta:
+            return
+        self._pending.setdefault((kind, index), []).append(delta)
+        now = _monotonic()
+        if now - self._last_flush >= STEP_TEXT_FLUSH_SECONDS:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self._pending:
+            return
+        self._last_flush = _monotonic()
+        pending, self._pending = self._pending, {}
+        for (kind, index), chunks in pending.items():
+            _audit_emit(
+                self._audit,
+                "step.text",
+                {"kind": kind, "index": index, "delta": "".join(chunks)},
+            )
+
+
+async def run_agent(
+    agent: Agent[AgentDeps, str],
+    *,
+    model: Model,
+    model_settings: ModelSettings | None,
+    prompt: str,
+    history: Sequence[ModelMessage],
+    deps: AgentDeps,
+    settings: Settings,
+    sink: EventSink | None,
+    player_name: str = "",
+    conversation_id: str = "",
+    response_id: str = "",
+    provider_name: str = "",
+    audit: AuditStepSink | None = None,
+) -> RunOutcome:
+    """流式运行一次 Agent，返回唯一终态。
+
+    每轮使用独立的 ``UsageLimits``，不把跨轮累计用量当作单轮预算。
+
+    ``audit`` 是可选的步骤级审计回调（同步、不 await、不抛异常）；审计关闭时为
+    ``None``，事件循环里直接跳过，不影响产品路径。
+    """
+
+    metadata: dict[str, str] = {}
+    if player_name:
+        metadata["player_name"] = player_name
+    if provider_name:
+        metadata["provider_instance"] = provider_name
+
+    final: AgentRunResult[str] | None = None
+    streamed: list[str] = []
+    text_buffer = _StepTextBuffer(audit)
+    think_index = 0
+    tool_started_at: dict[str, float] = {}
+
+    def _capture(text: str) -> None:
+        if text:
+            streamed.append(text)
+
+    def _audit_error(code: str, message: str) -> None:
+        _audit_emit(
+            audit, "step.error", {"code": code, "message": message, "t0": time.time()}
+        )
+
+    try:
+        async with agent.run_stream_events(
+            prompt,
+            message_history=list(history),
+            deps=deps,
+            model=model,
+            model_settings=model_settings,
+            # 让 Logfire 的 trace 与宿主 response_id / 会话一一对应，便于审计。
+            run_id=response_id or None,
+            conversation_id=conversation_id or None,
+            metadata=metadata or None,
+            usage_limits=UsageLimits(
+                request_limit=settings.agent.request_limit,
+                tool_calls_limit=settings.agent.tool_calls_limit,
+            ),
+            timeout=settings.agent.run_timeout,
+        ) as events:
+            async for event in events:
+                if isinstance(event, PartStartEvent):
+                    part = getattr(event, "part", None)
+                    if isinstance(part, ThinkingPart):
+                        # 每个 thinking part 占一个序号（与轨迹 think 行的 index 一致），
+                        # 即使起始内容为空也要推进，否则后续增量会挂到上一个 part。
+                        index = think_index
+                        think_index += 1
+                        if part.content:
+                            # 审计不跟随 show_thinking：思考增量始终入库，界面自己
+                            # 决定是否展示（思考默认不输出到游戏内）。
+                            text_buffer.add("thinking", index, part.content)
+                            if settings.agent.show_thinking:
+                                await _emit(
+                                    sink,
+                                    ThinkingDelta(
+                                        player_name=player_name,
+                                        conversation_id=conversation_id,
+                                        response_id=response_id,
+                                        text=part.content,
+                                    ),
+                                )
+                    elif isinstance(part, TextPart) and part.content:
+                        _capture(part.content)
+                        text_buffer.add("text", 0, part.content)
+                        await _emit(
+                            sink,
+                            TextDelta(
+                                player_name=player_name,
+                                conversation_id=conversation_id,
+                                response_id=response_id,
+                                text=part.content,
+                            ),
+                        )
+                elif isinstance(event, PartDeltaEvent):
+                    delta = getattr(event, "delta", None)
+                    if isinstance(delta, ThinkingPartDelta) and delta.content_delta:
+                        text_buffer.add("thinking", max(0, think_index - 1), delta.content_delta)
+                        if settings.agent.show_thinking:
+                            await _emit(
+                                sink,
+                                ThinkingDelta(
+                                    player_name=player_name,
+                                    conversation_id=conversation_id,
+                                    response_id=response_id,
+                                    text=delta.content_delta,
+                                ),
+                            )
+                    elif isinstance(delta, TextPartDelta) and delta.content_delta:
+                        _capture(delta.content_delta)
+                        text_buffer.add("text", 0, delta.content_delta)
+                        await _emit(
+                            sink,
+                            TextDelta(
+                                player_name=player_name,
+                                conversation_id=conversation_id,
+                                response_id=response_id,
+                                text=delta.content_delta,
+                            ),
+                        )
+                elif isinstance(event, FunctionToolCallEvent):
+                    part = getattr(event, "part", None)
+                    tool_name = getattr(part, "tool_name", "")
+                    call_id = getattr(part, "tool_call_id", "") or ""
+                    args = _audit_args(part)
+                    started = time.time()
+                    if call_id:
+                        tool_started_at[call_id] = started
+                    text_buffer.flush()
+                    _audit_emit(
+                        audit,
+                        "step.tool_started",
+                        {
+                            "tool": tool_name,
+                            "call_id": call_id or None,
+                            "channel": _tool_channel(tool_name, args),
+                            "args": args,
+                            "t0": started,
+                        },
+                    )
+                    await _emit(
+                        sink,
+                        ToolStatus(
+                            player_name=player_name,
+                            conversation_id=conversation_id,
+                            response_id=response_id,
+                            tool_name=tool_name,
+                            state="started",
+                            detail=_tool_args_detail(part),
+                        ),
+                    )
+                elif isinstance(event, FunctionToolResultEvent):
+                    part = getattr(event, "part", None)
+                    # RetryPromptPart 没有 outcome：审计按失败记，游戏内呈现保持
+                    # 既有语义（缺省视为 success）。
+                    raw_outcome = getattr(part, "outcome", None)
+                    outcome = raw_outcome or "success"
+                    tool_name = getattr(part, "tool_name", "")
+                    call_id = getattr(part, "tool_call_id", "") or ""
+                    finished = time.time()
+                    started = tool_started_at.pop(call_id, finished)
+                    text_buffer.flush()
+                    _audit_emit(
+                        audit,
+                        "step.tool_finished",
+                        {
+                            "tool": tool_name,
+                            "call_id": call_id or None,
+                            "outcome": "success" if raw_outcome == "success" else "failed",
+                            "duration_ms": max(0.0, (finished - started) * 1_000),
+                            "t0": started,
+                            "t1": finished,
+                            "result": _audit_result(part),
+                        },
+                    )
+                    await _emit(
+                        sink,
+                        ToolStatus(
+                            player_name=player_name,
+                            conversation_id=conversation_id,
+                            response_id=response_id,
+                            tool_name=tool_name,
+                            state="completed" if outcome == "success" else "failed",
+                        ),
+                    )
+                elif isinstance(event, AgentRunResultEvent):
+                    final = event.result
+    except asyncio.CancelledError:
+        # 取消语义交给任务所有者；调用方据此决定是否发 RunFailed。
+        text_buffer.flush()
+        _audit_error("CANCELLED", "本次请求已取消")
+        raise
+    except TimeoutError:
+        text_buffer.flush()
+        _audit_error("TIMEOUT", "本次运行超时")
+        return RunOutcome.failed("TIMEOUT", "本次运行超时", "".join(streamed))
+    except UsageLimitExceeded:
+        text_buffer.flush()
+        _audit_error("USAGE_LIMIT", "本轮请求次数或工具调用次数超过限制")
+        return RunOutcome.failed(
+            "USAGE_LIMIT",
+            "本轮请求次数或工具调用次数超过限制",
+            "".join(streamed),
+        )
+    except Exception as exc:  # noqa: BLE001 - 统一转为脱敏终态
+        text_buffer.flush()
+        message = sanitize_error(exc)
+        _audit_error("LLM_ERROR", message)
+        return RunOutcome.failed("LLM_ERROR", message, "".join(streamed))
+    finally:
+        text_buffer.flush()
+
+    if final is None:
+        _audit_error("NO_RESULT", "模型流结束但没有最终结果")
+        return RunOutcome.failed(
+            "NO_RESULT", "模型流结束但没有最终结果", "".join(streamed)
+        )
+
+    return RunOutcome(
+        success=True,
+        text=_coerce_text(final.output),
+        usage={
+            "i": int(final.usage.input_tokens or 0),
+            "o": int(final.usage.output_tokens or 0),
+        },
+        messages=list(final.new_messages()),
+        partial_text="".join(streamed),
+    )
+
+
+__all__ = [
+    "AgentDeps",
+    "AuditStepSink",
+    "RunOutcome",
+    "build_agent",
+    "run_agent",
+    "sanitize_error",
+]

@@ -4,98 +4,236 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-MCBE AI Agent 是一个 Minecraft Bedrock Edition AI 聊天机器人服务器，基于 PydanticAI 框架构建，采用现代化异步架构。
+MCBE AI Agent 是一个 Minecraft Bedrock Edition AI 聊天机器人服务器，基于 Pydantic AI 2.x 构建。
 
 - **Python**: 3.11+
-- **框架**: PydanticAI ~= 1.94.0, Pydantic >= 2.0
-- **主要依赖**: websockets, httpx, PyJWT, structlog, click, pydantic-settings
+- **框架**: `pydantic-ai==2.77.0`, `pydantic>=2.0`
+- **SDK**: `mcbe-ws-sdk`（MCBEWS/2 线协议；SDK 变更在独立仓库完成并发布，主仓库只消费公开 API；版本号只在 `requirements.txt` 声明）
+- **主要依赖**: click, httpx, httpx2, PyJWT, structlog, websockets
+
+架构由 MCBEWS/2 传输层与 Pydantic AI Agent 内核组成。旧 MCBEWS/1、Runtime Harness、
+独立审批流、写世界工具、模板/变量、MCP、Trace 均已删除，不提供兼容层；Wiki 检索工具已回归，
+新增能力按现有工具与业务方法契约扩展。
+
+聊天由 `AI <内容>` / `AI 聊天 <内容>` 或消息中的 `@ai` / `＠ai` 触发；普通聊天不送 AI。
+认证按玩家名持久化（JWT + `storage.tokens_file`），每次新连接从空会话开始，成功轮次以
+JSONL 追加到 `storage.conversations_dir`。旧 `AGENT *` 命令、连续模式、上下文开关与
+save/restore/delete 会话动作均已删除。
 
 ## Common Commands
 
 ```bash
-# 初始化配置
-python cli.py init
-
-# 测试 LLM 连接
-python cli.py test-provider deepseek
-
-# 启动服务器
-python cli.py serve
-
-# 查看配置信息
-python cli.py info
+python cli.py init                     # 从示例生成 config.json 与 .env
+python cli.py info                     # 查看 provider 实例、配置摘要与启用/未启用工具
+python cli.py test-provider <name>     # 用一次真实请求测试 provider
+python cli.py serve [--dev] [--audit]  # 启动 Host + Agent（--audit 同时开审计前端）
+pytest                                 # 运行离线测试
+cd MCBE-AI-Agent-addon && pnpm test    # Addon 测试
+cd MCBE-AI-Agent-addon && pnpm build   # Addon 构建（含 protocol:check）
 ```
 
 ## Architecture
 
-```
-Minecraft Client
-      │ /wsserver
+```text
+Minecraft 客户端（原生聊天 / DDUI，MCBEWS/2）
+      │ mcbews:negotiate_v2 / mcbews:packet_v2 / stream/1
       ▼
-McbeServerFacade (mcbe-ws-sdk)
-  ├─ HostConnectionHook → MessageBroker / 鉴权 / 命令
-  ├─ HostResponseSink + BrokerResponseBridge → 出站 tellraw / scriptevent / mcbews:text_resp
-  └─ AddonBridgeService (mcbews v1)
+McbeServer（mcbe-ws-sdk）
+  ├─ ConnectionHook（五个钩子：connect/disconnect/message/command/error）
+  ├─ ResponseSink + McbeOutboundDelivery（出站 tellraw / 分片）
+  └─ server.v2（V2Bridge：request / notify / stream / registry）
       ▼
-Message Broker ←→ Agent Worker (PydanticAI)
+HostGatewayServer（services/gateway/）
+  ├─ HostBusiness：host.chat.submit / host.session.request / host.events
+  ├─ HostCommandHandlers：游戏内命令（command_tree 编译结果）
+  ├─ HostSessionStore：每玩家运行时（认证 / active 会话 / provider）
+  ├─ Auth：ensure_authenticated（命令与 host.* 共用）
+  └─ V2SnapshotGateway → server.v2.request("get_player_snapshot")
+      ▼
+AgentApplication（services/agent/application.py）
+  ├─ 每玩家串行队列 + 取消 + generation token
+  ├─ ensure_session / JSONL 轮次追加 / 整轮裁剪
+  └─ Agent 内核（run_stream_events）+ 工具集合
+      ▼
+ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 ```
 
 核心设计：
-- **SDK 传输**: 运行时 WebSocket / 分片 / 桥协议由 `mcbe-ws-sdk` 拥有；宿主只实现 `services/gateway/` 适配层
-- **非阻塞**: 钩子内禁止 await LLM / 桥 RTT；一律 `asyncio.create_task`
-- **消息队列**: asyncio.Queue 生产者-消费者；LLM 与连接完全分离
-- **类型安全**: Pydantic 进行数据验证和配置管理
-- **多人会话隔离**: 身份只用 `event.sender` / 显式 `player_name`；历史、锁、上下文按 `(connection_id, player_name)` 分桶（`HostSessionStore`）
-- **统一流控**: 出站长文本走 SDK `FlowControlSettings` / `McbeOutboundDelivery` / `McbewsV1Delivery`
-- **线协议**: 仅 **mcbews v1**（`mcbews:bridge_req` / `mcbews:text_resp` / `MCBEWS|*`）；禁止运行时 `mcbeai:*`
-- **协议版本轴**: 兼容线 `MCBEWS/1` 与四个独立的 schema/persistence 轴（capability request `2`、session `1`、text response framing `1`、DDUI persistence `2`）分别维护；不要把它们混称为 v1/v2
 
-## Flow Control (via mcbe-ws-sdk)
+- **单一线协议**: 只有 MCBEWS/2。禁止 MCBEWS/1 双栈、V1 fallback、旧路由或旧 Addon 兼容。
+- **非阻塞钩子**: 钩子内禁止 await LLM 或桥 RTT；一律 `asyncio.create_task`。
+- **聊天触发**: `chat_mentions`（默认 `@ai` / `＠ai`，大小写不敏感）优先于命令树；清洗
+  后剥离最长聊天前缀再提交。没有提及或可识别命令的普通聊天不触发 Agent。
+- **按玩家认证**: `PlayerRuntime.authenticated` 属于玩家而不是连接；`#登录` 签发绑定
+  `sub=player_name` 的 JWT，重连后第一条消息自动恢复并滑动续期；`dev_mode` 自动认证。
+  命令与 `host.*` 业务都必须经过 `services/gateway/auth.py` 的 `ensure_authenticated`。
+- **会话生命周期**: 每次新连接 active 会话为空，第一次交互才创建；玩家内数字 ID 从 1
+  独立编号、只增不复用；`new` / `clear` 开新空会话，`resume <数字>` 切回旧会话。
+- **会话隔离**: 身份只用 `event.sender` / 显式 `player_name`；认证按
+  `(connection_id, player_name)` 归属玩家，历史、锁、上下文按
+  `(connection_id, player_name, conversation_id)` 分桶。禁止用 `ConnectionState.player_name` 做业务分支。
+- **Gateway 与 Agent 分离**: Gateway 管连接、身份、认证、路由、交付、分片；Agent 不导入
+  SDK DTO、DDUI 类型或分片逻辑。
+- **类型安全**: Pydantic 模型用于配置、事件、工具结果和会话结果，extra 字段默认拒绝。
+- **Provider 实例**: `config.json` 的 `providers` 是命名实例，实例名只是身份；每个实例显式声明
+  `protocol`（`openai-chat-completions` / `openai-responses` / `anthropic-messages` /
+  `google-generate-content`）。第三方服务通过 `base_url` 接入。
 
-出站长文本由 SDK `FlowControlSettings` + `McbeOutboundDelivery` 分片，避免 MCBE 拒绝超长 `commandRequest`。
+## Agent 约束
 
-- tellraw / scriptevent 分片：`McbeOutboundDelivery`
-- AI / UI 文本同步：`McbewsV1Delivery` → `mcbews:text_resp`
-- 宿主侧不要再手写 `commandLine` 分片
+- 工具定义集中在 `services/agent/tools/` 包（`deps.py` / `world.py` / `command.py` /
+  `wiki.py`），由 `services/agent/tools/manager.py` 的 `ToolManager` 统一注册；
+  `agent_core.py` 的 `build_agent` 只从管理器取得工具列表，不再维护硬编码列表。新增工具 =
+  在包内加模块 + 在 `TOOL_REGISTRY` 登记一行（工具名必须等于函数名）。当前工具：只读世界
+  工具 `get_player_snapshot`、`get_look_block`、`get_inventory_snapshot`、`find_entities`，
+  命令工具 `run_command`（`server` / `addon` 两种执行通道），以及 `wiki_search` /
+  `wiki_get_page`。新增只读能力直接扩展；写入、Shell、SubAgent、Code Mode 等有副作用或
+  高权限能力必须先设计审批、超时与失败语义，不能作为普通工具直接暴露。
+- `agent.enabled_tools` / `agent.disabled_tools` 是配置期开关（改 `config.json` 后重启）：
+  `enabled_tools` 存在时以它为准；未知工具名在启动阶段失败并指出字段与工具名；被禁用的
+  工具会向系统提示词追加一行"本次未启用"说明，该字符串仍同时用于 Agent 构造与上下文预算。
+- `run_command` 的命令策略在宿主侧执行：`services/agent/command_policy.py` 读取
+  `agent.command_denylist`，命中时不发送请求。SDK 与 Addon 不做命令过滤。
+- 系统提示词来自 `agent.system_prompt_file`（默认 `prompts/system.md`）指定的单个文件，
+  启动时读取一次；文件缺失、不是文件或空白时 `serve` 在监听前退出。Agent 构造与上下文
+  裁剪必须共用同一份文本，不热重载。
+- 上下文管理为整轮裁剪：从当前会话 JSONL 加载后，保留 tool-call/result 配对，至少保留最新
+  一轮；预算 = `context_window - context_output_reserve_tokens - instructions`；不做自动摘要。
+- 思考强度由全局 `agent.thinking` 映射到 pydantic-ai `ModelSettings.thinking`；思考内容默认
+  不输出到游戏内。`agent.show_thinking=true` 时只追加灰色 tellraw，不发布 `host.events`
+  思考事件，也不改变 JSONL 中的思考消息。`agent.thinking_summary` 默认 `null`，只有显式
+  `true` 时才请求可读思考摘要；它不是界面显示开关。
+- 只有成功轮次追加 JSONL；失败、超时、取消不写历史，也不改变下一次成功轮次的上下文。
+  失败时保留 `partial_text` 并写入审计（状态 `error`）。
+- 成功只来自 `AgentRunResultEvent`；超时、取消、usage limit、异常都转成明确的终止状态。
+- 离线测试用 `FunctionModel`，不要请求真实付费 API。
 
-流控参数（`config.json` → 映射到 SDK）：
+## Flow Control
 
-- `flow_control.command_line_byte_budget`（默认 461；项目实测兼容预算，manifest 标记 `empirical`，不是官方 API 上限）
-- `flow_control.max_chunk_content_length`（默认 400）
-- `flow_control.chunk_sentence_mode`（默认 true）
-- `flow_control.chunk_delays.tellraw / scriptevent / text_resp / text_resp_prelude`
-  - 旧键 `ai_resp` / `ai_resp_prelude` 仍可从 JSON 读入并映射到 `text_resp*`
-- `flow_control.non_stream_batch_max_chars` / `non_stream_send_delay`（宿主非流式批处理）
+出站长文本由 SDK `McbeOutboundDelivery` 分片，避免 MCBE 拒绝超长 `commandRequest`。宿主侧
+不要再手写 `commandLine` 分片。
 
-`mcbews:text_resp` 的 `cid`/标题在同一响应的相关帧保持一致，compact usage `{i,o}` 只写入
-完成帧。Session response 绕过通用分片器，必须单帧可解析；超出预算时返回
-`SESSION_RESPONSE_TOO_LARGE` 结构化错误。能力广告中的 `multiblock_placement` 当前值为
-`command_fallback`，只表示经过安全策略/审批的宿主命令回退路径。
+`config.json` → `flow_control`：
 
-新增下行发送路径应走 `BrokerResponseBridge` 或 SDK delivery，不要复制分片逻辑。
+- `command_line_byte_budget`（默认 461；项目实测兼容预算，不是官方 API 上限）
+- `max_chunk_content_length`（默认 400）
+- `chunk_sentence_mode`（默认 true）
+- `chunk_delays.tellraw / scriptevent`
 
-## Multiplayer Session Isolation
+文本流（`stream/1`）的增量由 `services/gateway/delivery.py` 合并、按句/长度刷新，完成帧只发
+一次 `text.done` 与 usage；失败发 `text.failed`。
 
-MCBE 的 `/wsserver` 在一个世界内通常只有一条 WebSocket 连接，多名玩家会共享同一个 `connection_id`。因此所有玩家相关状态必须显式携带并使用当前消息的 `sender` / `player_name`。
+## Key Files
 
-- **禁止**用 SDK `ConnectionState.player_name` 做业务分支（该属性在 SDK 侧为只读，且不代表多人身份）。
-- `MessageBroker` 的对话历史和处理锁按 `(connection_id, player_name)` 隔离。
-- `HostSessionStore` / `HostConnectionSession.get_player_session(player_name)` 管理每名玩家的 `context_enabled`、`current_provider`、`current_template`、`custom_variables` 与 AI 广播开关。
-- `PromptManager` 的模板和变量按玩家分桶。
-- 断开连接时清理会话、bridge 循环、pending WS commands 与 addon client。
+| File | Purpose |
+|------|---------|
+| `cli.py` | 应用入口；组装 `SnapshotBinding` + `AgentApplication` + `HostGatewayServer` |
+| `config/settings.py` | Pydantic Settings；`command_tree` / `chat_mentions`、provider 实例、Agent/流控/存储/日志/Logfire 配置 |
+| `config/observability.py` | Logfire / 本地审计初始化、Pydantic AI / httpx instrumentation、日志转发与隐私开关 |
+| `core/session.py` | 连接/玩家运行时标识；认证与 active 会话在 `PlayerRuntime` |
+| `services/gateway/server.py` | `HostGatewayServer`：SDK Facade 生命周期 |
+| `services/gateway/hook.py` | `HostConnectionHook`：五个连接钩子（非阻塞）与 `@ai` 优先分发 |
+| `services/gateway/business.py` | `host.chat.submit` / `host.session.request` / `host.events` |
+| `services/gateway/auth.py` | `ensure_authenticated`：命令与 host.* 共用的按玩家认证/恢复 |
+| `services/gateway/settings_map.py` | `compile_command_tree`：层级命令树 → SDK 扁平命令表 |
+| `services/gateway/delivery.py` | 文本流增量合并与 tellraw 发送 |
+| `services/gateway/command_handlers.py` | 游戏内命令业务（登录 / 聊天 / 会话 / 模型 / 帮助） |
+| `services/gateway/session_store.py` | 宿主连接与每玩家运行时（认证 / active 会话 / provider） |
+| `services/gateway/agent_gateway.py` | `V2SnapshotGateway`：get_player_snapshot 适配 |
+| `services/agent/application.py` | `AgentApplication`：队列、锁、取消、`ensure_session`、会话管理 |
+| `services/agent/agent_core.py` | Pydantic AI Agent 构建与运行 |
+| `services/agent/providers.py` | `ModelRegistry`：四协议显式构造、provider vendor / `DeepSeekProvider` 与客户端关闭 |
+| `services/agent/prompts.py` | `load_system_prompt`：加载 `agent.system_prompt_file` 指定的单个文件 |
+| `services/agent/context.py` | 整轮上下文裁剪 |
+| `services/agent/tools/` | 工具包：`deps.py`（`AgentDeps`）、`world.py`（四个只读世界工具）/ `command.py` / `wiki.py`（工具实现）、`manager.py`（`ToolSpec` / `TOOL_REGISTRY` / `ToolManager`） |
+| `services/agent/command_policy.py` | 宿主命令 denylist 解析与检查 |
+| `services/agent/wiki.py` | Wiki HTTP 客户端与不可用占位实现 |
+| `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表/历史读取 |
+| `services/agent/contracts.py` | `SnapshotGateway` 协议与晚绑定 `SnapshotBinding` |
+| `MCBE-AI-Agent-addon/` | 行为包 + 资源包（直接引用同 tag SDK TS 源） |
+| `docs/dev/development.md` | 开发指南 |
 
-参考：`docs/addon-bridge-protocol.md`。
+## Supported Providers
 
-## Working Guidelines
+`config.json` 中默认提供四个实例，可自行增删：
 
-**重要**：如果用户要求添加新功能或修复 bug，**必须先查询相关文档和资料**，了解最佳实践后再进行实现。
+- `main`：OpenAI 兼容 Chat Completions（默认指向 DeepSeek，示例带 `"vendor": "deepseek"`）
+- `openai-responses`：OpenAI Responses API
+- `anthropic`：Anthropic Messages
+- `gemini`：Google Generative Content
 
-查询文档和资料时按以下优先级：
-- `context7`（首选）- 获取库/框架的官方文档和代码示例
-- `firecrawl`（首选）- 获取网页内容、搜索信息
-- `WebSearch`（兜底）- 仅当 `context7` 与 `firecrawl` 无法满足时，用于搜索最新技术和解决方案
+`providers.<name>.vendor` 是显式模型语义开关，目前只接受 `deepseek`，且只能用于 OpenAI
+兼容协议；不要按实例名或 `base_url` 自动猜测。它不会改变 transport，而是选择 pydantic-ai
+内置的 `DeepSeekProvider`（自带思考字段与 `reasoning_content` 回传规则），不再手动传
+ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式配置一个实例。
 
-避免盲目实现，确保代码符合框架/库的最佳实践。
+## Supported Commands (In-Game)
+
+| Command | Description |
+|---------|-------------|
+| `#登录 <密码>` | 玩家级认证；同连接其他玩家不受影响，重连后自动恢复 |
+| `AI <内容>` / `AI 聊天 <内容>` | 与 AI 对话（根别名含 `Assistant`） |
+| `@ai <内容>` / `<内容> @ai` | 消息任意位置的提及触发聊天（大小写不敏感，`＠ai` 亦可） |
+| `AI 对话 <子命令>` | 管理对话：`new` / `clear` / `resume <数字>` / `list` |
+| `切换模型 <实例名\|list>` | 切换当前玩家的 provider 实例 |
+| `#stop` / `#停止` | 取消本玩家正在运行/排队的请求；保留当前会话，已流出的文本保留，审计落 `error_code=CANCELLED` |
+| `帮助` | 显示帮助信息 |
+
+会话动作别名：`new`（新建/新）、`clear`（清空/清除）、`resume`（恢复/切换/switch）、
+`list`（列表）；会话根别名含 `会话` / `conversation` / `conv`。`@ai` 优先于命令解析，
+`@ai AI 对话 list` 是聊天内容而不是命令。
+
+`#stop` 的别名带 `#` 前缀：SDK 的命令解析是整词前缀匹配，裸 `stop` / `停止` 会把玩家
+正常聊天里的这两个词当成命令吞掉。`stop` 走 `AgentApplication.request_stop`，与
+`cancel_player` 不同——不递增 generation、不清 active 会话、不等待任务结束，所以被取消的
+轮次仍会向自己的 sink 发终态、文本流能正常收尾。
+
+`AGENT 聊天`、`AGENT 对话`、`AGENT 保存`、`AGENT 连续模式`、`AGENT 上下文` 以及
+`save/restore/delete/status/saved` 均已删除；模板、变量、MCP、广播、审批和 `运行命令`
+也不再注册。旧配置中的这些条目会在编译期告警并忽略，不会静默执行。
+
+## Configuration
+
+配置分为普通配置和敏感配置：
+
+- `config.json`：普通应用配置，`python cli.py init` 后由 `config.example.json` 生成；不提交。
+- `.env`：只保存密钥、密码等敏感内容，`python cli.py init` 后由 `.env.example` 生成；不提交。
+
+`.env` 保留的敏感项：`SECRET_KEY`、`WEBSOCKET_PASSWORD`、`DEEPSEEK_API_KEY`、
+`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GOOGLE_API_KEY`、`LOGFIRE_TOKEN`。
+
+普通配置在 `config.json` 中维护，包括：`server`、`auth`、`providers`、`agent`、
+`flow_control`、`websocket`、`minecraft`、`storage`、`logging`、`logfire`、`dev_mode`。
+
+- `agent.system_prompt_file`：系统提示词单文件，默认 `prompts/system.md`；文件缺失、不是
+  文件或为空白时 `serve` 在监听前退出。旧 `agent.instructions` / `agent.prompt_dir` 不再接受。
+- `agent.thinking`：`true` / `false` / `minimal` / `low` / `medium` / `high` / `xhigh` /
+  `max`，默认 `true`；`agent.show_thinking` 只控制游戏内灰色思考输出，默认 `false`，不参与
+  模型请求；`agent.thinking_summary` 默认 `null`，显式 `true` 才请求可读思考摘要。
+- `agent.wiki_base_url` / `agent.wiki_timeout_seconds` / `agent.wiki_max_chars`：Wiki 检索
+  服务地址、超时与单页返回字符上限；Wiki 不可用时工具返回 `unavailable`，不影响聊天。
+- `agent.command_denylist`：宿主命令 denylist，默认只拦截基岩版服务器与权限管理命令
+  （`stop` / `reload` / `kick` / `op` / `deop` / `permission` / `allowlist` /
+  `whitelist`）；大小写不敏感，前导 `/` 会被忽略，命中时不发送请求。基岩版没有
+  Java 的 `ban` / `ban-ip`（封禁靠 `allowlist` + `kick`）。
+- `agent.enabled_tools` / `agent.disabled_tools`：配置期工具开关，默认全部启用
+  （`enabled_tools: null`、`disabled_tools: []`）；`enabled_tools` 存在时以它为准，
+  `disabled_tools` 被忽略并记一条 warning；`enabled_tools: []` 表示不注册任何工具。
+  未知工具名在启动阶段失败并指出字段与工具名；`python cli.py info` 会打印启用与未启用
+  的工具。
+- `providers.<name>.vendor`：仅 `deepseek`，且只能用于 OpenAI 兼容协议。
+- `minecraft.command_tree`：层级命令树，节点 key 是稳定 ID，匹配只用 `aliases`；节点可带
+  `type` / `children`。支持的 `type` 由 `config/settings.py` 的 `SUPPORTED_COMMAND_TYPES`
+  限定，其他类型编译期告警并跳过。
+- `minecraft.chat_mentions`：聊天提及标记，默认 `["@ai", "＠ai"]`，大小写不敏感。
+- `storage.conversations_dir`：JSONL 会话根目录（默认 `data/conversations_v2`）；
+  `storage.tokens_file`：按玩家索引的 JWT 文件（默认 `data/tokens.json`，格式
+  `{"version": 2, "players": {...}}`）。
+- 旧的扁平 `minecraft.commands` 形态不再接受；启动错误会提示改用 `command_tree`。
+
+JSON 字符串可用 `${VAR}` 引用 `.env` 或进程环境变量；缺失或空值会导致启动失败并显示
+JSON 路径和变量名。旧版扁平 provider 配置（`deepseek_api_key` 等）不再接受。旧
+`tokens.json` 的 `{uuid, token}` 列表格式会被忽略，升级后需要重新 `#登录` 一次。
 
 ## Development Workflow (Git)
 
@@ -110,124 +248,38 @@ feature/* / fix/* / refactor/*  →  dev  →  master
 
 1. `master` 是稳定发布线，`dev` 是日常集成线；发布只从已验证的 `dev` 合入 `master`。
 2. 错别字、少量文档整理、简单配置调整等低风险小改动可直接提交到 `dev`，提交前运行相关检查。
-3. 新功能、非简单 bug 修复和跨模块改动从最新 `dev` 创建主题分支：`git fetch origin && git switch -c <type>/<name> origin/dev`，完成后合入 `dev`。合并时默认使用 `--no-ff` 保留分支拓扑。
-4. 实现、测试和配套文档属于同一主题时放在同一分支 / PR；普通文档不单独创建 `docs/*` 分支。
-5. 新功能分支统一使用 `feature/*`，不使用 `feat/*`；`feat` 仅用于提交类型。其他允许的分支类型为 `fix/*`、`refactor/*`、`test/*`、`chore/*`。
-6. 合并完成后及时删除主题分支；紧急生产修复若从 `master` 拉出，合入后立即同步回 `dev`。
+3. 新功能、非简单 bug 修复和跨模块改动从最新 `dev` 创建主题分支：
+   `git fetch origin && git switch -c <type>/<name> origin/dev`，完成后合入 `dev`。
+   合并时默认使用 `--no-ff` 保留分支拓扑。
+4. 实现、测试和配套文档属于同一主题时放在同一分支 / PR。
+5. 新功能分支统一使用 `feature/*`，不使用 `feat/*`；`feat` 仅用于提交类型。
+   其他允许的分支类型为 `fix/*`、`refactor/*`、`test/*`、`chore/*`。
+6. 合并完成后及时删除主题分支。
 
 ### 分支命名
 
-格式：`<type>/<short-kebab-desc>`（英文小写 kebab-case，一看即知意图）
+格式：`<type>/<short-kebab-desc>`（英文小写 kebab-case）。提交信息遵循 Conventional Commits
+（如 `feat(chat): ...`、`fix(agent): ...`）。推送 / 开 PR 时主题分支目标默认是 **`dev`**，
+发布 PR 才指向 `master`。
 
-| type | 用途 | 示例 |
-|------|------|------|
-| `feature/` | 新功能 | `feature/ddui-chat-panel` |
-| `fix/` | bug 修复 | `fix/request-timeout` |
-| `refactor/` | 重构 | `refactor/agent-conversation` |
-| `chore/` | 杂项 / 依赖 | `chore/update-vitest` |
-| `test/` | 测试 | `test/agent-worker-isolation` |
-| `worktree/` | 临时 worktree 隔离 | `worktree/agent-trace-audit` |
+## MCBEWS/2 发布与 smoke gate
 
-- 一个分支一个主题；避免 `tmp`、`wip`、`fix-1`、纯中文路径名。
-- 普通配套文档跟随对应的 `feature/*` / `fix/*` 分支；临时 worktree 可用 `worktree/<topic>`。
-- 提交信息遵循 Conventional Commits（如 `fix(agent): ...`、`feat(chat): ...`）。
-- 推送 / 开 PR 时主题分支目标默认是 **`dev`**，发布 PR 才指向 `master`。
+SDK 是独立仓库。发布顺序：先验证 SDK wheel（PyPI artifact、manifest、wheel-installed
+contract），再合并/发布 Host 与产品 Addon。本仓库不自动 push、tag 或上传 PyPI。
 
-## Key Files
-
-| File | Purpose |
-|------|---------|
-| `cli.py` | 应用入口；组装 `HostGatewayServer` + AgentWorkers |
-| `config/settings.py` | Pydantic Settings；协议默认 mcbews；`text_resp*` 流控键 |
-| `core/queue.py` | MessageBroker；历史/锁按 `(connection_id, player_name)` |
-| `models/constants.py` | 默认玩家键 / 对话 ID / 显示名 |
-| `core/conversation.py` | 对话压缩、保存和恢复 |
-| `services/gateway/server.py` | `HostGatewayServer`：SDK Facade 生命周期 |
-| `services/gateway/hook.py` | `HostConnectionHook`：连接与命令路由（非阻塞） |
-| `services/gateway/command_handlers.py` | 游戏内命令业务 |
-| `services/gateway/broker_bridge.py` | Broker 响应 → SDK 出站 |
-| `services/gateway/ws_command_runner.py` | WS `commandRequest` 关联 |
-| `services/gateway/session_store.py` | 宿主会话 / 登录态 / 玩家桶 |
-| `services/gateway/settings_map.py` | Settings → SDK GatewaySettings |
-| `services/agent/core.py` | PydanticAI Agent 核心 |
-| `services/agent/worker.py` | 消费队列；注入 SDK `AddonBridgeService` |
-| `services/agent/tools.py` | Agent Tools |
-| `mcbe-ws-sdk` | pip 依赖（`>=0.2.1,<0.3.0`）；线协议与分片由 SDK 拥有，勿改 SDK 源码除非另开 SDK PR |
-| `docs/addon-bridge-protocol.md` | mcbews 桥协议说明 |
-
-## Supported LLM Providers
-
-- DeepSeek (默认)
-- OpenAI
-- Anthropic
-- Ollama (本地模型)
-
-## Supported Commands (In-Game)
-
-| Command | Description |
-|---------|-------------|
-| `#登录 <密码>` | 用户认证 |
-| `AGENT 聊天 <消息>` | 与 AI 对话 |
-| `AGENT 脚本 <消息>` | 使用 ScriptEvent 发送 |
-| `AGENT 保存` | 保存当前对话历史 |
-| `AGENT 对话 <子命令>` | 管理对话（new/switch/clear/status/list/save/restore） |
-| `AGENT 连续模式 <开启/关闭/状态>` | 无需前缀自动触发 AI 聊天 |
-| `AGENT 上下文 <开启/关闭/状态>` | 管理对话上下文 |
-| `AGENT 模板 <模板名/list>` | 切换提示词模板 |
-| `AGENT 设置 <子命令>` | 变量 / 别名管理 |
-| `AGENT MCP <list/status/reload>` | MCP 服务器管理 |
-| `AGENT 广播 <子命令>` | AI 聊天广播策略管理 |
-| `AGENT 同意 [id|对话|永远]` | 同意待审批工具；省略 id 智能选当前批；`对话`/`永远` 开启自动同意 |
-| `AGENT 拒绝 [id|对话|永远]` | 拒绝待审批工具；`对话`/`永远` 关闭对应自动同意 |
-| `切换模型 <提供商>` | 切换 LLM 提供商 |
-| `运行命令 <MC命令>` | 执行 Minecraft 命令 |
-| `帮助` | 显示帮助信息 |
-
-## Configuration
-
-配置分为普通配置和敏感配置：
-
-- `config.json`：普通应用配置，运行 `python cli.py init` 后由 `config.example.json` 生成；不提交到 Git。
-- `.env`：只保存密钥、密码等敏感内容，运行 `python cli.py init` 后由 `.env.example` 生成；不提交到 Git。
-
-`.env` 保留的敏感项：
-- `SECRET_KEY` - JWT 密钥
-- `WEBSOCKET_PASSWORD` - 连接密码
-- `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` - LLM API Keys
-
-普通配置在 `config.json` 中维护，包括：
-- `server.host` / `server.port`
-- `auth.jwt_secret` / `auth.jwt_expiration` / `auth.jwt_algorithm` / `auth.default_password`；`jwt_secret` 和 `default_password` 通过 `${...}` 引用 `.env`
-- `providers.default` 与各 provider 的 `model`、`base_url`、`api_key`；`api_key` 字段通常写 `${...}` 引用 `.env` 中的密钥，不要直接写明文密钥。
-- `providers.anthropic.base_url` 可空；为空走官方 `api.anthropic.com`，配置后走第三方 Anthropic 兼容端点（如 DeepSeek `https://api.deepseek.com/anthropic`，`api_key` 可引用 `${DEEPSEEK_API_KEY}`）。
-- `agent.agent_retries` / `agent.worker_http_timeout` / `agent.worker_poll_timeout` / `agent.run_command_timeout` / `agent.system_prompt` / `agent.max_history_turns` / `agent.compression_*` / `agent.stream_sentence_mode` / `agent.llm_warmup_enabled` / `agent.run_timeout` / `agent.request_timeout`
-- `queue.llm_worker_count` / `queue.max_size`
-- `flow_control.command_line_byte_budget` / `flow_control.chunk_delays.*` / `flow_control.non_stream_*` / `flow_control.max_chunk_content_length` / `flow_control.chunk_sentence_mode`
-- `addon.protocol.*`（deprecated/ignored 文档镜像；运行时值始终来自 SDK MCBEWS/1 manifest，旧 mcbeai 值会被忽略）
-- `storage.conversations_dir` / `storage.tokens_file`
-- `logging.level` / `logging.enable_file_logging` / `logging.log_dir` / `logging.files.*` / `logging.rotation_*`
-- `mcp.enabled` / `mcp.servers`
-- `minecraft.commands` / `minecraft.ai_broadcast_default`（新连接默认 AI 全服广播，默认 true）
-- `websocket.*`
-- `model_metadata.*`
-
-### MCBEWS/1 发布顺序与 smoke gate
-
-SDK 是独立仓库。发布时先合并并发布 SDK `v0.2.1`，验证 PyPI wheel metadata、manifest/vectors
-和 wheel-installed contract，再合并/发布 Host 与产品 Addon。当前仓库只准备门禁，不宣称该
-版本已发布，也不自动 push、tag 或上传 PyPI。
-
-发布前的真实 MCBE smoke 必须检查：事件 `sender` 与 ScriptEvent `sourceType`/source、可信
-`MCBEWS_BRIDGE` ToolPlayer 与业务 `player_name`/owner 的分离、两玩家×两 conversation 的
-CJK/emoji 和实测 461 字节预算、长 session 的单帧/结构化超限错误，以及 approval owner/批次和
-断线 task cleanup。默认 CI 使用构建后的 SDK wheel，不得被 nested editable checkout 掩盖。
-
-JSON 字符串可以通过 `${VAR}` 引用 `.env` 或进程环境变量。缺失或空值会导致启动失败并显示 JSON 路径和变量名。新增普通配置应进入 `config.json`，不要添加新的普通 `.env` 字段。
+真实 MCBE smoke 必须检查：`READY_V2` 后业务才执行、事件 `sender` 与 ScriptEvent
+source 可信、两名玩家各自的认证与 `AI` / `@ai` 聊天、`AI 对话 list/new/resume <数字>`
+与每次连接的新空会话、CJK/emoji 与 461 字节预算、长 session 响应单帧或结构化超限错误、
+断线后 pending/task cleanup、旧 Addon/无 Addon 被拒绝。重连后第一条消息应自动恢复登录。
+自动化测试不等于实机通过；未验证项必须如实标注"未实机验证"。
 
 ## Minecraft Connection
 
 ```
 /wsserver <服务器IP>:8080
 #登录 123456
-AGENT 聊天 你好
+AI 你好
+@ai 你好
+AI 对话 list
+AI 对话 resume 2
 ```

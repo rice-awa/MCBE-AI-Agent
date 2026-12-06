@@ -14,7 +14,9 @@ warn_unused_ignores = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 markers = [
     "live: tests that require real network/provider access",
 ]
+asyncio_mode = "auto"
 addopts = "-m 'not live'"

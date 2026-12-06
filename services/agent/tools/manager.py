@@ -1,0 +1,149 @@
+"""工具管理器：注册表与配置期启用/禁用。
+
+``TOOL_REGISTRY`` 是工具注册的唯一入口：新增工具 = 在包内加模块 + 在注册表追加
+一行，``build_agent`` 不维护硬编码列表。开关来自 ``agent.enabled_tools`` /
+``agent.disabled_tools``（配置期生效，改配置后重启）；``enabled_tools`` 存在时以它
+为准。工具名是否合法在这里判断，Settings 只做形状规范化。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+from config.logging import get_logger
+from config.settings import AgentConfig
+from services.agent.tools.command import run_command
+from services.agent.tools.wiki import wiki_get_page, wiki_search
+from services.agent.tools.world import (
+    find_entities,
+    get_inventory_snapshot,
+    get_look_block,
+    get_player_snapshot,
+)
+
+logger = get_logger(__name__)
+
+ToolFunc = Callable[..., Awaitable[dict[str, object]]]
+
+_DISABLED_NOTE = (
+    "本次未启用以下工具：{names}。不要尝试调用，也不要声称已经调用；"
+    "需要它们才能回答时，直接说明这些工具未启用。"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSpec:
+    """一个已注册工具：稳定工具名 + 工具函数。"""
+
+    name: str
+    func: ToolFunc
+
+
+def _build_registry(*funcs: ToolFunc) -> tuple[ToolSpec, ...]:
+    """按给定顺序构造注册表；工具名取 ``func.__name__`` 并拒绝重复。"""
+
+    specs: list[ToolSpec] = []
+    seen: set[str] = set()
+    for func in funcs:
+        name = func.__name__
+        if name in seen:
+            raise ValueError(f"工具名重复注册：{name}")
+        seen.add(name)
+        specs.append(ToolSpec(name=name, func=func))
+    return tuple(specs)
+
+
+# 注册顺序 = 默认注册顺序。
+TOOL_REGISTRY: tuple[ToolSpec, ...] = _build_registry(
+    get_player_snapshot,
+    get_look_block,
+    get_inventory_snapshot,
+    find_entities,
+    run_command,
+    wiki_search,
+    wiki_get_page,
+)
+
+
+class ToolConfigurationError(ValueError):
+    """``agent.enabled_tools`` / ``agent.disabled_tools`` 配置非法。"""
+
+
+def _validate_names(
+    field: str, names: list[str] | None, available: dict[str, ToolSpec]
+) -> set[str]:
+    """返回去重后的工具名集合；出现未知工具名时抛 ``ToolConfigurationError``。"""
+
+    if names is None:
+        return set()
+    unknown = sorted({name for name in names if name not in available})
+    if unknown:
+        raise ToolConfigurationError(
+            f"agent.{field} 包含未知工具名：{', '.join(unknown)}；"
+            f"可用工具：{', '.join(spec.name for spec in TOOL_REGISTRY)}"
+        )
+    return set(names)
+
+
+@dataclass(frozen=True, slots=True)
+class ToolManager:
+    """一次启动解析出的工具集合：按注册表顺序的启用项与禁用项。"""
+
+    enabled: tuple[ToolSpec, ...]
+    disabled: tuple[ToolSpec, ...]
+
+    @classmethod
+    def from_settings(cls, config: AgentConfig) -> ToolManager:
+        """按配置解析工具集合；未知工具名在此处（启动边界）失败。"""
+
+        available = {spec.name: spec for spec in TOOL_REGISTRY}
+        disabled_names = _validate_names(
+            "disabled_tools", config.disabled_tools, available
+        )
+        enabled_names = _validate_names(
+            "enabled_tools", config.enabled_tools, available
+        )
+        if config.enabled_tools is not None:
+            if disabled_names:
+                logger.warning(
+                    "agent_disabled_tools_ignored",
+                    reason="agent.enabled_tools 已设置，以它为准",
+                    disabled_tools=sorted(disabled_names),
+                )
+            selected = enabled_names
+        else:
+            selected = set(available) - disabled_names
+
+        return cls(
+            enabled=tuple(
+                spec for spec in TOOL_REGISTRY if spec.name in selected
+            ),
+            disabled=tuple(
+                spec for spec in TOOL_REGISTRY if spec.name not in selected
+            ),
+        )
+
+    def functions(self) -> list[ToolFunc]:
+        """交给 ``Agent(tools=...)`` 的工具函数，顺序与注册表一致。"""
+
+        return [spec.func for spec in self.enabled]
+
+    def disabled_names(self) -> tuple[str, ...]:
+        return tuple(spec.name for spec in self.disabled)
+
+    def disabled_prompt_note(self) -> str:
+        """追加到系统提示词的未启用说明；没有禁用工具时为空串。"""
+
+        if not self.disabled:
+            return ""
+        return _DISABLED_NOTE.format(names="、".join(self.disabled_names()))
+
+
+__all__ = [
+    "TOOL_REGISTRY",
+    "ToolConfigurationError",
+    "ToolFunc",
+    "ToolManager",
+    "ToolSpec",
+]

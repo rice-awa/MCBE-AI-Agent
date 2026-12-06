@@ -10,6 +10,7 @@ on:
     branches: [master, dev, beta]
     paths:
       - 'MCBE-AI-Agent-addon/**'
+      - '.github/workflows/ci-build.yml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -26,6 +27,21 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # 产品 Addon 直接引用同 tag 的 SDK TS 源（tsconfig include 与 bridge 测试的
+      # 相对 import），主仓库不跟踪 mcbe-ws-sdk/，CI 必须单独检出。
+      - name: Checkout SDK source
+        uses: actions/checkout@v4
+        with:
+          repository: rice-awa/mcbe-ws-sdk
+          ref: refs/tags/v0.4.1
+          path: mcbe-ws-sdk
+
+      # SDK 的 TS 源直接 import @minecraft/server / @minecraft/server-gametest，
+      # 类型声明来自 SDK addon 自己的 node_modules（npm lockfile）。
+      - name: Install SDK addon types
+        working-directory: ./mcbe-ws-sdk/addon
+        run: npm ci --ignore-scripts
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4

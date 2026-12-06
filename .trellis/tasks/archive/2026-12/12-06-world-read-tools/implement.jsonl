@@ -1,0 +1,3 @@
+{"file": "spec/backend/runtime-architecture.md", "reason": "只读世界查询走 v2.request 与 WorldGateway 的调用链"}
+{"file": "spec/addon/index.md", "reason": "get_look_block / find_entities 能力的 Addon 侧注册与返回结构"}
+{"file": "spec/backend/directory-structure.md", "reason": "tools_world.py 的模块职责与测试位置"}

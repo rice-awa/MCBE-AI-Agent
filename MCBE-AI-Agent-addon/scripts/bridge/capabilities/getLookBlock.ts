@@ -9,7 +9,6 @@ export type LookBlockHit = {
     dimension: string;
   };
   face: string;
-  faceLocation: { x: number; y: number; z: number };
 };
 
 export type LookBlockMiss = {
@@ -26,9 +25,9 @@ export type GetLookBlockRequest = {
   include_passable_blocks?: boolean;
 };
 
-function roundCoord(value: number): number {
-  return Math.round(value * 1000) / 1000;
-}
+export type CapabilityResult<T> =
+  | { ok: true; payload: T }
+  | { ok: false; error: { code: string; message: string } };
 
 function resolvePlayer(target: string | undefined): Player | undefined {
   const name = typeof target === "string" ? target.trim() : "";
@@ -36,29 +35,28 @@ function resolvePlayer(target: string | undefined): Player | undefined {
     return undefined;
   }
 
-  const players = world.getPlayers({ name });
-  return players[0];
+  return world.getPlayers({ name })[0];
 }
 
-export function handleGetLookBlock(payload: GetLookBlockRequest): {
-  ok: boolean;
-  payload: LookBlockPayload | { error: string };
-} {
-  const target = payload.target;
+/** Read the block the target player is looking at. */
+export function handleGetLookBlock(
+  payload: GetLookBlockRequest,
+): CapabilityResult<LookBlockPayload> {
+  const target = typeof payload.target === "string" ? payload.target.trim() : "";
   const player = resolvePlayer(target);
-
   if (!player) {
     return {
       ok: false,
-      payload: {
-        error: `玩家未找到: ${typeof target === "string" && target.trim() ? target.trim() : "(未指定)"}`,
+      error: {
+        code: "PLAYER_NOT_FOUND",
+        message: target ? `玩家未找到: ${target}` : "必须指定玩家",
       },
     };
   }
 
   const maxDistance =
     typeof payload.max_distance === "number" && Number.isFinite(payload.max_distance)
-      ? Math.max(1, Math.min(payload.max_distance, 64))
+      ? Math.max(1, Math.min(payload.max_distance, 32))
       : 8;
 
   const hit = player.getBlockFromViewDirection({
@@ -68,16 +66,13 @@ export function handleGetLookBlock(payload: GetLookBlockRequest): {
   });
 
   if (!hit) {
-    return {
-      ok: true,
-      payload: {
-        player: player.name,
-        hit: false,
-      },
-    };
+    return { ok: true, payload: { player: player.name, hit: false } };
   }
 
   const block = hit.block;
+  // MCBEWS/2 only accepts finite safe integers, so block coordinates are
+  // rounded and the fractional faceLocation (0..1) is omitted instead of
+  // being sent as a float and failing frame validation.
   return {
     ok: true,
     payload: {
@@ -93,11 +88,6 @@ export function handleGetLookBlock(payload: GetLookBlockRequest): {
         dimension: block.dimension.id,
       },
       face: String(hit.face),
-      faceLocation: {
-        x: roundCoord(hit.faceLocation.x),
-        y: roundCoord(hit.faceLocation.y),
-        z: roundCoord(hit.faceLocation.z),
-      },
     },
   };
 }

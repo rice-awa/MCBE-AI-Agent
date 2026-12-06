@@ -18,7 +18,7 @@ describe("more panel", () => {
       ?.getComponents()
       .filter((component) => component.startsWith("button:"));
 
-    expect(buttons).toEqual(["button:设置", "button:统计信息", "button:会话文件管理", "button:关闭"]);
+    expect(buttons).toEqual(["button:设置", "button:统计信息", "button:关闭"]);
   });
 
   it("routes to settings from the more menu", async () => {

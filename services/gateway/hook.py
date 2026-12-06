@@ -1,193 +1,185 @@
-"""Host ConnectionHook: connect/disconnect + command dispatch into CommandHandlers."""
+"""Host ``ConnectionHook`` for MCBEWS/2.
+
+The SDK calls these five hooks after protocol negotiation:
+
+* ``on_connected``      – ``READY_V2`` reached; create host state, notify the
+  addon and greet the players.
+* ``on_disconnected``   – cancel in-flight Agent runs, close the event bus and
+  drop the connection state.
+* ``on_player_message`` – route in-game commands / free chat.
+* ``on_command_response`` / ``on_error`` – observability only.
+
+Hooks never await the model or a bridge round-trip: ``AgentApplication.submit``
+enqueues work and returns immediately.  The agent streams results later.
+
+Chat is triggered by a ``chat_mentions`` marker (``@ai`` / full-width ``＠ai``,
+case-insensitive) anywhere in the message, or by a configured chat prefix such
+as ``AI`` / ``AI 聊天`` / ``Assistant chat``.  Ordinary chat that is neither a
+mention nor a recognised command never reaches the model.
+"""
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
-from mcbe_ws_sdk import (
-    MCBEWS_V1,
-    FlowControlSettings,
-    McbeOutboundDelivery,
-    McbewsV1Profile,
-    MinecraftProtocolHandler,
-    NoOpHook,
-)
-from mcbe_ws_sdk.addon import AddonBridgeService
+from mcbe_ws_sdk import FlowControlSettings, NoOpHook
 from mcbe_ws_sdk.command.registry import ParsedCommand
 from mcbe_ws_sdk.gateway.connection import ConnectionState
-from mcbe_ws_sdk.profiles.mcbews_v1.classifier import ToolPlayerMessage
-from mcbe_ws_sdk.profiles.mcbews_v1.models import UiChatMessage
 from mcbe_ws_sdk.protocol.minecraft import (
     MinecraftCommandResponse,
     MinecraftErrorFrame,
     PlayerMessageEvent,
 )
 
+from _version import __version__
 from config.logging import get_logger
 from config.settings import Settings
-from core.queue import MessageBroker
-from services.gateway.broker_bridge import BrokerResponseBridge
-from services.gateway.command_handlers import CommandHandlers
-from services.gateway.ingress import HostAddonIngressAdapter
+from services.gateway.agent_gateway import V2SnapshotGateway
+from services.gateway.command_handlers import HostCommandHandlers
+from services.gateway.delivery import make_tellraw_sender
+from services.gateway.events import EventBusRegistry
 from services.gateway.session_store import HostSessionStore
-from services.gateway.ws_command_runner import WsCommandRunner
 
 logger = get_logger(__name__)
 
-_EXTERNAL_SENDERS = frozenset({"外部", "External"})
+_EXTERNAL_SENDERS = frozenset({"外部", "External", "external"})
+
+
+def _matches_token(message: str, token: str) -> bool:
+    """Whole-word token match, mirroring the SDK ``CommandRegistry`` rule."""
+
+    if message == token:
+        return True
+    if not message.startswith(token):
+        return False
+    return len(message) > len(token) and message[len(token)].isspace()
+
+
+def chat_prefixes(settings: Settings) -> tuple[str, ...]:
+    """All chat-trigger prefixes, longest first.
+
+    The canonical shape is the ``ai`` root aliases plus the ``ai × chat`` child
+    combinations (``AI``, ``Assistant``, ``AI 聊天``, ``Assistant chat``, …).
+    If a custom tree has no ``ai`` root, every node typed ``chat`` contributes
+    its aliases so mentions still strip a sensible prefix.
+    """
+
+    tree = settings.minecraft.command_tree
+    prefixes: list[str] = []
+    root = tree.get("ai")
+    if root is not None:
+        prefixes.extend(root.aliases)
+        chat_child = root.children.get("chat")
+        if chat_child is not None:
+            prefixes.extend(
+                f"{root_alias} {chat_alias}"
+                for root_alias in root.aliases
+                for chat_alias in chat_child.aliases
+            )
+    else:
+        for node in tree.values():
+            if node.type == "chat":
+                prefixes.extend(node.aliases)
+
+    unique = dict.fromkeys(prefixes)
+    return tuple(sorted(unique, key=len, reverse=True))
+
+
+def find_mention(
+    message: str, mentions: list[str]
+) -> tuple[int, str] | None:
+    """Return ``(index, marker)`` of the earliest case-insensitive mention."""
+
+    lowered = message.lower()
+    best: tuple[int, str] | None = None
+    for mention in mentions:
+        if not mention:
+            continue
+        index = lowered.find(mention.lower())
+        if index < 0:
+            continue
+        if best is None or index < best[0] or (
+            index == best[0] and len(mention) > len(best[1])
+        ):
+            best = (index, mention)
+    return best
+
+
+def strip_mention(message: str, index: int, marker: str) -> str:
+    """Remove the first occurrence of ``marker`` at ``index`` and trim."""
+
+    return (message[:index] + message[index + len(marker) :]).strip()
+
+
+def strip_chat_prefix(message: str, prefixes: tuple[str, ...]) -> str:
+    """Strip the longest leading chat prefix that matches on a word boundary."""
+
+    for prefix in prefixes:  # already longest-first
+        if _matches_token(message, prefix):
+            return message[len(prefix) :].strip()
+    return message
+
 
 class HostConnectionHook(NoOpHook):
-    """SDK ConnectionHook that wires host sessions, broker, and command handlers."""
+    """Wire host sessions, commands and the Agent application into the SDK."""
 
     def __init__(
         self,
         *,
-        broker: MessageBroker,
         settings: Settings,
         sessions: HostSessionStore,
-        bridge: BrokerResponseBridge,
-        ws_commands: WsCommandRunner,
-        addon: AddonBridgeService,
-        handlers: CommandHandlers,
-        protocol: MinecraftProtocolHandler,
+        buses: EventBusRegistry,
+        handlers: HostCommandHandlers,
+        agent_app: Any,
+        snapshots: V2SnapshotGateway,
         flow: FlowControlSettings,
-        profile: McbewsV1Profile | None = None,
         log_raw: bool = False,
     ) -> None:
-        self.broker = broker
-        self.settings = settings
-        self.sessions = sessions
-        self.bridge = bridge
-        self.ws_commands = ws_commands
-        self.addon = addon
-        self.handlers = handlers
-        self.protocol = protocol
-        self.flow = flow
-        self.log_raw = log_raw
-        self._background_tasks: set[asyncio.Task[Any]] = set()
-        self.ingress = HostAddonIngressAdapter(
-            handlers,
-            profile=profile or MCBEWS_V1,
-        )
+        self._settings = settings
+        self._sessions = sessions
+        self._buses = buses
+        self._handlers = handlers
+        self._agent_app = agent_app
+        self._snapshots = snapshots
+        self._flow = flow
+        self._log_raw = log_raw
+        self._chat_prefixes = chat_prefixes(settings)
 
-    def _track(self, task: asyncio.Task[Any]) -> None:
-        self._background_tasks.add(task)
-
-        def _done(done: asyncio.Task[Any]) -> None:
-            self._background_tasks.discard(done)
-            if done.cancelled():
-                return
-            exc = done.exception()
-            if exc is not None:
-                logger.error(
-                    "host_hook_background_error",
-                    error=str(exc),
-                    exc_info=exc,
-                )
-
-        task.add_done_callback(_done)
+    # -- lifecycle ------------------------------------------------------------
 
     async def on_connected(self, state: ConnectionState) -> None:
-        self.sessions.create(
-            state.id,
-            authenticated=self.settings.dev_mode,
-            ai_broadcast_all=self.settings.minecraft.ai_broadcast_default,
-        )
-        self.broker.register_connection(state.id)
-        await self.bridge.start(state)
+        self._sessions.create(state.id)
+        self._buses.get_or_create(state.id)
 
-        if self.settings.dev_mode:
+        await self._snapshots.notify_addon_ready(state.id)
+
+        sender = make_tellraw_sender(
+            state, self._flow, target="@a", log_raw=self._log_raw
+        )
+        await sender(self._welcome_text(state), self._settings.minecraft.info_color)
+
+        if self._settings.dev_mode:
             logger.info(
                 "dev_mode_auto_auth",
                 connection_id=str(state.id),
                 message="开发模式: 自动认证",
             )
-
-        help_prefix = (
-            self.protocol.command_registry.get_command_prefix("help") or "帮助"
-        )
-        mc = self.settings.minecraft
-        welcome_text = mc.welcome_message_template.format(
-            version=getattr(self.settings, "version", "")
-            or __import__("_version", fromlist=["__version__"]).__version__,
-            connection_id=str(state.id)[:8],
-            provider=self.settings.default_provider,
-            model=self.settings.get_provider_config().model,
-            context_status=mc.context_enabled_text,
-            help_command=help_prefix,
-        )
-        welcome = self.protocol.create_info_message(welcome_text)
-        if state.send_payload is not None:
-            delivery = McbeOutboundDelivery(
-                connection_id=state.id,
-                send_payload=state.send_payload,
-                settings=self.flow,
-                log_raw_payloads=self.log_raw,
-            )
-            await delivery.send_tellraw(
-                welcome.text,
-                color=welcome.color,
-                source="welcome",
-                target=welcome.target,
-            )
-
         logger.info("client_connected", connection_id=str(state.id))
 
     async def on_disconnected(self, state: ConnectionState) -> None:
-        await self.bridge.stop(state.id)
-        self.ws_commands.close_connection(state.id)
-        self.addon.close_connection(state.id)
-        self.broker.unregister_connection(state.id)
-        self.sessions.remove(state.id)
         try:
-            from services.agent.runtime import get_agent_runtime
-
-            runtime = get_agent_runtime()
-            runtime.get_prompt_manager().clear_connection(str(state.id))
-        except Exception as exc:
+            await self._agent_app.cancel_connection(state.id)
+        except Exception as exc:  # noqa: BLE001 - teardown must continue
             logger.warning(
-                "prompt_clear_connection_failed",
+                "agent_cancel_on_disconnect_failed",
                 connection_id=str(state.id),
-                error=str(exc),
+                error_type=type(exc).__name__,
             )
-        try:
-            cleared = runtime.pending_approvals.clear_connection(
-                str(state.id)
-            )
-            if cleared:
-                logger.info(
-                    "pending_approvals_cleared_on_disconnect",
-                    connection_id=str(state.id),
-                    cleared=cleared,
-                )
-        except Exception as exc:
-            logger.warning(
-                "pending_approvals_clear_failed",
-                connection_id=str(state.id),
-                error=str(exc),
-            )
-        try:
-            from services.agent.block_ops import (
-                clear_block_capability,
-                clear_preflight_for_connection,
-            )
-
-            cid = str(state.id)
-            clear_block_capability(cid)
-            clear_preflight_for_connection(cid)
-            from services.agent.harness.execution import (
-                clear_block_command_fallback_for_connection,
-            )
-
-            clear_block_command_fallback_for_connection(cid)
-        except Exception as exc:
-            logger.warning(
-                "block_ops_clear_failed",
-                connection_id=str(state.id),
-                error=str(exc),
-            )
+        self._buses.close(state.id)
+        self._sessions.remove(state.id)
         logger.info("client_disconnected", connection_id=str(state.id))
+
+    # -- inbound --------------------------------------------------------------
 
     async def on_player_message(
         self,
@@ -197,50 +189,25 @@ class HostConnectionHook(NoOpHook):
     ) -> None:
         if player_event.sender in _EXTERNAL_SENDERS:
             return
-
-        task = asyncio.create_task(
-            self._dispatch(state, player_event, parsed),
-            name=f"host-dispatch:{state.id}",
-        )
-        self._track(task)
-
-    async def on_ui_chat_reassembled(
-        self,
-        state: ConnectionState,
-        message: UiChatMessage,
-    ) -> None:
-        task = asyncio.create_task(
-            self.ingress.handle_ui_chat(state, message),
-            name=f"host-ui-chat:{state.id}",
-        )
-        self._track(task)
-
-    async def on_addon_control_message(
-        self,
-        state: ConnectionState,
-        message: ToolPlayerMessage,
-    ) -> None:
-        """Schedule typed session/approval handling off the SDK receive loop."""
-
-        task = asyncio.create_task(
-            self.ingress.handle_control_message(state, message),
-            name=f"host-addon-control:{state.id}:{message.channel}",
-        )
-        self._track(task)
+        await self._dispatch(state, player_event, parsed)
 
     async def on_command_response(
-        self,
-        state: ConnectionState,
-        response: MinecraftCommandResponse,
+        self, state: ConnectionState, response: MinecraftCommandResponse
     ) -> None:
-        self.ws_commands.resolve(state, response)
+        logger.debug(
+            "command_response",
+            connection_id=str(state.id),
+            request_id=response.request_id,
+        )
 
     async def on_error(self, state: ConnectionState, error: MinecraftErrorFrame) -> None:
-        logger.error(
+        logger.warning(
             "mcbe_protocol_error",
             connection_id=str(state.id),
-            error=str(error),
+            request_id=error.request_id,
         )
+
+    # -- routing --------------------------------------------------------------
 
     async def _dispatch(
         self,
@@ -249,55 +216,84 @@ class HostConnectionHook(NoOpHook):
         parsed: ParsedCommand | None,
     ) -> None:
         player_name = event.sender
+        message = event.message.strip()
 
-        if parsed is None:
-            # 非命令消息：检查 @AI 标签或连续模式
-            if not self.settings.dev_mode and not await self.handlers.check_auth(state):
+        # 1. A chat mention always wins over command parsing.  ``@ai AI 对话
+        # list`` becomes chat content ``对话 list``; it never runs the session
+        # command.
+        mention = find_mention(message, self._settings.minecraft.chat_mentions)
+        if mention is not None:
+            if not self._handlers.check_auth(state, player_name):
+                await self._handlers.reply_not_logged_in(
+                    state, player_name=player_name
+                )
                 return
-
-            message = event.message.strip()
-            if not message:
-                return
-
-            # 1. 检查 @AI 标签（消息中任意位置，不区分大小写）
-            ai_tag = "@AI"
-            ai_idx = message.upper().find(ai_tag)
-            if ai_idx != -1:
-                content = message[ai_idx + len(ai_tag):].strip()
-                if content:
-                    await self.handlers.handle_chat(
-                        state, content, delivery="tellraw", player_name=player_name
-                    )
-                    return
-
-            # 2. 检查连续模式
-            host = self.sessions.get(state.id)
-            if host is not None:
-                session = host.get_player_session(player_name)
-                if session.continuous_mode:
-                    await self.handlers.handle_chat(
-                        state, message, delivery="tellraw", player_name=player_name
-                    )
-                    return
-
+            content = strip_mention(message, *mention)
+            content = strip_chat_prefix(content, self._chat_prefixes)
+            if content:
+                await self._handlers.handle_chat(
+                    state, content, player_name=player_name
+                )
+            else:
+                await self._handlers.reply_chat_usage(
+                    state, player_name=player_name
+                )
             return
 
-        if parsed.type == "login":
-            await self.handlers.handle_login(
-                state, parsed.content, player_name=player_name
+        # 2. Recognised commands.  ``login`` is the only unauthenticated action.
+        if parsed is not None:
+            if parsed.type == "login":
+                await self._handlers.handle_login(
+                    state, parsed.content, player_name=player_name
+                )
+                return
+            if not self._handlers.check_auth(state, player_name):
+                await self._handlers.reply_not_logged_in(
+                    state, player_name=player_name
+                )
+                return
+            await self._handlers.handle_command(
+                state,
+                parsed.type,
+                parsed.content,
+                player_name=player_name,
             )
             return
 
-        if not self.settings.dev_mode and not await self.handlers.check_auth(state):
-            error_msg = self.protocol.create_error_message("请先登录")
-            await self.handlers._send_player_reply(
-                state, error_msg, source="auth", player_name=player_name
-            )
-            return
+        # 3. Ordinary chat never triggers the Agent.  Still run the restore
+        # path so a persisted token slides forward on the first message.
+        if message:
+            self._handlers.check_auth(state, player_name)
 
-        await self.handlers.handle_command(
-            state,
-            parsed.type,
-            parsed.content,
-            player_name=player_name,
-        )
+    # -- helpers --------------------------------------------------------------
+
+    def _welcome_text(self, state: ConnectionState) -> str:
+        mc = self._settings.minecraft
+        provider, model = self._settings.provider_label()
+        help_prefix = self._help_prefix()
+        try:
+            return mc.welcome_message_template.format(
+                version=__version__,
+                connection_id=str(state.id)[:8],
+                provider=provider,
+                model=model,
+                help_command=help_prefix,
+            )
+        except (KeyError, IndexError, ValueError):
+            logger.warning("welcome_template_invalid", connection_id=str(state.id))
+            return f"成功连接 MCBE AI Agent v{__version__}（{provider}/{model}）"
+
+    def _help_prefix(self) -> str:
+        for node in self._settings.minecraft.command_tree.values():
+            if node.type == "help":
+                return node.aliases[0]
+        return "帮助"
+
+
+__all__ = [
+    "HostConnectionHook",
+    "chat_prefixes",
+    "find_mention",
+    "strip_chat_prefix",
+    "strip_mention",
+]

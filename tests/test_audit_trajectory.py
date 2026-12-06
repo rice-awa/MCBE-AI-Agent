@@ -1,0 +1,623 @@
+"""轨迹拼装：``tools/audit/trajectory.py`` 的纯函数契约。
+
+覆盖 ``design.md`` §3 的拼装规则：part ↔ span 关联、``new_message_index`` 缺失回落、
+httpx 子调用行、错误行、排序、运行中 ``t1`` 为 ``None``、无 span 的 part 用轮次
+``started_at`` 兜底，以及截断导致 JSON 非法时回落到 spans-only。
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from tools.audit.trajectory import (
+    build_trajectory,
+    build_trajectory_response,
+    limit_field,
+    parse_messages,
+    tool_channel,
+    tool_status,
+)
+
+BASE_NS = 1_796_000_000_000_000_000
+
+
+def _ns(seconds: float) -> int:
+    return BASE_NS + int(seconds * 1_000_000_000)
+
+
+def _span(
+    span_id: str,
+    *,
+    name: str,
+    operation: str | None,
+    start: float,
+    end: float | None = None,
+    parent_id: str | None = "root",
+    scope: str = "pydantic-ai",
+    status: str = "UNSET",
+    attributes: dict[str, Any] | None = None,
+    events: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "trace_id": "t1",
+        "span_id": span_id,
+        "request_id": "req-1",
+        "parent_id": parent_id,
+        "name": name,
+        "kind": "INTERNAL",
+        "scope": scope,
+        "operation": operation,
+        "status": status,
+        "start_ns": _ns(start),
+        "end_ns": None if end is None else _ns(end),
+        "attributes": attributes or {},
+        "events": events or [],
+    }
+
+
+def _request(**overrides: Any) -> dict[str, Any]:
+    base = {
+        "id": "req-1",
+        "trace_id": "t1",
+        "status": "ok",
+        "started_at": BASE_NS / 1_000_000_000,
+        "ended_at": BASE_NS / 1_000_000_000 + 5,
+        "input_preview": "我在哪",
+        "output_text": "你在主世界。",
+        "error_code": None,
+        "error_message": None,
+    }
+    base.update(overrides)
+    return base
+
+
+def _root(attributes: dict[str, Any] | None = None, events: list | None = None) -> dict:
+    return _span(
+        "root",
+        name="invoke_agent mcbe-ai-agent",
+        operation="invoke_agent",
+        start=0.0,
+        end=5.0,
+        parent_id=None,
+        attributes=attributes or {},
+        events=events or [],
+    )
+
+
+def _messages() -> list[dict[str, Any]]:
+    """两轮历史 + 本轮（user → assistant thinking+tool → tool 结果 → answer）。"""
+
+    return [
+        {"role": "user", "parts": [{"type": "text", "content": "历史问题"}]},
+        {"role": "assistant", "parts": [{"type": "text", "content": "历史回答"}]},
+        {"role": "user", "parts": [{"type": "text", "content": "我在哪"}]},
+        {
+            "role": "assistant",
+            "parts": [
+                {"type": "thinking", "content": "先查快照"},
+                {
+                    "type": "tool_call",
+                    "id": "call_1",
+                    "name": "get_player_snapshot",
+                    "arguments": "{}",
+                },
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "type": "tool_call_response",
+                    "id": "call_1",
+                    "name": "get_player_snapshot",
+                    "result": {"status": "ok"},
+                }
+            ],
+        },
+        {"role": "assistant", "parts": [{"type": "text", "content": "你在主世界。"}]},
+    ]
+
+
+def _by_kind(steps: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
+    return [step for step in steps if step["kind"] == kind]
+
+
+def test_tool_call_part_is_joined_to_execute_tool_span() -> None:
+    spans = [
+        _root({"pydantic_ai.new_message_index": 2}),
+        _span(
+            "tool-span",
+            name="execute_tool get_player_snapshot",
+            operation="execute_tool",
+            start=1.0,
+            end=1.2,
+            attributes={
+                "gen_ai.tool.name": "get_player_snapshot",
+                "gen_ai.tool.call.id": "call_1",
+                "gen_ai.tool.call.arguments": "{}",
+                "gen_ai.tool.call.result": '{"status": "ok", "target": "Steve"}',
+            },
+        ),
+    ]
+
+    steps = build_trajectory(_request(), spans, _messages())
+    tools = _by_kind(steps, "tool")
+
+    assert len(tools) == 1
+    tool = tools[0]
+    assert tool["id"] == "req-1:tool:call_1"
+    assert tool["call_id"] == "call_1"
+    assert tool["tool"] == "get_player_snapshot"
+    assert tool["channel"] == "addon"
+    assert tool["span_id"] == "tool-span"
+    assert tool["parent_span_id"] == "root"
+    # 时间来自 span（纳秒精度），不是轮次 started_at。
+    assert tool["t0"] == _ns(1.0) / 1_000_000_000
+    assert tool["t1"] == _ns(1.2) / 1_000_000_000
+    assert tool["status"] == "ok"
+    # tool_call_response 并入同一行，不单独成行。
+    assert tool["result"] == {"status": "ok", "target": "Steve"}
+    assert len(_by_kind(steps, "answer")) == 1
+
+
+def test_history_is_excluded_by_new_message_index() -> None:
+    spans = [_root({"pydantic_ai.new_message_index": 2})]
+    steps = build_trajectory(_request(), spans, _messages())
+
+    assert [step["kind"] for step in steps] == ["user", "think", "tool", "answer"]
+    assert _by_kind(steps, "user")[0]["text"] == "我在哪"
+    assert _by_kind(steps, "think")[0]["text"] == "先查快照"
+    assert _by_kind(steps, "think")[0]["id"] == "req-1:think:0"
+    assert _by_kind(steps, "answer")[0]["text"] == "你在主世界。"
+    # 历史轮次的文本不会进入本轮。
+    assert all("历史" not in (step.get("text") or "") for step in steps)
+
+
+def test_missing_new_message_index_treats_all_messages_as_current_turn() -> None:
+    spans = [_root({})]
+    response = build_trajectory_response(_request(), spans, _messages())
+
+    assert response["has_new_message_index"] is False
+    assert response["turn_count"] == 1
+    user_texts = [step["text"] for step in _by_kind(response["steps"], "user")]
+    # 历史 user 文本也进入本轮（无法区分），界面据此提示。
+    assert user_texts == ["历史问题\n我在哪"]
+    answer = _by_kind(response["steps"], "answer")[0]
+    assert answer["text"] == "历史回答你在主世界。"
+
+
+def test_answer_row_is_single_and_concatenates_text_parts() -> None:
+    messages = [
+        {"role": "user", "parts": [{"type": "text", "content": "问题"}]},
+        {
+            "role": "assistant",
+            "parts": [
+                {"type": "text", "content": "前半段，"},
+                {"type": "text", "content": "后半段。"},
+            ],
+        },
+    ]
+    steps = build_trajectory(_request(), [_root({})], messages)
+
+    answers = _by_kind(steps, "answer")
+    assert len(answers) == 1
+    assert answers[0]["id"] == "req-1:answer:0"
+    assert answers[0]["text"] == "前半段，后半段。"
+
+
+def test_think_rows_are_indexed_in_turn_order() -> None:
+    messages = [
+        {"role": "user", "parts": [{"type": "text", "content": "问题"}]},
+        {"role": "assistant", "parts": [{"type": "thinking", "content": "一"}]},
+        {"role": "assistant", "parts": [{"type": "thinking", "content": "二"}]},
+    ]
+    steps = build_trajectory(_request(), [_root({})], messages)
+
+    assert [step["id"] for step in _by_kind(steps, "think")] == [
+        "req-1:think:0",
+        "req-1:think:1",
+    ]
+
+
+def test_httpx_child_spans_become_sub_rows_under_their_tool() -> None:
+    spans = [
+        _root({}),
+        _span(
+            "tool-span",
+            name="execute_tool wiki_search",
+            operation="execute_tool",
+            start=1.0,
+            end=1.5,
+            attributes={
+                "gen_ai.tool.name": "wiki_search",
+                "gen_ai.tool.call.id": "call_wiki",
+            },
+        ),
+        _span(
+            "http-span",
+            name="GET",
+            operation=None,
+            start=1.1,
+            end=1.4,
+            parent_id="tool-span",
+            scope="opentelemetry.instrumentation.httpx",
+            attributes={
+                "http.method": "GET",
+                "http.url": "https://wiki.example/api",
+                "http.status_code": 200,
+            },
+        ),
+    ]
+    steps = build_trajectory(_request(), spans, None)
+
+    subs = _by_kind(steps, "sub")
+    assert len(subs) == 1
+    assert subs[0]["id"] == "req-1:sub:http-span"
+    assert subs[0]["parent_span_id"] == "tool-span"
+    assert subs[0]["channel"] == "http"
+    assert subs[0]["args"] == {
+        "http.method": "GET",
+        "http.url": "https://wiki.example/api",
+    }
+    assert subs[0]["result"] == {"status_code": 200}
+    tools = _by_kind(steps, "tool")
+    assert len(tools) == 1
+    assert tools[0]["channel"] == "http"
+
+
+def test_error_row_is_appended_with_code_message_and_stack() -> None:
+    spans = [
+        _root(
+            {},
+            events=[
+                {
+                    "name": "exception",
+                    "attributes": {
+                        "exception.type": "RuntimeError",
+                        "exception.message": "boom",
+                        "exception.stacktrace": "Traceback ...\n  at run",
+                    },
+                }
+            ],
+        )
+    ]
+    request = _request(
+        status="error",
+        error_code="USAGE_LIMIT",
+        error_message="超过限制",
+        ended_at=BASE_NS / 1_000_000_000 + 9,
+    )
+
+    steps = build_trajectory(request, spans, _messages())
+    errors = _by_kind(steps, "error")
+
+    assert len(errors) == 1
+    assert errors[0]["id"] == "req-1:error:0"
+    assert errors[0]["status"] == "error"
+    assert errors[0]["code"] == "USAGE_LIMIT"
+    assert errors[0]["message"] == "超过限制"
+    assert errors[0]["stack"] == "Traceback ...\n  at run"
+    # 错误行排在最后。
+    assert steps[-1]["kind"] == "error"
+    assert steps[-1]["t0"] == BASE_NS / 1_000_000_000 + 9
+
+
+def test_steps_are_sorted_by_t0_then_kind_priority() -> None:
+    spans = [
+        _root({}),
+        _span("chat-1", name="chat m", operation="chat", start=1.0, end=1.5),
+        _span(
+            "tool-1",
+            name="execute_tool run_command",
+            operation="execute_tool",
+            start=1.0,
+            end=1.2,
+            attributes={
+                "gen_ai.tool.name": "run_command",
+                "gen_ai.tool.call.id": "call_1",
+            },
+        ),
+        _span(
+            "sub-1",
+            name="POST",
+            operation=None,
+            start=1.0,
+            end=1.1,
+            parent_id="tool-1",
+            scope="opentelemetry.instrumentation.httpx",
+        ),
+    ]
+    messages = [
+        {"role": "user", "parts": [{"type": "text", "content": "问题"}]},
+        {"role": "assistant", "parts": [{"type": "thinking", "content": "想"}]},
+    ]
+    steps = build_trajectory(_request(), spans, messages)
+
+    kinds = [step["kind"] for step in steps]
+    # user(轮次起点) < think/model/tool/sub（同为 1.0s，按 kind 优先级）< answer
+    assert kinds == ["user", "think", "model", "tool", "sub", "answer"]
+    assert [step["n"] for step in steps] == [1, 2, 3, 4, 5, 6]
+    assert all(step["turn"] == 1 for step in steps)
+
+
+def test_running_span_keeps_t1_none() -> None:
+    spans = [
+        _root({}),
+        _span(
+            "tool-live",
+            name="execute_tool run_command",
+            operation="execute_tool",
+            start=1.0,
+            end=None,
+            attributes={
+                "gen_ai.tool.name": "run_command",
+                "gen_ai.tool.call.id": "call_live",
+                "gen_ai.tool.call.arguments": '{"command": "time set day"}',
+            },
+        ),
+        _span("chat-live", name="chat m", operation="chat", start=0.5, end=None),
+    ]
+    steps = build_trajectory(_request(status="running"), spans, None)
+
+    tool = _by_kind(steps, "tool")[0]
+    assert tool["status"] == "running"
+    assert tool["t1"] is None
+    assert tool["t0"] == _ns(1.0) / 1_000_000_000
+    model = _by_kind(steps, "model")[0]
+    assert model["status"] == "running"
+    assert model["t1"] is None
+
+
+def test_part_without_span_falls_back_to_turn_started_at() -> None:
+    started = BASE_NS / 1_000_000_000
+    steps = build_trajectory(_request(), [_root({})], _messages())
+
+    tool = _by_kind(steps, "tool")[0]
+    assert tool["span_id"] is None
+    assert tool["t0"] == started
+    assert tool["t1"] == started
+    assert tool["status"] == "ok"
+    # message part 里的结果仍然可见。
+    assert tool["result"] == {"status": "ok"}
+
+
+def test_running_request_without_span_keeps_t1_none() -> None:
+    steps = build_trajectory(_request(status="running"), [_root({})], _messages())
+
+    tool = _by_kind(steps, "tool")[0]
+    assert tool["status"] == "running"
+    assert tool["t1"] is None
+
+
+def test_truncated_messages_fall_back_to_spans_only() -> None:
+    spans = [
+        _root({"pydantic_ai.new_message_index": 0}),
+        _span("chat-1", name="chat m", operation="chat", start=0.5, end=1.0),
+        _span(
+            "tool-1",
+            name="execute_tool run_command",
+            operation="execute_tool",
+            start=1.0,
+            end=1.2,
+            attributes={
+                "gen_ai.tool.name": "run_command",
+                "gen_ai.tool.call.id": "call_1",
+            },
+        ),
+    ]
+    truncated = '[{"role": "user", "parts": [{"type": "text", "content": "我在哪…[truncated]'
+
+    assert parse_messages(truncated) is None
+    steps = build_trajectory(_request(), spans, truncated)
+
+    # 不是空轨迹：span 行仍然产出，user / answer 从请求行兜底。
+    assert [step["kind"] for step in steps] == ["user", "model", "tool", "answer"]
+    assert _by_kind(steps, "user")[0]["text"] == "我在哪"
+    assert _by_kind(steps, "answer")[0]["text"] == "你在主世界。"
+    assert _by_kind(steps, "tool")[0]["call_id"] == "call_1"
+
+
+def test_model_row_carries_ttft_tokens_cost_finish_and_tool_names() -> None:
+    spans = [
+        _root({}),
+        _span(
+            "chat-1",
+            name="chat deepseek",
+            operation="chat",
+            start=0.5,
+            end=2.0,
+            attributes={
+                "gen_ai.request.model": "deepseek-v4-flash",
+                "gen_ai.provider.name": "deepseek",
+                "gen_ai.client.operation.time_to_first_chunk": 0.42,
+                "gen_ai.usage.input_tokens": 100,
+                "gen_ai.usage.output_tokens": 20,
+                "gen_ai.usage.details.reasoning_tokens": 7,
+                "operation.cost": 0.001,
+                "gen_ai.response.finish_reasons": ["tool_call"],
+                "gen_ai.response.id": "resp-1",
+            },
+        ),
+        _span("chat-2", name="chat deepseek", operation="chat", start=2.0, end=3.0),
+    ]
+    messages = [
+        {"role": "user", "parts": [{"type": "text", "content": "我在哪"}]},
+        {
+            "role": "assistant",
+            "parts": [
+                {
+                    "type": "tool_call",
+                    "id": "call_1",
+                    "name": "get_player_snapshot",
+                    "arguments": "{}",
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "type": "tool_call_response",
+                    "id": "call_1",
+                    "name": "get_player_snapshot",
+                    "result": {"status": "ok"},
+                }
+            ],
+        },
+        {"role": "assistant", "parts": [{"type": "text", "content": "你在主世界。"}]},
+    ]
+    steps = build_trajectory(_request(), spans, messages)
+
+    first, second = _by_kind(steps, "model")
+    assert first["id"] == "req-1:model:chat-1"
+    assert first["model"] == "deepseek-v4-flash"
+    assert first["provider"] == "deepseek"
+    assert first["ttft"] == 0.42
+    assert first["tokens"] == {"in": 100, "out": 20, "reasoning": 7}
+    assert first["cost"] == 0.001
+    assert first["finish"] == "tool_call"
+    assert first["response_id"] == "resp-1"
+    # 本次模型调用决定调用的工具名来自对齐的 assistant 消息。
+    assert first["tool_names"] == ["get_player_snapshot"]
+    assert second["tool_names"] == []
+    assert second["ttft"] is None
+    assert second["tokens"] is None
+
+
+def test_model_row_exposes_real_request_and_response_attributes() -> None:
+    spans = [
+        _root({}),
+        _span(
+            "chat-1",
+            name="chat deepseek",
+            operation="chat",
+            start=0.5,
+            end=2.0,
+            attributes={
+                "gen_ai.tool.definitions": json.dumps(
+                    [{"type": "function", "name": "run_command"}]
+                ),
+                "model_request_parameters": json.dumps({"tool_choice": "required"}),
+                "gen_ai.input.messages": json.dumps(
+                    [{"role": "user", "parts": [{"type": "text", "content": "我在哪"}]}]
+                ),
+                "gen_ai.output.messages": json.dumps(
+                    [{"role": "assistant", "parts": [{"type": "text", "content": "在"}]}]
+                ),
+                "gen_ai.system_instructions": json.dumps(
+                    [{"type": "text", "content": "你是助手。"}]
+                ),
+            },
+        ),
+        # 属性缺失的字段必须省略，而不是给假数据。
+        _span("chat-2", name="chat deepseek", operation="chat", start=2.0, end=3.0),
+    ]
+    steps = build_trajectory(_request(), spans, None)
+
+    first, second = _by_kind(steps, "model")
+    assert first["tools"] == [{"type": "function", "name": "run_command"}]
+    assert first["request_params"] == {"tool_choice": "required"}
+    assert first["input_messages"][0]["role"] == "user"
+    assert first["output_messages"][0]["role"] == "assistant"
+    assert first["system_instructions"] == [{"type": "text", "content": "你是助手。"}]
+    for field in (
+        "tools",
+        "request_params",
+        "input_messages",
+        "output_messages",
+        "system_instructions",
+    ):
+        assert field not in second
+
+
+def test_model_payload_fields_are_truncated_per_field() -> None:
+    long_text = "x" * 5_000
+    spans = [
+        _root({}),
+        _span(
+            "chat-1",
+            name="chat deepseek",
+            operation="chat",
+            start=0.5,
+            end=2.0,
+            attributes={
+                # 解析失败的属性按原始字符串给，仍然字段级限长。
+                "gen_ai.system_instructions": long_text,
+                "gen_ai.input.messages": json.dumps(
+                    [{"role": "user", "content": str(index)} for index in range(60)]
+                ),
+            },
+        ),
+    ]
+    steps = build_trajectory(_request(), spans, None)
+    model = _by_kind(steps, "model")[0]
+
+    instructions = model["system_instructions"]
+    assert instructions["__truncated__"] is True
+    assert instructions["size"] == 5_000
+    assert len(instructions["preview"]) == 4_000
+
+    messages = model["input_messages"]
+    assert len(messages) == 51
+    assert messages[-1] == {"__truncated__": True, "omitted": 10}
+    # 结果仍然可解析（不是切序列化后的 JSON）。
+    json.dumps(model)
+
+
+def test_limit_field_walks_nested_structures() -> None:
+    limited = limit_field(
+        {
+            "long": "y" * 4_001,
+            "list": list(range(51)),
+            "nested": {"deep": "z" * 4_001},
+            "number": 3,
+        }
+    )
+    assert limited["long"]["__truncated__"] is True
+    assert limited["long"]["size"] == 4_001
+    assert limited["list"][-1] == {"__truncated__": True, "omitted": 1}
+    assert limited["nested"]["deep"]["size"] == 4_001
+    assert limited["number"] == 3
+    assert limit_field("short") == "short"
+
+
+def test_structured_tool_failure_is_reported_as_error() -> None:
+    spans = [
+        _root({}),
+        _span(
+            "tool-1",
+            name="execute_tool run_command",
+            operation="execute_tool",
+            start=1.0,
+            end=1.2,
+            status="OK",
+            attributes={
+                "gen_ai.tool.name": "run_command",
+                "gen_ai.tool.call.id": "call_1",
+                "gen_ai.tool.call.result": '{"ok": false, "status": "failed"}',
+            },
+        ),
+    ]
+    steps = build_trajectory(_request(), spans, None)
+
+    assert _by_kind(steps, "tool")[0]["status"] == "error"
+
+
+def test_tool_status_and_channel_helpers() -> None:
+    assert tool_status("OK", {"ok": False}) == "ERROR"
+    assert tool_status("OK", {"status": "failed"}) == "ERROR"
+    assert tool_status("OK", {"status": "ok"}) == "OK"
+    assert tool_status("ERROR", None) == "ERROR"
+
+    assert tool_channel("run_command", {"executor": "addon"}, None) == "addon"
+    assert tool_channel("run_command", None, {"executor": "server"}) == "server"
+    assert tool_channel("wiki_get_page", None, None) == "http"
+    assert tool_channel("find_entities", None, None) == "addon"
+    assert tool_channel("unknown_tool", None, None) is None
+
+
+def test_empty_request_yields_no_steps() -> None:
+    assert build_trajectory({}, [], None) == []
+    response = build_trajectory_response({}, [], None)
+    assert response == {"steps": [], "turn_count": 1, "has_new_message_index": False}

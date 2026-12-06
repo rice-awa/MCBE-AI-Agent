@@ -1,1582 +1,519 @@
-"""Host command business logic for the SDK gateway (migrated from WebSocketServer)."""
+"""In-game command handling for the Agent gateway.
+
+The command surface is driven by ``settings.minecraft.command_tree``: the SDK
+registry resolves command prefixes into typed actions, and this module maps
+those actions onto per-player runtime state and the ``AgentApplication``.
+
+Supported actions: ``login``, ``chat``, ``conversation`` (plus the
+``conversation.new`` / ``conversation.clear`` / ``conversation.resume`` /
+``conversation.list`` leaves), ``switch_model``, ``stop`` and ``help``.  Old
+command types (templates, variables, MCP, broadcast, approvals, direct command
+execution, save/context/continuous mode) are no longer registered.
+"""
 
 from __future__ import annotations
 
-import asyncio
-from datetime import datetime
-from typing import Any, Literal, cast
-from uuid import UUID, uuid4
+from collections.abc import Mapping
+from typing import Any
 
-from mcbe_ws_sdk import FlowControlSettings, McbeOutboundDelivery, MinecraftProtocolHandler
-from mcbe_ws_sdk.addon import AddonBridgeService
+from mcbe_ws_sdk import FlowControlSettings
+from mcbe_ws_sdk.command.registry import ParsedCommand
 from mcbe_ws_sdk.gateway.connection import ConnectionState
-from mcbe_ws_sdk.gateway.handler import TellrawMessage
-from mcbe_ws_sdk.profiles.mcbews_v1.models import SessionRequest, UiChatMessage
 
 from config.logging import get_logger
-from config.settings import Settings
-from core.queue import MessageBroker, normalize_conversation_id
-from core.session import DEFAULT_CONVERSATION_ID
-from models.constants import DEFAULT_PLAYER_DISPLAY_NAME, DEFAULT_PLAYER_KEY
-from models.messages import (
-    ChatRequest,
-    SessionResponseOutbound,
-    TextResponseOutbound,
-)
-from services.agent.trace import TraceContext, get_trace_recorder
+from config.settings import CommandNode, Settings
+from core.session import PlayerRuntime
 from services.auth.jwt_handler import JWTHandler
-from services.gateway.conversation_operations import (
-    ConversationOperationResult,
-    ConversationOperations,
-)
-from services.gateway.session_store import HostConnectionSession, HostSessionStore
-from services.gateway.ws_command_runner import WsCommandRunner
+from services.gateway.auth import ensure_authenticated
+from services.gateway.delivery import TextDelivery, make_tellraw_sender
+from services.gateway.events import EventBusRegistry
+from services.gateway.session_store import HostSessionStore
 
 logger = get_logger(__name__)
 
+_CONVERSATION_ALIASES = {
+    "new": "new",
+    "新建": "new",
+    "新": "new",
+    "clear": "clear",
+    "清空": "clear",
+    "清除": "clear",
+    "resume": "resume",
+    "恢复": "resume",
+    "切换": "resume",
+    "switch": "resume",
+    "list": "list",
+    "列表": "list",
+}
 
-class CommandHandlers:
-    """In-game command handlers using host session store + SDK delivery."""
+_CONVERSATION_USAGE = "用法: AI 对话 <new|clear|resume|list>"
+_CHAT_USAGE = "用法: AI <内容> 或 @ai <内容>"
+
+
+# ---------------------------------------------------------------------------
+# Help rendering (canonical paths only, not every alias combination)
+# ---------------------------------------------------------------------------
+
+
+def _command_text(path: str, node: CommandNode) -> str:
+    usage = f" {node.usage}" if node.usage else ""
+    return f"{path}{usage}"
+
+
+def _render_node_help(path_parts: list[str], node: CommandNode) -> list[str]:
+    path = " ".join([*path_parts, node.aliases[0]])
+    lines: list[str] = []
+    subtree_children = [child for child in node.children.values() if child.children]
+    leaf_children = [child for child in node.children.values() if not child.children]
+
+    if node.type is not None:
+        parts = [_command_text(path, node)]
+        # A chat leaf directly under the chat root shares the root's line, e.g.
+        # ``AI <内容> / AI 聊天 <内容>``.
+        for child in leaf_children:
+            if child.type == "chat":
+                parts.append(_command_text(f"{path} {child.aliases[0]}", child))
+        description = f" - {node.description}" if node.description else ""
+        lines.append("• " + " / ".join(parts) + description)
+    elif leaf_children:
+        options = "|".join(child.aliases[0] for child in leaf_children)
+        description = f" - {node.description}" if node.description else ""
+        lines.append(f"• {path} <{options}>{description}")
+
+    for child in subtree_children:
+        lines.extend(_render_node_help([path], child))
+    return lines
+
+
+def render_command_help(tree: Mapping[str, CommandNode]) -> list[str]:
+    lines = ["可用命令:"]
+    for node in tree.values():
+        lines.extend(_render_node_help([], node))
+    return lines
+
+
+class HostCommandHandlers:
+    """Route parsed in-game commands to the host session + Agent application."""
 
     def __init__(
         self,
-        broker: MessageBroker,
+        *,
         settings: Settings,
         jwt_handler: JWTHandler,
         sessions: HostSessionStore,
-        ws_commands: WsCommandRunner,
-        addon: AddonBridgeService,
-        protocol: MinecraftProtocolHandler,
+        buses: EventBusRegistry,
+        agent_app: Any,
         flow: FlowControlSettings,
-        *,
         log_raw: bool = False,
     ) -> None:
-        self.broker = broker
-        self.settings = settings
-        self.jwt_handler = jwt_handler
-        self.sessions = sessions
-        self.ws_commands = ws_commands
-        self.addon = addon
-        self.protocol = protocol
-        self.flow = flow
-        self.log_raw = log_raw
-        self.dev_mode = settings.dev_mode
-        self.conversation_operations = ConversationOperations(
-            broker,
-            settings,
-            sessions,
-        )
+        self._settings = settings
+        self._jwt = jwt_handler
+        self._sessions = sessions
+        self._buses = buses
+        self._agent_app = agent_app
+        self._flow = flow
+        self._log_raw = log_raw
 
-    # -- session / delivery helpers ------------------------------------------------
-
-    def _host(self, state: ConnectionState) -> HostConnectionSession | None:
-        return self.sessions.get(state.id)
-
-    def _require_host(self, state: ConnectionState) -> HostConnectionSession:
-        host = self._host(state)
-        if host is None:
-            host = self.sessions.create(
-                state.id,
-                authenticated=self.dev_mode,
-                ai_broadcast_all=self.settings.minecraft.ai_broadcast_default,
-            )
-        return host
-
-    def _delivery(self, state: ConnectionState) -> McbeOutboundDelivery | None:
-        if state.send_payload is None:
-            return None
-        return McbeOutboundDelivery(
-            connection_id=state.id,
-            send_payload=state.send_payload,
-            settings=self.flow,
-            log_raw_payloads=self.log_raw,
-        )
-
-    def _reply_target(self, player_name: str | None) -> str:
-        # 身份只来自当前事件；缺失时广播到全体（非业务性默认），不读连接级状态。
-        return player_name or "@a"
-
-    async def _send_player_reply(
-        self,
-        state: ConnectionState,
-        msg: TellrawMessage,
-        *,
-        source: str,
-        player_name: str | None = None,
-    ) -> None:
-        delivery = self._delivery(state)
-        if delivery is None:
-            return
-        target = self._reply_target(player_name)
-        await delivery.send_tellraw(
-            msg.text,
-            color=msg.color,
-            source=source,
-            target=target,
-        )
-
-    def _build_chat_request(
-        self,
-        state: ConnectionState,
-        content: str,
-        *,
-        delivery: str,
-        player_name: str | None,
-        conversation_id: str,
-        correlation_id: str | None = None,
-    ) -> ChatRequest:
-        host = self._require_host(state)
-        # 身份只来自当前事件；缺失时用非业务性显示默认值，不读连接级状态。
-        sender = player_name or DEFAULT_PLAYER_DISPLAY_NAME
-        session = host.get_player_session(sender)
-        resolved_conversation = conversation_id or DEFAULT_CONVERSATION_ID
-        # 一次玩家意图：trace_id == run_id（迁移期）；首次 attempt 新生成。
-        trace_id = str(correlation_id or uuid4())
-        attempt_id = str(uuid4())
-        request_delivery: Literal["tellraw", "scriptevent"] = (
-            "scriptevent" if delivery == "scriptevent" else "tellraw"
-        )
-        return ChatRequest(
-            connection_id=state.id,
-            content=content,
-            player_name=sender,
-            use_context=session.context_enabled,
-            provider=session.current_provider,
-            delivery=request_delivery,
-            conversation_id=resolved_conversation,
-            auto_approve_tools=host.should_auto_approve_tools(
-                sender, resolved_conversation
-            ),
-            run_id=trace_id,
-            trace_id=trace_id,
-            attempt_id=attempt_id,
-        )
-
-    def _trace_context_for_request(self, chat_req: ChatRequest) -> TraceContext | None:
-        """从已填充 correlation 的 ChatRequest 构建 TraceContext。"""
-        trace_id = chat_req.trace_id or chat_req.run_id
-        attempt_id = chat_req.attempt_id
-        if not trace_id or not attempt_id:
-            return None
-        return TraceContext(
-            trace_id=trace_id,
-            run_id=chat_req.run_id or trace_id,
-            attempt_id=attempt_id,
-            message_id=str(chat_req.id),
-            connection_id=str(chat_req.connection_id),
-            player_name=chat_req.player_name or DEFAULT_PLAYER_KEY,
-            conversation_id=chat_req.conversation_id or DEFAULT_CONVERSATION_ID,
-        )
-
-    def _emit_request_rejected(
-        self,
-        *,
-        state: ConnectionState,
-        player_name: str | None,
-        reason: str,
-        chat_req: ChatRequest | None = None,
-        command_type: str | None = None,
-    ) -> None:
-        """Emit request.rejected with metadata only (no message content)."""
-        try:
-            recorder = get_trace_recorder()
-            if chat_req is not None:
-                context = self._trace_context_for_request(chat_req)
-            else:
-                # Auth rejection 等无 ChatRequest 路径：生成 ephemeral correlation。
-                ephemeral_id = str(uuid4())
-                context = TraceContext(
-                    trace_id=ephemeral_id,
-                    run_id=ephemeral_id,
-                    attempt_id=str(uuid4()),
-                    message_id="",
-                    connection_id=str(state.id),
-                    player_name=player_name or DEFAULT_PLAYER_KEY,
-                    conversation_id=DEFAULT_CONVERSATION_ID,
-                )
-            if context is None:
-                return
-            attributes: dict[str, Any] = {"reason": reason}
-            if command_type is not None:
-                attributes["command_type"] = command_type
-            if chat_req is not None and chat_req.delivery:
-                attributes["delivery"] = chat_req.delivery
-            recorder.emit(
-                "request.rejected",
-                context,
-                status="rejected",
-                attributes=attributes,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("trace_emit_failed", event="request.rejected", error=str(exc))
-
-    def _emit_trace_events(
-        self,
-        chat_req: ChatRequest,
-        *events: tuple[str, str, dict[str, Any]],
-    ) -> None:
-        """Emit one or more trace events; never raises into the chat path."""
-        try:
-            context = self._trace_context_for_request(chat_req)
-            if context is None:
-                return
-            recorder = get_trace_recorder()
-            for event_name, status, attributes in events:
-                recorder.emit(
-                    event_name,
-                    context,
-                    status=status,
-                    attributes=attributes,
-                )
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("trace_emit_failed", error=str(exc))
-
-    # -- routing -------------------------------------------------------------------
+    # -- dispatching -----------------------------------------------------------
 
     async def handle_command(
         self,
         state: ConnectionState,
         cmd_type: str,
         content: str,
-        player_name: str | None = None,
+        *,
+        player_name: str,
     ) -> None:
         if cmd_type == "login":
             await self.handle_login(state, content, player_name=player_name)
             return
 
-        if not self.dev_mode and not await self.check_auth(state):
-            error_msg = self.protocol.create_error_message("请先登录")
-            await self._send_player_reply(
-                state, error_msg, source="auth", player_name=player_name
-            )
-            self._emit_request_rejected(
-                state=state,
-                player_name=player_name,
-                reason="auth_required",
-                command_type=cmd_type,
-            )
+        if not self.check_auth(state, player_name):
+            await self._reply(state, player_name, "请先登录", level="error")
             return
 
-        command_handlers = {
-            "chat": lambda: self._handle_chat_command(state, content, player_name),
-            "chat_script": lambda: self.handle_chat(
-                state, content, delivery="scriptevent", player_name=player_name
-            ),
-            "context": lambda: self.handle_context(
-                state, content, player_name=player_name
-            ),
-            "continuous_mode": lambda: self.handle_continuous_mode(
-                state, content, player_name=player_name
-            ),
-            "conversation": lambda: self.handle_conversation(
-                state, content, player_name=player_name
-            ),
-            "template": lambda: self.handle_template(
-                state, content, player_name=player_name
-            ),
-            "setting": lambda: self.handle_setting(
-                state, content, player_name=player_name
-            ),
-            "mcp": lambda: self.handle_mcp(state, content, player_name=player_name),
-            "ai_broadcast": lambda: self.handle_ai_broadcast(
-                state, content, player_name=player_name
-            ),
-            "tool_approve": lambda: self.handle_tool_approval(
-                state, content, approved=True, player_name=player_name
-            ),
-            "tool_deny": lambda: self.handle_tool_approval(
-                state, content, approved=False, player_name=player_name
-            ),
-            "switch_model": lambda: self.handle_switch_model(
-                state, content, player_name=player_name
-            ),
-            "help": lambda: self.handle_help(state, player_name=player_name),
-            "save": lambda: self.handle_save(state, player_name=player_name),
-            "run_command": lambda: self.handle_run_command(
-                state, content, player_name=player_name
-            ),
-        }
-        if handler := command_handlers.get(cmd_type):
-            await handler()
+        if cmd_type == "chat":
+            await self.handle_chat(state, content, player_name=player_name)
+        elif cmd_type == "conversation":
+            await self.handle_conversation(state, content, player_name=player_name)
+        elif cmd_type.startswith("conversation."):
+            action = cmd_type.split(".", 1)[1]
+            await self.handle_conversation(
+                state, content, player_name=player_name, action=action
+            )
+        elif cmd_type == "switch_model":
+            await self.handle_switch_model(state, content, player_name=player_name)
+        elif cmd_type == "stop":
+            await self.handle_stop(state, content, player_name=player_name)
+        elif cmd_type == "help":
+            await self.handle_help(state, player_name=player_name)
+        else:
+            logger.warning(
+                "unsupported_command_type",
+                command_type=cmd_type,
+                player_name=player_name,
+            )
+            await self._reply(
+                state, player_name, f"不支持的命令: {cmd_type}", level="error"
+            )
 
-    async def _handle_chat_command(
-        self,
-        state: ConnectionState,
-        content: str,
-        player_name: str | None,
-    ) -> None:
-        await self.handle_chat(
-            state, content, delivery="tellraw", player_name=player_name
-        )
-        owner = player_name or DEFAULT_PLAYER_DISPLAY_NAME
-        conversation_id = self.broker.get_active_conversation_id(state.id, owner)
-        correlation_id = str(uuid4())
-        await self.broker.send_response(
-            state.id,
-            TextResponseOutbound(
-                player_name=owner,
-                conversation_id=conversation_id,
-                correlation_id=correlation_id,
-                response_id=correlation_id,
-                role="user",
-                text=content,
-            ),
-        )
+    # -- auth -----------------------------------------------------------------
 
-    # -- auth ----------------------------------------------------------------------
+    def check_auth(self, state: ConnectionState, player_name: str) -> bool:
+        runtime = self._player(state, player_name)
+        return ensure_authenticated(
+            settings=self._settings,
+            jwt_handler=self._jwt,
+            runtime=runtime,
+            player_name=player_name,
+        )
 
     async def handle_login(
-        self,
-        state: ConnectionState,
-        password: str,
-        player_name: str | None = None,
+        self, state: ConnectionState, password: str, *, player_name: str
     ) -> None:
-        host = self._require_host(state)
-        if self.dev_mode:
-            host.authenticated = True
-            msg = self.protocol.create_info_message(
-                "开发模式: 无需登录，已自动认证"
-            )
-            await self._send_player_reply(
-                state, msg, source="login", player_name=player_name
-            )
+        password = password.strip()
+        if not password:
+            await self._reply(state, player_name, "请输入密码", level="error")
+            return
+        if not self._jwt.verify_password(password):
+            await self._reply(state, player_name, "密码错误", level="error")
             return
 
-        if self.jwt_handler.verify_password(password):
-            if self.jwt_handler.is_token_valid(str(state.id)):
-                host.authenticated = True
-                msg = self.protocol.create_info_message("您已登录")
-                await self._send_player_reply(
-                    state, msg, source="login", player_name=player_name
-                )
-                return
+        runtime = self._player(state, player_name)
+        runtime.authenticated = True
+        token = self._jwt.issue(player_name)
+        if self._jwt.remember(player_name, token):
+            await self._reply(state, player_name, "登录成功", level="success")
+            return
+        # 当前连接仍保持登录，但令牌没有落盘，重连后无法自动恢复。
+        await self._reply(
+            state,
+            player_name,
+            "登录成功，但登录状态无法保存；重连后需要重新 #登录",
+            level="error",
+        )
 
-            token = self.jwt_handler.generate_token()
-            self.jwt_handler.save_token(str(state.id), token)
-            host.authenticated = True
+    async def reply_not_logged_in(
+        self, state: ConnectionState, *, player_name: str
+    ) -> None:
+        await self._reply(state, player_name, "请先登录", level="error")
 
-            msg = self.protocol.create_success_message("登录成功！")
-            await self._send_player_reply(
-                state, msg, source="login", player_name=player_name
-            )
-            logger.info("user_authenticated", connection_id=str(state.id))
-        else:
-            msg = self.protocol.create_error_message("密码错误")
-            await self._send_player_reply(
-                state, msg, source="login", player_name=player_name
-            )
+    async def reply_chat_usage(
+        self, state: ConnectionState, *, player_name: str
+    ) -> None:
+        await self._reply(state, player_name, _CHAT_USAGE, level="error")
 
-    async def check_auth(self, state: ConnectionState) -> bool:
-        host = self._require_host(state)
-        if host.authenticated:
-            return True
-        stored_token = self.jwt_handler.get_stored_token(str(state.id))
-        if stored_token and self.jwt_handler.verify_token(stored_token):
-            host.authenticated = True
-            return True
-        return False
-
-    # -- chat ----------------------------------------------------------------------
+    # -- chat -----------------------------------------------------------------
 
     async def handle_chat(
         self,
         state: ConnectionState,
         content: str,
-        delivery: str,
-        player_name: str | None = None,
-        conversation_id: str | None = None,
-        correlation_id: str | None = None,
+        *,
+        player_name: str,
+        delivery: str = "tellraw",
     ) -> None:
-        if not content:
-            msg = self.protocol.create_error_message("请输入聊天内容")
-            await self._send_player_reply(
-                state, msg, source="chat", player_name=player_name
-            )
+        del delivery  # the Agent always streams through tellraw
+        if not self.check_auth(state, player_name):
+            await self._reply(state, player_name, "请先登录", level="error")
             return
 
-        host = self._require_host(state)
-        active_conversation_id = conversation_id or self.broker.get_active_conversation_id(
-            state.id, player_name
-        )
-        chat_req = self._build_chat_request(
-            state,
-            content,
-            delivery=delivery,
-            player_name=player_name,
-            conversation_id=active_conversation_id,
-            correlation_id=correlation_id,
-        )
-        self.broker.ensure_conversation(
-            state.id, chat_req.player_name, chat_req.conversation_id
-        )
-        chat_req.conversation_generation = self.broker.get_conversation_generation(
-            state.id, chat_req.player_name, chat_req.conversation_id
-        )
-        chat_req.conversation_invalidation_epoch = (
-            self.broker.get_conversation_invalidation_epoch(
-                state.id, chat_req.player_name, chat_req.conversation_id
-            )
-        )
-        chat_req.broadcast_ai_chat = (
-            delivery == "tellraw"
-            and host.should_broadcast_ai_chat(chat_req.player_name)
-        )
+        message = content.strip()
+        if not message:
+            await self._reply(state, player_name, "消息不能为空", level="error")
+            return
 
+        runtime = self._player(state, player_name)
         try:
-            await self.broker.submit_request(state.id, chat_req, priority=0)
-            logger.debug(
-                "chat_request_queued",
-                connection_id=str(state.id),
-                player=player_name,
-                content_length=len(content),
-            )
-            attributes = {
-                "delivery": chat_req.delivery,
-                "use_context": chat_req.use_context,
-                "provider": chat_req.provider,
-            }
-            self._emit_trace_events(
-                chat_req,
-                ("trace.started", "started", attributes),
-                ("request.accepted", "accepted", attributes),
-            )
-        except asyncio.QueueFull:
-            self._emit_request_rejected(
-                state=state,
-                player_name=player_name,
-                reason="queue_full",
-                chat_req=chat_req,
-            )
-            msg = self.protocol.create_error_message("服务器繁忙，请稍后重试")
-            await self._send_player_reply(
-                state, msg, source="chat", player_name=player_name
-            )
-
-    async def handle_ui_chat(
-        self,
-        state: ConnectionState,
-        message: UiChatMessage | str,
-        legacy_message: str | None = None,
-    ) -> None:
-        """Handle a typed UI chat message without losing its CID.
-
-        ``(state, player_name, message)`` remains accepted for one migration
-        cycle because external Host integrations may call the old method
-        directly.  The SDK callback uses the typed two-argument form.
-        """
-
-        if isinstance(message, UiChatMessage):
-            ui_message = message
-        else:
-            # Legacy positional callback: the first string is the player and
-            # the third argument is the message body.  It has no CID and is
-            # normalized to the default conversation.
-            ui_message = UiChatMessage(
-                msg_id=str(uuid4()),
-                player_name=message,
-                message=legacy_message or "",
-                cid=DEFAULT_CONVERSATION_ID,
-            )
-        player_name = ui_message.player_name
-        message_text = ui_message.message
-        conversation_id = ui_message.conversation_id or DEFAULT_CONVERSATION_ID
-        logger.info(
-            "ui_chat_received",
-            connection_id=str(state.id),
-            player=player_name,
-            conversation_id=conversation_id,
-            content_length=len(message_text),
-        )
-
-        if not self.dev_mode and not await self.check_auth(state):
-            error_msg = self.protocol.create_error_message("请先登录")
-            await self._send_player_reply(
-                state, error_msg, source="auth", player_name=player_name
-            )
-            self._emit_request_rejected(
-                state=state,
-                player_name=player_name,
-                reason="auth_required",
-                command_type="ui_chat",
-            )
-            return
-
-        await self.broker.send_response(
-            state.id,
-            TextResponseOutbound(
-                player_name=player_name or DEFAULT_PLAYER_DISPLAY_NAME,
-                conversation_id=conversation_id,
-                correlation_id=ui_message.msg_id,
-                response_id=ui_message.msg_id,
-                role="user",
-                text=message_text,
-            ),
-        )
-        await self.handle_chat(
-            state,
-            message_text,
-            delivery="tellraw",
-            player_name=player_name,
-            conversation_id=conversation_id,
-            correlation_id=ui_message.msg_id,
-        )
-
-    async def handle_session_req(
-        self,
-        state: ConnectionState,
-        session_req: SessionRequest | dict[str, Any],
-    ) -> None:
-        """Compatibility wrapper; new callers pass the SDK ``SessionRequest``."""
-
-        raw_session_payload = session_req if isinstance(session_req, dict) else None
-        if raw_session_payload is not None:
-            try:
-                session_req = SessionRequest.model_validate(raw_session_payload)
-            except Exception as exc:  # Keep old public method fail-closed.
-                request_id = str(raw_session_payload.get("request_id") or "invalid")
-                from mcbe_ws_sdk.profiles.mcbews_v1.models import SessionResponse
-
-                response = SessionResponse.failure(
-                    request_id=request_id,
-                    action="status",
-                    code="INVALID_REQUEST",
-                    message=str(exc)[:256],
-                )
-                await self.broker.send_response(
-                    state.id,
-                    SessionResponseOutbound(
-                        player_name=str(
-                            raw_session_payload.get("player_name")
-                            or DEFAULT_PLAYER_DISPLAY_NAME
-                        ),
-                        conversation_id=str(
-                            raw_session_payload.get("cid")
-                            or DEFAULT_CONVERSATION_ID
-                        ),
-                        correlation_id=request_id,
-                        response=response,
-                    ),
-                )
-                return
-        assert isinstance(session_req, SessionRequest)
-        await self.handle_session_request(state, session_req)
-
-    async def handle_session_request(
-        self,
-        state: ConnectionState,
-        request: SessionRequest,
-    ) -> None:
-        """Run a validated SDK session request and enqueue a typed response."""
-
-        lock = self.broker.get_session_lock(
-            state.id,
-            request.player_name,
-            request.conversation_id,
-        )
-        async with lock:
-            result = await self.conversation_operations.execute(
-                state.id,
-                player_name=request.player_name,
-                action=request.action,
-                conversation_id=request.conversation_id,
-                saved_session_id=request.saved_session_id,
-            )
-        from mcbe_ws_sdk.profiles.mcbews_v1.models import SessionError, SessionResponse
-
-        response = SessionResponse(
-            request_id=request.request_id,
-            action=request.action,
-            ok=result.ok,
-            data=result.data if result.ok else None,
-            error=None
-            if result.ok
-            else SessionError(code=result.code, message=result.message[:256]),
-        )
-        await self.broker.send_response(
-            state.id,
-            SessionResponseOutbound(
-                player_name=request.player_name,
-                conversation_id=request.conversation_id,
-                correlation_id=request.request_id,
-                response=response,
-            ),
-        )
-
-    # -- context / conversation ----------------------------------------------------
-
-    async def handle_context(
-        self, state: ConnectionState, option: str, player_name: str | None = None
-    ) -> None:
-        host = self._require_host(state)
-        session = host.get_player_session(player_name)
-
-        parts = option.strip().split(None, 1) if option.strip() else []
-        action = parts[0] if parts else "状态"
-
-        if action in ("启用", "开启", "on", "enable"):
-            session.context_enabled = True
-            msg = self.protocol.create_success_message("上下文已启用")
-        elif action in ("关闭", "off", "disable"):
-            session.context_enabled = False
-            msg = self.protocol.create_success_message(
-                "上下文已关闭；现有对话历史不会被清除，如需清除请使用 AGENT 对话 clear"
-            )
-        elif action in ("状态", "status", ""):
-            status = "启用" if session.context_enabled else "关闭"
-            conversation_id = self.broker.get_active_conversation_id(
+            conversation_id = await self._agent_app.ensure_session(
                 state.id, player_name
             )
-            history = self.broker.get_conversation_history(
-                state.id, player_name, conversation_id
+        except Exception:  # noqa: BLE001 - 存储失败转为可行动提示
+            await self._reply(
+                state, player_name, "无法创建对话，请稍后重试", level="error"
             )
-            turns = self._count_conversation_turns(history)
-
-            context_usage = ""
-            try:
-                provider = session.current_provider or self.settings.default_provider
-                provider_config = self.settings.get_provider_config(provider)
-                message_count = len(history)
-                estimated_tokens = message_count * 100
-                if provider_config.context_window:
-                    usage_percent = (
-                        estimated_tokens / provider_config.context_window
-                    ) * 100
-                    context_usage = (
-                        f"\n上下文使用: {usage_percent:.1f}% "
-                        f"({estimated_tokens}/{provider_config.context_window} tokens)"
-                    )
-                else:
-                    context_usage = (
-                        f"\n上下文使用: ~{estimated_tokens} tokens (模型上下文窗口未知)"
-                    )
-            except Exception:
-                pass
-
-            msg = self.protocol.create_info_message(
-                f"上下文状态: {status}"
-                f"\n当前对话: {conversation_id}"
-                f"\n当前对话轮数: {turns}/{self.settings.max_history_turns}"
-                f"{context_usage}"
-            )
-        elif action in (
-            "clear",
-            "清除",
-            "压缩",
-            "compress",
-            "保存",
-            "save",
-            "恢复",
-            "restore",
-            "列表",
-            "list",
-            "删除",
-            "delete",
-        ):
-            await self.handle_conversation(state, option, player_name=player_name)
             return
-        else:
-            msg = self.protocol.create_error_message(
-                "上下文命令仅管理是否携带历史。用法: AGENT 上下文 <启用/关闭/状态>\n"
-                "对话的新建/切换/清除/保存/恢复请使用: AGENT 对话 <new/switch/clear/...>"
+        runtime.active_conversation_id = conversation_id
+        sink = self._build_sink(state, player_name, conversation_id)
+        result = self._agent_app.submit(
+            connection_id=state.id,
+            player_name=player_name,
+            conversation_id=conversation_id,
+            text=message,
+            sink=sink,
+            provider_name=runtime.current_provider,
+        )
+        if not result.accepted:
+            await self._reply(
+                state,
+                player_name,
+                self._rejection_text(result.reason),
+                level="error",
             )
-
-        await self._send_player_reply(
-            state, msg, source="context", player_name=player_name
-        )
-
-    async def handle_continuous_mode(
-        self, state: ConnectionState, option: str, player_name: str | None = None
-    ) -> None:
-        host = self._require_host(state)
-        session = host.get_player_session(player_name)
-
-        action = option.strip().lower() if option.strip() else "状态"
-        if action in ("开启", "启用", "on", "enable", "开"):
-            session.continuous_mode = True
-            msg = self.protocol.create_success_message(
-                "连续AI聊天模式已开启，您可以直接发送消息与AI对话"
-            )
-        elif action in ("关闭", "off", "disable", "关"):
-            session.continuous_mode = False
-            msg = self.protocol.create_info_message("连续AI聊天模式已关闭")
-        else:
-            status = "开启" if session.continuous_mode else "关闭"
-            msg = self.protocol.create_info_message(f"连续AI聊天模式: {status}")
-
-        await self._send_player_reply(
-            state, msg, source="continuous_mode", player_name=player_name
-        )
-
-    async def handle_conversation(
-        self, state: ConnectionState, option: str, player_name: str | None = None
-    ) -> None:
-        parts = option.strip().split(None, 1) if option.strip() else []
-        action = parts[0].lower() if parts else "状态"
-        if action in ("状态", "status", "", "list", "列表", "已保存", "saved"):
-            msg = await self._handle_conversation(state, option, player_name)
-        else:
-            lock = self.broker.get_session_lock(state.id, player_name)
-            async with lock:
-                msg = await self._handle_conversation(state, option, player_name)
-
-        await self._send_player_reply(
-            state, msg, source="conversation", player_name=player_name
-        )
-
-    async def _handle_conversation(
-        self, state: ConnectionState, option: str, player_name: str | None = None
-    ) -> TellrawMessage:
-        parts = option.strip().split(None, 1) if option.strip() else []
-        raw_action = parts[0].lower() if parts else "status"
-        arg = parts[1].strip() if len(parts) > 1 else ""
-        aliases = {
-            "新建": "new",
-            "创建": "new",
-            "切换": "switch",
-            "列表": "list",
-            "状态": "status",
-            "清除": "clear",
-            "压缩": "compress",
-            "保存": "save",
-            "恢复": "restore",
-            "已保存": "saved",
-            "删除": "delete",
-        }
-        action = aliases.get(raw_action, raw_action)
-        active = self.broker.get_active_conversation_id(
-            state.id, player_name or DEFAULT_PLAYER_KEY
-        )
-        result = await self.conversation_operations.execute(
-            state.id,
-            player_name=player_name or DEFAULT_PLAYER_KEY,
-            action=action,
-            conversation_id=(arg if action in {"new", "switch"} else active),
-            saved_session_id=(arg if action in {"restore", "delete"} else None),
-        )
-        return self._render_conversation_result(result)
-
-    def _render_conversation_result(
-        self, result: ConversationOperationResult
-    ) -> TellrawMessage:
-        """Render a typed domain result without inspecting color/format fields."""
-
-        if not result.ok:
-            return self.protocol.create_error_message(result.message)
-        if result.action in {"list", "status", "saved", "compress"}:
-            return self.protocol.create_info_message(result.message)
-        return self.protocol.create_success_message(result.message)
-
-    def _generate_unique_conversation_id(
-        self,
-        connection_id: UUID,
-        player_name: str | None,
-        requested_id: str = "",
-    ) -> str | None:
-        if requested_id:
-            new_id = normalize_conversation_id(requested_id)
-            if self.broker.conversation_exists(connection_id, player_name, new_id):
-                return None
-            return new_id
-
-        for _ in range(10):
-            new_id = self._generate_conversation_id()
-            if not self.broker.conversation_exists(connection_id, player_name, new_id):
-                return new_id
-        raise RuntimeError("无法生成唯一对话 ID")
 
     @staticmethod
-    def _generate_conversation_id() -> str:
-        return (
-            "chat-"
-            + datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-            + "-"
-            + uuid4().hex[:6]
-        )
+    def _rejection_text(reason: str) -> str:
+        if reason in {"BUSY", "QUEUE_FULL"}:
+            return "上一条消息还在处理，请稍候"
+        if reason == "UNAUTHORIZED":
+            return "请先登录"
+        return f"消息未受理: {reason or 'UNKNOWN'}"
 
-    def _count_conversation_turns(self, history: list[Any]) -> int:
-        turns = 0
-        for message in history:
-            if hasattr(message, "parts"):
-                for part in message.parts:
-                    if getattr(part, "part_kind", None) == "user-prompt":
-                        turns += 1
-                        break
-        return turns
+    # -- conversation management ----------------------------------------------
 
-    def _conversation_compression_status_text(self) -> str:
-        if not self.settings.compression_enabled:
-            return "关闭"
-        threshold = max(
-            1,
-            int(
-                self.settings.max_history_turns
-                * self.settings.compression_trigger_ratio
-            ),
-        )
-        return (
-            f"{threshold}轮，保留最近{self.settings.compression_keep_recent_turns}轮"
-        )
-
-    # -- model / template / settings -----------------------------------------------
-
-    async def handle_switch_model(
-        self, state: ConnectionState, provider: str, player_name: str | None = None
-    ) -> None:
-        available = self.settings.list_available_providers()
-        if provider.lower() not in available:
-            msg = self.protocol.create_error_message(
-                f"不可用的提供商。可用: {', '.join(available)}"
-            )
-            await self._send_player_reply(
-                state, msg, source="switch_model", player_name=player_name
-            )
-            return
-
-        lock = self.broker.get_session_lock(state.id, player_name)
-        async with lock:
-            msg = await self._handle_switch_model(state, provider, player_name)
-
-        await self._send_player_reply(
-            state, msg, source="switch_model", player_name=player_name
-        )
-
-    async def _handle_switch_model(
-        self, state: ConnectionState, provider: str, player_name: str | None = None
-    ) -> TellrawMessage:
-        host = self._require_host(state)
-        session = host.get_player_session(player_name)
-        session.current_provider = provider.lower()
-        self.broker.clear_player_conversation_histories(state.id, player_name)
-        config = self.settings.get_provider_config(provider.lower())
-        return self.protocol.create_success_message(
-            f"已切换到 {provider}/{config.model}，该玩家的运行时对话历史已清理"
-        )
-
-    async def handle_template(
-        self, state: ConnectionState, content: str, player_name: str | None = None
-    ) -> None:
-        from services.agent.runtime import get_agent_runtime
-
-        manager = get_agent_runtime().get_prompt_manager()
-        connection_id = str(state.id)
-        host = self._require_host(state)
-        session = host.get_player_session(player_name)
-        actor = player_name or session.player_name
-
-        if not content or content.strip() == "":
-            current = manager.get_session_template(connection_id, actor)
-            template = manager.get_template(current)
-            if template:
-                msg = self.protocol.create_info_message(
-                    f"当前模板: {template.name} - {template.description}"
-                )
-            else:
-                msg = self.protocol.create_info_message(f"当前模板: {current}")
-        elif content.strip() == "list":
-            template_names = manager.list_templates()
-            current = manager.get_session_template(connection_id, actor)
-            lines = ["可用模板:"]
-            for name in template_names:
-                template = manager.get_template(name)
-                marker = " *" if name == current else ""
-                desc = template.description if template else ""
-                lines.append(f"• {name}{marker} - {desc}")
-            msg = self.protocol.create_info_message("\n".join(lines))
-        else:
-            template_name = content.strip()
-            if manager.set_session_template(connection_id, actor, template_name):
-                session.current_template = template_name
-                session.custom_variables = manager.get_session_variables(
-                    connection_id, actor
-                )
-                template = manager.get_template(template_name)
-                desc = template.description if template else ""
-                msg = self.protocol.create_success_message(
-                    f"已切换到模板: {template_name} ({desc})"
-                )
-            else:
-                available_templates = ", ".join(manager.list_templates())
-                msg = self.protocol.create_error_message(
-                    f"模板不存在: {template_name}\n可用: {available_templates}"
-                )
-
-        await self._send_player_reply(
-            state, msg, source="template", player_name=player_name
-        )
-
-    async def handle_setting(
-        self, state: ConnectionState, content: str, player_name: str | None = None
-    ) -> None:
-        from services.agent.runtime import get_agent_runtime
-
-        manager = get_agent_runtime().get_prompt_manager()
-        connection_id = str(state.id)
-        host = self._require_host(state)
-        session = host.get_player_session(player_name)
-        actor = player_name or session.player_name
-
-        if not content:
-            msg = self.protocol.create_error_message("请输入设置项")
-            await self._send_player_reply(
-                state, msg, source="setting", player_name=player_name
-            )
-            return
-
-        parts = content.strip().split(None, 1)
-        if len(parts) < 2:
-            msg = self.protocol.create_error_message(
-                "用法: AGENT 设置 变量 <名称> <值>\n      AGENT 设置 别名 <名称> <别名>"
-            )
-            await self._send_player_reply(
-                state, msg, source="setting", player_name=player_name
-            )
-            return
-
-        setting_type = parts[0]
-        rest = parts[1]
-
-        if setting_type == "变量":
-            if "=" in rest:
-                name_val = rest.split("=", 1)
-                name = name_val[0].strip()
-                value = name_val[1].strip()
-            else:
-                var_parts = rest.split(None, 1)
-                if len(var_parts) < 2:
-                    msg = self.protocol.create_error_message(
-                        "用法: AGENT 设置 变量 <名称> <值>"
-                    )
-                    await self._send_player_reply(
-                        state, msg, source="setting", player_name=player_name
-                    )
-                    return
-                name = var_parts[0]
-                value = var_parts[1]
-
-            manager.set_session_variable(connection_id, actor, name, value)
-            session.custom_variables = manager.get_session_variables(
-                connection_id, actor
-            )
-            display_name = f"custom_{name}" if not name.startswith("custom_") else name
-            msg = self.protocol.create_success_message(
-                f"已设置变量: {display_name} = {value}"
-            )
-        elif setting_type == "别名":
-            msg = self.protocol.create_info_message("别名管理功能开发中")
-        else:
-            msg = self.protocol.create_error_message("未知的设置类型，请使用: 变量")
-
-        await self._send_player_reply(
-            state, msg, source="setting", player_name=player_name
-        )
-
-    async def handle_help(
-        self, state: ConnectionState, player_name: str | None = None
-    ) -> None:
-        help_text = self.protocol.get_help_text()
-        msg = self.protocol.create_info_message(help_text)
-        await self._send_player_reply(
-            state, msg, source="help", player_name=player_name
-        )
-
-    async def handle_save(
-        self, state: ConnectionState, player_name: str | None = None
-    ) -> None:
-        await self.handle_conversation(state, "save", player_name=player_name)
-
-    async def handle_tool_approval(
+    async def handle_conversation(
         self,
         state: ConnectionState,
         content: str,
         *,
-        approved: bool,
-        player_name: str | None = None,
-        conversation_id: str | None = None,
+        player_name: str,
+        action: str | None = None,
     ) -> None:
-        """处理 `AGENT 同意|拒绝 [approval_id|对话|永远]`。
+        runtime = self._player(state, player_name)
+        text = content.strip()
 
-        - 无参数：智能选择当前对话下唯一待审批批次的最早一项
-        - 显式 id：按 id 决策
-        - `对话` / `永远`（仅同意）：打开自动批准，并尽量把当前待审批一并批掉
-          - 对话：仅当前对话生效，切换对话后需重新开启
-          - 永远：本连接该玩家所有对话生效（切换对话仍生效，断线清零）
-        """
-
-        source = "tool_approve" if approved else "tool_deny"
-        raw = content.strip()
-        token = raw.split(None, 1)[0] if raw else ""
-        token_lower = token.casefold()
-
-        host = self._require_host(state)
-        owner = player_name or DEFAULT_PLAYER_DISPLAY_NAME
-        conversation_id = conversation_id or self.broker.get_active_conversation_id(
-            state.id, owner
-        )
-        # Resolve the runtime at call time.  Besides allowing the runtime to
-        # be replaced during application lifecycle, this keeps the legacy
-        # approval-command seam patchable for embedding hosts/tests.
-        from services.agent.runtime import get_agent_runtime as get_runtime
-
-        store = get_runtime().get_pending_approval_store(self.settings)
-
-        # `AGENT 同意 对话|永远` / `AGENT 拒绝 对话|永远`
-        scope_tokens = {
-            "对话": "conversation",
-            "conv": "conversation",
-            "conversation": "conversation",
-            "永远": "forever",
-            "always": "forever",
-            "forever": "forever",
-            "永久": "forever",
-        }
-        scope = scope_tokens.get(token_lower) if token else None
-        if scope is not None:
-            if not approved:
-                if scope == "forever":
-                    host.clear_auto_approve_tools(owner, forever=True)
-                    msg = self.protocol.create_success_message(
-                        "已关闭本连接的自动同意（永远）"
-                    )
-                else:
-                    host.clear_auto_approve_tools(
-                        owner, conversation_id=conversation_id
-                    )
-                    msg = self.protocol.create_success_message(
-                        f"已关闭当前对话的自动同意（对话={conversation_id}）"
-                    )
-                await self._send_player_reply(
-                    state, msg, source=source, player_name=player_name
+        if action is None:
+            head, _, remainder = text.partition(" ")
+            mapped = _CONVERSATION_ALIASES.get(head.lower()) if head else None
+            if mapped is None:
+                await self._reply(
+                    state, player_name, _CONVERSATION_USAGE, level="error"
                 )
                 return
+            action = mapped
+            arg = remainder.strip()
+        else:
+            arg = text
 
-            if scope == "forever":
-                host.enable_auto_approve_tools_forever(owner)
-                scope_label = "本连接（永远，切换对话仍生效）"
-            else:
-                host.enable_auto_approve_tools_conversation(owner, conversation_id)
-                scope_label = f"当前对话（{conversation_id}）"
-            msg = self.protocol.create_success_message(
-                f"已开启工具自动同意：{scope_label}"
-            )
-            await self._send_player_reply(
-                state, msg, source=source, player_name=player_name
-            )
-            # 若当前有待审批，尽量整批自动批掉（多批时只处理最早一批）
-            await self._auto_approve_pending_batches(
+        if action == "resume" and not arg:
+            await self._reply(
                 state,
-                store=store,
-                owner=owner,
-                conversation_id=conversation_id,
-                player_name=player_name,
-                source=source,
+                player_name,
+                "请提供对话编号（可用 AI 对话 list 查看）",
+                level="error",
             )
             return
 
-        # 省略 id → 智能解析；显式 id 走原路径
-        approval_id, resolve_reason = store.resolve_target_approval_id(
-            connection_id=str(state.id),
-            player_name=owner,
-            conversation_id=conversation_id,
-            approval_id=token or None,
-        )
-        if approval_id is None:
-            verb = "同意" if approved else "拒绝"
-            hint = resolve_reason or f"用法: AGENT {verb} [approval_id|对话|永远]"
-            msg = self.protocol.create_error_message(hint)
-            await self._send_player_reply(
-                state, msg, source=source, player_name=player_name
-            )
-            return
-
-        await self._apply_approval_decision(
-            state,
-            store=store,
-            owner=owner,
-            conversation_id=conversation_id,
-            approval_id=approval_id,
-            approved=approved,
-            player_name=player_name,
-            source=source,
-        )
-
-    async def _auto_approve_pending_batches(
-        self,
-        state: ConnectionState,
-        *,
-        store: Any,
-        owner: str,
-        conversation_id: str,
-        player_name: str | None,
-        source: str,
-    ) -> None:
-        """开启自动同意后，把当前对话最早一批待审批全部批掉并 resume。"""
-        pending_items = store.list_pending_for_owner(
-            connection_id=str(state.id),
-            player_name=owner,
-            conversation_id=conversation_id,
-        )
-        if not pending_items:
-            return
-        # 只处理最早一批，避免多批交叉 resume
-        first_batch = pending_items[0].batch_id
-        batch_items = [
-            item for item in pending_items if item.batch_id == first_batch
-        ]
-        completed_batch: list[Any] | None = None
-        last_pending = None
-        for item in batch_items:
-            pending, reason, completed = store.record_decision(
-                connection_id=str(state.id),
-                player_name=owner,
-                conversation_id=conversation_id,
-                approval_id=item.approval_id,
-                approved=True,
-            )
-            if pending is None:
-                logger.warning(
-                    "auto_approve_batch_item_failed",
-                    approval_id=item.approval_id,
-                    reason=reason,
-                )
-                continue
-            last_pending = pending
-            if completed is not None:
-                completed_batch = completed
-        if last_pending is None:
-            return
-        info = self.protocol.create_info_message(
-            f"已自动批准当前批次 {first_batch}（{len(batch_items)} 项）"
-        )
-        await self._send_player_reply(
-            state, info, source=source, player_name=player_name
-        )
-        if completed_batch is None:
-            return
-        await self._resume_from_completed_batch(
-            state,
-            completed_batch=completed_batch,
-            pending=last_pending,
-            owner=owner,
-            conversation_id=conversation_id,
-            player_name=player_name,
-            source=source,
-        )
-
-    async def _apply_approval_decision(
-        self,
-        state: ConnectionState,
-        *,
-        store: Any,
-        owner: str,
-        conversation_id: str,
-        approval_id: str,
-        approved: bool,
-        player_name: str | None,
-        source: str,
-    ) -> None:
-        pending, reject_reason, completed_batch = store.record_decision(
-            connection_id=str(state.id),
-            player_name=owner,
-            conversation_id=conversation_id,
-            approval_id=approval_id,
-            approved=approved,
-        )
-        if pending is None:
-            msg = self.protocol.create_error_message(reject_reason or "审批不可用")
-            await self._send_player_reply(
-                state, msg, source=source, player_name=player_name
-            )
-            return
-
-        if not approved:
-            msg = self.protocol.create_info_message(
-                f"已拒绝工具调用 [{approval_id}] {pending.tool_name}"
-            )
-        else:
-            msg = self.protocol.create_success_message(
-                f"已批准工具调用 [{approval_id}] {pending.tool_name}"
-            )
-        await self._send_player_reply(
-            state, msg, source=source, player_name=player_name
-        )
-
-        if completed_batch is None:
-            wait_msg = self.protocol.create_info_message(
-                f"已记录 [{approval_id}] 的决策；同批还有待审批项，"
-                f"全部决策后才会继续执行（batch={pending.batch_id}）"
-            )
-            await self._send_player_reply(
-                state, wait_msg, source=source, player_name=player_name
-            )
-            return
-
-        await self._resume_from_completed_batch(
-            state,
-            completed_batch=completed_batch,
-            pending=pending,
-            owner=owner,
-            conversation_id=conversation_id,
-            player_name=player_name,
-            source=source,
-        )
-
-    async def _resume_from_completed_batch(
-        self,
-        state: ConnectionState,
-        *,
-        completed_batch: list[Any],
-        pending: Any,
-        owner: str,
-        conversation_id: str,
-        player_name: str | None,
-        source: str,
-    ) -> None:
-        host = self._require_host(state)
-        # The store validates these before popping a completed batch. Recheck at
-        # the gateway boundary because the following payload resumes a persisted
-        # model history and can trigger a world mutation.
-        from services.agent.harness.execution import hash_normalized_args, normalize_tool_args
-
-        expected_ids = set(pending.sibling_approval_ids)
-        received_ids = {item.approval_id for item in completed_batch}
-        invalid_batch = (
-            not completed_batch
-            or received_ids != expected_ids
-            or len(received_ids) != len(completed_batch)
-        )
-        expected_calls = {
-            call.tool_call_id: call.tool_name
-            for call in list(pending.requests.approvals) + list(pending.requests.calls)
-        }
-        seen_call_ids: set[str] = set()
-        seen_expected_call_ids: set[str] = set()
-        for item in completed_batch:
-            if (
-                item.connection_id != str(state.id)
-                or item.player_name != owner
-                or item.conversation_id != conversation_id
-                or item.batch_id != pending.batch_id
-                or item.run_id != pending.run_id
-                or item.is_expired()
-                or item.decision is None
-                or not item.tool_call_id
-                or item.tool_call_id != item.expected_tool_call_id
-                or item.expected_tool_call_id not in expected_calls
-                or expected_calls[item.expected_tool_call_id] != item.tool_name
-                or item.tool_call_id in seen_call_ids
-                or item.expected_tool_call_id in seen_expected_call_ids
-            ):
-                invalid_batch = True
-                break
-            seen_call_ids.add(item.tool_call_id)
-            seen_expected_call_ids.add(item.expected_tool_call_id)
-
-        if invalid_batch:
-            msg = self.protocol.create_error_message("审批批次校验失败，未恢复工具调用")
-            await self._send_player_reply(
-                state, msg, source=source, player_name=player_name
-            )
-            return
-
-        approvals_payload: dict[str, Any] = {}
-        for item in completed_batch:
-            if item.decision is True:
-                if item.tool_name in {"inspect_block", "place_block", "fill_block"}:
-                    # 恢复契约：只携带 plan_id；参数一致性由预检缓存校验
-                    from services.agent.block_ops.preflight_cache import get_preflight_cache
-
-                    plan_id = str(item.plan_id or "").strip()
-                    entry = get_preflight_cache().get_by_plan_id(plan_id) if plan_id else None
-                    if entry is None:
-                        msg = self.protocol.create_error_message("方块工具审批计划缺失或已过期")
-                        await self._send_player_reply(
-                            state, msg, source=source, player_name=player_name
-                        )
-                        return
-                    actual_hash = hash_normalized_args(
-                        normalize_tool_args(entry.canonical_args)
-                    )
-                    if (
-                        not item.execution_args_hash
-                        or item.execution_args_hash != actual_hash
-                        or entry.tool_name != item.tool_name
-                        or entry.tool_call_id != item.tool_call_id
-                        or entry.run_id != item.run_id
-                    ):
-                        msg = self.protocol.create_error_message("方块工具审批参数不一致")
-                        await self._send_player_reply(
-                            state, msg, source=source, player_name=player_name
-                        )
-                        return
-                    approvals_payload[item.tool_call_id] = {
-                        "kind": "tool-approved",
-                        "plan_id": plan_id,
-                    }
-                else:
-                    approvals_payload[item.tool_call_id] = True
-            else:
-                approvals_payload[item.tool_call_id] = {
-                    "kind": "tool-denied",
-                    "message": f"玩家拒绝了工具调用 {item.tool_name}",
-                }
-
-        resume_msg = self.protocol.create_success_message(
-            f"批次 {pending.batch_id} 决策完成（{len(completed_batch)} 项），继续执行..."
-        )
-        await self._send_player_reply(
-            state, resume_msg, source=source, player_name=player_name
-        )
-
-        generation = self.broker.get_conversation_generation(
-            state.id, owner, conversation_id
-        )
-        invalidation_epoch = self.broker.get_conversation_invalidation_epoch(
-            state.id, owner, conversation_id
-        )
-        session = host.get_player_session(owner)
-        # 审批恢复：保留原始 trace/run_id（ingress 时二者相等），生成新 attempt_id。
-        original_trace_id = pending.run_id
-        resume_attempt_id = str(uuid4())
-        chat_req = ChatRequest(
+        # Milestone 3 resolves numeric IDs to full conversation IDs; this layer
+        # only forwards the raw token and never invents storage logic.
+        conversation_arg = arg if action == "resume" else None
+        result = await self._agent_app.session(
             connection_id=state.id,
-            content="",
-            player_name=owner,
-            use_context=pending.use_context,
-            provider=pending.provider or session.current_provider,
-            delivery=cast(
-                Literal["tellraw", "scriptevent"],
-                pending.delivery
-                if pending.delivery in {"tellraw", "scriptevent"}
-                else "tellraw",
-            ),
-            conversation_id=conversation_id,
-            conversation_generation=generation,
-            conversation_invalidation_epoch=invalidation_epoch,
-            broadcast_ai_chat=pending.broadcast_ai_chat,
-            auto_approve_tools=host.should_auto_approve_tools(
-                owner, conversation_id
-            ),
-            run_id=original_trace_id,
-            trace_id=original_trace_id,
-            attempt_id=resume_attempt_id,
-            resume_approval_id=pending.batch_id,
-            deferred_tool_results={"approvals": approvals_payload},
-            resume_message_history=pending.messages,
+            player_name=player_name,
+            action=action,
+            conversation_id=conversation_arg,
+            session_id=None,
         )
-        try:
-            await self.broker.submit_request(state.id, chat_req, priority=0)
-            attributes = {
-                "delivery": chat_req.delivery,
-                "resume": True,
-                "batch_id": pending.batch_id,
-            }
-            self._emit_trace_events(
-                chat_req,
-                ("request.accepted", "accepted", attributes),
-                ("request.resumed", "resumed", attributes),
-            )
-        except asyncio.QueueFull:
-            self._emit_request_rejected(
-                state=state,
-                player_name=player_name,
-                reason="queue_full",
-                chat_req=chat_req,
-            )
-            msg = self.protocol.create_error_message("服务器繁忙，请稍后重试")
-            await self._send_player_reply(
-                state, msg, source=source, player_name=player_name
-            )
+        await self._reply_session(state, player_name, runtime, action, result)
 
-    async def handle_run_command(
+    async def _reply_session(
         self,
         state: ConnectionState,
-        command: str,
-        player_name: str | None = None,
+        player_name: str,
+        runtime: PlayerRuntime,
+        action: str,
+        result: Any,
     ) -> None:
-        if not command:
-            msg = self.protocol.create_error_message("请输入命令")
-            await self._send_player_reply(
-                state, msg, source="run_command", player_name=player_name
+        if not result.ok:
+            await self._reply(
+                state,
+                player_name,
+                result.error_message or f"操作失败: {result.error_code or action}",
+                level="error",
             )
             return
 
-        delivery = self._delivery(state)
-        if delivery is None:
-            msg = self.protocol.create_error_message("连接不可用")
-            await self._send_player_reply(
-                state, msg, source="run_command", player_name=player_name
-            )
-            return
+        data = result.data or {}
+        updated = data.get("conversation_id")
+        if isinstance(updated, str) and updated:
+            runtime.active_conversation_id = updated
 
-        try:
-            await delivery.send_raw_command(command, source="run_command")
-        except ValueError as exc:
-            msg = self.protocol.create_error_message(str(exc))
-            await self._send_player_reply(
-                state, msg, source="run_command", player_name=player_name
-            )
-            return
+        if action in {"new", "clear", "resume"}:
+            # 游戏内切换会话也要通知 DDUI；history/list 不发布，避免同步回环。
+            bus = self._buses.get(state.id)
+            if bus is not None:
+                event: dict[str, object] = {
+                    "type": "session.changed",
+                    "player_name": player_name,
+                    "conversation_id": runtime.active_conversation_id,
+                    "data": dict(data),
+                }
+                numeric_id = data.get("numeric_id")
+                if numeric_id is not None:
+                    event["numeric_id"] = numeric_id
+                title = data.get("title")
+                if isinstance(title, str) and title:
+                    event["title"] = title
+                bus.publish(event)
 
-        logger.info(
-            "command_executed",
-            connection_id=str(state.id),
-            command=command,
+        label = self._conversation_label(
+            runtime.active_conversation_id or "", data
         )
-
-    async def handle_ai_broadcast(
-        self,
-        state: ConnectionState,
-        content: str,
-        player_name: str | None = None,
-    ) -> None:
-        msg = self._handle_ai_broadcast(state, content)
-        await self._send_player_reply(
-            state, msg, source="ai_broadcast", player_name=player_name
-        )
-
-    def _handle_ai_broadcast(
-        self, state: ConnectionState, content: str
-    ) -> TellrawMessage:
-        host = self._require_host(state)
-        parts = content.strip().split()
-        action = parts[0].lower() if parts else "状态"
-
-        if action in ("状态", "status", ""):
-            mode = "开启" if host.ai_broadcast_all else "关闭"
-            players = "、".join(sorted(host.ai_broadcast_players)) or "无"
-            return self.protocol.create_info_message(
-                f"AI 广播状态:\n全服广播: {mode}\n指定玩家: {players}"
-            )
-
-        if action in ("关闭", "off", "disable"):
-            host.ai_broadcast_all = False
-            host.ai_broadcast_players.clear()
-            return self.protocol.create_success_message("AI 广播已关闭")
-
-        if action in ("全服", "all"):
-            if len(parts) < 2:
-                return self.protocol.create_error_message(
-                    "用法: AGENT 广播 全服 <开启|关闭>"
-                )
-            toggle = parts[1].lower()
-            if toggle in ("开启", "启用", "on", "enable"):
-                host.ai_broadcast_all = True
-                return self.protocol.create_success_message("AI 全服广播已开启")
-            if toggle in ("关闭", "off", "disable"):
-                host.ai_broadcast_all = False
-                return self.protocol.create_success_message("AI 全服广播已关闭")
-            return self.protocol.create_error_message(
-                "用法: AGENT 广播 全服 <开启|关闭>"
-            )
-
-        if action in ("玩家", "player"):
-            if len(parts) < 3:
-                return self.protocol.create_error_message(
-                    "用法: AGENT 广播 玩家 <玩家名> <开启|关闭>"
-                )
-            target_player = parts[1]
-            toggle = parts[2].lower()
-            if toggle in ("开启", "启用", "on", "enable"):
-                host.ai_broadcast_players.add(target_player)
-                return self.protocol.create_success_message(
-                    f"已开启 {target_player} 的 AI 聊天广播"
-                )
-            if toggle in ("关闭", "off", "disable"):
-                host.ai_broadcast_players.discard(target_player)
-                return self.protocol.create_success_message(
-                    f"已关闭 {target_player} 的 AI 聊天广播"
-                )
-            return self.protocol.create_error_message(
-                "用法: AGENT 广播 玩家 <玩家名> <开启|关闭>"
-            )
-
-        return self.protocol.create_error_message(
-            "用法: AGENT 广播 <状态|关闭|全服 开启|关闭|玩家 <玩家名> 开启|关闭>"
-        )
-
-    async def handle_mcp(
-        self,
-        state: ConnectionState,
-        content: str,
-        player_name: str | None = None,
-    ) -> None:
-        from services.agent.mcp import MCPConnectionStatus
-        from services.agent.runtime import get_agent_runtime
-
-        manager = get_agent_runtime().get_mcp_manager(self.settings)
-        parts = content.strip().split(None, 1) if content.strip() else []
-        action = parts[0] if parts else ""
-        arg = parts[1] if len(parts) > 1 else ""
-
         if action == "list":
-            if not self.settings.mcp.enabled:
-                msg = self.protocol.create_info_message("MCP 功能未启用")
-            elif not self.settings.mcp.servers:
-                msg = self.protocol.create_info_message("未配置 MCP 服务器")
-            else:
-                lines = [f"MCP 服务器 ({len(self.settings.mcp.servers)}):"]
-                for name, _config in self.settings.mcp.servers.items():
-                    info = manager.get_server_info(name)
-                    if info:
-                        status_icon = {
-                            MCPConnectionStatus.PENDING: "⏳",
-                            MCPConnectionStatus.ACTIVE: "✅",
-                            MCPConnectionStatus.ERROR: "❌",
-                            MCPConnectionStatus.DISABLED: "⛔",
-                        }.get(info.status, "❓")
-                        lines.append(f"  {status_icon} {name}: {info.status.value}")
-                    else:
-                        lines.append(f"  ⚪ {name}: 未初始化")
-                msg = self.protocol.create_info_message("\n".join(lines))
-        elif action == "status":
-            if not manager.is_initialized:
-                msg = self.protocol.create_info_message(
-                    "MCP 管理器尚未初始化\n请等待服务启动完成"
-                )
-            else:
-                status = manager.get_status_summary()
-                lines = [
-                    "MCP 状态概览:",
-                    f"  已启用: {'是' if status['enabled'] else '否'}",
-                    f"  活跃服务器: {status['active_servers']}/{status['total_servers']}",
-                ]
-                for name, info in status["servers"].items():
-                    lines.append(f"\n  {name}:")
-                    lines.append(f"    状态: {info['status']}")
-                    if info.get("last_error"):
-                        lines.append(f"    错误: {info['last_error']}")
-                    if info.get("last_run_time"):
-                        lines.append(f"    上次运行: {info['last_run_time']}")
-                msg = self.protocol.create_info_message("\n".join(lines))
-        elif action == "reload":
-            if not manager.is_initialized:
-                msg = self.protocol.create_error_message("MCP 管理器尚未初始化")
-            elif arg:
-                if arg not in manager.servers:
-                    msg = self.protocol.create_error_message(f"未找到服务器: {arg}")
-                else:
-                    success = manager.reload_toolset(arg)
-                    if success:
-                        from services.agent.runtime import get_agent_runtime as get_runtime
-
-                        get_runtime().refresh_mcp_tools(self.settings)
-                        msg = self.protocol.create_success_message(
-                            f"服务器 {arg} 配置已重新加载"
-                        )
-                    else:
-                        msg = self.protocol.create_error_message(
-                            f"服务器 {arg} 配置重载失败"
-                        )
-            else:
-                msg = self.protocol.create_error_message(
-                    "请指定服务器名称: AGENT MCP reload <名称>"
-                )
-        else:
-            msg = self.protocol.create_info_message(
-                "MCP 管理命令:\n"
-                "  list - 列出所有服务器\n"
-                "  status - 显示详细状态\n"
-                "  reload <名称> - 重新加载服务器配置"
+            await self._reply(state, player_name, self._format_conversations(data))
+        elif action == "clear":
+            await self._reply(
+                state, player_name, f"已清空当前对话，已开始新对话: {label}", level="success"
             )
+        elif action == "new":
+            await self._reply(
+                state, player_name, f"已新建对话: {label}", level="success"
+            )
+        elif action == "resume":
+            await self._reply(
+                state, player_name, f"已切换到对话: {label}", level="success"
+            )
+        else:
+            await self._reply(state, player_name, f"操作完成: {action}")
 
-        await self._send_player_reply(state, msg, source="mcp", player_name=player_name)
+    @staticmethod
+    def _conversation_label(conversation_id: str, data: Mapping[str, object]) -> str:
+        numeric = data.get("numeric_id")
+        if numeric is not None:
+            return f"#{numeric}"
+        return conversation_id
+
+    @staticmethod
+    def _format_conversations(data: Mapping[str, object]) -> str:
+        items = data.get("conversations")
+        if not isinstance(items, list) or not items:
+            return "暂无对话"
+        lines = ["对话列表:"]
+        for item in items:
+            if not isinstance(item, dict):
+                lines.append(f"• {item}")
+                continue
+            numeric = item.get("numeric_id")
+            ident = (
+                f"#{numeric}"
+                if numeric is not None
+                else item.get("conversation_id") or item.get("id") or "?"
+            )
+            active = " [当前]" if item.get("active") or item.get("is_active") else ""
+            title = item.get("title") or ""
+            details: list[str] = []
+            turns = item.get(
+                "message_count", item.get("turn_count", item.get("turns"))
+            )
+            if isinstance(turns, int):
+                details.append(f"{turns} 轮")
+            updated = item.get("updated_at", item.get("last_active_at"))
+            if isinstance(updated, str) and updated:
+                details.append(updated)
+            suffix = f" · {' · '.join(details)}" if details else ""
+            heading = f"• {ident}{active}"
+            if title:
+                heading += f" {title}"
+            lines.append(f"{heading}{suffix}".rstrip())
+        return "\n".join(lines)
+
+    # -- switches -------------------------------------------------------------
+
+    async def handle_switch_model(
+        self, state: ConnectionState, content: str, *, player_name: str
+    ) -> None:
+        runtime = self._player(state, player_name)
+        name = content.strip()
+        providers = self._settings.providers
+        if not name or name.lower() in {"list", "列表"}:
+            current = runtime.current_provider or providers.default
+            lines = ["可用模型实例:"]
+            for instance in providers.names():
+                marker = " (当前)" if instance == current else ""
+                lines.append(f"• {instance}{marker}")
+            await self._reply(state, player_name, "\n".join(lines))
+            return
+        if name not in providers.instances:
+            available = ", ".join(providers.names())
+            await self._reply(
+                state, player_name, f"未知的模型实例: {name}；可用: {available}", level="error"
+            )
+            return
+        runtime.current_provider = name
+        await self._reply(state, player_name, f"已切换到模型实例: {name}", level="success")
+
+    async def handle_stop(
+        self, state: ConnectionState, content: str, *, player_name: str
+    ) -> None:
+        """取消发起者自己在本连接上正在运行的 Agent 轮次。
+
+        只作用于 ``(state.id, player_name)``：同连接的其他玩家与其他连接都不受
+        影响。取消是同步触发的，不等待 Agent 任务结束；被取消的轮次由它自己
+        以 ``CANCELLED`` 收尾（审计 ``error_code=CANCELLED``、保留已流出的文本）。
+        重复调用是幂等的：没有运行中的轮次时只给一条 info 提示。
+        """
+
+        del content  # stop 不接受参数
+        if not self.check_auth(state, player_name):
+            await self._reply(state, player_name, "请先登录", level="error")
+            return
+
+        if self._agent_app.request_stop(state.id, player_name):
+            await self._reply(
+                state, player_name, "已取消正在运行的请求", level="success"
+            )
+            return
+        await self._reply(state, player_name, "当前没有正在运行的请求")
+
+    async def handle_help(
+        self, state: ConnectionState, *, player_name: str
+    ) -> None:
+        lines = render_command_help(self._settings.minecraft.command_tree)
+        await self._reply(state, player_name, "\n".join(lines))
+
+    # -- helpers --------------------------------------------------------------
+
+    def _player(self, state: ConnectionState, player_name: str) -> PlayerRuntime:
+        return self._sessions.player(state.id, player_name)
+
+    def _build_sink(
+        self, state: ConnectionState, player_name: str, conversation_id: str
+    ) -> TextDelivery:
+        tellraw = make_tellraw_sender(
+            state,
+            self._flow,
+            target=player_name or "@a",
+            log_raw=self._log_raw,
+        )
+        bus = self._buses.get_or_create(state.id)
+        return TextDelivery(
+            player_name=player_name,
+            conversation_id=conversation_id,
+            bus=bus,
+            tellraw=tellraw,
+            agent_color=self._settings.minecraft.agent_color,
+            error_color=self._settings.minecraft.error_color,
+        )
+
+    async def _reply(
+        self,
+        state: ConnectionState,
+        player_name: str,
+        text: str,
+        *,
+        level: str = "info",
+    ) -> None:
+        mc = self._settings.minecraft
+        if level == "error":
+            rendered = f"{mc.error_prefix}{text}"
+            color = mc.error_color
+        elif level == "success":
+            rendered = f"{mc.success_prefix}{text}"
+            color = mc.success_color
+        else:
+            rendered = f"{mc.info_prefix}{text}"
+            color = mc.info_color
+        sender = make_tellraw_sender(
+            state,
+            self._flow,
+            target=player_name or "@a",
+            log_raw=self._log_raw,
+        )
+        await sender(rendered, color)
+
+
+__all__ = [
+    "HostCommandHandlers",
+    "ParsedCommand",
+    "render_command_help",
+]

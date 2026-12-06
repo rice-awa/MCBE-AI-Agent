@@ -1,0 +1,934 @@
+"""``AgentApplication``：队列、每玩家串行、取消与会话历史的所有者。
+
+Gateway 只调用 ``submit`` / ``session`` / ``ensure_session`` /
+``cancel_connection`` / ``cancel_player`` / ``request_stop``；本模块不导入 SDK
+DTO、DDUI 类型或分片逻辑。
+
+会话生命周期：
+
+* 新连接的玩家初始没有 active 会话；第一次聊天或 ``new`` 时创建。
+* 每轮只有 ``outcome.success`` 才追加到 JSONL，失败/超时/取消不写。
+* 上下文始终从会话历史加载，再按 token 预算整轮裁剪，不做自动摘要。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import defaultdict, deque
+from collections.abc import Callable
+from typing import Any
+from uuid import UUID, uuid4
+
+from pydantic_ai import ModelSettings
+from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models import Model
+
+from config.logging import get_logger
+from config.observability import (
+    record_request_finished,
+    record_request_start,
+    step_event_recorder,
+)
+from config.settings import ProviderConfig, Settings
+from services.agent.agent_core import RunOutcome, build_agent, run_agent, sanitize_error
+from services.agent.context import bound_turns, trim_history_with_model
+from services.agent.contracts import (
+    SnapshotGateway,
+    WikiGateway,
+    WorldBinding,
+    WorldGateway,
+)
+from services.agent.events import (
+    EventSink,
+    RunCompleted,
+    RunFailed,
+    SessionResult,
+    SubmitResult,
+    TextDelta,
+)
+from services.agent.history import ConversationStore
+from services.agent.prompts import load_system_prompt
+from services.agent.providers import ModelRegistry
+from services.agent.tools import AgentDeps, ToolManager
+from services.agent.wiki import UnavailableWikiGateway
+
+logger = get_logger(__name__)
+
+PlayerKey = tuple[UUID, str]
+ModelFactory = Callable[[ProviderConfig], Model]
+
+# Connection ids are never reused, so remembering every closed one would grow
+# without bound over a long-running world with frequent reconnects. Only recent
+# closures are needed to reject a submit that races teardown.
+_CLOSED_CONNECTION_MEMORY = 256
+_HISTORY_TURNS_FOR_DDUI = 20
+_SESSION_ACTIONS = frozenset({"list", "new", "clear", "resume", "history"})
+
+
+class AgentApplication:
+    """Agent 的应用层。"""
+
+    def __init__(
+        self,
+        settings: Settings,
+        snapshots: SnapshotGateway,
+        *,
+        model_factory: ModelFactory | None = None,
+        world: WorldGateway | None = None,
+        wiki: WikiGateway | None = None,
+    ) -> None:
+        self._settings = settings
+        self._snapshots = snapshots
+        self._world = world if world is not None else WorldBinding()
+        self._wiki = wiki if wiki is not None else UnavailableWikiGateway()
+        self._store = ConversationStore(settings.storage.conversations_dir)
+        self._model_factory = model_factory
+        self._registry = None if model_factory is not None else ModelRegistry(settings)
+        # 启动时解析一次工具集合；未知工具名在这里（监听之前）失败。
+        self._tools = ToolManager.from_settings(settings.agent)
+        # 启动时加载一次；Agent 构造与上下文裁剪必须使用同一份文本。
+        instructions = load_system_prompt(settings.agent.system_prompt_file)
+        note = self._tools.disabled_prompt_note()
+        self._instructions = f"{instructions}\n\n{note}" if note else instructions
+        self._agent = build_agent(
+            settings, instructions=self._instructions, tools=self._tools
+        )
+
+        self._locks: dict[PlayerKey, asyncio.Lock] = {}
+        self._session_locks: dict[PlayerKey, asyncio.Lock] = {}
+        self._active: dict[PlayerKey, str] = {}
+        self._generations: dict[PlayerKey, int] = defaultdict(int)
+        self._pending: dict[PlayerKey, int] = defaultdict(int)
+        self._tasks: dict[PlayerKey, set[asyncio.Task[None]]] = defaultdict(set)
+        self._connection_tasks: dict[UUID, set[asyncio.Task[None]]] = defaultdict(set)
+        self._cancelled_connections: set[UUID] = set()
+        self._cancelled_order: deque[UUID] = deque()
+        self._stop_waiters: set[asyncio.Task[None]] = set()
+        self._finished_runs: set[str] = set()
+        self._shutdown = False
+
+    # -- 生命周期 ---------------------------------------------------------
+    async def start(self) -> None:
+        await asyncio.to_thread(self._store.ensure_root)
+
+    async def shutdown(self) -> None:
+        self._shutdown = True
+        tasks = [task for bucket in list(self._tasks.values()) for task in bucket]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
+        self._connection_tasks.clear()
+        if self._registry is not None:
+            await self._registry.shutdown()
+        close_wiki = getattr(self._wiki, "aclose", None)
+        if close_wiki is not None:
+            await close_wiki()
+
+    # -- 提交 -------------------------------------------------------------
+    def submit(
+        self,
+        *,
+        connection_id: UUID,
+        player_name: str,
+        conversation_id: str | None,
+        text: str,
+        sink: EventSink,
+        provider_name: str | None = None,
+    ) -> SubmitResult:
+        """立即返回受理/繁忙/拒绝；LLM 在后台任务中运行。"""
+
+        if self._shutdown:
+            return SubmitResult.rejected("SHUTTING_DOWN")
+        if connection_id in self._cancelled_connections:
+            return SubmitResult.rejected("CONNECTION_CLOSED")
+
+        player = (player_name or "").strip()
+        if not player:
+            return SubmitResult.rejected("INVALID_PLAYER")
+        prompt = (text or "").strip()
+        if not prompt:
+            return SubmitResult.rejected("EMPTY_MESSAGE")
+
+        resolved_provider = provider_name or None
+        try:
+            config = self._settings.provider(resolved_provider)
+        except KeyError:
+            return SubmitResult.rejected("UNKNOWN_PROVIDER")
+
+        player_key: PlayerKey = (connection_id, player)
+        if self._pending[player_key] >= self._settings.agent.max_pending_per_player:
+            return SubmitResult.busy()
+
+        # 客户端传入的 conversation_id 只对直接调用者生效；gateway 会先
+        # ``ensure_session`` 再把宿主的 active 会话传进来。
+        conversation = (
+            (conversation_id or "").strip()
+            or self._active.get(player_key)
+            or self._new_conversation_id()
+        )
+        self._active[player_key] = conversation
+        response_id = uuid4().hex
+        generation = self._generations[player_key]
+        self._pending[player_key] += 1
+
+        # 受理即写一条 running 请求，让本地审计平台实时看到排队/运行中的请求。
+        record_request_start(
+            request_id=response_id,
+            player=player,
+            conversation=conversation,
+            provider=resolved_provider or self._settings.default_provider,
+            model=config.model,
+            prompt=prompt,
+        )
+
+        task = asyncio.get_running_loop().create_task(
+            self._run(
+                connection_id=connection_id,
+                player_name=player,
+                conversation_id=conversation,
+                text=prompt,
+                sink=sink,
+                config=config,
+                provider_name=resolved_provider,
+                generation=generation,
+                response_id=response_id,
+            )
+        )
+        self._tasks[player_key].add(task)
+        self._connection_tasks[connection_id].add(task)
+        task.add_done_callback(
+            lambda finished: self._forget_task(
+                player_key, connection_id, finished, response_id
+            )
+        )
+        return SubmitResult.ok(response_id)
+
+    async def _run(
+        self,
+        *,
+        connection_id: UUID,
+        player_name: str,
+        conversation_id: str,
+        text: str,
+        sink: EventSink,
+        config: ProviderConfig,
+        provider_name: str | None,
+        generation: int,
+        response_id: str,
+    ) -> None:
+        player_key: PlayerKey = (connection_id, player_name)
+        provider_label = provider_name or self._settings.default_provider
+        audit_finished = False
+        terminal_sent = False
+
+        def finish(**kwargs: Any) -> None:
+            # 记终态的同时登记：``_forget_task`` 靠它判断「这一轮是否已经有终态」。
+            # 用「已记录」而不是「已开始」判定，才能同时覆盖从未开始就被取消、
+            # 以及取消处理里再被取消（终态没来得及写）两种情况。
+            self._finished_runs.add(response_id)
+            record_request_finished(**kwargs)
+
+        # 已写入 JSONL、但尚未记录终态/发出终止事件的轮次；取消时需要回滚。
+        turn_run_id: str | None = None
+        conversation = conversation_id
+        streamed: list[str] = []
+
+        async def capture_sink(event: Any) -> None:
+            if isinstance(event, TextDelta) and event.text:
+                streamed.append(event.text)
+            await self._emit(sink, event)
+
+        try:
+            async with self._lock_for(player_key):
+                if self._is_stale(player_key, generation):
+                    finish(
+                        request_id=response_id,
+                        success=False,
+                        code="CANCELLED",
+                        message="本次请求已取消",
+                    )
+                    return
+
+                # 会话文件可能尚未落盘（submit 只分配了 id），运行前确保 meta 头存在。
+                conversation = await self.ensure_session(
+                    connection_id, player_name
+                )
+                history = await asyncio.to_thread(
+                    self._store.load, player_name, conversation
+                )
+                # 磁盘保留完整记录，prompt 只取最近 ``max_history_turns`` 整轮，
+                # 再按 token 预算裁剪；两者都在内存中完成。
+                history = bound_turns(
+                    history, max_turns=self._settings.agent.max_history_turns
+                )
+                model = self._model_for(config, provider_name)
+                model_settings = self._model_settings(provider_name)
+                trimmed = await trim_history_with_model(
+                    history,
+                    model=model,
+                    model_settings=model_settings,
+                    context_window=config.context_window,
+                    output_reserve=self._settings.agent.context_output_reserve_tokens,
+                    instructions=self._instructions,
+                )
+
+                outcome: RunOutcome = await run_agent(
+                    self._agent,
+                    model=model,
+                    model_settings=model_settings,
+                    prompt=text,
+                    history=trimmed,
+                    deps=AgentDeps(
+                        connection_id=connection_id,
+                        player_name=player_name,
+                        snapshots=self._snapshots,
+                        world=self._world,
+                        wiki=self._wiki,
+                        command_denylist=tuple(
+                            self._settings.agent.command_denylist
+                        ),
+                    ),
+                    settings=self._settings,
+                    sink=capture_sink,
+                    player_name=player_name,
+                    conversation_id=conversation,
+                    response_id=response_id,
+                    provider_name=provider_label,
+                    # 步骤级审计：审计关闭时是 None，Agent 事件循环直接跳过。
+                    audit=step_event_recorder(response_id),
+                )
+
+                # 失败/超时/使用量超限：立即记录失败终态，部分输出进入审计。
+                if not outcome.success:
+                    finish(
+                        request_id=response_id,
+                        success=False,
+                        text=outcome.partial_text,
+                        code=outcome.error_code,
+                        message=outcome.error_message,
+                    )
+                    audit_finished = True
+                    # 断线/取消/切换会话后旧结果不得再发事件。
+                    if self._is_stale(player_key, generation):
+                        return
+                    await self._emit(
+                        sink,
+                        RunFailed(
+                            player_name=player_name,
+                            conversation_id=conversation,
+                            response_id=response_id,
+                            code=outcome.error_code or "LLM_ERROR",
+                            message=outcome.error_message or "模型调用失败",
+                        ),
+                    )
+                    return
+
+                # 成功文本在写盘成功前不算完成：切换会话/取消后不得落盘。
+                if self._is_stale(player_key, generation):
+                    finish(
+                        request_id=response_id,
+                        success=False,
+                        text=outcome.text,
+                        code="CANCELLED",
+                        message="本次请求已取消",
+                    )
+                    audit_finished = True
+                    return
+
+                # 只有成功的整轮才追加 JSONL；失败不修改历史。
+                committed, append_error = await self._commit_turn(
+                    player_name=player_name,
+                    conversation_id=conversation,
+                    run_id=response_id,
+                    user=text,
+                    assistant=outcome.text,
+                    usage=outcome.usage,
+                    messages=outcome.messages,
+                )
+                if not committed:
+                    # 落盘失败时审计不能被留成 ``ok``：本轮没有进入会话历史。
+                    finish(
+                        request_id=response_id,
+                        success=False,
+                        text=outcome.text,
+                        code="SESSION_ERROR",
+                        message=append_error or "无法保存对话记录",
+                    )
+                    audit_finished = True
+                    if not self._is_stale(player_key, generation):
+                        terminal_sent = True
+                        await self._emit(
+                            sink,
+                            RunFailed(
+                                player_name=player_name,
+                                conversation_id=conversation,
+                                response_id=response_id,
+                                code="SESSION_ERROR",
+                                message="无法保存对话记录，请稍后重试",
+                            ),
+                        )
+                    return
+
+                turn_run_id = response_id
+
+                # 写盘后才发现会话已切换/取消：回滚该轮，审计与磁盘保持一致。
+                if self._is_stale(player_key, generation):
+                    await self._rollback_turn(
+                        player_name, conversation, response_id
+                    )
+                    turn_run_id = None
+                    finish(
+                        request_id=response_id,
+                        success=False,
+                        text=outcome.text,
+                        code="CANCELLED",
+                        message="本次请求已取消",
+                    )
+                    audit_finished = True
+                    return
+
+                # JSONL 已提交后才把审计标成成功，成功只记录这一次。
+                finish(
+                    request_id=response_id,
+                    success=True,
+                    text=outcome.text,
+                    usage=outcome.usage,
+                )
+                audit_finished = True
+                turn_run_id = None
+                await self._emit(
+                    sink,
+                    RunCompleted(
+                        player_name=player_name,
+                        conversation_id=conversation,
+                        response_id=response_id,
+                        text=outcome.text,
+                        usage=dict(outcome.usage),
+                    ),
+                )
+                # 标记放在 emit 之后：stop 落在「审计已 ok、事件还没发出去」的窗口时，
+                # 取消处理仍会补一个终态，玩家不会被晾在没有收尾的流里。
+                terminal_sent = True
+        except asyncio.CancelledError:
+            # 写入已提交但终态尚未记录：回滚该轮，避免取消的轮次留在 JSONL。
+            if turn_run_id is not None:
+                await self._rollback_turn(
+                    player_name, conversation, turn_run_id
+                )
+            if not audit_finished:
+                finish(
+                    request_id=response_id,
+                    success=False,
+                    text="".join(streamed),
+                    code="CANCELLED",
+                    message="本次请求已取消",
+                )
+            if not terminal_sent and not self._is_stale(player_key, generation):
+                terminal_sent = True
+                await self._emit(
+                    sink,
+                    RunFailed(
+                        player_name=player_name,
+                        conversation_id=self._active.get(
+                            player_key, conversation
+                        ),
+                        response_id=response_id,
+                        code="CANCELLED",
+                        message="本次请求已取消",
+                    ),
+                )
+            raise
+        except Exception as exc:  # noqa: BLE001 - 转为脱敏终态
+            if turn_run_id is not None:
+                await self._rollback_turn(
+                    player_name, conversation, turn_run_id
+                )
+            if not audit_finished:
+                finish(
+                    request_id=response_id,
+                    success=False,
+                    text="".join(streamed),
+                    code="LLM_ERROR",
+                    message=sanitize_error(exc),
+                )
+            if not terminal_sent and not self._is_stale(player_key, generation):
+                terminal_sent = True
+                await self._emit(
+                    sink,
+                    RunFailed(
+                        player_name=player_name,
+                        conversation_id=conversation_id,
+                        response_id=response_id,
+                        code="LLM_ERROR",
+                        message=sanitize_error(exc),
+                    ),
+                )
+        finally:
+            self._pending[player_key] = max(0, self._pending.get(player_key, 1) - 1)
+
+    async def _commit_turn(
+        self,
+        *,
+        player_name: str,
+        conversation_id: str,
+        run_id: str,
+        user: str,
+        assistant: str,
+        usage: dict[str, int] | None,
+        messages: list[ModelMessage],
+    ) -> tuple[bool, str | None]:
+        """Append one successful turn; cancellation-safe.
+
+        ``asyncio.to_thread`` cannot interrupt a running write, so on
+        cancellation we wait for the worker to finish and roll the turn back
+        before re-raising.  Returns ``(committed, error_message)``; failures are
+        reported instead of raised so the caller can record an explicit
+        ``SESSION_ERROR`` terminal state.
+        """
+
+        append_task = asyncio.create_task(
+            asyncio.to_thread(
+                self._store.append_turn,
+                player_name,
+                conversation_id,
+                run_id=run_id,
+                user=user,
+                assistant=assistant,
+                usage=usage,
+                messages=messages,
+            )
+        )
+        try:
+            # ``shield`` keeps the worker alive when this task is cancelled; we
+            # observe it below and undo the write instead of losing track of it.
+            await asyncio.shield(append_task)
+        except asyncio.CancelledError:
+            try:
+                await append_task
+            except Exception:  # noqa: BLE001 - append failure still needs rollback
+                pass
+            finally:
+                await self._rollback_turn(
+                    player_name, conversation_id, run_id
+                )
+            raise
+        except Exception as exc:  # noqa: BLE001 - persist failure is explicit
+            return False, sanitize_error(exc)
+        return True, None
+
+    async def _rollback_turn(
+        self, player_name: str, conversation_id: str, run_id: str
+    ) -> None:
+        """Remove a turn that must not survive (cancelled/stale); no-op if absent."""
+
+        try:
+            await asyncio.to_thread(
+                self._store.remove_turn, player_name, conversation_id, run_id
+            )
+        except Exception:  # noqa: BLE001 - rollback is best effort
+            logger.warning(
+                "conversation_turn_rollback_failed",
+                player_name=player_name,
+                conversation_id=conversation_id,
+                run_id=run_id,
+            )
+
+    # -- 会话 -------------------------------------------------------------
+    async def ensure_session(self, connection_id: UUID, player_name: str) -> str:
+        """Return the connection's active conversation, creating it if needed."""
+
+        player = (player_name or "").strip()
+        if not player:
+            raise ValueError("player_name is required")
+        player_key: PlayerKey = (connection_id, player)
+        async with self._session_lock_for(player_key):
+            existing = self._active.get(player_key)
+            if existing and await asyncio.to_thread(
+                self._store.conversation_exists, player, existing
+            ):
+                return existing
+            if existing:
+                info = await asyncio.to_thread(
+                    self._store.create_conversation, player, existing
+                )
+            else:
+                info = await asyncio.to_thread(
+                    self._store.create_conversation, player
+                )
+            conversation = str(info["conversation_id"])
+            self._active[player_key] = conversation
+            return conversation
+
+    async def resolve_numeric(
+        self, player_name: str, numeric_id: int | str
+    ) -> str | None:
+        player = (player_name or "").strip()
+        try:
+            number = int(numeric_id)
+        except (TypeError, ValueError):
+            return None
+        if number <= 0:
+            return None
+        return await asyncio.to_thread(
+            self._store.resolve_numeric, player, number
+        )
+
+    async def session(
+        self,
+        *,
+        connection_id: UUID,
+        player_name: str,
+        action: str,
+        conversation_id: str | None = None,
+        session_id: str | None = None,
+    ) -> SessionResult:
+        del session_id  # 仅保留旧调用签名；保存/恢复会话已移除
+        action = (action or "").strip().lower()
+        player = (player_name or "").strip()
+        if not player:
+            return self._session_error(action, "INVALID_PLAYER", "player_name is required")
+        if self._shutdown:
+            return self._session_error(
+                action, "SHUTTING_DOWN", "application is shutting down"
+            )
+        if action not in _SESSION_ACTIONS:
+            return self._session_error(
+                action,
+                "INVALID_ACTION",
+                f"unsupported session action: {action or '<empty>'}",
+            )
+
+        player_key: PlayerKey = (connection_id, player)
+        try:
+            if action == "list":
+                active = self.active_conversation(connection_id, player)
+                conversations = await asyncio.to_thread(
+                    self._store.list, player, active
+                )
+                return SessionResult(
+                    ok=True,
+                    action=action,
+                    data={
+                        "conversations": conversations,
+                        "active_conversation_id": active,
+                    },
+                )
+
+            if action in {"new", "clear"}:
+                # 切换会丢弃旧任务结果；旧会话文件保持不变。
+                await self.cancel_player(connection_id, player)
+                async with self._session_lock_for(player_key):
+                    info = await asyncio.to_thread(
+                        self._store.create_conversation, player
+                    )
+                    conversation = str(info["conversation_id"])
+                    self._active[player_key] = conversation
+                return SessionResult(
+                    ok=True,
+                    action=action,
+                    data={
+                        "conversation_id": conversation,
+                        "numeric_id": info.get("numeric_id"),
+                        "title": info.get("title") or "",
+                    },
+                )
+
+            if action == "resume":
+                token = (conversation_id or "").strip()
+                if not token:
+                    return self._session_error(
+                        action,
+                        "MISSING_CONVERSATION_ID",
+                        "conversation_id is required",
+                    )
+                resolved = await self._resolve_conversation(player, token)
+                if resolved is None:
+                    return self._session_error(
+                        action,
+                        "NOT_FOUND",
+                        "对话不存在，请用 AI 对话 list 查看",
+                    )
+                await self.cancel_player(connection_id, player)
+                self._active[player_key] = resolved
+                meta = await asyncio.to_thread(
+                    self._store.get_meta, player, resolved
+                )
+                data: dict[str, object] = {"conversation_id": resolved}
+                if meta is not None:
+                    data["numeric_id"] = meta.get("numeric_id")
+                    data["title"] = meta.get("title") or ""
+                return SessionResult(ok=True, action=action, data=data)
+
+            if action == "history":
+                requested = (conversation_id or "").strip()
+                conversation = requested or self.active_conversation(
+                    connection_id, player
+                )
+                if not conversation:
+                    return SessionResult(
+                        ok=True,
+                        action=action,
+                        data={
+                            "conversation_id": "",
+                            "numeric_id": None,
+                            "title": "",
+                            "messages": [],
+                        },
+                    )
+                if not await asyncio.to_thread(
+                    self._store.conversation_exists, player, conversation
+                ):
+                    return self._session_error(
+                        action,
+                        "NOT_FOUND",
+                        "对话不存在，请用 AI 对话 list 查看",
+                    )
+                meta = await asyncio.to_thread(
+                    self._store.get_meta, player, conversation
+                )
+                turns = await asyncio.to_thread(
+                    self._store.recent_turns,
+                    player,
+                    conversation,
+                    _HISTORY_TURNS_FOR_DDUI,
+                )
+                messages: list[dict[str, object]] = []
+                for turn in turns:
+                    user = str(turn.get("user") or "")
+                    assistant = str(turn.get("assistant") or "")
+                    timestamp = turn.get("timestamp")
+                    if user:
+                        messages.append(
+                            {"role": "user", "content": user, "created_at": timestamp}
+                        )
+                    if assistant:
+                        messages.append(
+                            {
+                                "role": "assistant",
+                                "content": assistant,
+                                "created_at": timestamp,
+                            }
+                        )
+                return SessionResult(
+                    ok=True,
+                    action=action,
+                    data={
+                        "conversation_id": conversation,
+                        "numeric_id": None if meta is None else meta.get("numeric_id"),
+                        "title": "" if meta is None else meta.get("title") or "",
+                        "messages": messages,
+                    },
+                )
+        except Exception as exc:  # noqa: BLE001 - 不泄露文件路径或正文
+            return self._session_error(action, "SESSION_ERROR", sanitize_error(exc))
+
+        return self._session_error(
+            action, "INVALID_ACTION", f"unsupported session action: {action or '<empty>'}"
+        )
+
+    # -- 取消 -------------------------------------------------------------
+    async def cancel_connection(self, connection_id: UUID) -> None:
+        self._remember_cancelled_connection(connection_id)
+        player_keys = self._player_keys_for_connection(connection_id)
+        for key in player_keys:
+            self._generations[key] += 1
+
+        tasks = list(self._connection_tasks.get(connection_id, ()))
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        for key in player_keys:
+            self._purge_player(key)
+
+    async def cancel_player(self, connection_id: UUID, player_name: str) -> None:
+        player = (player_name or "").strip()
+        if not player:
+            return
+        player_key: PlayerKey = (connection_id, player)
+        self._generations[player_key] += 1
+
+        tasks = list(self._tasks.get(player_key, ()))
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._purge_player(player_key)
+
+    def request_stop(self, connection_id: UUID, player_name: str) -> bool:
+        """取消该玩家在本连接上排队/运行中的轮次，立即返回是否确有轮次。
+
+        与 ``cancel_player`` 的区别：
+
+        * 不递增 generation，被取消的轮次仍会向自己的 sink 发
+          ``RunFailed(CANCELLED)``，文本流能正常收尾，玩家也能看到提示；
+        * 不清理 active 会话与锁——``stop`` 不是会话切换，当前对话必须保留；
+        * 不等待任务结束（钩子内禁止等待 Agent 任务），收尾交给后台任务。
+
+        只影响 ``(connection_id, player_name)``：同连接其他玩家与其他连接都不受影响。
+        """
+
+        player = (player_name or "").strip()
+        if not player:
+            return False
+        player_key: PlayerKey = (connection_id, player)
+        tasks = [
+            task for task in self._tasks.get(player_key, ()) if not task.done()
+        ]
+        if not tasks:
+            return False
+        for task in tasks:
+            task.cancel()
+        waiter = asyncio.get_running_loop().create_task(
+            self._await_stopped(player_key, tasks)
+        )
+        # 事件循环只持有弱引用，必须自己留住这个后台任务。
+        self._stop_waiters.add(waiter)
+        waiter.add_done_callback(self._stop_waiters.discard)
+        return True
+
+    async def _await_stopped(
+        self, player_key: PlayerKey, tasks: list[asyncio.Task[None]]
+    ) -> None:
+        """后台等待 ``request_stop`` 取消的任务收尾；不改变任何终态。"""
+
+        await asyncio.gather(*tasks, return_exceptions=True)
+        # 还没开始执行就被取消的任务不会跑到 ``finally``，排队计数按存活任务
+        # 重算，否则该玩家之后会一直被判定为 BUSY。
+        alive = [
+            task for task in self._tasks.get(player_key, ()) if not task.done()
+        ]
+        self._pending[player_key] = len(alive)
+
+    # -- 查询 -------------------------------------------------------------
+    def active_conversation(
+        self, connection_id: UUID, player_name: str
+    ) -> str | None:
+        return self._active.get((connection_id, player_name))
+
+    # -- 内部 -------------------------------------------------------------
+    def _lock_for(self, player_key: PlayerKey) -> asyncio.Lock:
+        lock = self._locks.get(player_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[player_key] = lock
+        return lock
+
+    def _session_lock_for(self, player_key: PlayerKey) -> asyncio.Lock:
+        lock = self._session_locks.get(player_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[player_key] = lock
+        return lock
+
+    @staticmethod
+    def _new_conversation_id() -> str:
+        return f"c-{uuid4().hex[:8]}"
+
+    async def _resolve_conversation(
+        self, player_name: str, token: str
+    ) -> str | None:
+        if await asyncio.to_thread(
+            self._store.conversation_exists, player_name, token
+        ):
+            return token
+        return await self.resolve_numeric(player_name, token)
+
+    def _remember_cancelled_connection(self, connection_id: UUID) -> None:
+        if connection_id in self._cancelled_connections:
+            return
+        self._cancelled_connections.add(connection_id)
+        self._cancelled_order.append(connection_id)
+        while len(self._cancelled_order) > _CLOSED_CONNECTION_MEMORY:
+            self._cancelled_connections.discard(self._cancelled_order.popleft())
+
+    def _is_stale(self, player_key: PlayerKey, generation: int) -> bool:
+        return (
+            player_key[0] in self._cancelled_connections
+            or self._generations[player_key] != generation
+        )
+
+    def _model_for(
+        self, config: ProviderConfig, provider_name: str | None
+    ) -> Model:
+        if self._model_factory is not None:
+            return self._model_factory(config)
+        assert self._registry is not None
+        return self._registry.get_model(provider_name)
+
+    def _model_settings(self, provider_name: str | None) -> ModelSettings | None:
+        if self._registry is None:
+            return None
+        return self._registry.model_settings(provider_name)
+
+    async def _emit(self, sink: EventSink, event: Any) -> None:
+        try:
+            await sink(event)
+        except Exception:  # noqa: BLE001 - 呈现失败不改变运行终态
+            return
+
+    def _player_keys_for_connection(self, connection_id: UUID) -> list[PlayerKey]:
+        keys: set[PlayerKey] = set()
+        for mapping in (
+            self._active,
+            self._generations,
+            self._pending,
+            self._tasks,
+            self._locks,
+            self._session_locks,
+        ):
+            for key in mapping:
+                if key[0] == connection_id:
+                    keys.add(key)
+        return list(keys)
+
+    def _purge_player(self, player_key: PlayerKey) -> None:
+        self._active.pop(player_key, None)
+        self._locks.pop(player_key, None)
+        self._session_locks.pop(player_key, None)
+        self._generations.pop(player_key, None)
+        self._pending.pop(player_key, None)
+        self._tasks.pop(player_key, None)
+
+    def _forget_task(
+        self,
+        player_key: PlayerKey,
+        connection_id: UUID,
+        task: asyncio.Task[None],
+        response_id: str,
+    ) -> None:
+        bucket = self._tasks.get(player_key)
+        if bucket is not None:
+            bucket.discard(task)
+            if not bucket:
+                self._tasks.pop(player_key, None)
+        connection_bucket = self._connection_tasks.get(connection_id)
+        if connection_bucket is not None:
+            connection_bucket.discard(task)
+            if not connection_bucket:
+                self._connection_tasks.pop(connection_id, None)
+        # 任务结束时还没有任何终态，审计会永远停在 running。两种情况都会走到这里：
+        # 排队中（一次事件循环都没跑）就被取消——协程体一行都不会执行；以及取消
+        # 处理里又被取消（第二次 ``cancel()`` 打在 ``except`` 的 await 上），终态
+        # 没来得及写。所有取消路径（stop / cancel_player / cancel_connection /
+        # shutdown）都经过这里，所以终态统一在这里补。
+        if response_id not in self._finished_runs:
+            record_request_finished(
+                request_id=response_id,
+                success=False,
+                code="CANCELLED",
+                message="本次请求已取消",
+            )
+        self._finished_runs.discard(response_id)
+
+    @staticmethod
+    def _session_error(action: str, code: str, message: str) -> SessionResult:
+        return SessionResult(
+            ok=False, action=action, error_code=code, error_message=message
+        )
+
+
+__all__ = ["AgentApplication", "ModelFactory"]

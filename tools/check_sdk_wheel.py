@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Verify that Host contract probes are running against an installed SDK wheel.
+"""Verify that Host contract probes run against an installed MCBEWS/2 SDK wheel.
 
-The root repository intentionally ignores the sibling ``mcbe-ws-sdk`` checkout.
+The root repository ignores the sibling ``mcbe-ws-sdk`` checkout at runtime.
 This check therefore validates both the wheel archive and the import resolved by
-the active interpreter.  It does not install anything and has no PyPI dependency;
+the active interpreter. It does not install anything and has no PyPI dependency;
 the caller is responsible for building/installing the wheel in an isolated venv.
 """
 
@@ -18,7 +18,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, NoReturn
 
-EXPECTED_VERSION = "0.2.1"
+EXPECTED_VERSION = "0.4.1"
 DIST_NAME = "mcbe-ws-sdk"
 PACKAGE_NAME = "mcbe_ws_sdk"
 
@@ -58,8 +58,8 @@ def _assert_wheel_archive(wheel: Path) -> None:
             if _metadata_version(metadata) != EXPECTED_VERSION:
                 _fail(f"wheel metadata is not version {EXPECTED_VERSION}")
             required_assets = {
-                "mcbe_ws_sdk/profiles/mcbews_v1/manifest.json",
-                "mcbe_ws_sdk/profiles/mcbews_v1/vectors.json",
+                "mcbe_ws_sdk/profiles/mcbews_v2/manifest.json",
+                "mcbe_ws_sdk/profiles/mcbews_v2/vectors.json",
             }
             missing = sorted(required_assets - names)
             if missing:
@@ -104,31 +104,38 @@ def _assert_import_is_installed(source_root: Path | None) -> Any:
 
 
 def _assert_protocol_contract(sdk: Any) -> None:
-    profile = sdk.MCBEWS_V1
-    manifest = sdk.MCBEWS_V1_MANIFEST
-    vectors = sdk.MCBEWS_V1_WIRE_VECTORS
-    if profile.protocol_line != "MCBEWS/1":
-        _fail("protocol compatibility line drifted")
-    if profile.capability_request_schema_version != 2:
-        _fail("capability request schema axis drifted")
-    if profile.session_schema_version != 1:
-        _fail("session schema axis drifted")
-    if profile.text_response_framing_version != 1:
-        _fail("text response framing axis drifted")
-    if profile.ddui_persistence_version != 2:
-        _fail("DDUI persistence axis drifted")
-    if profile.command_line_byte_budget != 461:
-        _fail("empirical 461-byte command budget drifted")
-    if manifest["limits"]["command_line_budget_source"] != "empirical":
-        _fail("command budget source is not marked empirical")
-    if manifest["wire"]["trusted_bridge_player_name"] != "MCBEWS_BRIDGE":
+    from mcbe_ws_sdk.profiles.mcbews_v2.codec import MANIFEST
+
+    if MANIFEST["protocol"] != "MCBEWS/2":
+        _fail("protocol line drifted")
+    if int(MANIFEST["negotiation"]["version_number"]) != 2:
+        _fail("negotiation version drifted")
+    if MANIFEST["carrier"]["trusted_player"] != "MCBEWS_BRIDGE":
         _fail("trusted ToolPlayer identity drifted")
-    if manifest["text_response"]["usage_completion_only"] is not True:
-        _fail("text response usage is not completion-frame-only")
-    if not all(name in vectors for name in ("bridge_requests", "ui_chat", "text_response", "session", "approval")):
-        _fail("wire vectors are incomplete")
-    if not any(vector.get("name") == "session-switch-default" for vector in vectors["session"]):
-        _fail("session-switch-default vector is missing")
+    if MANIFEST["carrier"]["event"] != "mcbews:packet_v2":
+        _fail("carrier event drifted")
+    if MANIFEST["negotiation"]["event"] != "mcbews:negotiate_v2":
+        _fail("negotiation event drifted")
+    if int(MANIFEST["limits"]["command_bytes"]) != 461:
+        _fail("empirical 461-byte command budget drifted")
+    if "READY_V2" not in MANIFEST["admission"]["states"]:
+        _fail("READY_V2 admission state is missing")
+    if "stream/1" not in MANIFEST["negotiation"]["features"]:
+        _fail("stream/1 feature is missing")
+    # MCBEWS/1 public symbols must stay deleted.
+    for removed in (
+        "McbeServerFacade",
+        "AddonBridgeService",
+        "MCBEWS_V1",
+        "McbewsV1Profile",
+        "McbewsV1Delivery",
+    ):
+        if hasattr(sdk, removed):
+            _fail(f"retired MCBEWS/1 symbol is still exported: {removed}")
+    if not hasattr(sdk, "McbeServer"):
+        _fail("McbeServer entry point is missing")
+    if not hasattr(sdk, "McbeOutboundDelivery"):
+        _fail("McbeOutboundDelivery is missing")
 
 
 def main() -> int:

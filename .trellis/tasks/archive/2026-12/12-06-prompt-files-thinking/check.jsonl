@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/configuration-and-secrets.md", "reason": "核对新配置字段的默认值、非法值失败、示例与文档同步。"}
+{"file": ".trellis/spec/backend/runtime-architecture.md", "reason": "核对提示词只加载一次、Agent/Gateway 边界与事件顺序。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "核对 pytest、离线测试、类型与日志脱敏要求。"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "核对没有把思考内容误加到 DDUI host.events 契约。"}
+{"file": ".trellis/tasks/12-06-prompt-files-thinking/research/pydantic-ai-2.77-thinking.md", "reason": "复核 thinking 字段、DeepSeek profile 与 FunctionModel 测试方式是否被正确使用。"}

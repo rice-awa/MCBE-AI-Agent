@@ -1,0 +1,590 @@
+import { useRef, useState, type ReactNode } from "react";
+import { fmtClock, fmtSeconds, fmtTokens, prettyJson, TURN_STATUS_LABEL } from "../../format";
+import { CopyButton, Duration, JsonBlock, KindTag } from "../atoms";
+import { ResizeHandle } from "../ResizeHandle";
+import type {
+  SessionSummary,
+  StepKind,
+  StepStatus,
+  ToolChannel,
+  TrajectoryStep,
+  TrajectoryTurn,
+} from "../../types";
+import { InspectorTabs, tabsFor, type InspectorTabId } from "./InspectorTabs";
+import "../../styles/inspector.css";
+
+/** 抽屉左边缘的拖动把柄；不传则不渲染。 */
+export interface InspectorResize {
+  value: number;
+  min: number;
+  max: number;
+  defaultValue: number;
+  onChange: (value: number) => void;
+  onCommit: () => void;
+}
+
+export interface InspectorProps {
+  /** null → 抽屉收起（关闭后仍保留上一条内容，滑出过程不闪空态）。 */
+  step: TrajectoryStep | null;
+  turn: TrajectoryTurn | null;
+  session: SessionSummary | null;
+  onClose: () => void;
+  /** true：带遮罩并阻断背后的点击（窄屏）；false：浮动抽屉，背后的账本仍可见可点（宽屏）。 */
+  scrim?: boolean;
+  resize?: InspectorResize;
+  className?: string;
+}
+
+const DASH = "—";
+/** 概览下方内联预览的高度上限（px）。 */
+const PREVIEW_MAX_HEIGHT = 220;
+/** 独立 tab 里 JSON 的高度上限（px）。 */
+const BLOCK_MAX_HEIGHT = 440;
+
+const CHANNEL_LABEL: Record<ToolChannel, string> = {
+  server: "server（宿主）",
+  addon: "addon（脚本）",
+  http: "http",
+};
+
+const STEP_STATUS_LABEL: Record<StepStatus, string> = {
+  ok: "成功",
+  error: "失败",
+  running: "运行中",
+};
+
+function text(value: string | null | undefined): string {
+  return value == null || value === "" ? DASH : value;
+}
+
+function durationMs(step: TrajectoryStep): number | null {
+  return step.t1 == null ? null : Math.max(0, (step.t1 - step.t0) * 1000);
+}
+
+function titleOf(step: TrajectoryStep): string {
+  switch (step.kind) {
+    case "tool":
+    case "sub":
+      return text(step.tool);
+    case "model":
+      return text(step.model);
+    case "error":
+      return text(step.code);
+    case "user":
+      return "玩家消息";
+    case "think":
+      return "思考";
+    case "answer":
+      return "最终回答";
+  }
+}
+
+/** Raw JSON：去掉会话内定位用的 `id` / `n` / `turn`，其余原样。 */
+function rawStep(step: TrajectoryStep): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(step)) {
+    if (key === "id" || key === "n" || key === "turn") continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+function Row({
+  label,
+  children,
+  tone,
+}: {
+  label: string;
+  children: ReactNode;
+  tone?: "ok" | "error" | "running" | "muted";
+}) {
+  return (
+    <>
+      <dt>{label}</dt>
+      <dd className={tone ? `is-${tone}` : undefined}>{children}</dd>
+    </>
+  );
+}
+
+function Section({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="audit-insp-sec">
+      <h4 className="audit-insp-h">{title}</h4>
+      {children}
+    </section>
+  );
+}
+
+/** 结束时间：运行中没有 t1，写「运行中」，不伪造。 */
+function endCell(step: TrajectoryStep) {
+  if (step.t1 == null) return <span className="is-muted">运行中</span>;
+  return fmtClock(step.t1, true);
+}
+
+function durationCell(step: TrajectoryStep) {
+  const ms = durationMs(step);
+  if (ms == null) return <span className="is-muted">运行中</span>;
+  return <Duration ms={ms} />;
+}
+
+function Overview({
+  step,
+  turn,
+  session,
+}: {
+  step: TrajectoryStep;
+  turn: TrajectoryTurn | null;
+  session: SessionSummary | null;
+}) {
+  const turnLabel = session ? `Turn ${step.turn} / ${session.turn_count}` : `Turn ${step.turn}`;
+  const body = (() => {
+    switch (step.kind) {
+      case "user":
+        return (
+          <dl className="audit-insp-kv">
+            <Row label="玩家">{text(session?.player)}</Row>
+            <Row label="会话">{text(session?.conversation)}</Row>
+            <Row label="时间">{fmtClock(step.t0, true)}</Row>
+            <Row label="轮次">{turnLabel}</Row>
+            <Row label="请求 ID">{text(turn?.request_id)}</Row>
+            <Row label="Trace ID">{text(turn?.trace_id)}</Row>
+          </dl>
+        );
+      case "model":
+        return (
+          <dl className="audit-insp-kv">
+            <Row label="模型">{text(step.model)}</Row>
+            <Row label="Provider">{text(step.provider)}</Row>
+            <Row label="TTFT">{fmtSeconds(step.ttft)}</Row>
+            <Row label="输入 token">{fmtTokens(step.tokens?.in)}</Row>
+            <Row label="输出 token">{fmtTokens(step.tokens?.out)}</Row>
+            <Row label="思考 token">{fmtTokens(step.tokens?.reasoning)}</Row>
+            <Row label="费用">{step.cost == null ? DASH : `$${step.cost.toFixed(5)}`}</Row>
+            <Row label="finish">{text(step.finish)}</Row>
+            <Row label="响应 ID">{text(step.response_id)}</Row>
+            <Row label="开始">{fmtClock(step.t0, true)}</Row>
+            <Row label="结束">{endCell(step)}</Row>
+            <Row label="耗时">{durationCell(step)}</Row>
+          </dl>
+        );
+      case "tool":
+      case "sub": {
+        const status = step.status;
+        return (
+          <dl className="audit-insp-kv">
+            <Row label="工具">{text(step.tool)}</Row>
+            <Row label="通道">{step.channel ? CHANNEL_LABEL[step.channel] : DASH}</Row>
+            <Row label="调用 ID">{text(step.call_id)}</Row>
+            <Row
+              label="状态"
+              tone={status === "error" ? "error" : status === "running" ? "running" : "ok"}
+            >
+              {STEP_STATUS_LABEL[status]}
+            </Row>
+            <Row label="开始">{fmtClock(step.t0, true)}</Row>
+            <Row label="结束">{endCell(step)}</Row>
+            <Row label="耗时">{durationCell(step)}</Row>
+          </dl>
+        );
+      }
+      case "answer":
+        return (
+          <dl className="audit-insp-kv">
+            <Row label="输出 token">{fmtTokens(step.tokens?.out)}</Row>
+            <Row label="字符数">{step.text?.length ?? 0}</Row>
+            <Row label="时间">{fmtClock(step.t0, true)}</Row>
+            <Row label="轮次">{turnLabel}</Row>
+          </dl>
+        );
+      case "think":
+        return (
+          <dl className="audit-insp-kv">
+            <Row label="字符数">{step.text?.length ?? 0}</Row>
+            <Row label="说明" tone="muted">
+              没有 block 级时钟，不显示耗时
+            </Row>
+          </dl>
+        );
+      case "error":
+        return (
+          <dl className="audit-insp-kv">
+            <Row label="错误码" tone="error">
+              {text(step.code)}
+            </Row>
+            <Row label="消息" tone="error">
+              {text(step.message)}
+            </Row>
+            <Row label="时间">{fmtClock(step.t0, true)}</Row>
+            <Row label="轮次状态" tone={turn?.status === "error" ? "error" : undefined}>
+              {turn ? TURN_STATUS_LABEL[turn.status] : STEP_STATUS_LABEL[step.status]}
+            </Row>
+          </dl>
+        );
+    }
+  })();
+
+  if (step.kind === "tool" || step.kind === "sub") {
+    return (
+      <>
+        {body}
+        <Section title="参数">
+          <JsonBlock value={step.args ?? {}} maxHeight={PREVIEW_MAX_HEIGHT} />
+        </Section>
+        <Section title="结果">
+          {step.status === "running" ? (
+            <p className="audit-insp-note">运行中…</p>
+          ) : (
+            <JsonBlock value={step.result} maxHeight={PREVIEW_MAX_HEIGHT} />
+          )}
+        </Section>
+      </>
+    );
+  }
+
+  if (step.kind === "model") {
+    const names = step.tool_names ?? [];
+    return (
+      <>
+        {body}
+        {step.tools != null ? (
+          <Section title="工具定义（gen_ai.tool.definitions）">
+            <JsonBlock value={step.tools} maxHeight={PREVIEW_MAX_HEIGHT} />
+          </Section>
+        ) : names.length ? (
+          <Section title="本次调用决定调用的工具">
+            <p className="audit-insp-note">{names.join(" · ")}</p>
+          </Section>
+        ) : null}
+      </>
+    );
+  }
+
+  return body;
+}
+
+/** 本次调用窗口的右端：下一个 model 步骤的起点（没有下一个则为 +∞）。 */
+function nextModelT0(turn: TrajectoryTurn | null, step: TrajectoryStep): number {
+  if (!turn) return Number.POSITIVE_INFINITY;
+  let next = Number.POSITIVE_INFINITY;
+  for (const s of turn.steps) {
+    if (s.kind === "model" && s.t0 > step.t0 && s.t0 < next) next = s.t0;
+  }
+  return next;
+}
+
+/**
+ * 本次模型调用决定调用的工具，按真实 tool 步骤补全 call_id 与 arguments。
+ * 窗口 = 本 model 步骤之后、下一个 model 步骤之前；同名按顺序配对。
+ */
+function toolCallsOf(step: TrajectoryStep, turn: TrajectoryTurn | null) {
+  const names = step.tool_names ?? [];
+  if (!names.length || !turn) return [];
+  const until = nextModelT0(turn, step);
+  const window = turn.steps
+    .filter((s) => s.kind === "tool" && s.t0 >= step.t0 && s.t0 < until)
+    .sort((a, b) => a.t0 - b.t0);
+  const used = new Set<string>();
+  return names.map((name) => {
+    const hit = window.find((s) => s.tool === name && !used.has(s.id));
+    if (!hit) return { type: "tool_call", name };
+    used.add(hit.id);
+    return {
+      type: "tool_call",
+      name,
+      call_id: hit.call_id ?? null,
+      arguments: hit.args ?? null,
+    };
+  });
+}
+
+function RequestTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTurn | null }) {
+  const userText = turn?.steps.find((s) => s.kind === "user")?.text ?? null;
+  const params =
+    step.request_params && typeof step.request_params === "object" && !Array.isArray(step.request_params)
+      ? (step.request_params as Record<string, unknown>)
+      : {};
+  return (
+    <>
+      <Section title="gen_ai.request">
+        <JsonBlock
+          value={{ model: step.model ?? null, provider: step.provider ?? null, ...params }}
+          maxHeight={BLOCK_MAX_HEIGHT}
+        />
+      </Section>
+      {step.system_instructions != null ? (
+        <Section title="gen_ai.system_instructions">
+          <JsonBlock value={step.system_instructions} maxHeight={BLOCK_MAX_HEIGHT} />
+        </Section>
+      ) : null}
+      {step.input_messages != null ? (
+        <Section title="gen_ai.input.messages">
+          <JsonBlock value={step.input_messages} maxHeight={BLOCK_MAX_HEIGHT} />
+        </Section>
+      ) : (
+        <Section title="gen_ai.input.messages（仅本轮用户消息）">
+          <JsonBlock
+            value={
+              userText == null
+                ? []
+                : [{ role: "user", parts: [{ type: "text", content: userText }] }]
+            }
+            maxHeight={BLOCK_MAX_HEIGHT}
+          />
+        </Section>
+      )}
+    </>
+  );
+}
+
+function ResponseTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTurn | null }) {
+  const calls = toolCallsOf(step, turn);
+  const usage = step.tokens
+    ? {
+        input_tokens: step.tokens.in,
+        output_tokens: step.tokens.out,
+        reasoning_tokens: step.tokens.reasoning,
+      }
+    : null;
+  // span 没有 gen_ai.output.messages 时不编一份顶着这个标题：要么明确说没有，
+  // 要么把推断出来的东西标成推断。文本兜底也只取本次调用窗口内的 answer，
+  // 不把整轮的回答都塞进最后一次调用的响应里。
+  const inferred = calls.length
+    ? [{ role: "assistant", parts: calls }]
+    : [
+        {
+          role: "assistant",
+          parts: [
+            {
+              type: "text",
+              content: (turn?.steps ?? [])
+                .filter(
+                  (s) =>
+                    s.kind === "answer" &&
+                    s.t0 >= step.t0 &&
+                    s.t0 < nextModelT0(turn, step),
+                )
+                .map((s) => s.text ?? "")
+                .join(""),
+            },
+          ],
+        },
+      ];
+  return (
+    <>
+      {step.output_messages != null ? (
+        <Section title="gen_ai.output.messages">
+          <JsonBlock value={step.output_messages} maxHeight={BLOCK_MAX_HEIGHT} />
+        </Section>
+      ) : (
+        <Section title="gen_ai.output.messages（该 span 没有这个属性）">
+          <JsonBlock value={inferred} maxHeight={BLOCK_MAX_HEIGHT} />
+          <p className="audit-insp-note">
+            下面是按本轮步骤推断的本次调用输出，不是 span 属性。
+          </p>
+        </Section>
+      )}
+      <Section title="gen_ai.response">
+        <JsonBlock
+          value={{
+            id: step.response_id ?? null,
+            finish_reasons: step.finish ? [step.finish] : [],
+            usage,
+          }}
+          maxHeight={BLOCK_MAX_HEIGHT}
+        />
+      </Section>
+    </>
+  );
+}
+
+function TabBody({
+  tab,
+  step,
+  turn,
+  session,
+}: {
+  tab: InspectorTabId;
+  step: TrajectoryStep;
+  turn: TrajectoryTurn | null;
+  session: SessionSummary | null;
+}) {
+  switch (tab) {
+    case "sum":
+      return <Overview step={step} turn={turn} session={session} />;
+    case "args":
+      return (
+        <Section title="gen_ai.tool.call.arguments">
+          <JsonBlock value={step.args ?? {}} maxHeight={BLOCK_MAX_HEIGHT} />
+        </Section>
+      );
+    case "res":
+      return (
+        <Section title="gen_ai.tool.call.result">
+          {step.status === "running" ? (
+            <p className="audit-insp-note">运行中…</p>
+          ) : (
+            <JsonBlock value={step.result} maxHeight={BLOCK_MAX_HEIGHT} />
+          )}
+        </Section>
+      );
+    case "req":
+      return <RequestTab step={step} turn={turn} />;
+    case "resp":
+      return <ResponseTab step={step} turn={turn} />;
+    case "text":
+      return <div className="audit-prose">{step.text ?? ""}</div>;
+    case "stack":
+      return <pre className="audit-insp-stack">{step.stack ?? DASH}</pre>;
+    case "raw": {
+      const raw = rawStep(step);
+      return (
+        <div className="audit-insp-raw">
+          <div className="audit-insp-raw-bar">
+            <CopyButton text={prettyJson(raw)} />
+          </div>
+          <JsonBlock value={raw} maxHeight={BLOCK_MAX_HEIGHT} />
+        </div>
+      );
+    }
+  }
+}
+
+function CloseIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" focusable="false">
+      <path
+        d="M3 3l8 8M11 3l-8 8"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        fill="none"
+      />
+    </svg>
+  );
+}
+
+/**
+ * 右侧步骤详情抽屉。
+ *
+ * 永远是覆盖层（`position: fixed` + translateX 滑入），不再是常驻列：
+ *
+ * - 宽屏（`scrim=false`）：浮动抽屉，**没有遮罩**，账本仍在它背后可见可点——
+ *   浏览整条轨迹的同时瞄一眼详情。
+ * - 窄屏（`scrim=true`）：带遮罩并阻断背后的点击。
+ *
+ * 面板始终挂载（靠 `visibility` 与 `is-open` 控制）：关闭时保留上一条步骤的内容，
+ * 滑出过程不闪空态，也不需要 JS 计时器。没有选中步骤时里面渲染 `null`——
+ * 不再有「点账本里的任意一行…」的常驻空态。
+ *
+ * Esc 关闭由宿主（App）统一处理：面板内的 keydown 会冒泡到 window，宿主监听即可。
+ */
+export function Inspector({
+  step,
+  turn,
+  session,
+  onClose,
+  scrim = false,
+  resize,
+  className,
+}: InspectorProps) {
+  // 同 kind 换行保留 tab；换 kind 回到「概览」。
+  const [tab, setTab] = useState<{ kind: StepKind; id: InspectorTabId }>({
+    kind: "user",
+    id: "sum",
+  });
+
+  // 关闭后继续渲染上一条内容，滑出过程不闪空态。
+  const last = useRef<{
+    step: TrajectoryStep | null;
+    turn: TrajectoryTurn | null;
+    session: SessionSummary | null;
+  }>({ step: null, turn: null, session: null });
+  if (step) last.current = { step, turn, session };
+
+  const shown = step ?? last.current.step;
+  const shownTurn = step ? turn : last.current.turn;
+  const shownSession = step ? session : last.current.session;
+
+  const tabs = shown ? tabsFor(shown.kind) : [];
+  const activeTab: InspectorTabId =
+    shown && tab.kind === shown.kind && tabs.some((t) => t.id === tab.id) ? tab.id : "sum";
+  const open = step !== null;
+
+  const rootClass = [
+    "audit-insp",
+    "audit-insp--overlay",
+    scrim ? "audit-insp--narrow" : "audit-insp--float",
+    open ? "is-open" : "",
+    className ?? "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const panelId = "audit-insp-panel";
+
+  return (
+    <>
+      {scrim ? (
+        <div
+          className={`audit-insp-scrim${open ? " is-open" : ""}`}
+          onClick={onClose}
+          aria-hidden="true"
+        />
+      ) : null}
+      <aside className={rootClass} aria-label="步骤详情" aria-hidden={!open}>
+        {resize ? (
+          <ResizeHandle
+            label="详情抽屉宽度"
+            panel="right"
+            value={resize.value}
+            min={resize.min}
+            max={resize.max}
+            defaultValue={resize.defaultValue}
+            onChange={resize.onChange}
+            onCommit={resize.onCommit}
+          />
+        ) : null}
+        {shown ? (
+          <>
+            <header className="audit-insp-head">
+              <KindTag kind={shown.kind} pulsing={shown.status === "running"} />
+              <span className="audit-insp-title" title={titleOf(shown)}>
+                {titleOf(shown)}
+              </span>
+              <button
+                type="button"
+                className="audit-insp-close"
+                aria-label="关闭"
+                title="关闭（Esc）"
+                onClick={onClose}
+              >
+                <CloseIcon />
+              </button>
+            </header>
+            <InspectorTabs
+              tabs={tabs}
+              active={activeTab}
+              panelId={panelId}
+              onSelect={(id) => setTab({ kind: shown.kind, id })}
+            />
+            <div
+              className="audit-insp-body"
+              role="tabpanel"
+              id={panelId}
+              aria-labelledby={`${panelId}-tab-${activeTab}`}
+            >
+              {/* 抽屉内部切换（换行 / 换 tab）**不做任何动画**：内容里有语法着色的
+                  JSON，淡入会让高亮闪一下。只有抽屉自身的开合做位移。 */}
+              <TabBody
+                tab={activeTab}
+                step={shown}
+                turn={shownTurn}
+                session={shownSession}
+              />
+            </div>
+          </>
+        ) : null}
+      </aside>
+    </>
+  );
+}

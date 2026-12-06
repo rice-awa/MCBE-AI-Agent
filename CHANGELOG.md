@@ -2,6 +2,105 @@
 
 本文件手工维护完整版本历史。GitHub Releases 的 release notes 由 workflow 自动生成，与本文件分工互补。
 
+## [Unreleased]
+
+### 📦 依赖
+
+- 升级 `mcbe-ws-sdk` 到 `0.4.1`。SDK 修掉了观察事件 lane 的溢出：没有订阅者的事件不再
+  提交，`event_queue_maxsize` 默认从 256 提到 1024。宿主的命令配对不受影响（tracked
+  response 在事件发出前就已 resolve）。本次是纯 Python 修复，SDK Addon 与 pack 版本
+  `1.1.2` 未变，已安装的部署不需要重新导入包。
+
+### 🎮 游戏内命令
+
+- 新增 `#stop` / `#停止`：取消本玩家正在运行或排队的请求。走 `AgentApplication.request_stop`，
+  不递增 generation、不清 active 会话、不等待任务结束，被取消的轮次仍向自己的 sink 发终态；
+  审计记为 `error_code=CANCELLED`。别名带 `#` 前缀，避免裸 `stop` 吞掉正常聊天。
+  已有 `config.json` 不会自动合并默认命令树：升级后需要在 `minecraft.command_tree`
+  手动补 `stop` 节点，或重新运行 `python cli.py init`，然后重启 `serve`。
+
+### 🤖 Agent 工具
+
+- 新增 `run_command`（`executor="server"` 走原生命令通道，`"addon"` 走
+  `run_world_command`）、`get_look_block`、`get_inventory_snapshot`、`find_entities`。
+- 新增 Wiki 工具 `wiki_search` / `wiki_get_page`，页面内容按 `offset` 分页读取。
+- 命令策略移到宿主：`agent.command_denylist` 由 `command_policy.py` 检查，SDK 与 Addon
+  不再内置命令过滤。
+- 升级 `mcbe-ws-sdk` 到 `0.4.0`（破坏性变更：`run_world_command` 移除 allowlist/denylist）。
+- 工具定义集中到 `services/agent/tools/` 包，新增 `ToolManager` / `TOOL_REGISTRY` 作为工具
+  注册与启用/禁用的唯一入口；`build_agent` 从管理器取得工具列表，不再维护硬编码列表。
+  不保留指向旧顶层工具模块的转发层。
+- 新增配置期工具开关 `agent.enabled_tools` / `agent.disabled_tools`：默认全部启用，
+  `enabled_tools` 存在时以它为准，未知工具名在启动阶段失败并指出字段与工具名；被禁用的
+  工具会向系统提示词追加一行"本次未启用"说明，该字符串仍同时用于 Agent 构造与上下文预算。
+- `python cli.py info` 增加启用 / 未启用工具输出。
+
+### 🔭 可观测性
+
+- 接入 Pydantic Logfire：Agent 运行、工具调用与 LLM 请求自动形成 trace，并关联
+  `response_id` / `conversation_id` / 玩家名。
+- 新增 `config/observability.py` 与 `config.json` 的 `logfire` 配置段；`LOGFIRE_TOKEN`
+  从 `.env` 读取，没有 token 时服务正常启动且不上传遥测。
+- 默认不采集对话内容、工具参数与 HTTP 正文；`websocket.raw` / `llm.raw` 原始日志
+  被过滤，不会进入 Logfire。
+
+### 🛠 审计平台
+
+- 新增 `tools/audit/trajectory.py`：纯函数把「一条请求 + 它的 span + 它的消息」拼成有序轨迹
+  步骤（`user` / `model` / `think` / `tool` / `sub` / `answer` / `error`），步骤 id 为
+  `${request_id}:${kind}:${key}`；超长字段按值截断为 `{__truncated__, ...}`，不丢步骤。
+- 新增步骤级审计事件（`step.tool_started` / `step.tool_finished` / `step.text` / `step.error`，
+  由 `config/observability.py` 的 `record_step_event` 写入），工具调用与正文增量在 span 结束前
+  即可出现在前端；SSE 轮询间隔从 350ms 降到 150ms。
+- 新增 `GET /api/requests/{id}/trajectory`；`/api/sessions` 增加 `q` 筛选与 `running_count`；
+  会话详情与轨迹响应带 `server_time`，运行中步骤的右端不再用浏览器时钟推算。
+- 审计前端重做为轨迹界面：三区布局（会话列表 / 账本 / 详情抽屉），时间概览条支持
+  等宽、按时长、真实三种投影，详情为可拖拽宽度的抽屉，支持键盘 ↑↓ 选择、Esc 关闭与
+  deep link 恢复；颜色 token、动效曲线与 `prefers-reduced-motion` 统一收敛到 `tokens.css`。
+- Store 修正：非终态轮次不再用权威快照覆盖本地运行中步骤，SSE 增量按步骤 id 与
+  `call_id` 合并，轮次状态以 `ok` / `error` / `incomplete` 为终态。
+
+### 🧪 CI
+
+- 新增 `.github/workflows/ci-python.yml`：Python 3.11 下安装依赖、`ruff check
+  config services tools tests cli.py` 与 `pytest -q`。
+- 新增 `.github/workflows/ci-audit-web.yml`：pnpm 冻结安装、`pnpm typecheck`、`pnpm build`，
+  并校验提交的 `tools/audit/static/index.html` 与源码构建结果一致、产物不含外链
+  `<script src>` / `<link rel="stylesheet">`。
+
+### 📚 文档
+
+- 开发文档迁到 `docs/dev/`（开发指南、工具迁移、评审记录、冒烟提示词）；
+  `docs/` 保留面向使用者的部署与使用指南。
+- README / `CLAUDE.md` / 开发指南改为描述当前工具集与 `services/agent/tools/` 包，新增工具
+  的指引指向包内模块与 `TOOL_REGISTRY`；修正指向已移动文件的路径。
+
+## [2.6.0] - 2026-12-02
+
+### 🔌 MCBEWS/2 单一协议
+
+- Host 与产品 Addon 切换到 `mcbe-ws-sdk==0.3.1` 的 MCBEWS/2（`mcbews:negotiate_v2` /
+  `mcbews:packet_v2` / `stream/1`），移除 MCBEWS/1 双栈、V1 fallback 与旧 Addon 兼容。
+- 新增 `HostGatewayServer` / `HostConnectionHook` / `HostBusiness` / `TextDelivery`，业务通过
+  `server.v2` 与 SDK delivery 完成；出站分片继续使用 SDK `McbeOutboundDelivery`。
+
+### 🤖 最小 Agent 重构
+
+- Agent 重写为 Pydantic AI 2.77：`run_stream_events`、每玩家串行队列、取消与超时、
+  整轮上下文裁剪、一个只读工具 `get_player_snapshot`。
+- Provider 改为 `config.json` 中的命名实例，显式四协议：
+  `openai-chat-completions` / `openai-responses` / `anthropic-messages` /
+  `google-generate-content`；第三方通过 `base_url` 接入。
+- 删除 Runtime Harness、工具审批、写世界工具、模板/变量、MCP、Wiki、Trace、AI 广播、
+  `运行命令` 与原生 Ollama，以及相关配置和文档。
+- 删除旧对话历史读取/迁移逻辑；升级用户需重写 `config.json`，旧 `data/` 历史不再读取。
+
+### 🧩 Addon
+
+- 产品 Addon 直接引用同 tag SDK TS 源（`registerCapability` / `getV2Endpoint` /
+  `registerV2Stream` / `startAddon`），删除 V1 bridge、方块能力与协议资产。
+- 仅保留宿主业务方法与 `get_player_snapshot`；写世界/背包能力显式拒绝。
+
 ## [2.5.0] - 2026-08-04
 
 ### 🎯 版本体系统一

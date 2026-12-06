@@ -1,0 +1,4 @@
+{"file": "spec/backend/runtime-architecture.md", "reason": "世界工具链路：v2.request、原生命令通道、WorldBinding 晚绑定与 Agent/Gateway 异步边界"}
+{"file": "spec/backend/configuration-and-secrets.md", "reason": "新增 agent.wiki_* 与 agent.command_denylist 的配置字段、默认值与校验方式"}
+{"file": "spec/backend/directory-structure.md", "reason": "新工具文件、命令策略与网关适配的放置规则"}
+{"file": "spec/addon/index.md", "reason": "产品 Addon 注册世界查询与命令能力时的边界与协议要求"}

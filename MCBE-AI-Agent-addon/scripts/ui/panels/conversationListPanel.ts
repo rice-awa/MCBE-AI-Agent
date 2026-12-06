@@ -4,8 +4,13 @@ import { createCustomForm, createDduiObservable, showCustomFormSafely } from "..
 import type { DduiObservable } from "../forms/formAdapter";
 import type { AgentUiStateV2 } from "../state";
 import { saveAgentUiState } from "../storage";
-import { formatResponseError, requestSession } from "../../bridge/sessionClient";
-import type { SessionConversationInfo } from "../../bridge/sessionClient";
+import {
+  formatHostError,
+  parseNumericId,
+  parseSessionConversations,
+  requestSession,
+} from "../../bridge/hostClient";
+import type { SessionConversationInfo } from "../../bridge/hostClient";
 import type { AgentPanelRoute } from "./routes";
 import { MAIN_ROUTE } from "./routes";
 
@@ -18,18 +23,17 @@ const PAGE_SIZE = 5;
 export async function showConversationListPanel(player: Player, uiState: AgentUiStateV2): Promise<AgentPanelRoute> {
   try {
     // Fetch session list from Python
-    const resp = await requestSession("list", { player_name: player.name });
-    const conversations: SessionConversationInfo[] = Array.isArray(resp.data?.conversations)
-      ? (resp.data.conversations as SessionConversationInfo[])
-      : [];
+    const resp = await requestSession(player.name, "list");
+    const conversations = resp.ok ? parseSessionConversations(resp.data) : [];
 
     // Fallback: use local conversation order if remote unavailable
     const localConversations = !resp.ok
-      ? uiState.conversationOrder.map((id) => {
+      ? uiState.conversationOrder.map((id): SessionConversationInfo => {
           const bucket = uiState.conversations[id];
           return {
             id: bucket?.id ?? id,
-            short_id: bucket?.shortId ?? 0,
+            numeric_id: bucket?.numericId ?? null,
+            short_id: bucket?.shortLabel ?? "",
             title: bucket?.title ?? "",
             message_count: bucket?.history.length ?? 0,
             is_active: id === uiState.activeConversationId,
@@ -62,7 +66,7 @@ export async function showConversationListPanel(player: Player, uiState: AgentUi
         if (conv) {
           slot.target = conv;
           slot.label.setData(
-            `#${conv.short_id} · ${conv.title || "未命名"} · ${conv.message_count}轮${conv.is_active ? " ★" : ""}`
+            `${shortLabelOf(conv)}${conv.title || "未命名"} · ${conv.message_count}轮${conv.is_active ? " ★" : ""}`
           );
         } else {
           slot.target = null;
@@ -88,25 +92,39 @@ export async function showConversationListPanel(player: Player, uiState: AgentUi
     // 会话按钮槽（固定数量，可点击切换）
     for (const slot of slots) {
       form.button(slot.label, () => {
-        const switchConv = async () => {
+        const resumeConversation = async () => {
           if (!slot.target) {
             player.sendMessage("MCBE AI Agent: 该位置暂无会话。");
             return;
           }
-          const switchResp = await requestSession("switch", {
-            cid: slot.target.id,
-            player_name: player.name,
-          });
-          if (switchResp.ok) {
-            // Switch active conversation in local state
-            uiState.activeConversationId = slot.target.id;
+          const resumeResp = await requestSession(player.name, "resume", slot.target.id);
+          if (resumeResp.ok) {
+            // Follow the host's active conversation in local state.
+            const target = slot.target;
+            uiState.activeConversationId = target.id;
+            const bucket = uiState.conversations[target.id] ?? {
+              id: target.id,
+              numericId: parseNumericId(target.numeric_id) ?? undefined,
+              shortLabel: target.short_id ?? "",
+              title: target.title ?? "",
+              history: [],
+              lastActiveAt: Date.now(),
+            };
+            const numericId = parseNumericId(resumeResp.data.numeric_id);
+            if (numericId !== null) bucket.numericId = numericId;
+            const title = resumeResp.data.title;
+            if (typeof title === "string" && title) bucket.title = title;
+            uiState.conversations[target.id] = bucket;
+            if (!uiState.conversationOrder.includes(target.id)) {
+              uiState.conversationOrder.unshift(target.id);
+            }
             saveAgentUiState(player, uiState);
           } else {
-            player.sendMessage(`MCBE AI Agent: 切换会话失败: ${formatResponseError(switchResp.error)}`);
+            player.sendMessage(`MCBE AI Agent: 切换会话失败: ${formatHostError(resumeResp.error)}`);
           }
           form.close();
         };
-        void switchConv();
+        void resumeConversation();
       });
     }
 
@@ -134,21 +152,29 @@ export async function showConversationListPanel(player: Player, uiState: AgentUi
       .spacer()
       .button("＋ 新会话", () => {
         const createNew = async () => {
-          const newResp = await requestSession("new", { player_name: player.name });
+          const newResp = await requestSession(player.name, "new");
           if (newResp.ok && newResp.data) {
-            const data = newResp.data as { conversation_id?: string; short_id?: number; title?: string };
+            const data = newResp.data as {
+              conversation_id?: string;
+              numeric_id?: number | string | null;
+              short_id?: string;
+              title?: string;
+            };
             if (data.conversation_id) {
-              // Update local state
+              // Update local state with the host-assigned id and number.
               uiState.activeConversationId = data.conversation_id;
-              if (!uiState.conversations[data.conversation_id]) {
-                uiState.conversations[data.conversation_id] = {
-                  id: data.conversation_id,
-                  shortId: data.short_id ?? 0,
-                  title: data.title ?? "",
-                  history: [],
-                  lastActiveAt: Date.now(),
-                };
-              }
+              const numericId = parseNumericId(data.numeric_id);
+              const bucket = uiState.conversations[data.conversation_id] ?? {
+                id: data.conversation_id,
+                shortLabel: data.short_id ?? "",
+                title: data.title ?? "",
+                history: [],
+                lastActiveAt: Date.now(),
+              };
+              if (numericId !== null) bucket.numericId = numericId;
+              if (data.short_id) bucket.shortLabel = data.short_id;
+              if (data.title) bucket.title = data.title;
+              uiState.conversations[data.conversation_id] = bucket;
               if (!uiState.conversationOrder.includes(data.conversation_id)) {
                 uiState.conversationOrder.unshift(data.conversation_id);
               }
@@ -191,9 +217,20 @@ function formatPage(conversations: SessionConversationInfo[], pageIndex: number)
   return pageItems
     .map(
       (conv) =>
-        `#${conv.short_id} · ${conv.title || "未命名"} · ${conv.message_count}条${conv.is_active ? " [当前]" : ""}`
+        `${shortLabelOf(conv)}${conv.title || "未命名"} · ${conv.message_count}条${conv.is_active ? " [当前]" : ""}`
     )
     .join("\n\n---\n\n");
+}
+
+/**
+ * Prefer the host's per-player numeric id; fall back to the opaque short token
+ * only when the host did not send a number.
+ */
+function shortLabelOf(conv: SessionConversationInfo): string {
+  const numericId = parseNumericId(conv.numeric_id);
+  if (numericId !== null) return `#${numericId} · `;
+  const label = conv.short_id?.trim();
+  return label ? `#${label} · ` : "";
 }
 
 function formatPageInfo(conversations: SessionConversationInfo[], pageIndex: number): string {

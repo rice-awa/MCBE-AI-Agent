@@ -1,45 +1,51 @@
-# env files
-.venv/*
+# ── 环境与密钥 ──────────────────────────────────────────────
+.venv/
 .env
 .env.local
 config.json
 !MCBE-AI-Agent-addon/.env
 
-# coding agent
-.codebuddy
-.claude
-.qoder
-.kiro
-.vscode
-.cursor
-.worktrees
-.agents
-.codex
+# ── 本地编辑 / Agent 工具 ───────────────────────────────────
+.codebuddy/
+.claude/
+.codex/
+.cursor/
+.kiro/
+.qoder/
+.vscode/
+.worktrees/
+.agents/
 
-# logs
-logs/*
-*.log
-
-# addon local artifacts
-MCBE-AI-Agent-addon/node_modules/
-MCBE-AI-Agent-addon/dist/
-MCBE-AI-Agent-addon/GPTaddon.1.21.23(old)/
-
-# 根目录发布产物（release workflow 源码归档）
-dist/
-
-# tests
-test_logs/*
-
-# 忽略 Python 缓存文件
-**/__pycache__
-*.pyc
+# ── Python ─────────────────────────────────────────────────
+__pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-data/*
-.pytest_cache
+# ── Node / 前端构建 ─────────────────────────────────────────
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
 
-mcbe-ws-sdk
+# ── 日志与运行时数据 ────────────────────────────────────────
+logs/
+test_logs/
+*.log
+data/
+.firecrawl/
+smoke-evidence/
 
-.firecrawl
+# ── 本地 checkout / 发布产物 ────────────────────────────────
+mcbe-ws-sdk/
+promo/
+MCBE-AI-Agent-addon/GPTaddon.1.21.23(old)/
+
+# ── 操作系统杂项 ────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# playwright-cli 会话产物
+.playwright-cli/

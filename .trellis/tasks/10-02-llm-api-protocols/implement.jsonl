@@ -1,5 +1,0 @@
-{"file":".trellis/spec/backend/configuration-and-secrets.md","reason":"新版配置、环境变量、启动校验与密钥边界；本任务明确不兼容旧 provider 配置，以 PRD 决策为准"}
-{"file":".trellis/spec/backend/runtime-architecture.md","reason":"复用现有 registry 与运行时生命周期，不改传输边界"}
-{"file":".trellis/spec/backend/session-and-identity.md","reason":"玩家模型切换和历史必须显式携带当前玩家身份"}
-{"file":".trellis/spec/guides/cross-layer-thinking-guide.md","reason":"配置、CLI、Agent、工具和出站路径一致性"}
-{"file":".trellis/tasks/10-02-llm-api-protocols/research/pydantic-ai-protocols.md","reason":"官方文档与本地 PydanticAI 1.94.0 差异证据"}

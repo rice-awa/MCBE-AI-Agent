@@ -22,7 +22,7 @@ setupEnvironment(path.resolve(__dirname, ".env"));
 const projectName = getOrThrowFromProcess("PROJECT_NAME");
 
 // You can use `npm run build:production` to build a "production" build that strips out statements labelled with "dev:".
-const isProduction = argv()['production'];
+const isProduction = argv()["production"];
 
 const bundleTaskOptions: BundleTaskParameters = {
   entryPoint: path.join(__dirname, "./scripts/main.ts"),
@@ -31,7 +31,7 @@ const bundleTaskOptions: BundleTaskParameters = {
   minifyWhitespace: false,
   sourcemap: true,
   outputSourcemapPath: path.resolve(__dirname, "./dist/debug"),
-  dropLabels: isProduction ? ['dev'] : undefined
+  dropLabels: isProduction ? ["dev"] : undefined,
 };
 
 const copyTaskOptions: CopyTaskParameters = {
@@ -66,7 +66,12 @@ task("package", series("clean-collateral", "copyArtifacts"));
 task(
   "local-deploy",
   watchTask(
-    ["scripts/**/*.ts", "behavior_packs/**/*.{json,lang,png}", "resource_packs/**/*.{json,lang,png}"],
+    [
+      "scripts/**/*.ts",
+      "../mcbe-ws-sdk/addon/scripts/**/*.ts",
+      "behavior_packs/**/*.{json,lang,png}",
+      "resource_packs/**/*.{json,lang,png}",
+    ],
     series("clean-local", "build", "package")
   )
 );
