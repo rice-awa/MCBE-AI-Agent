@@ -308,3 +308,32 @@ review近期6项任务完成状态，确认方案四和方案五已完成；合�
 ### Status
 
 [OK] **Completed**
+
+
+## Session 9: Agent 工具增强：命令、Wiki 与世界查询
+
+**Date**: 2026-12-06
+**Task**: Agent 工具增强：命令、Wiki 与世界查询
+**Branch**: `refactor/agent-core`
+
+### Summary
+
+完成 run_command（server/addon 双通道）与宿主命令策略、只读世界工具、Wiki 搜索与分页、Addon 能力注册；SDK 升级 0.4.0；开发文档迁到 docs/dev。pytest 239 passed、Addon 111 passed、build/lint 通过；未做实机 MCBE smoke。思考块标记与 close_timeout 调整作为独立提交。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `719e83d` | (see git log) |
+| `61fa8af` | (see git log) |
+| `ee870c6` | (see git log) |
+| `80059fb` | (see git log) |
+| `bdd5c59` | (see git log) |
+| `cd5c7b5` | (see git log) |
+| `2d12119` | (see git log) |
+| `043123d` | (see git log) |
+| `7680769` | (see git log) |
+
+### Status
+
+[OK] **Completed**
