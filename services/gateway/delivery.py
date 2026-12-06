@@ -42,7 +42,9 @@ _FLUSH_THRESHOLD = 80
 _DEFAULT_AGENT_COLOR = "§a"
 _DEFAULT_ERROR_COLOR = "§c"
 _TOOL_COLOR = "§e"
+# 标记行用暗青，思考正文用浅灰，两者区分开。
 _THINKING_COLOR = "§3"
+_THINKING_TEXT_COLOR = "§7"
 # 思考块用标记行包裹，方便客户端识别；不再加中文前缀。
 _THINKING_START = "|thinking-start|"
 _THINKING_END = "|thinking-end|"
@@ -233,7 +235,7 @@ class TextDelivery:
         if not self._thinking_open:
             self._thinking_open = True
             await self._send_tellraw(_THINKING_START, _THINKING_COLOR)
-        await self._send_tellraw(text, _THINKING_COLOR)
+        await self._send_tellraw(text, _THINKING_TEXT_COLOR)
 
     async def _finish_thinking(self) -> None:
         """Close an open thinking block, if one has content."""

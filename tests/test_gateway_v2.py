@@ -547,8 +547,8 @@ async def test_text_delivery_streams_thinking_without_bus_items():
     assert [item["type"] for item in items] == ["text.done"]
     assert sent == [
         ("|thinking-start|", "§3"),
-        ("先想。", "§3"),
-        ("再想", "§3"),
+        ("先想。", "§7"),
+        ("再想", "§7"),
         ("|thinking-end|", "§3"),
         ("答案。", "§a"),
     ]
@@ -569,7 +569,7 @@ async def test_text_delivery_flushes_thinking_before_failure():
 
     assert sent == [
         ("|thinking-start|", "§3"),
-        ("没想完", "§3"),
+        ("没想完", "§7"),
         ("|thinking-end|", "§3"),
         ("请求超时（TIMEOUT）", "§c"),
     ]
@@ -591,7 +591,7 @@ async def test_text_delivery_closes_thinking_block_before_answer():
 
     assert sent == [
         ("|thinking-start|", "§3"),
-        ("先想。", "§3"),
+        ("先想。", "§7"),
         ("|thinking-end|", "§3"),
         ("你好。", "§a"),
     ]
