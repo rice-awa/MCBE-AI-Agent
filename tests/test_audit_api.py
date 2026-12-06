@@ -323,6 +323,7 @@ def test_session_detail_url_encoded_and_default_conversation(audit_server) -> No
     assert [turn["id"] for turn in session_detail["turns"]] == ["req-1", "req-2"]
     assert session_detail["turns"][1]["status"] == "error"
     assert session_detail["turns"][1]["output_preview"] == "部分输出"
+    assert abs(session_detail["server_time"] - time.time()) < 2
 
 
 def test_session_detail_404(audit_server) -> None:
@@ -351,6 +352,317 @@ def test_iter_event_payloads_replays_after_cursor(tmp_path: Path) -> None:
         assert payloads[0]["seq"] == second
         assert payloads[0]["event"] == "request.finished"
         assert payloads[0]["request"]["player"] == "Steve"
+    finally:
+        store.close()
+
+
+def test_trajectory_endpoint_returns_ordered_steps(audit_server) -> None:
+    _, base = audit_server
+
+    status, trajectory = _get_json(f"{base}/api/requests/req-1/trajectory")
+    assert status == 200
+    assert trajectory["turn_count"] == 1
+    assert trajectory["has_new_message_index"] is False
+    # 概览条用服务端时间画运行中步骤的右边界。
+    assert abs(trajectory["server_time"] - time.time()) < 2
+    kinds = [step["kind"] for step in trajectory["steps"]]
+    assert kinds == ["user", "answer", "tool"]
+    assert [step["n"] for step in trajectory["steps"]] == [1, 2, 3]
+    assert all(step["turn"] == 1 for step in trajectory["steps"])
+    # 种子数据没有 chat span，answer 用轮次 started_at 兜底（与 user 同 t0，
+    # 排在 user 之后）。
+    tool = trajectory["steps"][2]
+    # message part 没有 tool_call.id，span 也没有 call id：按 span 兜底成唯一 id。
+    assert tool["id"] == "req-1:tool:span-tool"
+    assert tool["tool"] == "get_player_snapshot"
+    assert tool["result"] == {"status": "ok"}
+    assert trajectory["steps"][0]["id"] == "req-1:user:0"
+    assert trajectory["steps"][0]["text"] == "我现在在哪里？"
+    assert trajectory["steps"][1]["id"] == "req-1:answer:0"
+    assert trajectory["steps"][1]["text"] == "你位于主世界。"
+
+    with pytest.raises(HTTPError) as missing:
+        urlopen(f"{base}/api/requests/nope/trajectory", timeout=5)
+    assert missing.value.code == 404
+
+
+def test_requests_list_is_slim_and_filters_by_conversation(audit_server) -> None:
+    store, base = audit_server
+    _add_session_requests(store)
+
+    status, listing = _get_json(f"{base}/api/requests?limit=10")
+    assert status == 200
+    row = next(item for item in listing["items"] if item["id"] == "req-1")
+    # 精简行：三个大字段不进列表 / SSE 帧。
+    assert "input_messages_json" not in row
+    assert "attributes_json" not in row
+    assert "system_prompt" not in row
+    assert row["player"] == "Steve"
+    assert row["input_preview"] == "我现在在哪里？"
+
+    status, filtered = _get_json(f"{base}/api/requests?conversation=conv-2")
+    assert status == 200
+    assert [item["id"] for item in filtered["items"]] == ["req-3"]
+    assert filtered["total"] == 1
+
+    status, none = _get_json(f"{base}/api/requests?conversation=missing")
+    assert none["total"] == 0
+
+    # 详情仍然是完整行。
+    status, detail = _get_json(f"{base}/api/requests/req-1")
+    assert detail["request"]["input_messages_json"][0]["role"] == "user"
+
+
+def test_sessions_search_matches_turn_content(audit_server) -> None:
+    store, base = audit_server
+    _add_session_requests(store)
+
+    status, by_player = _get_json(f"{base}/api/sessions?q=Alex")
+    assert status == 200
+    assert [(item["player"], item["conversation"]) for item in by_player["items"]] == [
+        ("Alex", "conv-2")
+    ]
+
+    # 命中会话内某一轮的 output_text（不是标题，也不是第一条）。
+    status, by_output = _get_json(
+        f"{base}/api/sessions?q={quote('部分输出', safe='')}"
+    )
+    assert status == 200
+    assert [item["conversation"] for item in by_output["items"]] == ["conv-1"]
+    # 汇总是整会话的，不受搜索影响。
+    assert by_output["items"][0]["turn_count"] == 2
+    assert by_output["total"] == 1
+
+    status, by_title = _get_json(
+        f"{base}/api/sessions?q={quote('我现在在哪里', safe='')}"
+    )
+    assert [item["conversation"] for item in by_title["items"]] == ["conv-1"]
+
+    status, empty = _get_json(f"{base}/api/sessions?q={quote('不存在的内容', safe='')}")
+    assert empty["items"] == []
+    assert empty["total"] == 0
+
+
+def test_detail_views_expose_ttft_cost_and_channel(audit_server) -> None:
+    store, base = audit_server
+    store.upsert_span(
+        {
+            "trace_id": "trace-1",
+            "span_id": "span-chat",
+            "request_id": "req-1",
+            "parent_id": "span-root",
+            "name": "chat deepseek",
+            "kind": "INTERNAL",
+            "scope": "pydantic-ai",
+            "operation": "chat",
+            "status": "UNSET",
+            "start_ns": 100_000_000_000,
+            "end_ns": 100_500_000_000,
+            "attributes_json": json.dumps(
+                {
+                    "gen_ai.request.model": "deepseek-v4-flash",
+                    "gen_ai.provider.name": "deepseek",
+                    "gen_ai.usage.input_tokens": 10,
+                    "gen_ai.usage.output_tokens": 4,
+                    "gen_ai.usage.details.reasoning_tokens": 2,
+                    "gen_ai.client.operation.time_to_first_chunk": 0.25,
+                    "operation.cost": 0.002,
+                    "gen_ai.response.finish_reasons": ["tool_call"],
+                    "gen_ai.response.id": "resp-1",
+                },
+                ensure_ascii=False,
+            ),
+            "events_json": "[]",
+        }
+    )
+
+    status, detail = _get_json(f"{base}/api/requests/req-1")
+    assert status == 200
+    chat = detail["chats"][0]
+    assert chat["ttft_ms"] == 250.0
+    assert chat["cost"] == 0.002
+    assert chat["reasoning_tokens"] == 2
+    assert chat["finish_reasons"] == ["tool_call"]
+    assert chat["response_id"] == "resp-1"
+    # 只读世界工具经附加包能力执行。
+    assert detail["tools"][0]["channel"] == "addon"
+
+    store.upsert_span(
+        {
+            "trace_id": "trace-1",
+            "span_id": "span-cmd",
+            "request_id": "req-1",
+            "parent_id": "span-root",
+            "name": "execute_tool run_command",
+            "kind": "INTERNAL",
+            "scope": "pydantic-ai",
+            "operation": "execute_tool",
+            "status": "OK",
+            "start_ns": 100_600_000_000,
+            "end_ns": 100_700_000_000,
+            "attributes_json": json.dumps(
+                {
+                    "gen_ai.tool.name": "run_command",
+                    "gen_ai.tool.call.id": "call_cmd",
+                    "gen_ai.tool.call.arguments": '{"command": "time set day", "executor": "server"}',
+                },
+                ensure_ascii=False,
+            ),
+            "events_json": "[]",
+        }
+    )
+    status, detail = _get_json(f"{base}/api/requests/req-1")
+    channels = {tool["name"]: tool["channel"] for tool in detail["tools"]}
+    assert channels == {"get_player_snapshot": "addon", "run_command": "server"}
+
+
+def test_request_updated_frame_carries_span_delta_and_slim_row(tmp_path: Path) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    try:
+        store.upsert_request(
+            "r",
+            {
+                "trace_id": "t",
+                "player": "Steve",
+                "input_messages_json": [{"role": "user"}],
+                "system_prompt": "长提示词",
+            },
+        )
+        store.upsert_span(
+            {
+                "trace_id": "t",
+                "span_id": "s1",
+                "request_id": "r",
+                "parent_id": None,
+                "name": "execute_tool wiki_search",
+                "kind": "INTERNAL",
+                "scope": "pydantic-ai",
+                "operation": "execute_tool",
+                "status": "OK",
+                "start_ns": 1_000,
+                "end_ns": 2_000,
+                "attributes_json": json.dumps(
+                    {"gen_ai.tool.call.id": "call_1"}, ensure_ascii=False
+                ),
+                "events_json": "[]",
+            }
+        )
+        store.record_event(
+            "r",
+            "request.updated",
+            {
+                "trace_id": "t",
+                "span_id": "s1",
+                "parent_id": None,
+                "name": "execute_tool wiki_search",
+                "operation": "execute_tool",
+                "status": "OK",
+                "start_ns": 1_000,
+                "end_ns": 2_000,
+                "scope": "pydantic-ai",
+                "call_id": "call_1",
+                "root": False,
+            },
+        )
+        frame = next(iter_event_payloads(store, 0, poll_interval=0.01, max_events=1))
+
+        assert frame["event"] == "request.updated"
+        assert isinstance(frame["created_at"], float)
+        assert frame["request"]["player"] == "Steve"
+        assert "input_messages_json" not in frame["request"]
+        assert "system_prompt" not in frame["request"]
+        assert frame["span"] == {
+            "span_id": "s1",
+            "parent_id": None,
+            "name": "execute_tool wiki_search",
+            "operation": "execute_tool",
+            "status": "OK",
+            "start_ns": 1_000,
+            "end_ns": 2_000,
+            "scope": "pydantic-ai",
+            "call_id": "call_1",
+        }
+        assert frame["step"] is None and frame["delta"] is None
+    finally:
+        store.close()
+
+
+def test_step_frames_carry_step_and_delta_payloads(tmp_path: Path) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    try:
+        store.upsert_request("r", {"trace_id": "t", "player": "Steve"})
+        store.record_event(
+            "r",
+            "step.tool_started",
+            {
+                "request_id": "r",
+                "tool": "run_command",
+                "call_id": "call_1",
+                "channel": "server",
+                "args": {"command": "time set day"},
+                "t0": 10.0,
+            },
+        )
+        store.record_event(
+            "r",
+            "step.text",
+            {"request_id": "r", "kind": "thinking", "index": 1, "delta": "想一想"},
+        )
+        frames = list(iter_event_payloads(store, 0, poll_interval=0.01, max_events=2))
+
+        started = frames[0]
+        assert started["event"] == "step.tool_started"
+        # step 事件不查请求表，避免每个文本增量都读一次大行。
+        assert started["request"] is None
+        assert started["span"] is None
+        assert started["delta"] is None
+        assert started["step"]["tool"] == "run_command"
+        assert started["step"]["t0"] == 10.0
+
+        text = frames[1]
+        assert text["event"] == "step.text"
+        assert text["step"] is None
+        assert text["delta"] == {
+            "request_id": "r",
+            "kind": "thinking",
+            "index": 1,
+            "delta": "想一想",
+            "seq": text["seq"],
+        }
+    finally:
+        store.close()
+
+
+def test_span_delta_is_backfilled_for_legacy_events(tmp_path: Path) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    try:
+        store.upsert_request("r", {"trace_id": "t"})
+        store.upsert_span(
+            {
+                "trace_id": "t",
+                "span_id": "s1",
+                "request_id": "r",
+                "parent_id": None,
+                "name": "chat m",
+                "kind": "INTERNAL",
+                "scope": "pydantic-ai",
+                "operation": "chat",
+                "status": "UNSET",
+                "start_ns": 5,
+                "end_ns": 9,
+                "attributes_json": "{}",
+                "events_json": "[]",
+            }
+        )
+        # 旧事件的 payload 只有 trace_id / span_id / operation / root。
+        store.record_event(
+            "r", "request.updated", {"trace_id": "t", "span_id": "s1", "root": False}
+        )
+        frame = next(iter_event_payloads(store, 0, poll_interval=0.01, max_events=1))
+
+        assert frame["span"]["name"] == "chat m"
+        assert frame["span"]["start_ns"] == 5
+        assert frame["span"]["end_ns"] == 9
     finally:
         store.close()
 

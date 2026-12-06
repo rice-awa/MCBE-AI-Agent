@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -18,8 +19,28 @@ from opentelemetry.sdk.trace.export import (
     SpanExportResult,
 )
 
-from tools.audit.span_mapping import map_span
+from tools.audit.span_mapping import map_span, span_delta
 from tools.audit.store import DEFAULT_DB_PATH, AuditStore
+
+
+def _tool_call_id(span_row: dict[str, Any]) -> str | None:
+    """``execute_tool`` span 的 ``gen_ai.tool.call.id``。
+
+    前端按 ``${request_id}:tool:${call_id}`` 合并增量；``step.tool_started`` 产生
+    的运行中行没有 span_id，只有带上 call_id 才能把 span 结束后的增量并回同一行，
+    而不是新建一条重复的 tool 行。
+    """
+
+    attributes = span_row.get("attributes_json")
+    if isinstance(attributes, str):
+        try:
+            attributes = json.loads(attributes)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(attributes, dict):
+        return None
+    call_id = attributes.get("gen_ai.tool.call.id")
+    return call_id if isinstance(call_id, str) and call_id else None
 
 
 class AuditSpanExporter(SpanExporter):
@@ -54,16 +75,16 @@ class AuditSpanExporter(SpanExporter):
                 self._store.attach_spans(request_id, trace_id)
                 self._store.refresh_counts(request_id, trace_id)
                 event_type = "request.finished" if mapped.is_root else "request.updated"
-                self._store.record_event(
-                    request_id,
-                    event_type,
-                    {
-                        "trace_id": trace_id,
-                        "span_id": span_row["span_id"],
-                        "operation": span_row["operation"],
-                        "root": mapped.is_root,
-                    },
-                )
+                # span 增量随事件一起落库，SSE 直接转发而不必再查 spans 表；
+                # ``end_ns`` 为 None 表示 span 还没结束（运行中）。
+                payload = {
+                    "trace_id": trace_id,
+                    "root": mapped.is_root,
+                    **span_delta(span_row),
+                    "scope": span_row.get("scope"),
+                    "call_id": _tool_call_id(span_row),
+                }
+                self._store.record_event(request_id, event_type, payload)
         except Exception:  # noqa: BLE001 - 遥测失败不影响 Agent 运行
             return SpanExportResult.FAILURE
         return SpanExportResult.SUCCESS

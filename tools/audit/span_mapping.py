@@ -16,7 +16,7 @@ Pydantic AI instrumentation 的 span 约定（2026 年，pydantic-ai 2.77）：
 
 from __future__ import annotations
 
-import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +24,7 @@ from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import StatusCode
 
 from tools.audit.store import MAX_ATTRIBUTES_CHARS, MAX_TEXT_CHARS, safe_json, truncate
+from tools.audit.trajectory import parse_json_value
 
 _IGNORED_SCOPE_PREFIXES = ("logfire",)
 
@@ -42,18 +43,6 @@ def hex_id(value: int | None, width: int) -> str | None:
     if not value:
         return None
     return format(value, f"0{width}x")
-
-
-def parse_json_value(value: Any) -> Any:
-    if not isinstance(value, str):
-        return value
-    text = value.strip()
-    if not text or text[0] not in "[{":
-        return value
-    try:
-        return json.loads(text)
-    except (TypeError, ValueError):
-        return value
 
 
 def _attributes(span: ReadableSpan) -> dict[str, Any]:
@@ -152,10 +141,27 @@ def _exception(span: ReadableSpan) -> tuple[str | None, str | None]:
         code = event_attrs.get("exception.type")
         message = event_attrs.get("exception.message")
         return (
-            str(code) if code else None,
+            _semantic_error_code(str(code)) if code else None,
             truncate(str(message), 2_000) if message else None,
         )
     return None, None
+
+
+#: span 异常类名 → 宿主语义错误码。宿主先写终态时 span 不会覆盖（见
+#: ``store.upsert_request``）；这里只兜「宿主没写、只有 span 报错」的情况，
+#: 让两条路径用同一套词汇。
+_EXCEPTION_CODES = (
+    ("CancelledError", "CANCELLED"),
+    ("TimeoutError", "TIMEOUT"),
+    ("UsageLimitExceeded", "USAGE_LIMIT"),
+)
+
+
+def _semantic_error_code(exception_type: str) -> str:
+    for suffix, code in _EXCEPTION_CODES:
+        if exception_type.endswith(suffix):
+            return code
+    return exception_type
 
 
 def _metadata(attrs: dict[str, Any]) -> dict[str, Any]:
@@ -247,12 +253,8 @@ def map_span(span: ReadableSpan) -> MappedSpan | None:
         "model": _attribute_text(attrs, "gen_ai.request.model")
         or _attribute_text(attrs, "gen_ai.response.model")
         or _attribute_text(attrs, "model_name"),
-        "started_at": start_ns / 1_000_000_000,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
-        "input_preview": truncate(preview, 1_000),
-        "input_messages_json": safe_json(messages),
-        "system_prompt": _system_prompt(attrs),
     }
 
     final_result = attrs.get("final_result")
@@ -260,6 +262,15 @@ def map_span(span: ReadableSpan) -> MappedSpan | None:
         fields["output_text"] = truncate(str(final_result), MAX_TEXT_CHARS)
 
     if is_root:
+        # 只有根 span 的 messages 是「整轮全部消息」：子 span 的
+        # ``gen_ai.input.messages`` 只是某次模型调用的输入，``started_at`` 也只是
+        # 子 span 的起点。last-writer-wins 会让轨迹 / 耗时随导出顺序漂移，所以这
+        # 几个字段只允许根 span 写（宿主受理时已经写过 ``started_at`` /
+        # ``input_preview``，根 span 晚到时再覆盖成更精确的值）。
+        fields["started_at"] = start_ns / 1_000_000_000
+        fields["input_messages_json"] = safe_json(messages)
+        fields["input_preview"] = truncate(preview, 1_000)
+        fields["system_prompt"] = _system_prompt(attrs)
         duration_ms = max(0.0, (end_ns - start_ns) / 1_000_000)
         status_name = _status_name(span)
         error_code, error_message = _exception(span)
@@ -289,4 +300,37 @@ def map_span(span: ReadableSpan) -> MappedSpan | None:
     )
 
 
-__all__ = ["MappedSpan", "hex_id", "last_user_text", "map_span", "parse_json_value"]
+def span_delta(span_row: Mapping[str, Any]) -> dict[str, Any]:
+    """SSE ``request.updated`` 帧附带的 span 增量（纳秒）。
+
+    ``end_ns`` 为 ``None`` 表示该 span 还没结束（运行中），前端据此保持「运行中」。
+    """
+
+    end_ns = span_row.get("end_ns")
+    try:
+        end_value = int(end_ns) if end_ns is not None else None
+    except (TypeError, ValueError):
+        end_value = None
+    try:
+        start_value = int(span_row.get("start_ns") or 0)
+    except (TypeError, ValueError):
+        start_value = 0
+    return {
+        "span_id": span_row.get("span_id"),
+        "parent_id": span_row.get("parent_id"),
+        "name": span_row.get("name"),
+        "operation": span_row.get("operation"),
+        "status": span_row.get("status"),
+        "start_ns": start_value,
+        "end_ns": end_value,
+    }
+
+
+__all__ = [
+    "MappedSpan",
+    "hex_id",
+    "last_user_text",
+    "map_span",
+    "parse_json_value",
+    "span_delta",
+]

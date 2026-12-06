@@ -10,10 +10,12 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.messages import ToolReturnPart
+from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
 from config import observability
 from config.settings import Settings
+from services.agent import agent_core
 from services.agent.application import AgentApplication
 from services.agent.contracts import PlayerSnapshotOutcome, SnapshotStatus
 from services.agent.events import RunCompleted
@@ -163,6 +165,21 @@ async def _stream(messages, info):
     yield "收到。"
 
 
+async def _stream_with_tool(messages, info):
+    """第一轮调用只读世界工具，拿到结果后再回答。"""
+
+    for message in reversed(messages):
+        for part in reversed(getattr(message, "parts", ())):
+            if isinstance(part, ToolReturnPart):
+                yield "你在 0, 64, 0。"
+                return
+    yield {
+        0: DeltaToolCall(
+            name="get_player_snapshot", json_args="{}", tool_call_id="c1"
+        )
+    }
+
+
 async def _exercise_app(app: AgentApplication, store: AuditStore) -> None:
     await app.start()
     finished = asyncio.Event()
@@ -212,5 +229,153 @@ def test_agent_application_records_running_then_finished(
             ),
         )
         asyncio.run(_exercise_app(app, store))
+    finally:
+        store.close()
+
+
+async def _exercise_tool_run(app: AgentApplication, store: AuditStore) -> str:
+    await app.start()
+    finished = asyncio.Event()
+
+    async def sink(event) -> None:
+        if isinstance(event, RunCompleted):
+            finished.set()
+
+    try:
+        result = app.submit(
+            connection_id=uuid4(),
+            player_name="Alex",
+            # 每次用新会话：历史里已有工具结果时，模型不会再调用工具。
+            conversation_id=f"conv-step-{uuid4().hex[:8]}",
+            text="我在哪",
+            sink=sink,
+        )
+        assert result.accepted
+        await asyncio.wait_for(finished.wait(), timeout=10)
+        return result.response_id
+    finally:
+        await app.shutdown()
+
+
+def test_agent_application_writes_step_events_during_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """运行期间审计库能看到工具 started / finished 与正文增量。"""
+
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    monkeypatch.setattr(observability, "_audit_store", store)
+    try:
+        app = AgentApplication(
+            Settings(),
+            _Snapshots(),
+            model_factory=lambda config: FunctionModel(
+                stream_function=_stream_with_tool, model_name="app-model"
+            ),
+        )
+        request_id = asyncio.run(_exercise_tool_run(app, store))
+
+        events = store.get_events(request_id)
+        types = [event["type"] for event in events]
+        assert types[0] == "request.started"
+        assert "step.tool_started" in types
+        assert "step.tool_finished" in types
+        assert "step.text" in types
+        # 事件按产生顺序排列，工具开始早于工具结束。
+        assert types.index("step.tool_started") < types.index("step.tool_finished")
+
+        started = next(e for e in events if e["type"] == "step.tool_started")
+        assert started["payload"]["tool"] == "get_player_snapshot"
+        assert started["payload"]["call_id"] == "c1"
+        assert started["payload"]["channel"] == "addon"
+        assert started["payload"]["t0"] > 0
+
+        finished = next(e for e in events if e["type"] == "step.tool_finished")
+        assert finished["payload"]["outcome"] == "success"
+        assert finished["payload"]["t1"] >= finished["payload"]["t0"]
+        assert finished["payload"]["duration_ms"] >= 0
+        assert finished["payload"]["result"]["status"] == "ok"
+
+        text = next(e for e in events if e["type"] == "step.text")
+        assert text["payload"]["kind"] == "text"
+        assert text["payload"]["index"] == 0
+        assert "0, 64, 0" in text["payload"]["delta"]
+    finally:
+        store.close()
+
+
+def test_agent_application_writes_no_step_events_without_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审计关闭时回调是 None：产品路径照常，不产生任何事件。"""
+
+    monkeypatch.setattr(observability, "_audit_store", None)
+    app = AgentApplication(
+        Settings(),
+        _Snapshots(),
+        model_factory=lambda config: FunctionModel(
+            stream_function=_stream_with_tool, model_name="app-model"
+        ),
+    )
+    assert observability.step_event_recorder("req-x") is None
+    asyncio.run(_exercise_tool_run(app, AuditStore(tmp_path / "unused.sqlite3")))
+
+
+def test_step_text_buffer_merges_deltas_within_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """文本增量按 ~150ms 合并，不每个 token 一条。"""
+
+    clock = {"now": 0.0}
+    monkeypatch.setattr(agent_core, "_monotonic", lambda: clock["now"])
+    emitted: list[tuple[str, dict]] = []
+    buffer = agent_core._StepTextBuffer(
+        lambda event_type, payload: emitted.append((event_type, dict(payload)))
+    )
+
+    for chunk in ("你", "在", "主", "世", "界"):
+        buffer.add("text", 0, chunk)
+    assert emitted == []  # 窗口内不刷
+
+    clock["now"] = agent_core.STEP_TEXT_FLUSH_SECONDS + 0.01
+    buffer.add("text", 0, "。")
+    assert len(emitted) == 1
+    assert emitted[0][0] == "step.text"
+    assert emitted[0][1] == {"kind": "text", "index": 0, "delta": "你在主世界。"}
+
+    # 不同 kind / index 各自合并，flush 一次全部发出。
+    buffer.add("thinking", 0, "想")
+    buffer.add("text", 0, "再")
+    buffer.flush()
+    assert [payload["kind"] for _, payload in emitted[1:]] == ["thinking", "text"]
+
+    # 审计关闭（None）时完全不产出。
+    quiet = agent_core._StepTextBuffer(None)
+    quiet.add("text", 0, "x")
+    quiet.flush()
+
+
+def test_audit_callback_failures_never_break_the_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """回调抛异常时静默降级：Agent 轮次仍然成功。"""
+
+    def boom(event_type: str, payload: dict) -> None:
+        raise RuntimeError("audit down")
+
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    monkeypatch.setattr(observability, "_audit_store", store)
+    try:
+        app = AgentApplication(
+            Settings(),
+            _Snapshots(),
+            model_factory=lambda config: FunctionModel(
+                stream_function=_stream_with_tool, model_name="app-model"
+            ),
+        )
+        monkeypatch.setattr(
+            observability, "step_event_recorder", lambda request_id: boom
+        )
+        request_id = asyncio.run(_exercise_tool_run(app, store))
+        assert store.get_request(request_id)["status"] == "ok"
     finally:
         store.close()

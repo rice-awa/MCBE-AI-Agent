@@ -15,16 +15,28 @@
 
 from __future__ import annotations
 
+import functools
+import json
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import logfire
 
 from _version import __version__
 from config.settings import Settings, secret_environment
-from tools.audit.store import MAX_TEXT_CHARS, truncate
+from tools.audit.store import MAX_EVENT_PAYLOAD_CHARS, MAX_TEXT_CHARS, truncate
+
+#: 步骤级事件里 ``result`` / ``args`` / ``delta`` 的字段级上限。
+#:
+#: ``store.record_event`` 对**整个** payload 做 ``truncate(safe_json(payload),
+#: MAX_EVENT_PAYLOAD_CHARS)``；一旦超限，尾部会多出 ``…[truncated]`` 让外层 JSON
+#: 非法，``events_after`` 的 ``parse_json`` 失败后返回 ``{}``，前端就整条丢失。
+#: 所以 step 事件必须自己按字段限长，保证外层 JSON 永远合法。
+STEP_RESULT_LIMIT = 8_000
+STEP_ARGS_LIMIT = 4_000
+STEP_TEXT_LIMIT = 8_000
 
 # 原始传输/LLM 日志可能包含完整正文，不能被转发到外部可观测平台。
 _RAW_LOGGER_PREFIXES = ("websocket.raw", "llm.raw")
@@ -225,6 +237,79 @@ def record_request_finished(
         logging.getLogger(__name__).debug(
             "audit_record_finish_failed request_id=%s", request_id, exc_info=True
         )
+
+
+def _limited_field(value: Any, limit: int) -> Any:
+    """把可能很大的结构压成 ``{"__truncated__", "size", "preview"}``。"""
+
+    if value is None:
+        return None
+    try:
+        text = json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        text = str(value)
+    if len(text) <= limit:
+        return value
+    return {"__truncated__": True, "size": len(text), "preview": text[:limit]}
+
+
+def _step_payload(request_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """字段级限长后的 step 事件 payload（外层 JSON 一定合法）。"""
+
+    body = dict(payload)
+    if "args" in body:
+        body["args"] = _limited_field(body["args"], STEP_ARGS_LIMIT)
+    if "result" in body:
+        body["result"] = _limited_field(body["result"], STEP_RESULT_LIMIT)
+    delta = body.get("delta")
+    if isinstance(delta, str) and len(delta) > STEP_TEXT_LIMIT:
+        body["delta"] = delta[:STEP_TEXT_LIMIT]
+    body["request_id"] = request_id
+    try:
+        size = len(json.dumps(body, ensure_ascii=False, default=str))
+    except (TypeError, ValueError):
+        size = MAX_EVENT_PAYLOAD_CHARS + 1
+    if size > MAX_EVENT_PAYLOAD_CHARS:
+        # 兜底：字段级限长后仍然超限（理论上不会发生），丢掉大字段保结构。
+        for key in ("args", "result", "delta"):
+            body.pop(key, None)
+    return body
+
+
+def record_step_event(
+    request_id: str, event_type: str, payload: Mapping[str, Any]
+) -> None:
+    """写入一条步骤级事件（``step.tool_started`` / ``step.text`` / …）。
+
+    同步、不抛异常；审计关闭时是 no-op。事件写进既有 ``events`` 表，SSE 直接转发。
+    """
+
+    store = _audit_store
+    if store is None or not request_id:
+        return
+    try:
+        store.record_event(request_id, event_type, _step_payload(request_id, payload))
+    except Exception:  # noqa: BLE001 - 审计失败不得影响业务
+        logging.getLogger(__name__).debug(
+            "audit_record_step_failed request_id=%s type=%s",
+            request_id,
+            event_type,
+            exc_info=True,
+        )
+
+
+def step_event_recorder(
+    request_id: str,
+) -> Callable[[str, Mapping[str, Any]], None] | None:
+    """绑定 ``request_id`` 的步骤级回调；审计关闭时返回 ``None``。
+
+    ``AgentApplication`` 把它传给 ``run_agent(audit=...)``；``None`` 时 Agent 事件
+    循环直接跳过，产品路径不受影响。
+    """
+
+    if _audit_store is None or not request_id:
+        return None
+    return functools.partial(record_step_event, request_id)
 
 
 def shutdown_logfire() -> None:

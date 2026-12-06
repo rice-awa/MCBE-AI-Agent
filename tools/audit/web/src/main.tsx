@@ -12,7 +12,9 @@ import {
   systemTheme,
   type ThemeMode,
 } from "./theme";
-import "./styles.css";
+import "./styles/tokens.css";
+import "./styles/atoms.css";
+import "./styles/app.css";
 
 function Root() {
   const [mode, setMode] = useState<ThemeMode>(initialTheme);

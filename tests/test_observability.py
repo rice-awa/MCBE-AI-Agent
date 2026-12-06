@@ -321,3 +321,129 @@ def test_record_request_start_is_noop_without_audit_store() -> None:
     observability._audit_store = None
     observability.record_request_start(request_id="req-x", prompt="hi")
     observability.record_request_finished(request_id="req-x", success=False)
+
+
+def test_record_step_event_writes_events_and_keeps_payload_valid(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    monkeypatch.setattr(observability, "_audit_store", store)
+    try:
+        store.upsert_request("req-1", {"trace_id": "t", "player": "Steve"})
+        observability.record_step_event(
+            "req-1",
+            "step.tool_started",
+            {
+                "tool": "run_command",
+                "call_id": "call_1",
+                "channel": "server",
+                "args": {"command": "time set day"},
+                "t0": 10.0,
+            },
+        )
+        observability.record_step_event(
+            "req-1",
+            "step.text",
+            {"kind": "thinking", "index": 0, "delta": "想一想"},
+        )
+
+        events = store.events_after(0)
+        assert [event["type"] for event in events] == [
+            "step.tool_started",
+            "step.text",
+        ]
+        assert events[0]["payload"]["request_id"] == "req-1"
+        assert events[0]["payload"]["channel"] == "server"
+        assert events[0]["payload"]["t0"] == 10.0
+        assert events[1]["payload"]["kind"] == "thinking"
+        # 事件会让 requests.updated_seq 前进，SSE 才能推送。
+        assert store.get_request("req-1")["updated_seq"] == events[-1]["seq"]
+    finally:
+        store.close()
+
+
+def test_record_step_event_limits_fields_before_serialization(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """大 result / args 必须字段级限长，不能让整条 payload 被截成非法 JSON。"""
+
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    monkeypatch.setattr(observability, "_audit_store", store)
+    try:
+        store.upsert_request("req-1", {"trace_id": "t"})
+        observability.record_step_event(
+            "req-1",
+            "step.tool_finished",
+            {
+                "tool": "wiki_get_page",
+                "call_id": "call_1",
+                "outcome": "success",
+                "t0": 1.0,
+                "t1": 2.0,
+                "result": {"page": "x" * 50_000},
+                "args": {"query": "y" * 20_000},
+            },
+        )
+        observability.record_step_event(
+            "req-1", "step.text", {"kind": "text", "index": 0, "delta": "z" * 50_000}
+        )
+
+        events = store.events_after(0)
+        assert len(events) == 2
+        result = events[0]["payload"]["result"]
+        assert result["__truncated__"] is True
+        assert result["size"] > observability.STEP_RESULT_LIMIT
+        assert len(result["preview"]) == observability.STEP_RESULT_LIMIT
+        args = events[0]["payload"]["args"]
+        assert args["__truncated__"] is True
+        assert len(args["preview"]) == observability.STEP_ARGS_LIMIT
+        # 小字段保持原样。
+        assert events[0]["payload"]["outcome"] == "success"
+        assert events[0]["payload"]["t1"] == 2.0
+        assert len(events[1]["payload"]["delta"]) == observability.STEP_TEXT_LIMIT
+        # 解析成功 → 没有被 MAX_EVENT_PAYLOAD_CHARS 截成非法 JSON。
+        for event in events:
+            assert event["payload"], event["type"]
+    finally:
+        store.close()
+
+
+def test_step_event_recorder_is_none_without_audit_store() -> None:
+    observability._audit_store = None
+    assert observability.step_event_recorder("req-1") is None
+    # 审计关闭时 record_step_event 是 no-op。
+    observability.record_step_event("req-1", "step.text", {"delta": "x"})
+
+
+def test_step_event_recorder_binds_request_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    monkeypatch.setattr(observability, "_audit_store", store)
+    try:
+        store.upsert_request("req-1", {"trace_id": "t"})
+        recorder = observability.step_event_recorder("req-1")
+        assert recorder is not None
+        recorder("step.error", {"code": "TIMEOUT", "message": "超时", "t0": 3.0})
+
+        events = store.events_after(0)
+        assert events[0]["type"] == "step.error"
+        assert events[0]["request_id"] == "req-1"
+        assert events[0]["payload"]["request_id"] == "req-1"
+        assert events[0]["payload"]["code"] == "TIMEOUT"
+        # 空 request_id 不产生回调。
+        assert observability.step_event_recorder("") is None
+    finally:
+        store.close()
+
+
+def test_record_step_event_swallows_store_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Boom:
+        def record_event(self, *args: object, **kwargs: object) -> int:
+            raise RuntimeError("db gone")
+
+    monkeypatch.setattr(observability, "_audit_store", Boom())
+    # 审计失败不得让 Agent 轮次失败。
+    observability.record_step_event("req-1", "step.text", {"delta": "x"})
