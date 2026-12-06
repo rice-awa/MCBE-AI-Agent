@@ -1,19 +1,26 @@
-import { registerCapability } from "./bridge/sdk";
+import { handleRunWorldCommand, registerCapability } from "./bridge/sdk";
 import { bind, clear, openEvents } from "./bridge/hostClient";
 import { handleHostEvent, handleHostEventsClosed } from "./bridge/hostSync";
+import { handleFindEntities, type FindEntitiesRequest } from "./bridge/capabilities/findEntities";
+import { handleGetLookBlock, type GetLookBlockRequest } from "./bridge/capabilities/getLookBlock";
 import { registerUiEntry } from "./ui/entry";
 
-/** Register the read-only product surface alongside the SDK defaults. */
-function registerRejectingCapability(name: string, message: string): void {
-  registerCapability(name, () => ({ ok: false, error: { code: "UNSUPPORTED_CAPABILITY", message } }), {
-    replace: true,
-  });
+/** Register a product capability that takes only a payload. */
+function registerPayloadCapability<T>(
+  name: string,
+  handler: (payload: T) => Record<string, unknown>,
+): void {
+  registerCapability(
+    name,
+    (_capability, payload) => handler(payload as T),
+    { replace: true },
+  );
 }
 
 /**
  * Called by the SDK bootstrap after world load and before the bridge admits the
- * server. Only `get_player_snapshot` (SDK default) and `host.ready` are exposed;
- * write-world and inventory capabilities are explicitly rejected.
+ * server. Registers the product command and read-only world capabilities on top
+ * of the SDK defaults (player snapshot and inventory snapshot).
  */
 export function configureProduct(): void {
   registerUiEntry();
@@ -41,6 +48,17 @@ export function configureProduct(): void {
     { replace: true }
   );
 
-  registerRejectingCapability("run_world_command", "product addon does not expose world commands");
-  registerRejectingCapability("get_inventory_snapshot", "product addon does not expose inventory snapshots");
+  registerPayloadCapability<{ command?: unknown; player?: unknown }>(
+    "run_world_command",
+    (payload) => handleRunWorldCommand(payload) as Record<string, unknown>,
+  );
+  registerPayloadCapability<GetLookBlockRequest>(
+    "get_look_block",
+    (payload) => handleGetLookBlock(payload) as Record<string, unknown>,
+  );
+  registerPayloadCapability<FindEntitiesRequest>(
+    "find_entities",
+    (payload) => handleFindEntities(payload) as Record<string, unknown>,
+  );
+  // get_inventory_snapshot comes from the SDK defaults; do not override it.
 }

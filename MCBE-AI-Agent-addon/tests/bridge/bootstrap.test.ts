@@ -13,6 +13,7 @@ vi.mock("../../scripts/bridge/sdk", () => ({
     mocks.registrations.set(name, { handler, options });
     return { name };
   },
+  handleRunWorldCommand: () => ({ ok: true, payload: { output: "命令执行成功", successCount: 1 } }),
 }));
 
 import { configureProduct } from "../../scripts/bootstrap";
@@ -54,18 +55,37 @@ describe("product bootstrap", () => {
     __resetMinecraftServerMock();
   });
 
-  it("registers host.ready and rejects write-world/inventory capabilities", () => {
+  it("registers host.ready, world commands and read-only world capabilities", () => {
     configureProduct();
 
     expect([...mocks.registrations.keys()].sort()).toEqual(
-      ["get_inventory_snapshot", "host.ready", "run_world_command"].sort()
+      ["find_entities", "get_look_block", "host.ready", "run_world_command"].sort()
     );
     expect(mocks.registrations.get("host.ready")?.options?.replace).toBe(true);
     expect(mocks.registrations.get("run_world_command")?.options?.replace).toBe(true);
-    expect(mocks.registrations.get("get_inventory_snapshot")?.options?.replace).toBe(true);
+    expect(mocks.registrations.get("get_look_block")?.options?.replace).toBe(true);
+    expect(mocks.registrations.get("find_entities")?.options?.replace).toBe(true);
 
-    const rejected = mocks.registrations.get("run_world_command")?.handler("run_world_command", {}, {});
-    expect(rejected).toMatchObject({ ok: false, error: { code: "UNSUPPORTED_CAPABILITY" } });
+    const command = mocks.registrations.get("run_world_command")?.handler(
+      "run_world_command",
+      { command: "say hi" },
+      {}
+    );
+    expect(command).toMatchObject({ ok: true, payload: { successCount: 1 } });
+
+    const look = mocks.registrations.get("get_look_block")?.handler(
+      "get_look_block",
+      { target: "Alex" },
+      {}
+    );
+    expect(look).toMatchObject({ ok: false, error: { code: "PLAYER_NOT_FOUND" } });
+
+    const entities = mocks.registrations.get("find_entities")?.handler(
+      "find_entities",
+      { target: "Alex", entity_type: "minecraft:zombie" },
+      {}
+    );
+    expect(entities).toMatchObject({ ok: false, error: { code: "PLAYER_NOT_FOUND" } });
   });
 
   it("binds the endpoint and opens host.events on host.ready, rebinding on reconnect", async () => {

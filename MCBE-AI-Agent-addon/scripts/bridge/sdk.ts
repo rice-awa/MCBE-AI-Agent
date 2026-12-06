@@ -23,4 +23,6 @@ export type {
   V2CapabilityClient,
 } from "../../../mcbe-ws-sdk/addon/scripts/bridge/capabilityRegistry";
 
+export { handleRunWorldCommand } from "../../../mcbe-ws-sdk/addon/scripts/bridge/capabilities/runWorldCommand";
+
 export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
