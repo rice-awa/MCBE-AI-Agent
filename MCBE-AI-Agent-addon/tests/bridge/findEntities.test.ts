@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { encode } from "../../../mcbe-ws-sdk/addon/scripts/bridge/v2/codec";
 import {
   handleFindEntities,
   normalizeEntitySnapshot,
@@ -76,12 +77,14 @@ describe("findEntities", () => {
             id: "1",
             typeId: "minecraft:cow",
             position: { x: 100, y: 64, z: 200 },
-            nameTag: undefined,
-            dimension: undefined,
           },
         ],
       },
     });
+    // `undefined` is not a MCBEWS/2 wire value; absent fields must be omitted.
+    expect(() =>
+      encode({ v: "MCBEWS/2", kind: "response", id: "p.epoch1.1", result: response }),
+    ).not.toThrow();
   });
 
   it("clamps radius into [1, 128]", () => {

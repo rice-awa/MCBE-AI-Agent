@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { encode } from "../../../mcbe-ws-sdk/addon/scripts/bridge/v2/codec";
 import { handleGetLookBlock } from "../../scripts/bridge/capabilities/getLookBlock";
 
 vi.mock("@minecraft/server", () => ({
@@ -85,9 +86,13 @@ describe("getLookBlock", () => {
           dimension: "minecraft:overworld",
         },
         face: "North",
-        faceLocation: { x: 0.512, y: 0.3, z: 0 },
       },
     });
+    // A hit result goes out as a MCBEWS/2 response frame; fractional numbers
+    // or undefined values would fail validation and surface as HANDLER_FAILED.
+    expect(() =>
+      encode({ v: "MCBEWS/2", kind: "response", id: "p.epoch1.1", result: response }),
+    ).not.toThrow();
   });
 
   it("clamps max_distance into [1, 32]", () => {

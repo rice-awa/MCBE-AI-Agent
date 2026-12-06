@@ -28,6 +28,8 @@ export function normalizeEntitySnapshot(
     dimension?: { id: string };
   },
 ): EntitySnapshot {
+  // MCBEWS/2 only accepts finite safe integers; coordinates are rounded, and
+  // absent optional fields are omitted because `undefined` is not a wire value.
   return {
     id: entity.id,
     typeId: entity.typeId,
@@ -36,8 +38,8 @@ export function normalizeEntitySnapshot(
       y: Math.round(entity.location.y),
       z: Math.round(entity.location.z),
     },
-    nameTag: entity.nameTag,
-    dimension: entity.dimension?.id,
+    ...(entity.nameTag === undefined ? {} : { nameTag: entity.nameTag }),
+    ...(entity.dimension === undefined ? {} : { dimension: entity.dimension.id }),
   };
 }
 

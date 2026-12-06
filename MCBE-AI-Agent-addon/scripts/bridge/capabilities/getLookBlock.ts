@@ -9,7 +9,6 @@ export type LookBlockHit = {
     dimension: string;
   };
   face: string;
-  faceLocation: { x: number; y: number; z: number };
 };
 
 export type LookBlockMiss = {
@@ -29,10 +28,6 @@ export type GetLookBlockRequest = {
 export type CapabilityResult<T> =
   | { ok: true; payload: T }
   | { ok: false; error: { code: string; message: string } };
-
-function roundCoord(value: number): number {
-  return Math.round(value * 1000) / 1000;
-}
 
 function resolvePlayer(target: string | undefined): Player | undefined {
   const name = typeof target === "string" ? target.trim() : "";
@@ -75,6 +70,9 @@ export function handleGetLookBlock(
   }
 
   const block = hit.block;
+  // MCBEWS/2 only accepts finite safe integers, so block coordinates are
+  // rounded and the fractional faceLocation (0..1) is omitted instead of
+  // being sent as a float and failing frame validation.
   return {
     ok: true,
     payload: {
@@ -90,11 +88,6 @@ export function handleGetLookBlock(
         dimension: block.dimension.id,
       },
       face: String(hit.face),
-      faceLocation: {
-        x: roundCoord(hit.faceLocation.x),
-        y: roundCoord(hit.faceLocation.y),
-        z: roundCoord(hit.faceLocation.z),
-      },
     },
   };
 }
