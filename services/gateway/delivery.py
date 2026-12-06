@@ -39,14 +39,19 @@ TellrawSender = Callable[[str, str], Awaitable[None]]
 
 _SENTENCE_BOUNDARIES = frozenset("。！？!?\n")
 _FLUSH_THRESHOLD = 80
-_TOOL_OBSERVE_NOTICE = "正在读取你的世界状态…"
 _DEFAULT_AGENT_COLOR = "§a"
 _DEFAULT_ERROR_COLOR = "§c"
-_TOOL_COLOR = "§7"
-_THINKING_COLOR = "§7"
+_TOOL_COLOR = "§e"
+_THINKING_COLOR = "§3"
 # 思考块用标记行包裹，方便客户端识别；不再加中文前缀。
 _THINKING_START = "|thinking-start|"
 _THINKING_END = "|thinking-end|"
+
+
+def _format_tool_notice(tool_name: str, detail: str | None) -> str:
+    """Render a started tool call as ``name + compact args``."""
+    name = tool_name or "tool"
+    return f"🔧 {name} {detail}" if detail else f"🔧 {name}"
 
 
 def _compact_usage(usage: Any) -> dict[str, int]:
@@ -169,8 +174,10 @@ class TextDelivery:
                 "detail": event.detail,
             }
         )
-        if event.state == "started" and event.tool_name == "get_player_snapshot":
-            await self._send_tellraw(_TOOL_OBSERVE_NOTICE, _TOOL_COLOR)
+        if event.state == "started":
+            await self._send_tellraw(
+                _format_tool_notice(event.tool_name, event.detail), _TOOL_COLOR
+            )
 
     async def _on_completed(self, event: RunCompleted) -> None:
         await self._finish_thinking()

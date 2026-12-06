@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
@@ -101,6 +103,31 @@ def sanitize_error(exc: BaseException) -> str:
     if isinstance(exc, AgentRunError):
         return "模型调用失败"
     return f"内部错误：{type(exc).__name__}"
+
+
+_TOOL_DETAIL_MAX_CHARS = 60
+
+
+def _tool_args_detail(part: object) -> str | None:
+    """把一个工具调用的参数压成单行紧凑 JSON，过长时截断。"""
+    args = getattr(part, "args", None)
+    if isinstance(args, dict):
+        text = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+    elif isinstance(args, str):
+        text = args.strip()
+        if not text:
+            return None
+        with contextlib.suppress(json.JSONDecodeError):
+            text = json.dumps(
+                json.loads(text), ensure_ascii=False, separators=(",", ":")
+            )
+    else:
+        return None
+    if not text or text == "{}":
+        return None
+    if len(text) > _TOOL_DETAIL_MAX_CHARS:
+        text = text[:_TOOL_DETAIL_MAX_CHARS].rstrip() + "…"
+    return text
 
 
 def _coerce_text(output: object) -> str:
@@ -233,6 +260,7 @@ async def run_agent(
                             response_id=response_id,
                             tool_name=getattr(part, "tool_name", ""),
                             state="started",
+                            detail=_tool_args_detail(part),
                         ),
                     )
                 elif isinstance(event, FunctionToolResultEvent):

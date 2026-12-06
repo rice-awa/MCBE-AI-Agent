@@ -490,7 +490,8 @@ function handleToolStatus(item: Record<string, unknown>): void {
   const toolName = asText(item.tool_name) ?? "tool";
   const state = asText(item.state);
   if (state === "started") {
-    uiState.lastResponsePreview.setData(`🔧 正在读取 ${toolName}…`);
+    const detail = asText(item.detail);
+    uiState.lastResponsePreview.setData(detail ? `🔧 正在调用 ${toolName} ${detail}` : `🔧 正在调用 ${toolName}`);
   } else if (state === "failed") {
     uiState.lastResponsePreview.setData(`⚠ ${toolName} 未完成`);
   }

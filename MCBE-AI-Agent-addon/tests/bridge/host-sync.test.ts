@@ -330,11 +330,13 @@ describe("host event sync", () => {
       player_name: "Alex",
       conversation_id: "default",
       response_id: "r-1",
-      tool_name: "get_player_snapshot",
+      tool_name: "run_command",
+      detail: '{"command":"say hi"}',
       state: "started",
     });
 
-    expect(state.lastResponsePreview.getData()).toContain("get_player_snapshot");
+    expect(state.lastResponsePreview.getData()).toContain("run_command");
+    expect(state.lastResponsePreview.getData()).toContain('{"command":"say hi"}');
     expect(state.conversations.default.history).toHaveLength(0);
 
     handleHostEvent({

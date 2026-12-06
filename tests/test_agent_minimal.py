@@ -31,6 +31,7 @@ from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 
 from config.settings import Settings
+from services.agent.agent_core import _tool_args_detail
 from services.agent.application import AgentApplication
 from services.agent.context import (
     bound_turns,
@@ -1412,3 +1413,23 @@ async def test_session_actions_manage_conversations(tmp_path: Path) -> None:
     assert not_found.ok is False
     assert not_found.error_code == "NOT_FOUND"
     await app.shutdown()
+
+
+def test_tool_args_detail_compacts_and_truncates() -> None:
+    assert (
+        _tool_args_detail(ToolCallPart("run_command", args={"command": "say hi"}))
+        == '{"command":"say hi"}'
+    )
+    assert (
+        _tool_args_detail(ToolCallPart("run_command", args='{"command": "say hi"}'))
+        == '{"command":"say hi"}'
+    )
+    assert _tool_args_detail(ToolCallPart("get_player_snapshot", args={})) is None
+    assert _tool_args_detail(ToolCallPart("run_command", args="not json")) == "not json"
+
+    rendered = _tool_args_detail(
+        ToolCallPart("run_command", args={"command": "x" * 200})
+    )
+    assert rendered is not None
+    assert rendered.endswith("…")
+    assert len(rendered) <= 61

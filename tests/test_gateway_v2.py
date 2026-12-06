@@ -451,15 +451,24 @@ async def test_text_delivery_reports_tool_and_failure():
     task = asyncio.create_task(consume())
     await asyncio.sleep(0)
 
-    told: list[str] = []
+    told: list[tuple[str, str]] = []
 
     async def tellraw(text: str, color: str = "") -> None:
-        told.append(text)
+        told.append((text, color))
 
     delivery = TextDelivery(
         player_name="Alice", conversation_id="c1", bus=bus, tellraw=tellraw
     )
-    await delivery(ToolStatus("Alice", "c1", "r1", "get_player_snapshot", "started"))
+    await delivery(
+        ToolStatus(
+            "Alice",
+            "c1",
+            "r1",
+            "run_command",
+            "started",
+            '{"command": "say hi"}',
+        )
+    )
     await delivery(RunFailed("Alice", "c1", "r1", "TIMEOUT", "请求超时"))
     await asyncio.sleep(0)
     bus.close()
@@ -467,9 +476,12 @@ async def test_text_delivery_reports_tool_and_failure():
 
     assert [item["type"] for item in items] == ["tool.status", "text.failed"]
     assert items[0]["state"] == "started"
+    assert items[0]["detail"] == '{"command": "say hi"}'
     assert items[1]["code"] == "TIMEOUT"
-    assert any("正在读取" in text for text in told)
-    assert any("请求超时" in text for text in told)
+    assert told == [
+        ('🔧 run_command {"command": "say hi"}', "§e"),
+        ("请求超时（TIMEOUT）", "§c"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -504,7 +516,7 @@ async def test_text_delivery_completion_without_deltas_reaches_chat():
 
 
 @pytest.mark.asyncio
-async def test_text_delivery_streams_thinking_gray_without_bus_items():
+async def test_text_delivery_streams_thinking_without_bus_items():
     bus = ConnectionEventBus(maxsize=16)
     items: list[dict[str, object]] = []
 
@@ -534,10 +546,10 @@ async def test_text_delivery_streams_thinking_gray_without_bus_items():
 
     assert [item["type"] for item in items] == ["text.done"]
     assert sent == [
-        ("|thinking-start|", "§7"),
-        ("先想。", "§7"),
-        ("再想", "§7"),
-        ("|thinking-end|", "§7"),
+        ("|thinking-start|", "§3"),
+        ("先想。", "§3"),
+        ("再想", "§3"),
+        ("|thinking-end|", "§3"),
         ("答案。", "§a"),
     ]
 
@@ -556,9 +568,9 @@ async def test_text_delivery_flushes_thinking_before_failure():
     await delivery(RunFailed("Alice", "c1", "r1", "TIMEOUT", "请求超时"))
 
     assert sent == [
-        ("|thinking-start|", "§7"),
-        ("没想完", "§7"),
-        ("|thinking-end|", "§7"),
+        ("|thinking-start|", "§3"),
+        ("没想完", "§3"),
+        ("|thinking-end|", "§3"),
         ("请求超时（TIMEOUT）", "§c"),
     ]
 
@@ -578,9 +590,9 @@ async def test_text_delivery_closes_thinking_block_before_answer():
     await delivery(RunCompleted("Alice", "c1", "r1", "你好。", {}))
 
     assert sent == [
-        ("|thinking-start|", "§7"),
-        ("先想。", "§7"),
-        ("|thinking-end|", "§7"),
+        ("|thinking-start|", "§3"),
+        ("先想。", "§3"),
+        ("|thinking-end|", "§3"),
         ("你好。", "§a"),
     ]
 
