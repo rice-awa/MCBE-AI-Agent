@@ -16,6 +16,8 @@
 - 新增 `#stop` / `#停止`：取消本玩家正在运行或排队的请求。走 `AgentApplication.request_stop`，
   不递增 generation、不清 active 会话、不等待任务结束，被取消的轮次仍向自己的 sink 发终态；
   审计记为 `error_code=CANCELLED`。别名带 `#` 前缀，避免裸 `stop` 吞掉正常聊天。
+  已有 `config.json` 不会自动合并默认命令树：升级后需要在 `minecraft.command_tree`
+  手动补 `stop` 节点，或重新运行 `python cli.py init`，然后重启 `serve`。
 
 ### 🤖 Agent 工具
 
