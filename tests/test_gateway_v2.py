@@ -43,6 +43,7 @@ from services.agent.contracts import (
     WorldBinding,
 )
 from services.agent.events import (
+    Notice,
     RunCompleted,
     RunFailed,
     SessionResult,
@@ -482,6 +483,41 @@ async def test_text_delivery_reports_tool_and_failure():
         ('🔧 run_command {"command": "say hi"}', "§e"),
         ("请求超时（TIMEOUT）", "§c"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_text_delivery_notice_is_tellraw_only():
+    """压缩提示只发灰色 tellraw，不进入答案流 / DDUI 事件（R3）。"""
+
+    bus = ConnectionEventBus(maxsize=16)
+    items: list[dict[str, object]] = []
+
+    async def consume() -> None:
+        async for item in bus.subscribe():
+            items.append(item)
+
+    task = asyncio.create_task(consume())
+    await asyncio.sleep(0)
+
+    told: list[tuple[str, str]] = []
+
+    async def tellraw(text: str, color: str = "") -> None:
+        told.append((text, color))
+
+    delivery = TextDelivery(
+        player_name="Alice", conversation_id="c1", bus=bus, tellraw=tellraw
+    )
+    await delivery(Notice("Alice", "c1", "r1", "会话已自动开始压缩"))
+    await delivery(TextDelta("Alice", "c1", "r1", "你好。"))
+    await delivery(RunCompleted("Alice", "c1", "r1", "你好。", {"i": 1, "o": 1}))
+    await asyncio.sleep(0)
+    bus.close()
+    await asyncio.wait_for(task, timeout=1)
+
+    # 提示不产生 DDUI 事件，也不混进 ``text.done`` 的答案正文。
+    assert [item["type"] for item in items] == ["text.delta", "text.done"]
+    assert items[-1]["text"] == "你好。"
+    assert told == [("会话已自动开始压缩", "§7"), ("你好。", "§a")]
 
 
 @pytest.mark.asyncio

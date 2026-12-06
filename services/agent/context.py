@@ -135,22 +135,6 @@ def _flatten(turns: Sequence[Sequence[ModelMessage]]) -> list[ModelMessage]:
     return flattened
 
 
-def flatten_turns(turns: Sequence[Sequence[ModelMessage]]) -> list[ModelMessage]:
-    """公开别名：把整轮列表展平，并剥掉前导孤立的 ``ToolReturnPart``。
-
-    ``compaction`` 模块重建历史时复用同一套守卫，避免摘要前后出现以工具结果开头的
-    片段。
-    """
-
-    return _flatten(turns)
-
-
-def starts_with_tool_return(message: ModelMessage) -> bool:
-    """该消息是否以孤立的 ``ToolReturnPart`` 开头（供历史重建时剥除前导片段）。"""
-
-    return _starts_with_tool_return(message)
-
-
 def _keep_within_budget(
     turns: Sequence[Sequence[ModelMessage]], budget: int
 ) -> list[list[ModelMessage]]:

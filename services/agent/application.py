@@ -8,7 +8,8 @@ DTO、DDUI 类型或分片逻辑。
 
 * 新连接的玩家初始没有 active 会话；第一次聊天或 ``new`` 时创建。
 * 每轮只有 ``outcome.success`` 才追加到 JSONL，失败/超时/取消不写。
-* 上下文始终从会话历史加载，再按 token 预算整轮裁剪，不做自动摘要。
+* 上下文从会话历史加载：启用压缩时先摘要最旧整轮并保留尾部原文，最终仍按 token
+  预算整轮裁剪兜底；压缩失败/超时只降级裁剪，不改变本轮终态。
 """
 
 from __future__ import annotations
@@ -33,8 +34,8 @@ from config.observability import (
 )
 from config.settings import ProviderConfig, Settings
 from services.agent.agent_core import RunOutcome, build_agent, run_agent, sanitize_error
-from services.agent.compaction import compaction_plan, maybe_compact
-from services.agent.context import bound_turns, split_turns, trim_history_with_model
+from services.agent.compaction import compaction_plan, count_user_turns, maybe_compact
+from services.agent.context import bound_turns, trim_history_with_model
 from services.agent.contracts import (
     SnapshotGateway,
     WikiGateway,
@@ -532,11 +533,16 @@ class AgentApplication:
             # 未超预算或没有可折叠的更早轮次：不做轮数硬截断（D5），直接交给最终裁剪。
             return history
 
-        from_turns = len(split_turns(history))
-        kept_turns = len(split_turns(history[-keep:])) if keep else from_turns
-        summary_model, summary_settings, summary_provider = self._compaction_model(
-            model, model_settings, provider_label
-        )
+        # 轮次口径：只数含 ``UserPromptPart`` 的请求，避免把前一条摘要消息
+        # （它不是用户轮次）也算进去，导致审计里的 from_turns 比实际多 1。
+        from_turns = count_user_turns(history)
+        kept_turns = count_user_turns(history[-keep:]) if keep else from_turns
+        (
+            summary_model,
+            summary_settings,
+            summary_provider,
+            summary_model_name,
+        ) = self._compaction_model(model, model_settings, provider_label, config)
         previous_covered = await asyncio.to_thread(
             self._store.latest_summary_covered_turns, player_name, conversation
         )
@@ -550,7 +556,7 @@ class AgentApplication:
                 "kept_turns": kept_turns,
                 "from_turns": from_turns,
                 "provider": summary_provider,
-                "model": config.model,
+                "model": summary_model_name,
             },
         )
         if compaction.notify_in_game:
@@ -581,18 +587,18 @@ class AgentApplication:
         t1 = time.time()
 
         if outcome.status == "summarized":
-            covered_messages = len(history) - outcome.kept_messages
+            # 绝对边界由 store 从落盘 turn 流推导（见 append_summary 文档）：这里只传
+            # 摘要前缀与保留尾部长度，避免用「有效历史长度」算错多次压缩的边界。
             await asyncio.to_thread(
                 self._store.append_summary,
                 player_name,
                 conversation,
                 run_id=response_id,
                 messages=outcome.history[: len(outcome.history) - outcome.kept_messages],
-                covered_messages=covered_messages,
                 kept_messages=outcome.kept_messages,
                 covered_turns=outcome.covered_turns,
                 provider=summary_provider,
-                model=config.model,
+                model=summary_model_name,
                 usage=outcome.usage,
             )
             record_step_event(
@@ -643,16 +649,21 @@ class AgentApplication:
         model: Model,
         model_settings: ModelSettings | None,
         provider_label: str,
-    ) -> tuple[Model | None, ModelSettings | None, str]:
-        """摘要模型：``compaction.provider`` 非空时用该实例，否则沿用本轮 model。"""
+        config: ProviderConfig,
+    ) -> tuple[Model | None, ModelSettings | None, str, str]:
+        """摘要模型：``compaction.provider`` 非空时用该实例，否则沿用本轮 model。
+
+        返回值最后一项是实际摘要模型的名称，供审计与 summary 行记录；它必须跟随
+        摘要 provider，而不是本轮聊天 provider。
+        """
 
         provider = self._settings.agent.compaction.provider
         if provider is None:
-            return None, None, provider_label
-        config = self._settings.provider(provider)
-        summary_model = self._model_for(config, provider)
+            return None, None, provider_label, config.model
+        summary_config = self._settings.provider(provider)
+        summary_model = self._model_for(summary_config, provider)
         summary_settings = self._model_settings(provider)
-        return summary_model, summary_settings, provider
+        return summary_model, summary_settings, provider, summary_config.model
 
     async def _commit_turn(
         self,

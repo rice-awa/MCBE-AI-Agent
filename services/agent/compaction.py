@@ -73,7 +73,13 @@ def _flatten(turns: Sequence[Sequence[ModelMessage]]) -> list[ModelMessage]:
     return [message for turn in turns for message in turn]
 
 
-def _count_user_turns(messages: Sequence[ModelMessage]) -> int:
+def count_user_turns(messages: Sequence[ModelMessage]) -> int:
+    """含 ``UserPromptPart`` 的 ``ModelRequest`` 数，即真实用户轮次数。
+
+    摘要消息（``CompactionPart``）不是用户轮次，因此审计轮次口径必须用它而不是
+    ``split_turns`` 的长度。
+    """
+
     return sum(
         1
         for message in messages
@@ -392,8 +398,8 @@ async def maybe_compact(
     prefix = truncate_summary(list(result[: index + 1]), max_tokens=config.summary_max_tokens)
     tail = list(result[index + 1 :])
     kept_messages = len(tail)
-    total_user = _count_user_turns(history)
-    kept_user = _count_user_turns(tail)
+    total_user = count_user_turns(history)
+    kept_user = count_user_turns(tail)
     summarized = max(0, total_user - kept_user)
     return CompactionOutcome(
         history=prefix + tail,
@@ -411,6 +417,7 @@ __all__ = [
     "CompactionStatus",
     "build_strategy",
     "compaction_plan",
+    "count_user_turns",
     "maybe_compact",
     "plan_keep_messages",
     "truncate_summary",

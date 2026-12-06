@@ -421,7 +421,6 @@ def test_storage_summary_roundtrip(tmp_path: Path) -> None:
         conv,
         run_id="run-summary",
         messages=[summary_msg],
-        covered_messages=4,
         kept_messages=2,
         covered_turns=2,
         provider="main",
@@ -489,7 +488,6 @@ def test_storage_summary_boundary_keeps_tail_after_appended_turns(tmp_path: Path
         conv,
         run_id="run-summary",
         messages=[summary_msg],
-        covered_messages=2,
         kept_messages=4,
         covered_turns=1,
         provider="main",
@@ -508,3 +506,82 @@ def test_storage_summary_boundary_keeps_tail_after_appended_turns(tmp_path: Path
         usage={"i": 1, "o": 1}, messages=_turn(4),
     )
     assert _user_texts(store.load(player, conv)) == ["user-1", "user-2", "user-3", "user-4"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_compaction_keeps_absolute_boundary(tmp_path: Path) -> None:
+    """多次压缩时 ``covered_messages`` 必须相对落盘 turn 流，而不是有效历史长度。
+
+    旧实现用 ``len(有效历史) - kept_messages`` 计算边界，会把前一条摘要自带的消息
+    也计入分母；第二次压缩后 ``load()`` 于是把已经摘要过的 turn 又读回来。这里连续
+    压缩两次，断言最终历史只有「新摘要 + 最后一轮原文」。
+    """
+
+    store = ConversationStore(tmp_path / "conversations")
+    player, conv = "Eve", "c-repeat"
+    _seed_turns(store, player, conv)  # 3 turns = 6 messages
+
+    cfg = CompactionConfig(enabled=True, notify_in_game=False, summary_max_tokens=100)
+
+    async def compact_once(history: list[ModelMessage], text: str):
+        return await maybe_compact(
+            history,
+            model=_summary_model(text),
+            model_settings=None,
+            config=cfg,
+            context_window=estimate_tokens(history) - 5,  # 略超预算
+            output_reserve=0,
+            instructions="",
+            max_history_turns=1,
+            conversation_id=conv,
+        )
+
+    first = await compact_once(store.load(player, conv), "S1")
+    assert first.status == "summarized"
+    assert first.kept_messages == 2
+    store.append_summary(
+        player,
+        conv,
+        run_id="sum-1",
+        messages=first.history[: len(first.history) - first.kept_messages],
+        kept_messages=first.kept_messages,
+        covered_turns=first.covered_turns,
+        provider="main",
+        model="test-model",
+        usage=None,
+    )
+    assert _user_texts(store.load(player, conv)) == ["user-2"]
+
+    # 追加两轮后再次压缩：旧摘要 + turn2/turn3 都应被新摘要吸收，只留 turn4 原文。
+    store.append_turn(
+        player, conv, run_id="run-3", user="user-3", assistant="answer-3",
+        usage=None, messages=_turn(3),
+    )
+    store.append_turn(
+        player, conv, run_id="run-4", user="user-4", assistant="answer-4",
+        usage=None, messages=_turn(4),
+    )
+    loaded = store.load(player, conv)
+    assert _user_texts(loaded) == ["user-2", "user-3", "user-4"]
+
+    second = await compact_once(loaded, "S2")
+    assert second.status == "summarized"
+    assert second.kept_messages == 2
+    store.append_summary(
+        player,
+        conv,
+        run_id="sum-2",
+        messages=second.history[: len(second.history) - second.kept_messages],
+        kept_messages=second.kept_messages,
+        covered_turns=second.covered_turns,
+        provider="main",
+        model="test-model",
+        usage=None,
+    )
+
+    final = store.load(player, conv)
+    # 落盘 turn 流共 10 条，绝对边界 = 10 - 2 = 8，尾部只剩 turn4。
+    assert len(final) == 1 + 2
+    assert isinstance(final[0], ModelRequest)
+    assert isinstance(final[0].parts[0], CompactionPart)
+    assert _user_texts(final) == ["user-4"]

@@ -261,7 +261,6 @@ class ConversationStore:
         *,
         run_id: str,
         messages: Sequence[ModelMessage],
-        covered_messages: int,
         kept_messages: int,
         covered_turns: int,
         provider: str | None,
@@ -270,14 +269,15 @@ class ConversationStore:
     ) -> None:
         """Append a summary row replacing a prefix of the stored turns.
 
-        ``messages`` is the compacted summary prefix. ``covered_messages`` is the
-        number of leading messages of the concatenated ``turn`` stream that the
-        summary replaces — ``load()`` renders ``prefix + turn_messages[covered:]``.
-        Using an absolute boundary (not "last K") is what keeps the tail verbatim
-        when new turns are appended *after* the summary and before the next
-        compaction: nothing that was not summarized can slide out of the window.
-        ``kept_messages`` (= the verbatim tail length right after ``covered``) is
-        stored for readability/audit only.  ``turn`` rows are never rewritten.
+        ``messages`` is the compacted summary prefix; ``kept_messages`` is the
+        verbatim tail length kept after it. The absolute boundary
+        ``covered_messages`` is derived here from the on-disk ``turn`` stream
+        (``len(turn_messages) - kept_messages``) rather than trusting the caller:
+        the caller only ever sees the *effective* history (summary prefix + tail),
+        so ``len(input) - kept_messages`` would undercount by the previous summary
+        prefix on every compaction after the first. Deriving it from the turn rows
+        keeps ``load()``'s ``prefix + turn_messages[covered:]`` contract exact for
+        repeated compactions. ``turn`` rows are never rewritten.
         """
 
         with self._player_lock(player_name):
@@ -290,6 +290,11 @@ class ConversationStore:
                     player_name, conversation_id, self._next_numeric(player_name)
                 )
             meta["updated_at"] = _now_iso()
+
+            turn_messages = self._collect_turn_messages(
+                lines, player_name=player_name, conversation_id=conversation_id
+            )
+            covered_messages = max(0, len(turn_messages) - int(kept_messages))
 
             summary = {
                 "kind": "summary",
@@ -405,19 +410,15 @@ class ConversationStore:
             self._write_lines(path, new_lines)
             return True
 
-    def load(self, player_name: str, conversation_id: str) -> _MessageList:
-        """Return the effective history: latest summary prefix + trailing turns.
+    @staticmethod
+    def _collect_turn_messages(
+        lines: Sequence[str], *, player_name: str, conversation_id: str
+    ) -> list[ModelMessage]:
+        """Parse every valid ``turn`` row into one concatenated message stream.
 
-        ``turn`` rows are always the full record; when a ``summary`` row is present
-        the compacted prefix it carries replaces the earlier turns.  ``kept_messages``
-        says how many trailing messages (taken from the accumulated ``turn`` messages,
-        in file order) are re-appended after the summary prefix.
+        This is the frame ``covered_messages`` indexes into, so both ``load()`` and
+        ``append_summary()`` must use this exact parsing/skip behaviour.
         """
-
-        path = self._conversation_path(player_name, conversation_id)
-        lines = self._read_lines(path)
-        if not lines:
-            return []
 
         turn_messages: list[ModelMessage] = []
         for line in lines[1:]:
@@ -444,7 +445,26 @@ class ConversationStore:
                     conversation_id=conversation_id,
                 )
                 continue
+        return turn_messages
 
+    def load(self, player_name: str, conversation_id: str) -> _MessageList:
+        """Return the effective history: latest summary prefix + trailing turns.
+
+        ``turn`` rows are always the full record; when a ``summary`` row is present
+        the compacted prefix it carries replaces the first ``covered_messages``
+        messages of the accumulated ``turn`` stream, and the rest is appended
+        verbatim.  Rows without ``covered_messages`` (legacy) fall back to the last
+        ``kept_messages`` messages.  Nothing after the boundary is ever dropped.
+        """
+
+        path = self._conversation_path(player_name, conversation_id)
+        lines = self._read_lines(path)
+        if not lines:
+            return []
+
+        turn_messages = self._collect_turn_messages(
+            lines, player_name=player_name, conversation_id=conversation_id
+        )
         summary = self._latest_summary(lines[1:])
         if summary is None:
             return turn_messages
