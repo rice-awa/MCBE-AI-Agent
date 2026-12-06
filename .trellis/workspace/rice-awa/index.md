@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 9
+- **Total Sessions**: 10
 - **Last Active**: 2026-12-06
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~339 | Active |
+| `journal-1.md` | ~372 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 10 | 2026-12-06 | Agent 工具集中到 tools 包并引入工具管理器 | `ba2a8ac` | `refactor/agent-core` |
 | 9 | 2026-12-06 | Agent 工具增强：命令、Wiki 与世界查询 | `719e83d`, `61fa8af`, `ee870c6`, `80059fb`, `bdd5c59`, `cd5c7b5`, `2d12119`, `043123d`, `7680769` | `refactor/agent-core` |
 | 8 | 2026-08-16 | 完成 MCBE Chat Agent 架构与提示词审查 | `ec2a499` | `dev` |
 | 7 | 2026-08-08 | DDUI 待审批 UI 与 byte budget 修复 | `bc00c53`, `0a1ff32` | `dev` |
