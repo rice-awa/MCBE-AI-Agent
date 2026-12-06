@@ -1,0 +1,445 @@
+/*
+ * 时间概览条（src/components/strip/TimelineStrip.tsx）。
+ * 颜色 / 间距 / 圆角 / 阴影 / 动效全部取 tokens.css；这里不写裸色值。
+ *
+ * 动效（design.md §7）：hover 指示线、拖选选区、投影切换都**不做动画**；
+ * 只有 tooltip 的出现 / 消失走 opacity + transform（可能被快速重复触发，所以用
+ * transition 而不是 keyframes）。浮层是唯一用阴影的地方。
+ */
+
+/* ── 外框与顶栏 ─────────────────────────────────────────────────────── */
+
+.strip-root {
+  padding: 8px 16px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.strip-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin-bottom: 6px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.strip-seg {
+  display: inline-flex;
+  flex: none;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  background: var(--surface-3);
+}
+
+.strip-seg button {
+  padding: 3px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.strip-seg button[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .strip-seg button:hover {
+    color: var(--text);
+  }
+}
+
+.strip-legend {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+}
+
+.strip-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.strip-swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-xs);
+  background: var(--text-3);
+}
+
+.strip-swatch--user {
+  background: var(--user);
+  border-radius: var(--radius-round);
+}
+
+.strip-swatch--model {
+  background: var(--brand);
+}
+
+.strip-swatch--tool {
+  background: var(--tool);
+}
+
+.strip-swatch--err {
+  background: var(--error);
+}
+
+.strip-filter-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 4px 1px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--brand-soft);
+  color: var(--brand);
+  white-space: nowrap;
+}
+
+.strip-filter-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-round);
+  font-size: 13px;
+  line-height: 1;
+  color: inherit;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .strip-filter-clear:hover {
+    background: var(--brand-soft);
+  }
+}
+
+.strip-hint {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+/* ── 画布 ───────────────────────────────────────────────────────────── */
+
+.strip {
+  display: grid;
+  grid-template-columns: var(--strip-label-w) minmax(0, 1fr);
+  column-gap: 8px;
+  align-items: start;
+}
+
+.strip-labels {
+  position: relative;
+  height: var(--strip-h);
+}
+
+.strip-lane-label {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 14px;
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 14px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+/* 与 TimelineStrip.tsx 的 LANE_TOP（4 / 19 / 34，泳道高 12）垂直居中对齐 */
+.strip-lane-label[data-lane="user"] {
+  top: 3px;
+}
+
+.strip-lane-label[data-lane="model"] {
+  top: 18px;
+}
+
+.strip-lane-label[data-lane="tool"] {
+  top: 33px;
+}
+
+.strip-canvas {
+  position: relative;
+  height: var(--strip-h);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  overflow: hidden;
+  user-select: none;
+}
+
+/* hover 指示线与 tooltip 由 JS 的 mousemove 驱动，只有精细指针会触发；
+   这里只对指针样式做门控。 */
+@media (hover: hover) and (pointer: fine) {
+  .strip-canvas {
+    cursor: crosshair;
+  }
+}
+
+.strip-lane {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 12px;
+}
+
+.strip-lane[data-lane="user"] {
+  top: 4px;
+}
+
+.strip-lane[data-lane="model"] {
+  top: 19px;
+}
+
+.strip-lane[data-lane="tool"] {
+  top: 34px;
+}
+
+/* ── 条 ─────────────────────────────────────────────────────────────── */
+
+.strip-mark {
+  position: absolute;
+  top: 1px;
+  height: 10px;
+  min-width: 2px;
+  border-radius: var(--radius-xs);
+  background: var(--text-3);
+}
+
+.strip-mark--user {
+  top: 3px;
+  width: 6px;
+  min-width: 6px;
+  height: 6px;
+  border-radius: var(--radius-round);
+  background: var(--user);
+  color: var(--user);
+}
+
+.strip-mark--model {
+  background: var(--brand);
+  color: var(--brand);
+}
+
+.strip-mark--tool {
+  background: var(--tool);
+  color: var(--tool);
+}
+
+.strip-mark--sub {
+  background: var(--tool);
+  color: var(--tool);
+  opacity: 0.55;
+}
+
+.strip-mark--err {
+  background: var(--error);
+  color: var(--error);
+}
+
+/* TTFT 段（浅）+ 解码段（深，条的底色）。只在后端给了 ttft 时才渲染这个子元素。 */
+.strip-ttft {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-radius: var(--radius-xs) 0 0 var(--radius-xs);
+  background: color-mix(in srgb, var(--brand) 38%, var(--surface-2));
+}
+
+/* 运行中：只画起始标记 + 虚线渐隐，宽度是固定标记宽度，不是进度。 */
+.strip-mark--open {
+  width: 44px;
+  min-width: 44px;
+  border-radius: 0;
+  background: none;
+}
+
+.strip-mark--open.strip-mark--user {
+  width: 44px;
+  min-width: 44px;
+  height: 10px;
+  top: 1px;
+  border-radius: 0;
+}
+
+.strip-mark--open::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  border-radius: var(--radius-xs);
+  background: currentColor;
+}
+
+.strip-mark--open::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  right: 0;
+  top: 4px;
+  height: 2px;
+  background: repeating-linear-gradient(90deg, currentColor 0 3px, transparent 3px 6px);
+  opacity: 0.55;
+  -webkit-mask-image: linear-gradient(90deg, currentColor 0, transparent 100%);
+  mask-image: linear-gradient(90deg, currentColor 0, transparent 100%);
+}
+
+.strip-mark--open.strip-mark--sub {
+  opacity: 0.7;
+}
+
+/* ── 轮次分隔 / 空闲等待带 / 选区 / hover 线 ────────────────────────── */
+
+.strip-sep {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--border-strong);
+  opacity: 0.7;
+  pointer-events: none;
+}
+
+/* 轮内空闲压缩后的斜纹带 */
+.strip-wait {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: repeating-linear-gradient(135deg, var(--border-strong) 0 1px, transparent 1px 4px);
+  opacity: 0.75;
+  pointer-events: none;
+}
+
+.strip-sel {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: var(--brand-soft);
+  border-left: 1px solid var(--brand);
+  border-right: 1px solid var(--brand);
+  pointer-events: none;
+}
+
+.strip-hoverline {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  display: none;
+  background: var(--text-3);
+  pointer-events: none;
+}
+
+.strip-empty {
+  height: var(--strip-h);
+  display: flex;
+  align-items: center;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+/* ── tooltip（浮层：唯一用阴影的地方） ─────────────────────────────── */
+
+.strip-tip {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: var(--z-tooltip);
+  pointer-events: none;
+}
+
+/* 外层用 transform 摆位（无 transition）；内层只做 opacity + translateY 的淡入。 */
+.strip-tip-body {
+  max-width: 300px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-overlay);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text);
+  opacity: 0;
+  transform: translateY(4px);
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.strip-tip-body.is-open {
+  opacity: 1;
+  transform: none;
+}
+
+.strip-tip-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  font-weight: 600;
+}
+
+.strip-tip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.strip-tip-rows {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  gap: 0 8px;
+  margin: 0;
+  font-family: var(--mono);
+  color: var(--text-2);
+}
+
+.strip-tip-rows dt {
+  color: var(--text-3);
+}
+
+.strip-tip-rows dd {
+  margin: 0;
+}
+
+/* ── 减少动效：保留透明度，去掉位移 ─────────────────────────────────── */
+
+@media (prefers-reduced-motion: reduce) {
+  .strip-tip-body,
+  .strip-tip-body.is-open {
+    transform: none;
+  }
+}
+
+/* ── 窄屏 ───────────────────────────────────────────────────────────── */
+
+@media (max-width: 860px) {
+  .strip-hint {
+    display: none;
+  }
+
+  .strip-legend {
+    gap: 7px;
+  }
+}
+
+@media (max-width: 520px) {
+  .strip-root {
+    padding: 8px 12px;
+  }
+
+  /* 图例保留（换行到第二行）：泳道名只解释三条泳道，错误色与 TTFT 段要靠图例 */
+  .strip-legend {
+    gap: 6px;
+  }
+}

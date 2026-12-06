@@ -11,6 +11,8 @@
                                    会话概要 + 轮次时间线
     GET  /api/requests             分页 / 筛选（原始按请求视图）
     GET  /api/requests/{id}        请求详情（request + spans + events + tools）
+    GET  /api/requests/{id}/trajectory
+                                   有序轨迹步骤（Step[]，见 tools/audit/trajectory.py）
     GET  /api/requests/{id}/spans
     GET  /api/requests/{id}/events
     GET  /api/events               SSE 增量流（支持 Last-Event-ID 续传）
@@ -29,13 +31,43 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from tools.audit.span_mapping import parse_json_value
+from tools.audit.span_mapping import parse_json_value, span_delta
 from tools.audit.store import AuditStore
+from tools.audit.trajectory import (
+    build_trajectory_response,
+    tool_channel,
+    tool_status,
+)
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _INDEX_FILE = _STATIC_DIR / "index.html"
-_SSE_POLL_SECONDS = 0.35
+_SSE_POLL_SECONDS = 0.15
 _SSE_HEARTBEAT_SECONDS = 10.0
+
+#: 精简请求行的字段集合（``tools/audit/web/src/types.ts`` 的 ``RequestRecord``）。
+#: 单帧 / 单页可达数百 KB 的大字段（消息、属性、系统提示词）只留在
+#: ``/api/requests/{id}`` 详情里。
+_SLIM_REQUEST_FIELDS = (
+    "id",
+    "trace_id",
+    "player",
+    "conversation",
+    "provider",
+    "model",
+    "status",
+    "started_at",
+    "ended_at",
+    "duration_ms",
+    "input_tokens",
+    "output_tokens",
+    "error_code",
+    "error_message",
+    "input_preview",
+    "output_text",
+    "tool_call_count",
+    "span_count",
+    "updated_seq",
+)
 
 
 def _json_bytes(payload: Any) -> bytes:
@@ -61,20 +93,9 @@ def _optional_int(value: str | int | None, default: int) -> int:
 
 
 def _tool_status(span_status: Any, result: Any) -> Any:
-    """结构化失败优先于 span 状态。
+    """结构化失败优先于 span 状态（实现见 ``tools/audit/trajectory.py``）。"""
 
-    Agent 工具刻意不抛异常：世界能力失败时返回 ``ok: false`` / 非 ``ok`` 的
-    ``status``，因此 pydantic-ai 的 execute_tool span 仍是 ``OK``。审计要按
-    工具实际返回的结果展示成败，而不是按是否抛异常。
-    """
-
-    if isinstance(result, dict):
-        if result.get("ok") is False:
-            return "ERROR"
-        status = result.get("status")
-        if isinstance(status, str) and status and status != "ok":
-            return "ERROR"
-    return span_status
+    return tool_status(span_status, result)
 
 
 def _tool_view(span: dict[str, Any]) -> dict[str, Any]:
@@ -82,22 +103,39 @@ def _tool_view(span: dict[str, Any]) -> dict[str, Any]:
     start = int(span.get("start_ns") or 0)
     end = int(span.get("end_ns") or start)
     result = parse_json_value(attributes.get("gen_ai.tool.call.result"))
+    arguments = parse_json_value(attributes.get("gen_ai.tool.call.arguments"))
+    name = attributes.get("gen_ai.tool.name") or str(
+        span.get("name", "")
+    ).removeprefix("execute_tool ")
     return {
         "span_id": span.get("span_id"),
-        "name": attributes.get("gen_ai.tool.name")
-        or str(span.get("name", "")).removeprefix("execute_tool "),
+        "name": name,
         "call_id": attributes.get("gen_ai.tool.call.id"),
+        "channel": tool_channel(name, arguments, result),
         "status": _tool_status(span.get("status"), result),
         "duration_ms": max(0.0, (end - start) / 1_000_000),
-        "arguments": parse_json_value(attributes.get("gen_ai.tool.call.arguments")),
+        "arguments": arguments,
         "result": result,
     }
+
+
+def _finish_reasons(attributes: dict[str, Any]) -> list[str] | None:
+    reasons = attributes.get("gen_ai.response.finish_reasons")
+    if isinstance(reasons, str):
+        return [reasons] if reasons else None
+    if isinstance(reasons, (list, tuple)):
+        items = [str(item) for item in reasons if item]
+        return items or None
+    return None
 
 
 def _chat_view(span: dict[str, Any]) -> dict[str, Any]:
     attributes = span.get("attributes") or {}
     start = int(span.get("start_ns") or 0)
     end = int(span.get("end_ns") or start)
+    ttft = _optional_float_value(
+        attributes.get("gen_ai.client.operation.time_to_first_chunk")
+    )
     return {
         "span_id": span.get("span_id"),
         "model": attributes.get("gen_ai.request.model")
@@ -106,9 +144,127 @@ def _chat_view(span: dict[str, Any]) -> dict[str, Any]:
         or attributes.get("gen_ai.system"),
         "input_tokens": _optional_int(attributes.get("gen_ai.usage.input_tokens"), 0),
         "output_tokens": _optional_int(attributes.get("gen_ai.usage.output_tokens"), 0),
+        "reasoning_tokens": _optional_int(
+            attributes.get("gen_ai.usage.details.reasoning_tokens"), 0
+        ),
+        "ttft_ms": None if ttft is None else ttft * 1_000,
+        "cost": _optional_float_value(attributes.get("operation.cost")),
+        "finish_reasons": _finish_reasons(attributes),
+        "response_id": attributes.get("gen_ai.response.id"),
         "duration_ms": max(0.0, (end - start) / 1_000_000),
         "status": span.get("status"),
     }
+
+
+def _optional_float_value(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def slim_request(request: dict[str, Any] | None) -> dict[str, Any] | None:
+    """请求行的精简投影；``None`` 原样返回。"""
+
+    if request is None:
+        return None
+    return {key: request.get(key) for key in _SLIM_REQUEST_FIELDS}
+
+
+def _span_delta(store: AuditStore, payload: dict[str, Any]) -> dict[str, Any] | None:
+    """SSE 的 span 增量；旧事件的 payload 不完整时回查 spans 表。"""
+
+    span_id = payload.get("span_id")
+    if not span_id:
+        return None
+    if "name" not in payload:
+        span = store.get_span(str(payload.get("trace_id") or ""), str(span_id))
+        if span is not None:
+            merged = dict(payload)
+            merged.update(span_delta(span))
+            # 旧事件（span 增量还是 7 个键的年代）没有 scope / call_id，回查 spans 表补上，
+            # 否则重连重放旧帧时 SpanDelta 的形状和新帧不一致。
+            merged.setdefault("scope", span.get("scope"))
+            attributes = span.get("attributes") or {}
+            if isinstance(attributes, str):
+                attributes = parse_json_value(attributes) or {}
+            merged.setdefault(
+                "call_id",
+                attributes.get("gen_ai.tool.call.id")
+                if isinstance(attributes, dict)
+                else None,
+            )
+            payload = merged
+    return {
+        "span_id": payload.get("span_id"),
+        "parent_id": payload.get("parent_id"),
+        "name": payload.get("name"),
+        "operation": payload.get("operation"),
+        "status": payload.get("status"),
+        "start_ns": payload.get("start_ns"),
+        "end_ns": payload.get("end_ns"),
+        # 契约外补充（types.ts 的 SpanDelta 未列）：前端需要 scope 区分 httpx
+        # 子调用行、call_id 把 span 增量并回 step.tool_started 产生的运行中行。
+        "scope": payload.get("scope"),
+        "call_id": payload.get("call_id"),
+    }
+
+
+def event_frame(store: AuditStore, event: dict[str, Any]) -> dict[str, Any]:
+    """一条 events 行 → 一帧 SSE 负载。
+
+    帧固定为 ``{seq, event, created_at, request, span, step, delta}``；
+    ``request.*`` 带精简请求行（``request.updated`` 另带 span 增量），
+    ``step.*`` 不带请求行（文本增量按 ~150ms 一条，不能每次都查请求表）。
+    """
+
+    event_type = str(event.get("type") or "")
+    payload = event.get("payload") or {}
+    if not isinstance(payload, dict):
+        payload = {}
+    frame: dict[str, Any] = {
+        "seq": event["seq"],
+        "event": event_type,
+        "created_at": event.get("created_at"),
+        "request": None,
+        "span": None,
+        "step": None,
+        "delta": None,
+    }
+    if event_type.startswith("step."):
+        if event_type == "step.text":
+            frame["delta"] = {
+                "request_id": event["request_id"],
+                "kind": payload.get("kind") or "text",
+                "index": _optional_int(payload.get("index"), 0) or 0,
+                "delta": payload.get("delta") or "",
+                "seq": event["seq"],
+            }
+        else:
+            step = dict(payload)
+            step.setdefault("request_id", event["request_id"])
+            frame["step"] = step
+        return frame
+    frame["request"] = slim_request(store.get_request(event["request_id"]))
+    if event_type == "request.updated":
+        frame["span"] = _span_delta(store, payload)
+    return frame
+
+
+def build_trajectory(store: AuditStore, request_id: str) -> dict[str, Any] | None:
+    request = store.get_request(request_id)
+    if request is None:
+        return None
+    spans = store.get_spans(str(request.get("trace_id") or ""))
+    payload = build_trajectory_response(
+        request, spans, request.get("input_messages_json")
+    )
+    # 概览条的 actual 投影要用服务端时间画运行中步骤的右边界；浏览器的
+    # Date.now() 与服务端 t0 / t1 不可比。
+    payload["server_time"] = time.time()
+    return payload
 
 
 def build_detail(store: AuditStore, request_id: str) -> dict[str, Any] | None:
@@ -146,12 +302,7 @@ def iter_event_payloads(
     while True:
         for event in store.events_after(last_seq):
             last_seq = event["seq"]
-            request = store.get_request(event["request_id"])
-            yield {
-                "seq": event["seq"],
-                "event": event["type"],
-                "request": request,
-            }
+            yield event_frame(store, event)
             emitted += 1
             if max_events is not None and emitted >= max_events:
                 return
@@ -226,6 +377,7 @@ def _handler_factory(store: AuditStore) -> type[BaseHTTPRequestHandler]:
                             limit=_optional_int(_first(query, "limit"), 50),
                             offset=_optional_int(_first(query, "offset"), 0),
                             player=_first(query, "player"),
+                            query=_first(query, "q"),
                         )
                     )
                     return
@@ -243,24 +395,31 @@ def _handler_factory(store: AuditStore) -> type[BaseHTTPRequestHandler]:
                         {
                             "session": session,
                             "turns": store.get_session_turns(player, conversation),
+                            # 与 trajectory 一致：服务端时间，概览条据此画右边界。
+                            "server_time": time.time(),
                         }
                     )
                     return
                 if path == "/api/requests":
-                    self._json(
-                        store.list_requests(
-                            limit=_optional_int(_first(query, "limit"), 50),
-                            offset=_optional_int(_first(query, "offset"), 0),
-                            player=_first(query, "player"),
-                            status=_first(query, "status"),
-                            provider=_first(query, "provider"),
-                            query=_first(query, "q"),
-                            min_duration_ms=_optional_float(_first(query, "min_duration_ms")),
-                            max_duration_ms=_optional_float(_first(query, "max_duration_ms")),
-                            since=_optional_float(_first(query, "since")),
-                            until=_optional_float(_first(query, "until")),
-                        )
+                    listing = store.list_requests(
+                        limit=_optional_int(_first(query, "limit"), 50),
+                        offset=_optional_int(_first(query, "offset"), 0),
+                        player=_first(query, "player"),
+                        conversation=_first(query, "conversation"),
+                        status=_first(query, "status"),
+                        provider=_first(query, "provider"),
+                        query=_first(query, "q"),
+                        min_duration_ms=_optional_float(_first(query, "min_duration_ms")),
+                        max_duration_ms=_optional_float(_first(query, "max_duration_ms")),
+                        since=_optional_float(_first(query, "since")),
+                        until=_optional_float(_first(query, "until")),
                     )
+                    # 列表用精简行：与 types.ts 的 RequestRecord 一致，避免
+                    # 50 行 × 72k 字符的 messages / attributes 撑爆响应。
+                    listing["items"] = [
+                        slim_request(item) for item in listing["items"]
+                    ]
+                    self._json(listing)
                     return
                 if path == "/api/events":
                     last = _optional_int(
@@ -283,6 +442,13 @@ def _handler_factory(store: AuditStore) -> type[BaseHTTPRequestHandler]:
                             self._error(404, "request not found")
                         else:
                             self._json(detail)
+                        return
+                    if len(segments) == 4 and segments[3] == "trajectory":
+                        trajectory = build_trajectory(store, request_id)
+                        if trajectory is None:
+                            self._error(404, "request not found")
+                        else:
+                            self._json(trajectory)
                         return
                     if len(segments) == 4 and segments[3] == "spans":
                         request = store.get_request(request_id)
@@ -330,11 +496,7 @@ def _handler_factory(store: AuditStore) -> type[BaseHTTPRequestHandler]:
                 while True:
                     for event in store.events_after(last_seq):
                         last_seq = event["seq"]
-                        payload = {
-                            "seq": event["seq"],
-                            "event": event["type"],
-                            "request": store.get_request(event["request_id"]),
-                        }
+                        payload = event_frame(store, event)
                         self._chunk(
                             f"id: {event['seq']}\n"
                             f"data: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n"
@@ -380,4 +542,11 @@ def create_server(
     return server
 
 
-__all__ = ["build_detail", "create_server", "iter_event_payloads"]
+__all__ = [
+    "build_detail",
+    "build_trajectory",
+    "create_server",
+    "event_frame",
+    "iter_event_payloads",
+    "slim_request",
+]

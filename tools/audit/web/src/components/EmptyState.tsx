@@ -1,30 +1,14 @@
-import { Empty } from "antd";
-import type { ReactNode } from "react";
-
 interface EmptyStateProps {
   title: string;
-  description?: ReactNode;
-  children?: ReactNode;
+  hint?: string;
 }
 
-export function EmptyState({ title, description, children }: EmptyStateProps) {
+/** 列表 / 详情的空态与加载态。 */
+export function EmptyState({ title, hint }: EmptyStateProps) {
   return (
-    <div className="empty-pane">
-      <Empty
-        image={Empty.PRESENTED_IMAGE_SIMPLE}
-        description={
-          <div className="empty-copy">
-            <div className="empty-title">{title}</div>
-            {description ? <div className="empty-desc">{description}</div> : null}
-          </div>
-        }
-      >
-        {children}
-      </Empty>
+    <div className="audit-empty audit-empty--block">
+      <div className="audit-empty__title">{title}</div>
+      {hint ? <div className="audit-empty__hint">{hint}</div> : null}
     </div>
   );
-}
-
-export function HintBox({ children }: { children: ReactNode }) {
-  return <div className="hint-box">{children}</div>;
 }

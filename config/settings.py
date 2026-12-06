@@ -419,6 +419,7 @@ SUPPORTED_COMMAND_TYPES = frozenset(
         "conversation.resume",
         "conversation.list",
         "switch_model",
+        "stop",
         "help",
     }
 )
@@ -517,6 +518,13 @@ def _default_command_tree() -> dict[str, CommandNode]:
             type="switch_model",
             description="切换 provider 实例",
             usage="<实例名|list>",
+        ),
+        "stop": CommandNode(
+            # 带 ``#`` 前缀：SDK 的命令解析是整词前缀匹配，裸 ``stop`` / ``停止``
+            # 会把玩家正常聊天里的这两个词当成命令吞掉。
+            aliases=["#stop", "#停止"],
+            type="stop",
+            description="停止当前正在运行的请求",
         ),
         "help": CommandNode(
             aliases=["帮助"],

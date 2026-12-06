@@ -1,0 +1,308 @@
+/*
+ * 右侧 inspector 面板（src/components/inspector/*）。
+ * 颜色 / 间距 / 圆角 / 阴影 / 动效曲线与时长全部取自 styles/tokens.css，不写裸色值。
+ * 动效严格按 design.md §7：tab 切换、hover 不做动画；换步骤只做一次 opacity 淡入；
+ * 覆盖层才做位移（--ease-drawer）与遮罩淡入。
+ */
+
+.audit-insp {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  color: var(--text);
+}
+
+/* ── 窄屏覆盖层 ─────────────────────────────────────────────────────── */
+
+.audit-insp--overlay {
+  position: fixed;
+  top: var(--topbar-h);
+  right: 0;
+  bottom: 0;
+  z-index: var(--z-overlay);
+  width: min(var(--insp-w), 92vw);
+  box-shadow: var(--shadow-overlay);
+  transform: translateX(100%);
+  visibility: hidden;
+  transition:
+    transform var(--dur-base) var(--ease-drawer),
+    visibility 0s linear var(--dur-base);
+}
+
+.audit-insp--overlay.is-open {
+  transform: none;
+  visibility: visible;
+  transition:
+    transform var(--dur-base) var(--ease-drawer),
+    visibility 0s linear;
+}
+
+.audit-insp-scrim {
+  position: fixed;
+  top: var(--topbar-h);
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: calc(var(--z-overlay) - 1);
+  background: color-mix(in srgb, var(--text) 32%, transparent);
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity var(--dur-base) var(--ease-out),
+    visibility 0s linear var(--dur-base);
+}
+
+.audit-insp-scrim.is-open {
+  opacity: 1;
+  visibility: visible;
+  transition:
+    opacity var(--dur-base) var(--ease-out),
+    visibility 0s linear;
+}
+
+/* ── 头部 ───────────────────────────────────────────────────────────── */
+
+.audit-insp-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 9px 12px 9px 14px;
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+
+.audit-insp-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.audit-insp-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-md);
+  color: var(--text-3);
+}
+
+/* 窄屏：标题在 kind 标签右侧换行，不被长 ID 挤成省略号 */
+.audit-insp--overlay .audit-insp-head {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.audit-insp--overlay .audit-insp-title {
+  flex: 1 1 180px;
+}
+
+/* ── tab 条：瞬时切换，无动画 ───────────────────────────────────────── */
+
+.audit-insp-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border);
+  flex: none;
+  overflow-x: auto;
+}
+
+.audit-insp-tab {
+  padding: 7px 9px;
+  font-size: 12px;
+  color: var(--text-2);
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  white-space: nowrap;
+}
+
+.audit-insp-tab[aria-selected="true"] {
+  color: var(--text);
+  border-bottom-color: var(--brand);
+}
+
+/* ── 内容区 ─────────────────────────────────────────────────────────── */
+
+.audit-insp-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 14px 24px;
+}
+
+/* 换步骤时的一次淡入：只动 opacity。tab 切换不换 key，所以不重放。 */
+.audit-insp-fade {
+  animation: audit-insp-fade var(--dur-fast) var(--ease-out) both;
+}
+
+@keyframes audit-insp-fade {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+.audit-insp-sec + .audit-insp-sec,
+.audit-insp-kv + .audit-insp-sec {
+  margin-top: 14px;
+}
+
+.audit-insp-h {
+  margin: 0 0 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.audit-insp-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+/* ── 键值表：值一律等宽 ─────────────────────────────────────────────── */
+
+.audit-insp-kv {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr);
+  gap: 5px 10px;
+  margin: 0;
+  font-size: 12px;
+}
+
+.audit-insp-kv dt {
+  color: var(--text-3);
+}
+
+.audit-insp-kv dd {
+  margin: 0;
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+/* 窄屏：长 ID 整行排（label 在上、值在下），不切成两三行碎片 */
+.audit-insp--overlay .audit-insp-kv {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+}
+
+.audit-insp--overlay .audit-insp-kv dd {
+  margin-bottom: 4px;
+}
+
+.audit-insp-kv dd.is-ok {
+  color: var(--user);
+}
+
+.audit-insp-kv dd.is-error {
+  color: var(--error);
+}
+
+.audit-insp-kv dd.is-running {
+  color: var(--brand);
+}
+
+.audit-insp-kv dd.is-muted,
+.audit-insp-kv dd .is-muted {
+  color: var(--text-3);
+}
+
+/* ── 正文 / 堆栈 / Raw ──────────────────────────────────────────────── */
+
+.audit-prose {
+  font-size: 13px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.audit-insp-stack {
+  margin: 0;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font: 11.5px/1.6 var(--mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: auto;
+}
+
+/* 复制按钮放在块上方右对齐，不盖住 JSON 第一行（长 URL / 长 ID 会撞）。 */
+.audit-insp-raw-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 6px;
+}
+
+/* ── 空态 ───────────────────────────────────────────────────────────── */
+
+.audit-insp-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  text-align: center;
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.audit-insp-empty p {
+  margin: 0;
+}
+
+.audit-insp-empty-keys {
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+/* ── hover：触屏门控，无动画 ─────────────────────────────────────────── */
+
+@media (hover: hover) and (pointer: fine) {
+  .audit-insp-close:hover {
+    color: var(--text);
+    background: var(--surface-2);
+  }
+
+  .audit-insp-tab:hover {
+    color: var(--text);
+  }
+}
+
+/* ── 减少动效：保留透明度，去掉位移 ─────────────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  .audit-insp--overlay {
+    transform: none;
+    opacity: 0;
+    transition:
+      opacity var(--dur-base) var(--ease-out),
+      visibility 0s linear var(--dur-base);
+  }
+
+  .audit-insp--overlay.is-open {
+    opacity: 1;
+    transition:
+      opacity var(--dur-base) var(--ease-out),
+      visibility 0s linear;
+  }
+}

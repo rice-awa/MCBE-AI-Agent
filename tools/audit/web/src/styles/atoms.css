@@ -1,0 +1,215 @@
+/*
+ * 共享原子组件样式（src/components/atoms/*）。任何组件要用 kind 标签 / 状态点 /
+ * JSON 块 / 复制按钮，都用这里的类，不要另写一份。
+ */
+
+.audit-mono {
+  font-family: var(--mono);
+}
+
+/* ── KindTag ─────────────────────────────────────────────────────────── */
+.audit-kind {
+  display: inline-block;
+  font: 600 10px/18px var(--mono);
+  letter-spacing: 0.06em;
+  text-align: center;
+  border-radius: var(--radius-sm);
+  padding: 0 6px;
+  white-space: nowrap;
+  color: var(--text-2);
+  background: var(--surface-3);
+}
+
+.audit-kind--user {
+  color: var(--user);
+  background: var(--user-soft);
+}
+
+.audit-kind--model,
+.audit-kind--answer {
+  color: var(--brand);
+  background: var(--brand-soft);
+}
+
+.audit-kind--tool,
+.audit-kind--sub {
+  color: var(--tool);
+  background: var(--tool-soft);
+}
+
+.audit-kind--think {
+  color: var(--think);
+  background: var(--think-soft);
+}
+
+.audit-kind--error {
+  color: var(--error);
+  background: var(--error-soft);
+}
+
+/* 运行中：只做透明度呼吸，不动布局 */
+.audit-kind--pulsing {
+  animation: audit-breathe 1.4s var(--ease-in-out) infinite;
+}
+
+/* ── StatusDot ───────────────────────────────────────────────────────── */
+.audit-dot {
+  position: relative;
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-round);
+  background: var(--user);
+  flex: none;
+}
+
+.audit-dot--error {
+  background: var(--error);
+}
+
+.audit-dot--running {
+  background: var(--brand);
+}
+
+/* 脉动环走 transform + opacity，不触发重排 */
+.audit-dot--running::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-round);
+  background: currentColor;
+  color: var(--brand);
+  animation: audit-ring 1.6s var(--ease-out) infinite;
+}
+
+/* ── Duration ────────────────────────────────────────────────────────── */
+.audit-dur {
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+
+.audit-dur--pending {
+  color: var(--text-3);
+}
+
+/* ── JsonBlock ───────────────────────────────────────────────────────── */
+.audit-json {
+  margin: 0;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  overflow: auto;
+  font: 11.5px/1.6 var(--mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+}
+
+.audit-json .jk {
+  color: var(--brand);
+}
+
+.audit-json .js {
+  color: var(--user);
+}
+
+.audit-json .jn {
+  color: var(--tool);
+}
+
+.audit-json .jb {
+  color: var(--think);
+}
+
+/* ── CopyButton ──────────────────────────────────────────────────────── */
+.audit-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.audit-copy--done {
+  color: var(--user);
+  border-color: var(--user-soft);
+  background: var(--user-soft);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .audit-copy:hover {
+    color: var(--text);
+    background: var(--surface-2);
+  }
+}
+
+/* ── keyframes ───────────────────────────────────────────────────────── */
+@keyframes audit-breathe {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@keyframes audit-ring {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(2.6);
+    opacity: 0;
+  }
+}
+
+/* 新行进入 / 新请求高亮：只动 opacity，由组件用 ::after 承载底色 */
+@keyframes audit-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes audit-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 减少动效：保留透明度变化，去掉位移与持续脉动 */
+@media (prefers-reduced-motion: reduce) {
+  .audit-kind--pulsing,
+  .audit-dot--running::after {
+    animation: none;
+  }
+
+  .audit-dot--running::after {
+    opacity: 0.35;
+    transform: scale(1.8);
+  }
+
+  @keyframes audit-enter {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+}

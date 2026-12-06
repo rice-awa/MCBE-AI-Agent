@@ -224,6 +224,10 @@ def test_list_sessions_groups_aggregates_and_titles(tmp_path: Path) -> None:
         # 最早一条非空 input_preview 才是标题（r1 预览为空）。
         assert steve["title"] == "第一句"
         assert steve["turn_count"] == 3
+        assert steve["running_count"] == 0
+        # Alex 的 c2 里还有一条 running：会话列表要能直接看出「这个会话在跑」。
+        assert by_key[("Alex", "c2")]["running_count"] == 1
+        assert store.get_session("Alex", "c2")["running_count"] == 1
         assert steve["ok_count"] == 2
         assert steve["error_count"] == 1
         assert steve["input_tokens"] == 17
@@ -340,6 +344,155 @@ def test_get_session_and_turns_order_previews_and_default_group(
         store.close()
 
 
+def test_list_sessions_search_matches_turn_content(tmp_path: Path) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    try:
+        _seed_session_requests(store)
+
+        by_player = store.list_sessions(query="Alex")
+        assert by_player["total"] == 1
+        assert [item["player"] for item in by_player["items"]] == ["Alex"]
+
+        # 命中会话内**任意一轮**的 output_text（不是标题）。
+        by_output = store.list_sessions(query="失败：请求超时")
+        assert by_output["total"] == 1
+        assert by_output["items"][0]["player"] == "Steve"
+        assert by_output["items"][0]["conversation"] == "c1"
+        # 汇总是整会话的，不受搜索影响。
+        assert by_output["items"][0]["turn_count"] == 3
+
+        by_conversation = store.list_sessions(query="c-测试")
+        assert [item["player"] for item in by_conversation["items"]] == ["小明"]
+
+        by_title = store.list_sessions(query="第一句")
+        assert [(item["player"], item["conversation"]) for item in by_title["items"]] == [
+            ("Steve", "c1")
+        ]
+
+        # 搜索与玩家过滤是 AND 关系。
+        combined = store.list_sessions(player="Steve", query="第一句")
+        assert combined["total"] == 1
+        assert store.list_sessions(player="Alex", query="第一句")["total"] == 0
+
+        assert store.list_sessions(query="不存在的内容")["items"] == []
+        # 空白查询等价于不搜。
+        assert store.list_sessions(query="   ")["total"] == 4
+    finally:
+        store.close()
+
+
+def test_session_summary_reports_running_count(tmp_path: Path) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    try:
+        # 一个还在运行的会话 + 一个已结束的会话。
+        store.upsert_request(
+            "run-1",
+            {
+                "trace_id": "t-run-1",
+                "player": "Steve",
+                "conversation": "c-live",
+                "status": "running",
+                "started_at": 100.0,
+            },
+        )
+        store.upsert_request(
+            "done-1",
+            {
+                "trace_id": "t-done-1",
+                "player": "Alex",
+                "conversation": "c-done",
+                "status": "ok",
+                "started_at": 200.0,
+            },
+        )
+
+        listing = store.list_sessions()
+        by_key = {
+            (item["player"], item["conversation"]): item for item in listing["items"]
+        }
+        assert by_key[("Steve", "c-live")]["running_count"] == 1
+        assert by_key[("Alex", "c-done")]["running_count"] == 0
+
+        # 单会话详情与列表同源。
+        assert store.get_session("Steve", "c-live")["running_count"] == 1
+        assert store.get_session("Alex", "c-done")["running_count"] == 0
+
+        # 既有键保持不变。
+        assert set(by_key[("Steve", "c-live")]) == {
+            "player",
+            "conversation",
+            "title",
+            "turn_count",
+            "first_activity_at",
+            "last_activity_at",
+            "ok_count",
+            "error_count",
+            "running_count",
+            "input_tokens",
+            "output_tokens",
+        }
+    finally:
+        store.close()
+
+
+def test_list_requests_filters_by_conversation(tmp_path: Path) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    try:
+        _seed_session_requests(store)
+        store.upsert_request(
+            "r-literal",
+            {
+                "trace_id": "t-literal",
+                "player": "Steve",
+                "conversation": "(default)",
+                "status": "ok",
+                "started_at": 70.0,
+            },
+        )
+
+        c1 = store.list_requests(conversation="c1")
+        assert [item["id"] for item in c1["items"]] == ["r2", "r3", "r1"]
+
+        default = store.list_requests(conversation="(default)")
+        assert [item["id"] for item in default["items"]] == ["r-literal", "r4"]
+
+        assert store.list_requests(conversation="missing")["total"] == 0
+        # conversation 与 player / status 组合是 AND。
+        combined = store.list_requests(player="Steve", conversation="c1", status="error")
+        assert [item["id"] for item in combined["items"]] == ["r2"]
+    finally:
+        store.close()
+
+
+def test_get_span_returns_single_row(tmp_path: Path) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    try:
+        store.upsert_span(
+            {
+                "trace_id": "t",
+                "span_id": "s",
+                "request_id": "r",
+                "parent_id": None,
+                "name": "chat",
+                "kind": "INTERNAL",
+                "scope": "pydantic-ai",
+                "operation": "chat",
+                "status": "UNSET",
+                "start_ns": 1,
+                "end_ns": 2,
+                "attributes_json": '{"gen_ai.request.model": "m"}',
+                "events_json": "[]",
+            }
+        )
+        span = store.get_span("t", "s")
+        assert span is not None
+        assert span["attributes"]["gen_ai.request.model"] == "m"
+        assert store.get_span("t", "missing") is None
+        assert store.get_span("", "s") is None
+    finally:
+        store.close()
+
+
 def test_events_after_cursor_and_attach_spans(tmp_path: Path) -> None:
     store = AuditStore(tmp_path / "audit.sqlite3")
     try:
@@ -374,5 +527,56 @@ def test_events_after_cursor_and_attach_spans(tmp_path: Path) -> None:
         assert remaining[0]["type"] == "request.finished"
         assert remaining[0]["payload"] == {"n": 2}
         assert store.get_request("r")["updated_seq"] == second
+    finally:
+        store.close()
+
+
+def test_span_export_cannot_overwrite_host_terminal_error(tmp_path: Path) -> None:
+    """根 span 晚到时不得把宿主的语义错误码改写成 OTel 异常类名。"""
+
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    try:
+        store.upsert_request(
+            "r-stop",
+            {
+                "trace_id": "t-stop",
+                "player": "Steve",
+                "conversation": "c1",
+                "status": "error",
+                "error_code": "CANCELLED",
+                "error_message": "本次请求已取消",
+            },
+        )
+        # BatchSpanProcessor ~250ms 后导出根 span：status 仍是 error，但带的是异常类名
+        # 与未脱敏的原始消息。
+        store.upsert_request(
+            "r-stop",
+            {
+                "status": "error",
+                "error_code": "asyncio.exceptions.CancelledError",
+                "error_message": "raw exception text with /home/user paths",
+                "ended_at": 200.0,
+                "duration_ms": 1_000.0,
+            },
+        )
+
+        row = store.get_request("r-stop")
+        assert row["error_code"] == "CANCELLED"
+        assert row["error_message"] == "本次请求已取消"
+        # 终态行的其他字段照常更新。
+        assert row["ended_at"] == 200.0
+        assert row["duration_ms"] == 1_000.0
+
+        # 宿主没写错误码（只有 span 报错）时，span 仍然可以写。
+        store.upsert_request("r-span", {"trace_id": "t-span", "status": "running"})
+        store.upsert_request(
+            "r-span",
+            {
+                "status": "error",
+                "error_code": "asyncio.exceptions.CancelledError",
+                "error_message": "raw",
+            },
+        )
+        assert store.get_request("r-span")["error_code"] == "asyncio.exceptions.CancelledError"
     finally:
         store.close()

@@ -147,6 +147,11 @@
         "description": "切换 provider 实例",
         "usage": "<实例名|list>"
       },
+      "stop": {
+        "aliases": ["#stop", "#停止"],
+        "type": "stop",
+        "description": "停止当前正在运行的请求"
+      },
       "help": {
         "aliases": ["帮助"],
         "type": "help",

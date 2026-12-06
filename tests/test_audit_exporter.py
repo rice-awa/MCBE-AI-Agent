@@ -76,6 +76,7 @@ def make_spans(*, success: bool = True) -> list[ReadableSpan]:
             tool.set_attribute("gen_ai.operation.name", "execute_tool")
             tool.set_attribute("gen_ai.agent.call.id", "req-1")
             tool.set_attribute("gen_ai.tool.name", "get_player_snapshot")
+            tool.set_attribute("gen_ai.tool.call.id", "call_1")
             tool.set_attribute("gen_ai.tool.call.arguments", "{}")
             tool.set_attribute(
                 "gen_ai.tool.call.result",
@@ -150,6 +151,68 @@ def test_exporter_is_idempotent(tmp_path: Path) -> None:
         assert second is not None and first is not None
         assert second["span_count"] == first["span_count"] == 3
         assert len(store.get_spans(first["trace_id"])) == 3
+    finally:
+        store.close()
+
+
+def test_child_span_cannot_overwrite_root_messages_or_started_at(tmp_path: Path) -> None:
+    """导出顺序不能影响轨迹：messages / started_at 只由根 span 写。"""
+
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    try:
+        spans = make_spans()
+        root = next(span for span in spans if span.name.startswith("invoke_agent"))
+        children = [span for span in spans if span is not root]
+
+        exporter = AuditSpanExporter(store)
+        exporter.export([root])
+        after_root = store.get_request("req-1")
+        assert after_root is not None
+        started_at = after_root["started_at"]
+        messages = after_root["input_messages_json"]
+        assert messages is not None and messages[0]["role"] == "user"
+
+        # 子 span 晚于根 span 导出（chat span 带 gen_ai.input.messages，
+        # tool span 的 start_time 更晚）。
+        exporter.export(children)
+        after_children = store.get_request("req-1")
+        assert after_children is not None
+        assert after_children["started_at"] == started_at
+        assert after_children["input_messages_json"] == messages
+        assert after_children["input_preview"] == "我现在在哪里？"
+        # 根 span 写过的终态字段也不被子 span 降级。
+        assert after_children["status"] == "ok"
+    finally:
+        store.close()
+
+
+def test_request_updated_event_carries_span_delta(tmp_path: Path) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    try:
+        ingest_spans(store, make_spans())
+        events = store.events_after(0)
+
+        tool_event = next(
+            event
+            for event in events
+            if event["type"] == "request.updated"
+            and event["payload"].get("operation") == "execute_tool"
+        )
+        payload = tool_event["payload"]
+        assert payload["span_id"]
+        assert payload["name"] == "execute_tool get_player_snapshot"
+        assert payload["parent_id"]
+        assert payload["status"] == "UNSET"
+        assert payload["start_ns"] > 0
+        assert payload["end_ns"] >= payload["start_ns"]
+        assert payload["scope"] == "pydantic-ai"
+        # call_id 让前端把 span 增量并回 step.tool_started 产生的运行中行。
+        assert payload["call_id"] == "call_1"
+
+        root_event = next(
+            event for event in events if event["payload"].get("root") is True
+        )
+        assert root_event["type"] == "request.finished"
     finally:
         store.close()
 

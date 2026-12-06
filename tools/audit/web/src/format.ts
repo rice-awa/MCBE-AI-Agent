@@ -1,149 +1,100 @@
-import type { RequestStatus, SpanRecord } from "./api";
+/**
+ * 纯格式化函数，无依赖。组件之间共用——不要在组件里重复实现同一套。
+ */
+import type { StepKind, TrajectoryStep, TurnStatus } from "./types";
 
-export const STATUS_LABEL: Record<string, string> = {
-  ok: "成功",
-  error: "失败",
-  running: "运行中",
-  incomplete: "未完成",
-};
-
-export const OP_LABEL: Record<string, string> = {
-  invoke_agent: "agent",
-  chat: "chat",
-  execute_tool: "tool",
-};
-
-export type StatusTone = "ok" | "error" | "running" | "incomplete" | "default";
-
-export function statusLabel(status: RequestStatus | null | undefined): string {
-  if (!status) return "未知";
-  return STATUS_LABEL[status] ?? status;
-}
-
-export function statusTone(status: RequestStatus | null | undefined): StatusTone {
-  if (status === "ok" || status === "error" || status === "running" || status === "incomplete") {
-    return status;
-  }
-  return "default";
-}
-
-// Ant Design Tag/Badge colour names.
-export function statusColor(status: RequestStatus | null | undefined): string {
-  switch (status) {
-    case "ok":
-      return "success";
-    case "error":
-      return "error";
-    case "running":
-      return "processing";
-    case "incomplete":
-      return "warning";
-    default:
-      return "default";
-  }
-}
-
-export function statusBadge(status: RequestStatus | null | undefined): "success" | "error" | "processing" | "warning" | "default" {
-  switch (status) {
-    case "ok":
-      return "success";
-    case "error":
-      return "error";
-    case "running":
-      return "processing";
-    case "incomplete":
-      return "warning";
-    default:
-      return "default";
-  }
-}
-
-export function timelineColor(status: RequestStatus | null | undefined): "green" | "red" | "blue" | "gray" {
-  switch (status) {
-    case "ok":
-      return "green";
-    case "error":
-      return "red";
-    case "running":
-      return "blue";
-    default:
-      return "gray";
-  }
-}
-
-const timeFormatter = new Intl.DateTimeFormat("zh-CN", {
-  hour12: false,
-  hour: "2-digit",
-  minute: "2-digit",
-  second: "2-digit",
-});
-
-const dateTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  second: "2-digit",
-  hour12: false,
-});
-
+/** 毫秒 → `18ms` / `1.42s`。null / undefined → `—`（运行中；不要伪造耗时）。 */
 export function fmtDuration(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined) return "—";
-  const value = Number(ms);
-  if (!Number.isFinite(value)) return "—";
-  if (value < 1) return `${Math.round(value * 1000)} µs`;
-  if (value < 1000) return `${value < 10 ? value.toFixed(2) : value.toFixed(1)} ms`;
-  return `${(value / 1000).toFixed(2)} s`;
+  if (ms == null || Number.isNaN(ms)) return "—";
+  if (ms < 1) return "<1ms";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(2)}s`;
 }
 
-export function fmtNumber(value: number | null | undefined): string {
-  const number = Number(value ?? 0);
-  if (!Number.isFinite(number)) return "0";
-  if (number >= 1_000_000) return `${(number / 1_000_000).toFixed(2)}M`;
-  if (number >= 1_000) return `${(number / 1_000).toFixed(1)}k`;
-  return String(number);
+/** 秒 → `0.42s`。 */
+export function fmtSeconds(sec: number | null | undefined): string {
+  if (sec == null || Number.isNaN(sec)) return "—";
+  return `${sec.toFixed(2)}s`;
 }
 
-export function fmtTime(seconds: number | null | undefined): string {
-  if (!seconds) return "—";
-  return timeFormatter.format(new Date(Number(seconds) * 1000));
+/** token 数 → `96` / `3.2k`。 */
+export function fmtTokens(n: number | null | undefined): string {
+  if (n == null || Number.isNaN(n)) return "—";
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(n);
 }
 
-export function fmtDateTime(seconds: number | null | undefined): string {
-  if (!seconds) return "—";
-  return dateTimeFormatter.format(new Date(Number(seconds) * 1000));
+const pad2 = (n: number) => String(n).padStart(2, "0");
+const pad3 = (n: number) => String(n).padStart(3, "0");
+
+/** epoch 秒 → `09:42:13`（可选毫秒）。 */
+export function fmtClock(epochSec: number | null | undefined, withMs = false): string {
+  if (epochSec == null) return "—";
+  const d = new Date(epochSec * 1000);
+  const base = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  return withMs ? `${base}.${pad3(d.getMilliseconds())}` : base;
 }
 
-export function fmtRelative(seconds: number | null | undefined): string {
-  if (!seconds) return "";
-  const diff = Date.now() / 1000 - Number(seconds);
-  if (diff < 45) return "刚刚";
-  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
-  return `${Math.floor(diff / 86400)} 天前`;
+/** epoch 秒 → `刚刚` / `3 分钟前` / `2 小时前`。`nowSec` 可注入，便于测试与 harness 复现。 */
+export function fmtAgo(epochSec: number | null | undefined, nowSec = Date.now() / 1000): string {
+  if (epochSec == null) return "—";
+  const min = Math.max(0, Math.round((nowSec - epochSec) / 60));
+  if (min < 1) return "刚刚";
+  if (min < 60) return `${min} 分钟前`;
+  const hours = Math.round(min / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  return `${Math.round(hours / 24)} 天前`;
 }
 
-export function prettyJson(value: unknown): string {
+/** 单行 JSON，用于账本行的参数 / 结果预览（CSS 负责省略号）。 */
+export function compactJson(value: unknown): string {
+  if (value === undefined) return "";
   try {
-    return JSON.stringify(value, null, 2);
+    const s = JSON.stringify(value);
+    return s === undefined ? String(value) : s;
   } catch {
     return String(value);
   }
 }
 
-export function prettyValue(value: unknown): string {
-  if (value === null || value === undefined) return "—";
-  if (typeof value === "string") return value;
-  return prettyJson(value);
+/** 2 空格缩进 JSON，用于 inspector。 */
+export function prettyJson(value: unknown): string {
+  if (value === undefined) return "";
+  try {
+    const s = JSON.stringify(value, null, 2);
+    return s === undefined ? String(value) : s;
+  } catch {
+    return String(value);
+  }
 }
 
-export type WaterfallClass = "invoke" | "chat" | "tool" | "other" | "error";
+export const STEP_LABEL: Record<StepKind, string> = {
+  user: "USER",
+  model: "MODEL",
+  think: "THINK",
+  tool: "TOOL",
+  sub: "SUB",
+  answer: "ANSWER",
+  error: "ERROR",
+};
 
-export function waterfallClass(span: SpanRecord): WaterfallClass {
-  if (span.status === "ERROR") return "error";
-  if (span.operation === "invoke_agent") return "invoke";
-  if (span.operation === "chat") return "chat";
-  if (span.operation === "execute_tool") return "tool";
-  return "other";
+export const TURN_STATUS_LABEL: Record<TurnStatus, string> = {
+  running: "RUNNING",
+  ok: "OK",
+  error: "ERROR",
+  incomplete: "INCOMPLETE",
+};
+
+/** 账本行内容用的单行文本（给搜索 / 无障碍 / harness 断言用，不用于渲染）。 */
+export function stepSearchText(step: TrajectoryStep): string {
+  const parts: string[] = [step.kind];
+  if (step.text) parts.push(step.text);
+  if (step.model) parts.push(step.model);
+  if (step.tool) parts.push(step.tool);
+  if (step.tool_names?.length) parts.push(...step.tool_names);
+  if (step.code) parts.push(step.code);
+  if (step.message) parts.push(step.message);
+  if (step.args !== undefined) parts.push(compactJson(step.args));
+  if (step.result !== undefined) parts.push(compactJson(step.result));
+  return parts.join(" ").toLowerCase();
 }

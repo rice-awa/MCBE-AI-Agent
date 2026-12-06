@@ -46,3 +46,6 @@ MCBE-AI-Agent-addon/GPTaddon.1.21.23(old)/
 # ── 操作系统杂项 ────────────────────────────────────────────
 .DS_Store
 Thumbs.db
+
+# playwright-cli 会话产物
+.playwright-cli/

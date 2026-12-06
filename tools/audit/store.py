@@ -146,6 +146,7 @@ aggregated AS (
         MAX(activity_at) AS last_activity_at,
         COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0) AS ok_count,
         COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) AS error_count,
+        COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0) AS running_count,
         COALESCE(SUM(input_tokens), 0) AS input_tokens,
         COALESCE(SUM(output_tokens), 0) AS output_tokens
     FROM base
@@ -171,6 +172,7 @@ SELECT
     a.last_activity_at AS last_activity_at,
     a.ok_count AS ok_count,
     a.error_count AS error_count,
+    a.running_count AS running_count,
     a.input_tokens AS input_tokens,
     a.output_tokens AS output_tokens,
     p.input_preview AS title_preview
@@ -293,6 +295,14 @@ class AuditStore:
             values = dict(_DEFAULT_REQUEST)
             if row is not None:
                 values.update(dict(row))
+            # 判定只看**已落库**的那一行，不能看循环里逐步更新的 values：同一次
+            # upsert 先写 status=error 再写 error_code / error_message 时，后者会被
+            # 自己刚写的终态挡掉。
+            existing_terminal_error = (
+                row is not None
+                and row["status"] in _TERMINAL_STATUSES
+                and bool(row["error_code"])
+            )
             for key, value in updates.items():
                 if value is None and values.get(key) not in (None, ""):
                     continue
@@ -301,6 +311,14 @@ class AuditStore:
                     and values.get("status") in _TERMINAL_STATUSES
                     and value not in _TERMINAL_STATUSES
                 ):
+                    continue
+                # 宿主在 ``_run`` 里同步写了脱敏后的语义错误码（CANCELLED /
+                # TIMEOUT / USAGE_LIMIT / LLM_ERROR），根 span 要等
+                # BatchSpanProcessor（~250ms）才导出，带的是 OTel 异常类名与原始消息。
+                # 终态行上的 error_code / error_message 不允许被 span 覆盖，否则
+                # 「玩家主动停止」会被改写成 ``asyncio.exceptions.CancelledError``，
+                # 原始异常消息也会绕过 sanitize_error 落库。
+                if key in ("error_code", "error_message") and existing_terminal_error:
                     continue
                 values[key] = value
             values["trace_id"] = values.get("trace_id") or ""
@@ -480,6 +498,18 @@ class AuditStore:
             ).fetchall()
         return [_span_row(row) for row in rows]
 
+    def get_span(self, trace_id: str, span_id: str) -> dict[str, Any] | None:
+        """单条 span；SSE 回放旧事件（payload 里没有完整增量）时补齐用。"""
+
+        if not trace_id or not span_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM spans WHERE trace_id = ? AND span_id = ?",
+                (trace_id, span_id),
+            ).fetchone()
+        return _span_row(row) if row is not None else None
+
     def get_events(self, request_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -503,6 +533,7 @@ class AuditStore:
         limit: int = 50,
         offset: int = 0,
         player: str | None = None,
+        conversation: str | None = None,
         status: str | None = None,
         provider: str | None = None,
         query: str | None = None,
@@ -516,6 +547,17 @@ class AuditStore:
         if player:
             where.append("player = ?")
             params.append(player)
+        if conversation:
+            # 与会话聚合一致：空 / NULL / 字面量 ``(default)`` 归入同一个默认分组。
+            if normalize_conversation(conversation) == DEFAULT_CONVERSATION_KEY:
+                where.append(
+                    "(conversation IS NULL OR conversation = '' "
+                    "OR conversation = ?)"
+                )
+                params.append(DEFAULT_CONVERSATION_KEY)
+            else:
+                where.append("conversation = ?")
+                params.append(conversation)
         if status:
             where.append("status = ?")
             params.append(status)
@@ -570,39 +612,32 @@ class AuditStore:
         limit: int = DEFAULT_SESSION_LIMIT,
         offset: int = 0,
         player: str | None = None,
+        query: str | None = None,
     ) -> dict[str, Any]:
         """按 ``(player, conversation)`` 聚合请求，返回会话列表。
 
         - 归并依据现有 ``requests`` 行，不新增表或迁移。
         - 同一会话的多轮仍各自是独立请求/trace；这里只提供会话级汇总。
         - 空 / NULL conversation 统一归入 ``(default)`` 分组。
+        - ``query`` 匹配 player / conversation / 标题，以及该会话**任意一轮**的
+          ``input_preview`` / ``output_text``；聚合数字不受搜索影响。
         """
 
         limit, offset = _sanitize_paging(limit, offset)
         player = player.strip() if isinstance(player, str) and player.strip() else None
+        query = query.strip() if isinstance(query, str) and query.strip() else None
 
-        where, params = _session_where(player)
-        total_sql = (
-            "SELECT COUNT(*) FROM ("
-            "SELECT 1 FROM requests "
-            "WHERE player IS NOT NULL AND TRIM(player) != ''"
-        )
-        total_params: list[Any] = []
-        if player is not None:
-            total_sql += " AND player = ?"
-            total_params.append(player)
-        total_sql += (
-            " GROUP BY player, COALESCE(NULLIF(conversation, ''), '(default)'))"
-        )
-
+        where, params = _session_where(player, query)
         rows_sql = (
             _SESSION_BASE_SQL
             + where
             + _SESSION_ORDER_SQL
             + " LIMIT ? OFFSET ?"
         )
+        # total 与列表共用同一套过滤，避免「搜到 3 条但 total 是 50」。
+        total_sql = f"SELECT COUNT(*) FROM ({_SESSION_BASE_SQL}{where})"
         with self._lock:
-            total_row = self._conn.execute(total_sql, total_params).fetchone()
+            total_row = self._conn.execute(total_sql, params).fetchone()
             rows = self._conn.execute(
                 rows_sql, [*params, limit, offset]
             ).fetchall()
@@ -747,10 +782,36 @@ def normalize_conversation(value: str | None) -> str:
     return text if text else DEFAULT_CONVERSATION_KEY
 
 
-def _session_where(player: str | None) -> tuple[str, list[Any]]:
-    if player is None:
+def _session_where(
+    player: str | None, query: str | None = None
+) -> tuple[str, list[Any]]:
+    """会话列表的 WHERE 子句：玩家精确过滤 + 全文搜索。
+
+    搜索命中「会话里任意一轮」的内容，因此用 EXISTS 子查询而不是过滤 ``base``，
+    否则命中会话的 ``turn_count`` / token 汇总会变成被搜到的那一轮。
+    """
+
+    clauses: list[str] = []
+    params: list[Any] = []
+    if player is not None:
+        clauses.append("a.player = ?")
+        params.append(player)
+    if query is not None:
+        like = f"%{query}%"
+        clauses.append(
+            "(a.player LIKE ? OR a.conversation LIKE ? "
+            "OR COALESCE(p.input_preview, '') LIKE ? "
+            "OR EXISTS ("
+            "SELECT 1 FROM requests AS r2 "
+            "WHERE r2.player = a.player "
+            "AND COALESCE(NULLIF(r2.conversation, ''), '(default)') = a.conversation "
+            "AND (COALESCE(r2.input_preview, '') LIKE ? "
+            "OR COALESCE(r2.output_text, '') LIKE ?)))"
+        )
+        params.extend([like] * 5)
+    if not clauses:
         return "", []
-    return " WHERE a.player = ?", [player]
+    return f" WHERE {' AND '.join(clauses)}", params
 
 
 def _compact_preview(
@@ -783,6 +844,7 @@ def _session_row(row: sqlite3.Row) -> dict[str, Any]:
         "last_activity_at": row["last_activity_at"],
         "ok_count": int(row["ok_count"] or 0),
         "error_count": int(row["error_count"] or 0),
+        "running_count": int(row["running_count"] or 0),
         "input_tokens": int(row["input_tokens"] or 0),
         "output_tokens": int(row["output_tokens"] or 0),
     }

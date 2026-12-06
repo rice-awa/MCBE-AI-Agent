@@ -1,0 +1,50 @@
+name: CI Python
+
+on:
+  push:
+    branches: [master, dev, beta]
+    paths:
+      - '**.py'
+      - 'requirements.txt'
+      - 'pyproject.toml'
+      - '.github/workflows/ci-python.yml'
+  pull_request:
+    branches: [master, dev, beta]
+    paths:
+      - '**.py'
+      - 'requirements.txt'
+      - 'pyproject.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Lint & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt ruff
+
+      # 仓库里没有 .env，也不注入任何密钥：离线测试必须自己造配置
+      # （Settings 默认值 + FunctionModel），不能依赖真实 provider。
+      - name: Lint application code
+        run: ruff check config services tools tests cli.py
+
+      - name: Run offline tests
+        run: pytest -q
