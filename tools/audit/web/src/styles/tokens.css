@@ -100,17 +100,10 @@ body,
   margin: 0;
 }
 
-/* 切换主题的那一小段时间（由 theme.ts 的 transitionThemeToDocument 挂 class）：
-   全页颜色一起过渡。class 撤掉后恢复原样，所以平时仍然是「高频交互瞬时」。
-   绝不写 transition: all——按属性列出。 */
-html.audit-theme-switching,
-html.audit-theme-switching *,
-html.audit-theme-switching *::before,
-html.audit-theme-switching *::after {
-  transition-property: background-color, border-color, color, box-shadow, fill, stroke;
-  transition-duration: var(--dur-base);
-  transition-timing-function: var(--ease-out);
-}
+/* 主题切换是瞬时的：antd 的 CSS-in-JS 与这里的 CSS 变量必须在同一帧生效。
+   曾经给全页挂过 200ms 的 background-color / border-color 过渡，结果是 antd 已经
+   换成深色、自定义边框还在从浅色往深色淡，输入框与面板边缘闪一圈白边。
+   高频交互本来就要瞬时，这里不再做过渡。 */
 
 body {
   font: 13px/1.5 var(--sans);

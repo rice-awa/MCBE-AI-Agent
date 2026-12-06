@@ -10,7 +10,6 @@ import {
   persistTheme,
   readStoredTheme,
   systemTheme,
-  transitionThemeToDocument,
   type ThemeMode,
 } from "./theme";
 import "./styles/tokens.css";
@@ -35,8 +34,9 @@ function Root() {
   const toggleTheme = () => {
     const next: ThemeMode = mode === "dark" ? "light" : "dark";
     persistTheme(next);
-    // 先把 <html> 的颜色过渡挂起来，再让 antd 跟着换主题。
-    transitionThemeToDocument(next);
+    // 同步翻转 CSS 变量：antd 会在同一次渲染里换主题，两边必须同一帧生效，
+    // 否则会有一帧「antd 已深色、自定义边框还是浅色」的白边。
+    applyThemeToDocument(next);
     setMode(next);
   };
 
