@@ -32,6 +32,13 @@ from pydantic_ai.models import Model
 from config.settings import Settings
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
 from services.agent.tools import AgentDeps, get_player_snapshot
+from services.agent.tools_command import run_command
+from services.agent.tools_wiki import wiki_get_page, wiki_search
+from services.agent.tools_world import (
+    find_entities,
+    get_inventory_snapshot,
+    get_look_block,
+)
 
 
 @dataclass(slots=True)
@@ -69,7 +76,15 @@ def build_agent(settings: Settings, *, instructions: str) -> Agent[AgentDeps, st
         deps_type=AgentDeps,
         output_type=str,
         instructions=instructions,
-        tools=[get_player_snapshot],
+        tools=[
+            get_player_snapshot,
+            get_look_block,
+            get_inventory_snapshot,
+            find_entities,
+            run_command,
+            wiki_search,
+            wiki_get_page,
+        ],
         retries=settings.agent.agent_retries,
     )
 
