@@ -8,7 +8,7 @@ MCBE AI Agent 是一个 Minecraft Bedrock Edition AI 聊天机器人服务器，
 
 - **Python**: 3.11+
 - **框架**: `pydantic-ai==2.77.0`, `pydantic>=2.0`
-- **SDK**: `mcbe-ws-sdk==0.4.0`（MCBEWS/2 线协议；SDK 变更在独立仓库完成并发布，主仓库只消费公开 API）
+- **SDK**: `mcbe-ws-sdk`（MCBEWS/2 线协议；SDK 变更在独立仓库完成并发布，主仓库只消费公开 API；版本号只在 `requirements.txt` 声明）
 - **主要依赖**: click, httpx, httpx2, PyJWT, structlog, websockets
 
 架构由 MCBEWS/2 传输层与 Pydantic AI Agent 内核组成。旧 MCBEWS/1、Runtime Harness、

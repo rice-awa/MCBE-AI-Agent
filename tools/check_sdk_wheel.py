@@ -18,7 +18,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, NoReturn
 
-EXPECTED_VERSION = "0.4.0"
+EXPECTED_VERSION = "0.4.1"
 DIST_NAME = "mcbe-ws-sdk"
 PACKAGE_NAME = "mcbe_ws_sdk"
 

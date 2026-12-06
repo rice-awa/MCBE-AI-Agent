@@ -102,10 +102,6 @@ source venv/bin/activate
 ```bash
 pip install -r requirements.txt
 ```
-
-宿主固定依赖 `mcbe-ws-sdk==0.4.0`，从 PyPI 安装已发布的 wheel。不要在仓库里用 nested
-editable checkout 代替发布验证。
-
 ### 3. 初始化配置
 
 ```bash

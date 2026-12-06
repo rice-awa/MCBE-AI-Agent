@@ -7,7 +7,7 @@
 
 - 旧实现分支：`dev`，tip `c8a4300`（重构提交 `67413d4` 删除了旧工具与 Harness）。
 - 旧依赖：`pydantic-ai~=1.94.0`、`mcbe-ws-sdk>=0.2.1,<0.3.0`（MCBEWS/1）。
-- 当前依赖：`pydantic-ai==2.77.0`、`mcbe-ws-sdk==0.4.0`（MCBEWS/2）。
+- 当前依赖：`pydantic-ai==2.77.0`、`mcbe-ws-sdk==0.4.1`（MCBEWS/2）。
 - 旧工具全部定义在 `services/agent/tools.py`，风险/意图元数据在
   `services/agent/harness/catalog.py`。
 
