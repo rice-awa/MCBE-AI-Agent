@@ -24,6 +24,7 @@ from mcbe_ws_sdk.gateway.connection import ConnectionState
 from config.logging import get_logger
 from services.agent.events import (
     AgentEvent,
+    Notice,
     RunCompleted,
     RunFailed,
     TextDelta,
@@ -139,6 +140,8 @@ class TextDelivery:
             await self._on_completed(event)
         elif isinstance(event, RunFailed):
             await self._on_failed(event)
+        elif isinstance(event, Notice):
+            await self._on_notice(event)
 
     async def _on_delta(self, event: TextDelta) -> None:
         # 正文开始前先收尾思考块，避免答案被包在标记里面。
@@ -216,6 +219,11 @@ class TextDelivery:
         await self._send_tellraw(
             f"{event.message}（{event.code}）", self._error_color
         )
+
+    async def _on_notice(self, event: Notice) -> None:
+        # 独立提示（压缩开始 / 降级等）：只发灰色 tellraw，不发布 DDUI 事件，
+        # 也不进入答案流（不累积到 ``_full``）。
+        await self._send_tellraw(event.text, _THINKING_TEXT_COLOR)
 
     def _should_flush(self, latest: str, pending: str) -> bool:
         if any(char in _SENTENCE_BOUNDARIES for char in latest):

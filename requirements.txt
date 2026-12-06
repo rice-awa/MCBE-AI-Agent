@@ -3,8 +3,10 @@ click>=8.0
 # MCBEWS/2 transport; consume the released wheel, not a nested editable checkout.
 mcbe-ws-sdk==0.4.1
 pydantic>=2.0
-# Pydantic AI 2.x (Core only; the Harness is intentionally not installed).
+# Pydantic AI 2.x。只使用 harness 的 compaction 子模块（上下文自动压缩）；
+# harness 与 pydantic-ai 严格同版本配对：0.77.x ↔ 2.77.x，升级必须同步。
 pydantic-ai==2.77.0
+pydantic-ai-harness==0.77.0
 httpx>=0.27
 # Pydantic AI 2.x providers use httpx2; providers.py passes an explicit client.
 httpx2>=2.17.0

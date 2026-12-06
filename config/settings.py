@@ -280,6 +280,38 @@ DEFAULT_COMMAND_DENYLIST: tuple[str, ...] = (
 )
 
 
+class CompactionConfig(BaseModel):
+    """摘要式上下文自动压缩的开关与预算。
+
+    ``provider`` 为 ``None`` 时使用本轮解析出的 provider 实例；否则必须是已配置的
+    实例名（由 ``AgentApplication.__init__`` 在监听前校验）。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    notify_in_game: bool = True
+    summary_max_tokens: int = Field(default=1200, ge=100)
+    timeout_seconds: float = Field(default=30.0, gt=0)
+    provider: str | None = None
+
+    @field_validator("enabled", "notify_in_game", mode="before")
+    @classmethod
+    def _strict_bool(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("must be a boolean")
+        return value
+
+    @field_validator("provider", mode="before")
+    @classmethod
+    def _normalize_provider(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("provider must be null or a non-empty instance name")
+        return value.strip()
+
+
 class AgentConfig(BaseModel):
     """Agent 的运行配置。"""
 
@@ -293,6 +325,7 @@ class AgentConfig(BaseModel):
     thinking_summary: bool | None = None
     max_history_turns: int = Field(default=20, ge=1)
     context_output_reserve_tokens: int = Field(default=1024, ge=0)
+    compaction: CompactionConfig = Field(default_factory=CompactionConfig)
     request_limit: int = Field(default=8, ge=1)
     tool_calls_limit: int = Field(default=4, ge=1)
     run_timeout: float = Field(default=180.0, gt=0)

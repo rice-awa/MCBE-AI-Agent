@@ -130,6 +130,7 @@ summary 行（追加，原子重写文件，与 `append_turn` 同模式）：
   "run_id": "<触发压缩的 response_id>",
   "timestamp": "<ISO8601>",
   "messages": [ /* ModelMessagesTypeAdapter JSON，摘要前缀（通常 1 条） */ ],
+  "covered_messages": 10,
   "kept_messages": 12,
   "covered_turns": 8,
   "provider": "main",
@@ -141,10 +142,20 @@ summary 行（追加，原子重写文件，与 `append_turn` 同模式）：
 `load()`：
 
 1. 逐行解析；收集全部 `kind=="turn"` 的 messages（现有逻辑）。
-2. 记住**最后一条**合法 summary 行（`messages` 是 list、`kept_messages` 是非负 int）。
-3. 有 summary → `history = summary_messages + all_turn_messages[-kept_messages:]`；否则返回全部
-   turn 消息。
+2. 记住**最后一条**合法 summary 行（`messages` 是 list，且 `covered_messages` 或
+   `kept_messages` 是非负 int）。
+3. 有 summary → `history = summary_messages + turn_messages[covered_messages:]`；否则返回
+   全部 turn 消息。
 4. `_flatten` 同款守卫：剥掉前导孤立的 `ToolReturnPart`。
+
+> **实现修订（以代码为准）**：原设计用「末 `kept_messages` 条」重建尾部，但在摘要落盘后、
+> 下一次压缩前若有新轮次追加，`turn_messages[-K:]` 会随窗口滑动而**静默丢掉**原保留的尾部
+> 轮次（它们在磁盘上、却不在历史里；若新轮次未超预算则永远不会被重新摘要）。改为记录绝对
+> 边界 `covered_messages`（被摘要替换掉的前导 turn 消息数，即 `len(压缩输入) - kept_messages`），
+> `load()` 取 `turn_messages[covered_messages:]`，未被摘要覆盖的尾部原样保留、绝不静默丢失。
+> `kept_messages` 仍随行存储，仅供可读性/审计，并在旧行（无 `covered_messages`）时回退为
+> 「末 K 条」。`tests/test_compaction.py::test_storage_summary_boundary_keeps_tail_after_appended_turns`
+> 覆盖该场景。
 
 `covered_turns` = 上一条 summary 的 `covered_turns` + 本次被摘要掉的用户轮次数
 （在压缩输入里统计含 `UserPromptPart` 的 `ModelRequest`，排除摘要消息本身）。仅用于审计/展示，
@@ -160,7 +171,7 @@ summary 行（追加，原子重写文件，与 `append_turn` 同模式）：
 | 事件 | payload |
 |------|---------|
 | `step.compaction_started` | `{t0, kept_turns, from_turns, provider, model}` |
-| `step.compaction_finished` | `{t0, t1, duration_ms, summary_chars, kept_messages, covered_turns, usage, ok: true}` |
+| `step.compaction_finished` | `{t0, t1, duration_ms, summary_chars, summary, kept_messages, covered_turns, usage, ok: true}` |
 | `step.compaction_failed` | `{t0, t1, duration_ms, code, message, fallback: "trim"}` |
 
 - `from_turns` / `kept_turns` 是轮次口径（与 `max_history_turns` 一致）。

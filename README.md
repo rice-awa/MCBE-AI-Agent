@@ -51,8 +51,14 @@ Pydantic AI Agent 内核。
   工具不可用、未执行、失败或结果未知时会如实告知模型，不编造；新增工具沿用同一套
   结构化结果与失败语义。`agent.enabled_tools` / `agent.disabled_tools` 可在配置期启用或
   禁用单个工具。
-- **上下文管理**: 每轮从当前会话 JSONL 加载后整轮裁剪，保留 tool-call/result 配对并至少
-  保留最新一轮；不做自动摘要。只有成功的轮次会追加到磁盘。
+- **上下文管理**: 每轮从当前会话 JSONL 加载，预算为
+  `context_window - context_output_reserve_tokens - instructions`。超出预算时先做摘要式
+  压缩（`agent.compaction`，默认开启）：保留最近 `max_history_turns` 轮原文，更早的轮次
+  折叠为一条摘要；摘要失败 / 超时降级为确定性整轮裁剪，本轮照常运行。未超预算时零额外
+  LLM 调用。无论是否压缩都保留 tool-call/result 配对并至少保留最新一轮；只有成功的轮次
+  会追加到磁盘。
+- **压缩可恢复**: 摘要以 `{"kind":"summary",...}` 行追加到同一 JSONL，不改写已有 `turn`
+  行；重连、`resume` 与进程重启都会复用已有摘要，不重复为同一批轮次付费摘要。
 - **流式回复**: 增量合并后按句/长度刷新，完成帧只发一次 `text.done` 与 usage。
 - **取消与超时**: 切换会话、断线、超时、取消都有明确终止状态，不丢成"成功"；失败轮次的
   已流式输出会记录到本地审计，但不写入对话历史，下一次成功轮次仍基于上次成功上下文。
@@ -288,6 +294,15 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 - 只有 `outcome.success` 才追加；失败、超时、取消不写 JSONL，也不会改变下一次成功轮次的
   上下文。
 - 加载时跳过损坏或半截行；上下文裁剪只在内存和 prompt 中执行，磁盘保留完整聊天记录。
+- 压缩成功时还会追加一行摘要（不删除、不改写已有 `turn` 行）：
+
+```json
+{"kind":"summary","version":1,"run_id":"...","timestamp":"...","messages":[...],"kept_messages":12,"covered_turns":8,"provider":"main","model":"...","usage":{"i":0,"o":0}}
+```
+
+  `load()` 会应用**最后一条** summary 行：摘要前缀 + 全部 `turn` 消息的末
+  `kept_messages` 条原文；`AI 对话 list` 的轮次计数不受影响。摘要只在成功后写入，失败、
+  超时、取消不写任何行。
 - 旧 `.json` 对话文件不读取、不迁移。
 
 ## 配置
@@ -306,7 +321,12 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 | `agent.thinking` | 统一思考强度：`true` / `false` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | `true` |
 | `agent.show_thinking` | 仅在游戏内以灰色流式输出思考内容，不参与模型请求 | `false` |
 | `agent.thinking_summary` | 显式 `true` 时请求可读思考摘要；`null` 交给 provider 默认 | `null` |
-| `agent.max_history_turns` | 保留轮数上限 | `20` |
+| `agent.max_history_turns` | 压缩时保留原文的尾部轮数（不再硬截断未超预算历史） | `20` |
+| `agent.compaction.enabled` | 摘要式上下文压缩开关；关闭时走 `bound_turns` + 裁剪旧路径 | `true` |
+| `agent.compaction.notify_in_game` | 压缩开始 / 失败降级时发灰色 tellraw | `true` |
+| `agent.compaction.summary_max_tokens` | 摘要正文 token 上限 | `1200` |
+| `agent.compaction.timeout_seconds` | 摘要调用超时（秒） | `30.0` |
+| `agent.compaction.provider` | 摘要使用的 provider 实例；`null` = 本轮实例 | `null` |
 | `agent.context_output_reserve_tokens` | 为输出预留的 token | `1024` |
 | `agent.request_limit` / `tool_calls_limit` | 单次运行限制 | `8` / `4` |
 | `agent.run_timeout` / `request_timeout` | 超时（秒） | `180` / `90` |

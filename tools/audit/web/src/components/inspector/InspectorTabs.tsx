@@ -28,6 +28,7 @@ const TABS_BY_KIND: Record<StepKind, InspectorTab[]> = {
   sub: [SUM, ARGS, RES, RAW],
   answer: [SUM, TEXT, RAW],
   error: [SUM, STACK, RAW],
+  compact: [SUM, TEXT, RAW],
 };
 
 export function tabsFor(kind: StepKind): InspectorTab[] {

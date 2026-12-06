@@ -52,6 +52,13 @@
     "show_thinking": false,
     "max_history_turns": 20,
     "context_output_reserve_tokens": 1024,
+    "compaction": {
+      "enabled": true,
+      "notify_in_game": true,
+      "summary_max_tokens": 1200,
+      "timeout_seconds": 30.0,
+      "provider": null
+    },
     "request_limit": 10,
     "tool_calls_limit": 40,
     "run_timeout": 180.0,

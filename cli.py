@@ -277,6 +277,13 @@ def info() -> None:
     disabled = ", ".join(tools.disabled_names())
     click.echo(f"启用工具: {enabled or '无'}")
     click.echo(f"未启用工具: {disabled or '无'}")
+    compaction = settings.agent.compaction
+    click.echo(
+        f"上下文压缩: {'开启' if compaction.enabled else '关闭'}"
+        f" / provider={compaction.provider or '本轮实例'}"
+        f" / 保留尾部轮数={settings.agent.max_history_turns}"
+        f" / 摘要上限={compaction.summary_max_tokens} tokens"
+    )
     click.echo(f"开发模式: {'已启用 ⚠️' if settings.dev_mode else '未启用'}")
 
 

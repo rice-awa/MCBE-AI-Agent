@@ -14,6 +14,7 @@ DTO、DDUI 类型或分片逻辑。
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import defaultdict, deque
 from collections.abc import Callable
 from typing import Any
@@ -27,11 +28,13 @@ from config.logging import get_logger
 from config.observability import (
     record_request_finished,
     record_request_start,
+    record_step_event,
     step_event_recorder,
 )
 from config.settings import ProviderConfig, Settings
 from services.agent.agent_core import RunOutcome, build_agent, run_agent, sanitize_error
-from services.agent.context import bound_turns, trim_history_with_model
+from services.agent.compaction import compaction_plan, maybe_compact
+from services.agent.context import bound_turns, split_turns, trim_history_with_model
 from services.agent.contracts import (
     SnapshotGateway,
     WikiGateway,
@@ -40,6 +43,7 @@ from services.agent.contracts import (
 )
 from services.agent.events import (
     EventSink,
+    Notice,
     RunCompleted,
     RunFailed,
     SessionResult,
@@ -86,6 +90,15 @@ class AgentApplication:
         self._registry = None if model_factory is not None else ModelRegistry(settings)
         # 启动时解析一次工具集合；未知工具名在这里（监听之前）失败。
         self._tools = ToolManager.from_settings(settings.agent)
+        # 压缩 provider 指向不存在的实例时在监听之前失败。
+        compaction_provider = settings.agent.compaction.provider
+        if compaction_provider is not None:
+            try:
+                settings.providers.get(compaction_provider)
+            except KeyError as exc:
+                raise ValueError(
+                    f"agent.compaction.provider {compaction_provider!r} 不存在：{exc}"
+                ) from exc
         # 启动时加载一次；Agent 构造与上下文裁剪必须使用同一份文本。
         instructions = load_system_prompt(settings.agent.system_prompt_file)
         note = self._tools.disabled_prompt_note()
@@ -258,13 +271,30 @@ class AgentApplication:
                 history = await asyncio.to_thread(
                     self._store.load, player_name, conversation
                 )
-                # 磁盘保留完整记录，prompt 只取最近 ``max_history_turns`` 整轮，
-                # 再按 token 预算裁剪；两者都在内存中完成。
-                history = bound_turns(
-                    history, max_turns=self._settings.agent.max_history_turns
-                )
                 model = self._model_for(config, provider_name)
                 model_settings = self._model_settings(provider_name)
+
+                compaction = self._settings.agent.compaction
+                if compaction.enabled:
+                    # 摘要式压缩：超预算时把最旧整轮折叠成摘要，保留最近若干轮原文。
+                    # 失败/超时降级为确定性裁剪，本轮照常运行；取消原样向上传播。
+                    history = await self._maybe_compact_history(
+                        history=history,
+                        model=model,
+                        model_settings=model_settings,
+                        config=config,
+                        provider_label=provider_label,
+                        conversation=conversation,
+                        response_id=response_id,
+                        sink=sink,
+                        player_name=player_name,
+                    )
+                else:
+                    # 关闭压缩：保留旧语义，仅按轮数收敛后交给最终裁剪。
+                    history = bound_turns(
+                        history, max_turns=self._settings.agent.max_history_turns
+                    )
+
                 trimmed = await trim_history_with_model(
                     history,
                     model=model,
@@ -467,6 +497,162 @@ class AgentApplication:
                 )
         finally:
             self._pending[player_key] = max(0, self._pending.get(player_key, 1) - 1)
+
+    async def _maybe_compact_history(
+        self,
+        *,
+        history: list[ModelMessage],
+        model: Model,
+        model_settings: ModelSettings | None,
+        config: ProviderConfig,
+        provider_label: str,
+        conversation: str,
+        response_id: str,
+        sink: EventSink,
+        player_name: str,
+    ) -> list[ModelMessage]:
+        """启用压缩时的历史准备：超预算才摘要，失败/超时降级，取消原样传播。
+
+        成功时落一条 ``summary`` 行（``turn`` 行不改）；失败/超时发 ``compaction_failed``
+        审计事件并降级为原历史交给最终裁剪；游戏内按需发灰色提示。
+        """
+
+        agent_cfg = self._settings.agent
+        compaction = agent_cfg.compaction
+        keep = compaction_plan(
+            history,
+            enabled=compaction.enabled,
+            context_window=config.context_window,
+            output_reserve=agent_cfg.context_output_reserve_tokens,
+            instructions=self._instructions,
+            max_history_turns=agent_cfg.max_history_turns,
+            summary_max_tokens=compaction.summary_max_tokens,
+        )
+        if keep is None:
+            # 未超预算或没有可折叠的更早轮次：不做轮数硬截断（D5），直接交给最终裁剪。
+            return history
+
+        from_turns = len(split_turns(history))
+        kept_turns = len(split_turns(history[-keep:])) if keep else from_turns
+        summary_model, summary_settings, summary_provider = self._compaction_model(
+            model, model_settings, provider_label
+        )
+        previous_covered = await asyncio.to_thread(
+            self._store.latest_summary_covered_turns, player_name, conversation
+        )
+
+        t0 = time.time()
+        record_step_event(
+            response_id,
+            "step.compaction_started",
+            {
+                "t0": t0,
+                "kept_turns": kept_turns,
+                "from_turns": from_turns,
+                "provider": summary_provider,
+                "model": config.model,
+            },
+        )
+        if compaction.notify_in_game:
+            await self._emit(
+                sink,
+                Notice(
+                    player_name=player_name,
+                    conversation_id=conversation,
+                    response_id=response_id,
+                    text="会话已自动开始压缩",
+                ),
+            )
+
+        outcome = await maybe_compact(
+            history,
+            model=model,
+            model_settings=model_settings,
+            config=compaction,
+            context_window=config.context_window,
+            output_reserve=agent_cfg.context_output_reserve_tokens,
+            instructions=self._instructions,
+            max_history_turns=agent_cfg.max_history_turns,
+            conversation_id=conversation,
+            summary_model=summary_model,
+            summary_settings=summary_settings,
+            previous_covered_turns=previous_covered,
+        )
+        t1 = time.time()
+
+        if outcome.status == "summarized":
+            covered_messages = len(history) - outcome.kept_messages
+            await asyncio.to_thread(
+                self._store.append_summary,
+                player_name,
+                conversation,
+                run_id=response_id,
+                messages=outcome.history[: len(outcome.history) - outcome.kept_messages],
+                covered_messages=covered_messages,
+                kept_messages=outcome.kept_messages,
+                covered_turns=outcome.covered_turns,
+                provider=summary_provider,
+                model=config.model,
+                usage=outcome.usage,
+            )
+            record_step_event(
+                response_id,
+                "step.compaction_finished",
+                {
+                    "t0": t0,
+                    "t1": t1,
+                    "duration_ms": max(0.0, (t1 - t0) * 1_000),
+                    "summary_chars": len(outcome.summary_text),
+                    "summary": outcome.summary_text,
+                    "kept_messages": outcome.kept_messages,
+                    "covered_turns": outcome.covered_turns,
+                    "usage": outcome.usage,
+                    "ok": True,
+                },
+            )
+            return outcome.history
+
+        # 失败 / 超时（取消不走到这里）：审计 + 游戏内提示 + 降级为原历史的确定性裁剪。
+        record_step_event(
+            response_id,
+            "step.compaction_failed",
+            {
+                "t0": t0,
+                "t1": t1,
+                "duration_ms": max(0.0, (t1 - t0) * 1_000),
+                "code": outcome.code or "LLM_ERROR",
+                "message": outcome.message or "压缩失败",
+                "fallback": "trim",
+            },
+        )
+        if compaction.notify_in_game:
+            await self._emit(
+                sink,
+                Notice(
+                    player_name=player_name,
+                    conversation_id=conversation,
+                    response_id=response_id,
+                    text="会话压缩失败，本轮已回退为普通裁剪",
+                ),
+            )
+        # 降级为原历史（不做轮数硬截断），交给最终 ``trim_history_with_model``。
+        return history
+
+    def _compaction_model(
+        self,
+        model: Model,
+        model_settings: ModelSettings | None,
+        provider_label: str,
+    ) -> tuple[Model | None, ModelSettings | None, str]:
+        """摘要模型：``compaction.provider`` 非空时用该实例，否则沿用本轮 model。"""
+
+        provider = self._settings.agent.compaction.provider
+        if provider is None:
+            return None, None, provider_label
+        config = self._settings.provider(provider)
+        summary_model = self._model_for(config, provider)
+        summary_settings = self._model_settings(provider)
+        return summary_model, summary_settings, provider
 
     async def _commit_turn(
         self,

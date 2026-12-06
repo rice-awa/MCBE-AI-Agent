@@ -76,6 +76,7 @@ export const STEP_LABEL: Record<StepKind, string> = {
   sub: "SUB",
   answer: "ANSWER",
   error: "ERROR",
+  compact: "压缩",
 };
 
 export const TURN_STATUS_LABEL: Record<TurnStatus, string> = {

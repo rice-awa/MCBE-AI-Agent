@@ -76,6 +76,8 @@ function titleOf(step: TrajectoryStep): string {
       return "思考";
     case "answer":
       return "最终回答";
+    case "compact":
+      return "压缩";
   }
 }
 

@@ -57,7 +57,17 @@ class RunFailed:
     message: str
 
 
-AgentEvent = TextDelta | ThinkingDelta | ToolStatus | RunCompleted | RunFailed
+@dataclass(frozen=True, slots=True)
+class Notice:
+    """不进入答案流的独立提示（如压缩开始 / 降级），由宿主渲染为灰色 tellraw。"""
+
+    player_name: str
+    conversation_id: str
+    response_id: str
+    text: str
+
+
+AgentEvent = TextDelta | ThinkingDelta | ToolStatus | RunCompleted | RunFailed | Notice
 EventSink = Callable[[AgentEvent], Awaitable[None]]
 
 

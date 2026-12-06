@@ -6,7 +6,15 @@
  * 后端未落地前，harness 用 `dev/fixtures.ts` 的同形状假数据。
  */
 
-export type StepKind = "user" | "model" | "think" | "tool" | "sub" | "answer" | "error";
+export type StepKind =
+  | "user"
+  | "model"
+  | "think"
+  | "tool"
+  | "sub"
+  | "answer"
+  | "error"
+  | "compact";
 export type StepStatus = "ok" | "error" | "running";
 export type TurnStatus = "running" | "ok" | "error" | "incomplete";
 export type ToolChannel = "server" | "addon" | "http";
@@ -64,6 +72,22 @@ export interface TrajectoryStep {
   call_id?: string | null;
   args?: unknown;
   result?: unknown;
+
+  // ── compact ────────────────────────────────────────────────────────
+  /** 压缩前总轮数 / 压缩后保留原文的轮数（轮次口径，与 `max_history_turns` 一致）。 */
+  from_turns?: number | null;
+  kept_turns?: number | null;
+  /** 摘要字符数；事件没带正文时，界面可据此展示概述。 */
+  summary_chars?: number | null;
+  /** 压缩后保留的消息条数 / 摘要覆盖的轮数。 */
+  kept_messages?: number | null;
+  covered_turns?: number | null;
+  /** 摘要模型用量，key 为 `i` / `o`（输入 / 输出 token），由产生方给出。 */
+  usage?: Record<string, number> | null;
+  /** 事件给出的压缩耗时；与 `t1 - t0` 同源，保留原始精度。 */
+  duration_ms?: number | null;
+  /** 失败时降级为普通裁剪（当前恒为 `"trim"`）。 */
+  fallback?: string | null;
 
   // ── error ──────────────────────────────────────────────────────────
   code?: string | null;
@@ -161,7 +185,10 @@ export type AuditEventType =
   | "step.tool_started"
   | "step.tool_finished"
   | "step.text"
-  | "step.error";
+  | "step.error"
+  | "step.compaction_started"
+  | "step.compaction_finished"
+  | "step.compaction_failed";
 
 /**
  * `step.text` 的 payload：思考 / 正文增量，后端按 ~150ms 合并。
@@ -215,7 +242,7 @@ export type StripMode = "equal" | "duration" | "actual";
  * 步骤 id 方案（前端按 id 合并 SSE 增量，后端必须一致）：
  * `${request_id}:user:0` · `${request_id}:answer:0` · `${request_id}:think:${index}` ·
  * `${request_id}:tool:${call_id}` · `${request_id}:sub:${span_id}` ·
- * `${request_id}:model:${span_id}` · `${request_id}:error:0`
+ * `${request_id}:model:${span_id}` · `${request_id}:error:0` · `${request_id}:compact:${index}`
  */
 export type StepId = string;
 

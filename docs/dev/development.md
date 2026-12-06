@@ -6,6 +6,8 @@
 
 - Python 3.11+，建议使用虚拟环境
 - 依赖安装：`pip install -r requirements.txt`
+- `pydantic-ai` 与 `pydantic-ai-harness` 严格同版本配对（`2.77.x ↔ 0.77.x`），升级必须
+  同步；代码只使用 `pydantic_ai_harness.compaction` 子模块。
 - 配置初始化：`python cli.py init`（生成 `config.json` 与 `.env`，均不入库）
 
 常用命令：
@@ -28,7 +30,7 @@ Host Gateway（McbeServer + server.v2 + hook/sink/auth）
         ↕ 宿主业务方法（聊天、会话、文本流、快照）
 AgentApplication（每玩家队列、ensure_session、取消、JSONL 历史）
         ↕
-Agent 内核（Pydantic AI Agent + 四协议 Model registry + 上下文裁剪 + 工具注册）
+Agent 内核（Pydantic AI Agent + 四协议 Model registry + 摘要式压缩 / 上下文裁剪 + 工具注册）
         ↕
 SnapshotGateway → server.v2.request("get_player_snapshot")
 ```
@@ -52,7 +54,8 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | `services/gateway/` | MCBEWS/2 适配：server / hook / business / delivery / auth / session store |
 | `services/gateway/settings_map.py` | `compile_command_tree`：把层级命令树编译成 SDK `CommandRegistry` 的扁平表 |
 | `services/gateway/command_handlers.py` | 游戏内命令动作、帮助输出、会话与模型切换 |
-| `services/agent/` | Model registry、上下文裁剪、Agent 内核、AgentApplication |
+| `services/agent/` | Model registry、摘要式压缩 / 上下文裁剪、Agent 内核、AgentApplication |
+| `services/agent/compaction.py` | 摘要式上下文压缩：惰性触发、尾部轮次保留、摘要落盘与失败降级 |
 | `services/agent/tools/` | 工具定义（`deps` / `world` / `command` / `wiki`）与 `manager.py` 的 `ToolManager` 注册表 |
 | `services/agent/prompts.py` | 加载 `agent.system_prompt_file` 指定的单个文件；启动时读取一次 |
 | `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表与历史读取 |
@@ -147,8 +150,61 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 
 - 只有 `outcome.success` 时追加；失败、超时、取消不写 JSONL，也不修改下一次成功轮次使用
   的上下文。
-- 加载时跳过损坏或半截行，按顺序拼接 `turn.messages`；上下文裁剪只在内存 / prompt 中执行。
+- 加载时跳过损坏或半截行，按顺序拼接 `turn.messages`；确定性裁剪只在内存 / prompt 中执行，
+  压缩摘要另以 `summary` 行落盘。
+- 压缩成功时追加一行摘要（不删除、不改写已有 `turn` 行）：
+
+```json
+{"kind":"summary","version":1,"run_id":"...","timestamp":"...","messages":[...],"kept_messages":12,"covered_turns":8,"provider":"main","model":"...","usage":{"i":0,"o":0}}
+```
+
+  `messages` 是压缩后历史的前缀（摘要消息，含 harness 的 `CompactionPart` 元数据），
+  `kept_messages` 是摘要之后保留的原文消息条数，`covered_turns` 是累计被摘要覆盖的轮次。
+  `load()` 应用**最后一条** summary 行：摘要前缀 + 全部 turn 消息的末 `kept_messages` 条，
+  并剥掉前导孤立的 `ToolReturnPart`；`list()` / `recent_turns()` 的轮次计数不变。
 - 旧的 `data/conversations_v2/**/*.json` 不读取、不迁移。
+
+## 上下文压缩（摘要式 compaction）
+
+长会话不再直接丢弃最旧的历史：超出 prompt 预算时，先用 LLM 把最旧的整轮摘要成一条紧凑
+记录，保留最近若干轮原文。实现位于 `services/agent/compaction.py`，只使用
+`pydantic_ai_harness.compaction` 的公开导出（`SummarizingCompaction` /
+`SlidingWindowCompaction` / `FallbackCompaction` / `compact_now`），摘要载体是 core 的
+`CompactionPart`，不新增自定义消息类型。
+
+配置（`config.json` → `agent`）：
+
+```jsonc
+"max_history_turns": 20,          // 压缩时保留原文的尾部轮数
+"compaction": {
+  "enabled": true,                 // 默认开启；关闭时走旧路径(bound_turns + 裁剪)
+  "notify_in_game": true,          // 开始 / 失败降级时游戏内灰色 tellraw
+  "summary_max_tokens": 1200,      // 摘要正文上限（现有 _estimate_text 口径）
+  "timeout_seconds": 30.0,         // 摘要调用超时
+  "provider": null                 // null = 本轮 provider 实例；可填任意已配置实例名
+}
+```
+
+- **惰性触发**：仅当载入历史（含已有摘要）估算 token 超过
+  `context_window - context_output_reserve_tokens - instructions` 时才压缩；未超预算时
+  零额外 LLM 调用，行为与旧版一致。
+- **保留尾部**：压缩时保留最近 `max_history_turns` 轮原文，更早的整轮进入摘要；若摘要 +
+  尾部仍超预算，继续丢弃尾部最旧的整轮（至少保留最新一轮）。整轮边界、工具调用/结果配对
+  与“不以孤立 `ToolReturnPart` 开头”三条保证不变。
+- **失败降级**：摘要失败 / 超时 / 返回空时降级为确定性裁剪
+  （`trim_history_with_model`），本轮照常运行，不会变成 `LLM_ERROR` / `TIMEOUT`；游戏内
+  提示「会话压缩失败，本轮已回退为普通裁剪」。开始压缩时提示「会话已自动开始压缩」。
+  `#stop` 或断线取消会中断压缩，不写摘要行、不改变历史，按现有取消语义终止本轮。
+- **增量摘要**：已有摘要 + 本次新折叠的轮次生成新摘要；摘要正文超过
+  `summary_max_tokens` 时截断，但保留 part 元数据，避免退化为全量摘要。
+- **存储**：不改写、不删除任何已有 `turn` 行；以新行类型 `{"kind":"summary",...}` 追加
+  到同一 JSONL。`load()` 应用最后一条 summary 行 = 摘要前缀 + 末 `kept_messages` 条原文；
+  `AI 对话 list` 的轮次计数不变。摘要只在成功后写入，失败 / 超时 / 取消不写任何行。
+- **审计**：产生 `step.compaction_started` / `step.compaction_finished` /
+  `step.compaction_failed` 事件，轨迹新增 `compact` 步骤行（kind=`compact`，标签
+  「压缩」）。审计关闭（`logfire.audit_db: null`）时一律 no-op。
+- **未实机验证**：真实 MCBE 客户端下的压缩时长、`#stop` 打断与断线取消行为尚未实机验证；
+  离线测试使用 `FunctionModel`，不请求真实付费 API。
 
 ## 添加新的 LLM Provider 实例
 
@@ -187,10 +243,12 @@ pydantic-ai 内置的 `DeepSeekProvider`（自带思考字段与 `reasoning_cont
 本地审计由 `config/observability.py` 接入，数据写入 `logfire.audit_db`（默认
 `data/audit.sqlite3`）。审计仍以「一轮 Agent run = 一条 request = 一个 trace」为粒度；
 `tools/audit/trajectory.py` 在其上纯函数拼出有序轨迹步骤（`user` / `model` / `think` /
-`tool` / `sub` / `answer` / `error`），前端按 `(player, conversation)` 聚合会话、按轮次展示
-账本，并在右侧抽屉里查看单步详情。工具调用与正文增量以步骤级事件（`record_step_event`）
-在 span 结束前就通过 SSE 推出；失败轮次会记录错误码、错误消息和已流出的部分输出，
-取消统一落 `CANCELLED`。
+`tool` / `sub` / `answer` / `error` / `compact`），前端按 `(player, conversation)` 聚合
+会话、按轮次展示账本，并在右侧抽屉里查看单步详情。工具调用与正文增量以步骤级事件
+（`record_step_event`）在 span 结束前就通过 SSE 推出；摘要式压缩另发
+`step.compaction_started` / `step.compaction_finished` / `step.compaction_failed`，并在
+轨迹中生成 `compact` 步骤。失败轮次会记录错误码、错误消息和已流出的部分输出，取消统一
+落 `CANCELLED`。
 
 数据模型、HTTP API、前端结构与测试说明见
 [`docs/audit-platform.md`](../audit-platform.md)；启动方式：

@@ -16,14 +16,18 @@
    ``gen_ai.tool.call.id``。有 span 用 span 的 ``start_ns`` / ``end_ns``；没有 span
    的 part 用请求 ``started_at`` 兜底，``t1 = t0``（请求仍在运行时 ``t1`` 为 ``None``）。
 5. ``error`` 行：请求终态 ``status == "error"`` 时追加一条。
-6. 排序：``t0`` 升序，同 ``t0`` 按 kind 优先级
-   ``user < think < model < tool < sub < answer < error``，再按产生顺序稳定排序。
+6. ``compact`` 行：``events`` 里的 ``step.compaction_started`` /
+   ``step.compaction_finished`` / ``step.compaction_failed`` 配对成压缩周期，每个周期
+   一条（没有压缩事件时完全不产生）。
+7. 排序：``t0`` 升序，同 ``t0`` 按 kind 优先级
+   ``user < think < model < tool < sub < answer < error < compact``，再按产生顺序稳定排序。
 
 步骤 id 方案（前端按 id 合并 SSE 增量，必须稳定可预测）::
 
     ${request_id}:user:0 · ${request_id}:answer:0 · ${request_id}:think:${index}
     ${request_id}:tool:${call_id} · ${request_id}:sub:${span_id}
     ${request_id}:model:${span_id} · ${request_id}:error:0
+    ${request_id}:compact:${index}
 
 单请求 trajectory 的 ``turn`` 恒为 1，``n`` 是请求内 1..k 的连续序号；前端按会话
 聚合时自行重新编号。
@@ -43,6 +47,7 @@ KIND_PRIORITY: dict[str, int] = {
     "sub": 4,
     "answer": 5,
     "error": 6,
+    "compact": 7,
 }
 
 _HTTP_SCOPE = "opentelemetry.instrumentation.httpx"
@@ -58,6 +63,14 @@ _ADDON_TOOLS = frozenset(
 )
 #: 轮次（turn）在单请求 trajectory 里恒为 1。
 TURN = 1
+
+#: 上下文压缩的审计事件（见 ``design.md`` §8）：started 开一个周期，finished / failed 收尾。
+_COMPACTION_STARTED = "step.compaction_started"
+_COMPACTION_FINISHED = "step.compaction_finished"
+_COMPACTION_FAILED = "step.compaction_failed"
+_COMPACTION_EVENTS = frozenset(
+    {_COMPACTION_STARTED, _COMPACTION_FINISHED, _COMPACTION_FAILED}
+)
 
 #: model 步骤附带的真实请求 / 响应属性（inspector 用，避免界面造假数据）。
 _MODEL_PAYLOAD_FIELDS: tuple[tuple[str, str], ...] = (
@@ -88,6 +101,10 @@ def _int(value: Any, default: int | None = None) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _string(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 def parse_json_value(value: Any) -> Any:
@@ -300,6 +317,117 @@ def _usage(attributes: dict[str, Any]) -> dict[str, int] | None:
     }
 
 
+def _event_payload(event: Any) -> dict[str, Any]:
+    if not isinstance(event, dict):
+        return {}
+    payload = event.get("payload")
+    return payload if isinstance(payload, dict) else {}
+
+
+def _compaction_cycles(
+    events: list[Any] | None,
+) -> list[tuple[dict[str, Any], str | None, dict[str, Any] | None]]:
+    """把 ``step.compaction_*`` 按 seq 顺序配成 ``(started, terminal_type, terminal)``。
+
+    没有 ``started`` 的收尾事件也单独成周期（``started`` 为空 dict），否则审计里
+    就看不到这次失败。上一个周期缺少收尾事件时，它保留为 ``running``。
+    """
+
+    cycles: list[tuple[dict[str, Any], str | None, dict[str, Any] | None]] = []
+    current: int | None = None
+    for event in events if isinstance(events, list) else []:
+        if not isinstance(event, dict):
+            continue
+        event_type = event.get("type")
+        if event_type not in _COMPACTION_EVENTS:
+            continue
+        payload = _event_payload(event)
+        if event_type == _COMPACTION_STARTED:
+            cycles.append((payload, None, None))
+            current = len(cycles) - 1
+            continue
+        if current is None:
+            cycles.append(({}, event_type, payload))
+            continue
+        started_payload = cycles[current][0]
+        cycles[current] = (started_payload, event_type, payload)
+        current = None
+    return cycles
+
+
+def _compaction_text(payload: dict[str, Any], status: str) -> str | None:
+    """摘要正文优先；事件没带正文时退化成可读统计，不编造内容。"""
+
+    for key in ("summary", "text"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return value
+    if status == "error":
+        return None
+    parts: list[str] = []
+    summary_chars = _int(payload.get("summary_chars"))
+    if summary_chars is not None:
+        parts.append(f"摘要 {summary_chars} 字符")
+    kept_messages = _int(payload.get("kept_messages"))
+    if kept_messages is not None:
+        parts.append(f"保留 {kept_messages} 条消息")
+    covered_turns = _int(payload.get("covered_turns"))
+    if covered_turns is not None:
+        parts.append(f"覆盖 {covered_turns} 轮")
+    return "，".join(parts) or None
+
+
+def _compaction_step(
+    request_id: str,
+    started: dict[str, Any],
+    terminal_type: str | None,
+    terminal: dict[str, Any] | None,
+    key: str,
+    fallback_t0: float,
+) -> dict[str, Any]:
+    """一个压缩周期 → 一条 ``compact`` 行；时间全部取事件，缺失才用轮次起点兜底。"""
+
+    t0 = _float(started.get("t0"))
+    if t0 is None and terminal is not None:
+        t0 = _float(terminal.get("t0"))
+    if t0 is None:
+        t0 = fallback_t0
+    if terminal_type is None or terminal is None:
+        status = "running"
+        t1: float | None = None
+    else:
+        status = "ok" if terminal_type == _COMPACTION_FINISHED else "error"
+        t1 = _float(terminal.get("t1"))
+        if t1 is None:
+            # 终态缺 t1 时按零时长收尾，避免前端把它一直画成运行中。
+            t1 = t0
+
+    merged = dict(started)
+    merged.update(terminal or {})
+    usage = merged.get("usage")
+    return _step(
+        request_id=request_id,
+        kind="compact",
+        key=key,
+        t0=t0,
+        t1=t1,
+        status=status,
+        text=_compaction_text(merged, status),
+        provider=_string(started.get("provider")),
+        model=_string(started.get("model")),
+        kept_turns=_int(started.get("kept_turns")),
+        from_turns=_int(started.get("from_turns")),
+        summary_chars=_int(merged.get("summary_chars")),
+        kept_messages=_int(merged.get("kept_messages")),
+        covered_turns=_int(merged.get("covered_turns")),
+        usage=usage if isinstance(usage, dict) else None,
+        duration_ms=_float(merged.get("duration_ms")),
+        code=_string(merged.get("code")),
+        message=_string(merged.get("message")),
+        fallback=_string(merged.get("fallback")),
+    )
+
+
 def limit_field(
     value: Any,
     *,
@@ -359,6 +487,7 @@ def build_trajectory(
     request: dict[str, Any],
     spans: list[dict[str, Any]],
     messages: Any,
+    events: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """拼装一次请求的有序步骤；纯函数，不访问数据库。
 
@@ -367,6 +496,8 @@ def build_trajectory(
         spans: 该 trace 的 span 行（``store.get_spans`` 的结果，已解析 attributes）。
         messages: ``input_messages_json``（list 或原始 JSON 文本）；非法 / 缺失时
             回落到 spans-only，仍会产出 model / tool / sub / error 行。
+        events: ``store.get_events`` 的结果；只读取 ``step.compaction_*``，用来生成
+            ``compact`` 行。缺省 / 没有压缩事件时不产生该行（与旧行为完全一致）。
     """
 
     request = request if isinstance(request, dict) else {}
@@ -695,6 +826,21 @@ def build_trajectory(
             )
         )
 
+    # ── compact 行：step.compaction_* 事件 ──────────────────────────────
+    for position, (started_payload, terminal_type, terminal_payload) in enumerate(
+        _compaction_cycles(events)
+    ):
+        steps.append(
+            _compaction_step(
+                request_id,
+                started_payload,
+                terminal_type,
+                terminal_payload,
+                str(position),
+                started_at,
+            )
+        )
+
     order = {id(step): position for position, step in enumerate(steps)}
     steps.sort(
         key=lambda step: (
@@ -712,12 +858,13 @@ def build_trajectory_response(
     request: dict[str, Any],
     spans: list[dict[str, Any]],
     messages: Any,
+    events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """``GET /api/requests/{id}/trajectory`` 的响应体。"""
 
     span_rows = [span for span in (spans or []) if isinstance(span, dict)]
     return {
-        "steps": build_trajectory(request, span_rows, messages),
+        "steps": build_trajectory(request, span_rows, messages, events),
         "turn_count": TURN,
         "has_new_message_index": new_message_index(span_rows) is not None,
     }
