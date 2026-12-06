@@ -60,19 +60,37 @@ def _optional_int(value: str | int | None, default: int) -> int:
         return default
 
 
+def _tool_status(span_status: Any, result: Any) -> Any:
+    """结构化失败优先于 span 状态。
+
+    Agent 工具刻意不抛异常：世界能力失败时返回 ``ok: false`` / 非 ``ok`` 的
+    ``status``，因此 pydantic-ai 的 execute_tool span 仍是 ``OK``。审计要按
+    工具实际返回的结果展示成败，而不是按是否抛异常。
+    """
+
+    if isinstance(result, dict):
+        if result.get("ok") is False:
+            return "ERROR"
+        status = result.get("status")
+        if isinstance(status, str) and status and status != "ok":
+            return "ERROR"
+    return span_status
+
+
 def _tool_view(span: dict[str, Any]) -> dict[str, Any]:
     attributes = span.get("attributes") or {}
     start = int(span.get("start_ns") or 0)
     end = int(span.get("end_ns") or start)
+    result = parse_json_value(attributes.get("gen_ai.tool.call.result"))
     return {
         "span_id": span.get("span_id"),
         "name": attributes.get("gen_ai.tool.name")
         or str(span.get("name", "")).removeprefix("execute_tool "),
         "call_id": attributes.get("gen_ai.tool.call.id"),
-        "status": span.get("status"),
+        "status": _tool_status(span.get("status"), result),
         "duration_ms": max(0.0, (end - start) / 1_000_000),
         "arguments": parse_json_value(attributes.get("gen_ai.tool.call.arguments")),
-        "result": parse_json_value(attributes.get("gen_ai.tool.call.result")),
+        "result": result,
     }
 
 

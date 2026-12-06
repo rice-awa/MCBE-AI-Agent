@@ -13,7 +13,7 @@ from urllib.request import urlopen
 
 import pytest
 
-from tools.audit.server import create_server, iter_event_payloads
+from tools.audit.server import _tool_view, create_server, iter_event_payloads
 from tools.audit.store import AuditStore
 
 
@@ -107,6 +107,34 @@ def audit_server(tmp_path: Path):
 def _get_json(url: str):
     with urlopen(url, timeout=5) as response:
         return response.status, json.loads(response.read().decode("utf-8"))
+
+
+def test_tool_view_uses_structured_failure_over_span_status() -> None:
+    base = {
+        "span_id": "span-tool",
+        "name": "execute_tool get_look_block",
+        "start_ns": 0,
+        "end_ns": 1_000_000,
+        "status": "OK",
+    }
+
+    failed = _tool_view(
+        {
+            **base,
+            "attributes": {
+                "gen_ai.tool.call.result": '{"ok": false, "status": "failed"}'
+            },
+        }
+    )
+    assert failed["status"] == "ERROR"
+
+    succeeded = _tool_view(
+        {
+            **base,
+            "attributes": {"gen_ai.tool.call.result": '{"ok": true, "status": "ok"}'},
+        }
+    )
+    assert succeeded["status"] == "OK"
 
 
 def test_health_meta_requests_and_detail(audit_server) -> None:
