@@ -36,6 +36,7 @@ test_logs/
 *.log
 data/
 .firecrawl/
+smoke-evidence/
 
 # ── 本地 checkout / 发布产物 ────────────────────────────────
 mcbe-ws-sdk/
