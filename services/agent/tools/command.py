@@ -1,8 +1,7 @@
 """命令执行工具。
 
-``run_command`` 把旧 ``run_minecraft_command`` / ``run_minecraft_commands`` /
-``run_world_command`` 收敛为一个入口。命令策略在宿主侧执行；``server`` 走
-原生 ``commandRequest``，``addon`` 走附加包能力并自动绑定当前玩家。
+``run_command`` 执行一条基岩版命令：``server`` 走原生 ``commandRequest``，``addon``
+走附加包能力并自动绑定当前玩家。命令策略在宿主侧执行，被拒绝的命令不会发送到游戏。
 """
 
 from __future__ import annotations
@@ -13,7 +12,7 @@ from pydantic_ai import RunContext
 
 from services.agent.command_policy import find_denied_command
 from services.agent.contracts import CommandExecutor, CommandOutcome, CommandStatus
-from services.agent.tools import AgentDeps
+from services.agent.tools.deps import AgentDeps
 
 
 async def run_command(

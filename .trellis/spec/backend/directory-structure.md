@@ -9,7 +9,8 @@ MCBE-AI-Agent/
 ├── core/session.py                # 连接/玩家运行时标识、conversation id
 ├── models/                        # 跨层常量与 Minecraft 领域模型
 ├── services/
-│   ├── agent/                     # AgentApplication、Agent 内核、Provider、上下文、历史、工具
+│   ├── agent/                     # AgentApplication、Agent 内核、Provider、上下文、历史
+│   │   └── tools/                 # 工具定义（deps/world/command/wiki）与工具管理器
 │   ├── gateway/                   # MCBEWS/2 宿主适配层、命令、交付、快照网关
 │   └── auth/                      # JWT 认证
 ├── tests/                         # Python pytest（离线）
@@ -34,7 +35,12 @@ README 的结构说明不能替代这个目录清单；新增模块时以文件�
   - `providers.py`：`ModelRegistry`，四协议显式构造；
   - `context.py`：整轮上下文裁剪；
   - `history.py`：对话历史存储；
-  - `tools.py`：世界工具注册与只读工具实现；
+  - `tools/`：工具包 —— `deps.py`（`AgentDeps`）、`world.py`（四个只读世界工具）/ `command.py` /
+    `wiki.py`（按职责分模块的工具实现）、`manager.py`（`ToolSpec` / `TOOL_REGISTRY` /
+    `ToolManager` / `ToolConfigurationError`）。`agent_core.py` 只从 `ToolManager` 取工具
+    列表，不直接 import 各工具模块。工具模块按**能力域**划分，不按注入的网关划分：
+    `get_player_snapshot` 虽然走 `AgentDeps.snapshots`（`SnapshotGateway`），仍与其它只读
+    世界工具同放 `world.py`；
   - `contracts.py` / `events.py`：快照契约、事件与提交结果。
 - `services/gateway/` 是 `mcbe-ws-sdk` 的宿主适配层：
   - `server.py` 组装 `McbeServer` 与宿主协作者；
@@ -59,7 +65,9 @@ README 的结构说明不能替代这个目录清单；新增模块时以文件�
    Addon `registerCapability`、Gateway 调用点、Agent 工具与契约测试。
 3. 新的 Gateway 行为放 `services/gateway/`，但 WebSocket / 分片 / 桥协议的通用实现仍由
    `mcbe-ws-sdk` 拥有。
-4. 新的 Agent 工具放 `services/agent/tools.py`，必须区分「不可用 / 未执行 / 失败 / 结果未知」。
+4. 新的 Agent 工具放 `services/agent/tools/` 包内（按职责选模块或新增模块），并在
+   `services/agent/tools/manager.py` 的 `TOOL_REGISTRY` 登记一行；工具必须区分
+   「不可用 / 未执行 / 失败 / 结果未知」，不要返回预格式化字符串。
 5. 运行时数据目录 `data/`、日志目录 `logs/` 和本地 `config.json` / `.env` 不属于源代码提交；
    测试使用 `tmp_path` 或显式临时路径。
 

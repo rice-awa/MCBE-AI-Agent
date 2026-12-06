@@ -68,6 +68,21 @@
 - 这两个配置由 `services/agent/application.py` 注入 `AgentDeps`；新增字段时同步更新
   `config.example.json`、本文件与 `README.md` 的配置表。
 
+## Agent 工具开关
+
+- `agent.enabled_tools`（默认 `null`）与 `agent.disabled_tools`（默认 `[]`）是配置期工具
+  开关，改 `config.json` 后重启生效；不做游戏内运行时（按玩家）开关。
+- 解析规则：两者都为空时注册 `TOOL_REGISTRY` 中的全部工具；`disabled_tools` 从全集中剔除；
+  `enabled_tools` 存在时以它为准（`disabled_tools` 被忽略并记录 warning）；`enabled_tools`
+  为 `[]` 表示不注册任何工具。输出顺序按 `TOOL_REGISTRY` 顺序，不按配置书写顺序；重复项折叠。
+- Settings 只做形状规范化（条目必须是非空字符串，去首尾空白），**不**校验工具名是否存在，
+  以免 `config/` 反向依赖 `services/`。工具名由
+  `services/agent/tools/manager.py` 的 `ToolManager.from_settings` 在启动边界校验：未知工具名
+  抛 `ToolConfigurationError`（消息含字段名、未知名与全部可用名），`serve` 在监听前以非零码
+  退出。
+- 存在被禁用工具时，管理器给出一行"本次未启用"说明并追加到系统提示词；该字符串仍同时用于
+  Agent 构造与上下文预算。`prompts/system.md` 文件本身不改。
+
 ## 游戏内命令树与聊天触发
 
 `minecraft` 配置使用层级 `command_tree`，不再接受扁平 `commands`：

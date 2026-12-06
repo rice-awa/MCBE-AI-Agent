@@ -34,7 +34,7 @@ from config.observability import setup_logfire
 from config.settings import LogfireConfig, Settings
 from services.agent.agent_core import build_agent, run_agent
 from services.agent.contracts import PlayerSnapshotOutcome, SnapshotStatus, WorldBinding
-from services.agent.tools import AgentDeps
+from services.agent.tools import AgentDeps, ToolManager
 from services.agent.wiki import UnavailableWikiGateway
 
 
@@ -73,7 +73,11 @@ async def main():
         )
     )
     assert setup_logfire(settings) is True
-    agent = build_agent(settings, instructions="你是测试助手。")
+    agent = build_agent(
+        settings,
+        instructions="你是测试助手。",
+        tools=ToolManager.from_settings(settings.agent),
+    )
     model = FunctionModel(stream_function=stream, model_name="real-model")
     outcome = await run_agent(
         agent,

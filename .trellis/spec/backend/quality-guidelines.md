@@ -40,6 +40,9 @@
 - `command_line_byte_budget=461` 是 empirical 兼容预算；Unicode 分片测试应覆盖 CJK、emoji
   和 wrapper 完整 UTF-8 字节数，而不是把 461 写成官方 API 上限。
 - 不提交 `.env`、`config.json`、`data/`、`logs/`、密钥、缓存、编译产物或真实服务输出。
+- 模块与函数的 docstring 描述当前行为与契约，不写重构史：不写"把旧 X / Y 收敛为 Z"、
+  "只保留两个入口"、"不再暴露给模型"、"已删除 / 已移除"一类表述。历史变更记录在
+  `CHANGELOG.md` 与 `docs/dev/` 的记录文档里。
 
 ## 提交前检查
 
@@ -47,6 +50,15 @@
 pytest
 ```
 
-如果环境安装了仓库配置中声明的工具，再运行 `ruff check .` 和 `mypy .`；否则至少运行受影响
-的 pytest，并在交付说明中记录未运行的检查。涉及 Addon 时，还要进入 `MCBE-AI-Agent-addon/`
-运行 `pnpm protocol:check`、`pnpm test`，必要时运行 `pnpm build` 和 `pnpm lint`。
+如果环境安装了仓库配置中声明的工具，再运行 ruff 与 mypy；否则至少运行受影响的 pytest，并在
+交付说明中记录未运行的检查。涉及 Addon 时，还要进入 `MCBE-AI-Agent-addon/` 运行
+`pnpm protocol:check`、`pnpm test`，必要时运行 `pnpm build` 和 `pnpm lint`。
+
+两个已知的工具链陷阱：
+
+- `mypy .` 在本仓库无法运行：目录名 `MCBE-AI-Agent` 含连字符，mypy 直接报
+  `contains __init__.py but is not a valid Python package name`。改为对具体路径运行
+  `mypy --explicit-package-bases services/agent/... config/... cli.py`。仓库存在与具体改动
+  无关的既有类型错误；判断标准是本次改动文件没有新增错误，而不是整体零错误。
+- `ruff check .` 同样存在既有报错（数量随时间变化）。至少对本次改动文件运行
+  `ruff check <paths>`，并在交付说明里区分既有报错与新增报错。

@@ -70,7 +70,9 @@
       "permission",
       "whitelist",
       "allowlist"
-    ]
+    ],
+    "enabled_tools": null,
+    "disabled_tools": []
   },
   "flow_control": {
     "command_line_byte_budget": 461,

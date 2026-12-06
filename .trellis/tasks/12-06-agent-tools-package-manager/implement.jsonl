@@ -1,0 +1,6 @@
+{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python3 .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file": ".trellis/spec/backend/index.md", "reason": "服务端 spec 索引：开发前/完成前检查清单"}
+{"file": ".trellis/spec/backend/directory-structure.md", "reason": "模块职责与新增代码放置规则；tools.py 条目需随本次改动更新"}
+{"file": ".trellis/spec/backend/configuration-and-secrets.md", "reason": "新增配置字段的步骤与 Agent 工具配置约束（wiki / command_denylist 段落需补两个新字段）"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "结构化结果与启动边界失败约定（ToolConfigurationError 在监听前暴露）"}
+{"file": ".trellis/spec/backend/runtime-architecture.md", "reason": "AgentApplication 与 Agent 内核的异步边界；instructions 共用同一文本的不变量"}

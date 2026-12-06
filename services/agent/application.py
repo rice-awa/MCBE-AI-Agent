@@ -45,7 +45,7 @@ from services.agent.events import (
 from services.agent.history import ConversationStore
 from services.agent.prompts import load_system_prompt
 from services.agent.providers import ModelRegistry
-from services.agent.tools import AgentDeps
+from services.agent.tools import AgentDeps, ToolManager
 from services.agent.wiki import UnavailableWikiGateway
 
 logger = get_logger(__name__)
@@ -80,11 +80,15 @@ class AgentApplication:
         self._store = ConversationStore(settings.storage.conversations_dir)
         self._model_factory = model_factory
         self._registry = None if model_factory is not None else ModelRegistry(settings)
+        # 启动时解析一次工具集合；未知工具名在这里（监听之前）失败。
+        self._tools = ToolManager.from_settings(settings.agent)
         # 启动时加载一次；Agent 构造与上下文裁剪必须使用同一份文本。
-        self._instructions = load_system_prompt(
-            settings.agent.system_prompt_file
+        instructions = load_system_prompt(settings.agent.system_prompt_file)
+        note = self._tools.disabled_prompt_note()
+        self._instructions = f"{instructions}\n\n{note}" if note else instructions
+        self._agent = build_agent(
+            settings, instructions=self._instructions, tools=self._tools
         )
-        self._agent = build_agent(settings, instructions=self._instructions)
 
         self._locks: dict[PlayerKey, asyncio.Lock] = {}
         self._session_locks: dict[PlayerKey, asyncio.Lock] = {}

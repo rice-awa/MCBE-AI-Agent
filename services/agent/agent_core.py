@@ -33,14 +33,7 @@ from pydantic_ai.models import Model
 
 from config.settings import Settings
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
-from services.agent.tools import AgentDeps, get_player_snapshot
-from services.agent.tools_command import run_command
-from services.agent.tools_wiki import wiki_get_page, wiki_search
-from services.agent.tools_world import (
-    find_entities,
-    get_inventory_snapshot,
-    get_look_block,
-)
+from services.agent.tools import AgentDeps, ToolManager
 
 
 @dataclass(slots=True)
@@ -70,23 +63,20 @@ class RunOutcome:
 AGENT_NAME = "mcbe-ai-agent"
 
 
-def build_agent(settings: Settings, *, instructions: str) -> Agent[AgentDeps, str]:
-    """构造无状态 Agent；Model 与运行期设置都在每次运行传入。"""
+def build_agent(
+    settings: Settings, *, instructions: str, tools: ToolManager
+) -> Agent[AgentDeps, str]:
+    """构造无状态 Agent；Model 与运行期设置都在每次运行传入。
+
+    工具集合完全由 ``ToolManager`` 给出；本函数不维护工具清单。
+    """
 
     return Agent(
         name=AGENT_NAME,
         deps_type=AgentDeps,
         output_type=str,
         instructions=instructions,
-        tools=[
-            get_player_snapshot,
-            get_look_block,
-            get_inventory_snapshot,
-            find_entities,
-            run_command,
-            wiki_search,
-            wiki_get_page,
-        ],
+        tools=tools.functions(),
         retries=settings.agent.agent_retries,
     )
 

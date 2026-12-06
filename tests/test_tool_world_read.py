@@ -13,8 +13,12 @@ from services.agent.contracts import (
     SnapshotStatus,
     WorldQueryOutcome,
 )
-from services.agent.tools import AgentDeps
-from services.agent.tools_world import find_entities, get_inventory_snapshot, get_look_block
+from services.agent.tools import (
+    AgentDeps,
+    find_entities,
+    get_inventory_snapshot,
+    get_look_block,
+)
 from services.agent.wiki import UnavailableWikiGateway
 
 

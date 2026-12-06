@@ -12,6 +12,13 @@
 - 命令策略移到宿主：`agent.command_denylist` 由 `command_policy.py` 检查，SDK 与 Addon
   不再内置命令过滤。
 - 升级 `mcbe-ws-sdk` 到 `0.4.0`（破坏性变更：`run_world_command` 移除 allowlist/denylist）。
+- 工具定义集中到 `services/agent/tools/` 包，新增 `ToolManager` / `TOOL_REGISTRY` 作为工具
+  注册与启用/禁用的唯一入口；`build_agent` 从管理器取得工具列表，不再维护硬编码列表。
+  不保留指向旧顶层工具模块的转发层。
+- 新增配置期工具开关 `agent.enabled_tools` / `agent.disabled_tools`：默认全部启用，
+  `enabled_tools` 存在时以它为准，未知工具名在启动阶段失败并指出字段与工具名；被禁用的
+  工具会向系统提示词追加一行"本次未启用"说明，该字符串仍同时用于 Agent 构造与上下文预算。
+- `python cli.py info` 增加启用 / 未启用工具输出。
 
 ### 🔭 可观测性
 
@@ -26,6 +33,8 @@
 
 - 开发文档迁到 `docs/dev/`（开发指南、工具迁移、评审记录、冒烟提示词）；
   `docs/` 保留面向使用者的部署与使用指南。
+- README / `CLAUDE.md` / 开发指南改为描述当前工具集与 `services/agent/tools/` 包，新增工具
+  的指引指向包内模块与 `TOOL_REGISTRY`；修正指向已移动文件的路径。
 
 ## [2.6.0] - 2026-12-02
 

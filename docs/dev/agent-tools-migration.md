@@ -92,7 +92,7 @@ Addon capability，审批框架已整体删除。
 
 | 维度 | dev | 当前 |
 |---|---|---|
-| 工具注册 | `@chat_agent.tool` + Harness wrapper | `Agent(tools=[...])`，`AgentDeps` 注入身份 |
+| 工具注册 | `@chat_agent.tool` + Harness wrapper | `Agent(tools=[...])`（工具列表由 `ToolManager` 给出），`AgentDeps` 注入身份 |
 | 命令执行 | 宿主 broker → MCBEWS/1 `commandRequest` | `NativeCommandClient`（原生 `commandRequest`）或 Addon `run_world_command` |
 | Addon 协议 | MCBEWS/1 | MCBEWS/2 `v2.request` |
 | 审批 | 完整审批流 | 已删除，未重建 |
@@ -132,12 +132,16 @@ Addon capability，审批框架已整体删除。
 
 | 当前工具 | 文件 | 状态 |
 |---|---|---|
-| `get_player_snapshot` | `services/agent/tools.py` | 保留 |
-| `get_look_block` | `services/agent/tools_world.py` + Addon `getLookBlock.ts` | 已迁移 |
-| `get_inventory_snapshot` | `services/agent/tools_world.py` | 已迁移（SDK 默认能力） |
-| `find_entities` | `services/agent/tools_world.py` + Addon `findEntities.ts` | 已迁移 |
-| `run_command` | `services/agent/tools_command.py` + `V2WorldGateway` | 已合并迁移 |
-| `wiki_search` / `wiki_get_page` | `services/agent/tools_wiki.py` + `wiki.py` | 已优化迁移 |
+| `get_player_snapshot` | `services/agent/tools/world.py` | 保留 |
+| `get_look_block` | `services/agent/tools/world.py` + Addon `getLookBlock.ts` | 已迁移 |
+| `get_inventory_snapshot` | `services/agent/tools/world.py` | 已迁移（SDK 默认能力） |
+| `find_entities` | `services/agent/tools/world.py` + Addon `findEntities.ts` | 已迁移 |
+| `run_command` | `services/agent/tools/command.py` + `V2WorldGateway` | 已合并迁移 |
+| `wiki_search` / `wiki_get_page` | `services/agent/tools/wiki.py` + `services/agent/wiki.py` | 已优化迁移 |
+
+上表的工具定义已集中到 `services/agent/tools/` 包，由 `manager.py` 的 `TOOL_REGISTRY` /
+`ToolManager` 统一注册；`agent.enabled_tools` / `agent.disabled_tools` 可在配置期启用或
+禁用其中任意工具（改 `config.json` 后重启）。工具函数体与 docstring 只做了位置迁移。
 
 下轮再做：`inspect_block`，以及 `place_block` / `fill_block`（需先设计审批与
 体积/保护边界）。`send_*`、`send_script_event`、`list_available_providers`、

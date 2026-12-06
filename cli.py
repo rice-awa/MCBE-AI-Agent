@@ -20,6 +20,7 @@ from config.settings import CONFIG_FILE, DOTENV_FILE, Settings, get_settings, lo
 from services.agent.application import AgentApplication
 from services.agent.contracts import SnapshotBinding, WorldBinding
 from services.agent.prompts import PromptConfigurationError
+from services.agent.tools import ToolConfigurationError, ToolManager
 from services.agent.wiki import HttpWikiGateway
 from services.auth.jwt_handler import JWTHandler
 from services.gateway.server import HostGatewayServer
@@ -234,6 +235,9 @@ def serve(
     except PromptConfigurationError as exc:
         click.echo(f"❌ 提示词加载失败: {exc}", err=True)
         raise SystemExit(1) from exc
+    except ToolConfigurationError as exc:
+        click.echo(f"❌ 工具配置错误: {exc}", err=True)
+        raise SystemExit(1) from exc
     except KeyboardInterrupt:
         click.echo("\n已停止。")
     finally:
@@ -264,6 +268,15 @@ def info() -> None:
             f" / base_url={provider.base_url or '<default>'}"
         )
     click.echo(f"对话目录: {settings.storage.conversations_dir}")
+    try:
+        tools = ToolManager.from_settings(settings.agent)
+    except ToolConfigurationError as exc:
+        click.echo(f"❌ 工具配置错误: {exc}", err=True)
+        raise SystemExit(1) from exc
+    enabled = ", ".join(spec.name for spec in tools.enabled)
+    disabled = ", ".join(tools.disabled_names())
+    click.echo(f"启用工具: {enabled or '无'}")
+    click.echo(f"未启用工具: {disabled or '无'}")
     click.echo(f"开发模式: {'已启用 ⚠️' if settings.dev_mode else '未启用'}")
 
 

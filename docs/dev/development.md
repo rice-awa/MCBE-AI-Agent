@@ -52,7 +52,8 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | `services/gateway/` | MCBEWS/2 适配：server / hook / business / delivery / auth / session store |
 | `services/gateway/settings_map.py` | `compile_command_tree`：把层级命令树编译成 SDK `CommandRegistry` 的扁平表 |
 | `services/gateway/command_handlers.py` | 游戏内命令动作、帮助输出、会话与模型切换 |
-| `services/agent/` | Model registry、上下文裁剪、工具、Agent 内核、AgentApplication |
+| `services/agent/` | Model registry、上下文裁剪、Agent 内核、AgentApplication |
+| `services/agent/tools/` | 工具定义（`deps` / `world` / `command` / `wiki`）与 `manager.py` 的 `ToolManager` 注册表 |
 | `services/agent/prompts.py` | 加载 `agent.system_prompt_file` 指定的单个文件；启动时读取一次 |
 | `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表与历史读取 |
 | `prompts/system.md` | 系统提示词单文件（启动时读取一次，不热重载） |
@@ -170,8 +171,13 @@ pydantic-ai 内置的 `DeepSeekProvider`（自带思考字段与 `reasoning_cont
 
 1. 产品 Addon 用 `registerCapability("method.name", handler)` 注册；
 2. Host 在对应业务层通过 `server.v2.request(connection_id, "method.name", params)` 调用；
-3. 在 `services/agent/tools.py` 增加工具，把结构化结果交给模型；
-4. 工具必须区分「不可用 / 未执行 / 失败 / 结果未知」，不要返回预格式化字符串。
+3. 在 `services/agent/tools/` 包内新增或扩展工具模块，把结构化结果交给模型；
+4. 在 `services/agent/tools/manager.py` 的 `TOOL_REGISTRY` 登记一行（`ToolSpec.name`
+   必须等于工具函数的 `__name__`）；`build_agent` 从 `ToolManager` 取工具，不需要改
+   `agent_core.py`；
+5. 工具必须区分「不可用 / 未执行 / 失败 / 结果未知」，不要返回预格式化字符串；
+6. 需要默认关闭时把工具名写进 `agent.disabled_tools`；`agent.enabled_tools` 存在时以它
+   为准。两者都只在配置期生效，改完重启。
 
 写入或高权限能力需要先设计审批、超时、失败与回退语义，再接入工具层。
 

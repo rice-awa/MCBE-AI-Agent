@@ -10,8 +10,7 @@ import pytest
 
 from config.settings import Settings
 from services.agent.contracts import SnapshotBinding
-from services.agent.tools import AgentDeps
-from services.agent.tools_wiki import wiki_get_page, wiki_search
+from services.agent.tools import AgentDeps, wiki_get_page, wiki_search
 from services.agent.wiki import HttpWikiGateway
 
 

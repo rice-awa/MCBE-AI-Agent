@@ -12,8 +12,8 @@ MCBE AI Agent 是一个 Minecraft Bedrock Edition AI 聊天机器人服务器，
 - **主要依赖**: click, httpx, httpx2, PyJWT, structlog, websockets
 
 架构由 MCBEWS/2 传输层与 Pydantic AI Agent 内核组成。旧 MCBEWS/1、Runtime Harness、
-独立审批流、写世界工具、模板/变量、MCP、Wiki、Trace 均已删除，不提供兼容层；新增能力按
-现有工具与业务方法契约扩展。
+独立审批流、写世界工具、模板/变量、MCP、Trace 均已删除，不提供兼容层；Wiki 检索工具已回归，
+新增能力按现有工具与业务方法契约扩展。
 
 聊天由 `AI <内容>` / `AI 聊天 <内容>` 或消息中的 `@ai` / `＠ai` 触发；普通聊天不送 AI。
 认证按玩家名持久化（JWT + `storage.tokens_file`），每次新连接从空会话开始，成功轮次以
@@ -24,7 +24,7 @@ save/restore/delete 会话动作均已删除。
 
 ```bash
 python cli.py init                     # 从示例生成 config.json 与 .env
-python cli.py info                     # 查看 provider 实例与配置摘要
+python cli.py info                     # 查看 provider 实例、配置摘要与启用/未启用工具
 python cli.py test-provider <name>     # 用一次真实请求测试 provider
 python cli.py serve [--dev] [--audit]  # 启动 Host + Agent（--audit 同时开审计前端）
 pytest                                 # 运行离线测试
@@ -81,11 +81,17 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 
 ## Agent 约束
 
-- 工具在 `services/agent/agent_core.py` 的 `build_agent` 注册：内置只读工具
-  `get_player_snapshot`、`get_look_block`、`get_inventory_snapshot`、`find_entities`，
+- 工具定义集中在 `services/agent/tools/` 包（`deps.py` / `world.py` / `command.py` /
+  `wiki.py`），由 `services/agent/tools/manager.py` 的 `ToolManager` 统一注册；
+  `agent_core.py` 的 `build_agent` 只从管理器取得工具列表，不再维护硬编码列表。新增工具 =
+  在包内加模块 + 在 `TOOL_REGISTRY` 登记一行（工具名必须等于函数名）。当前工具：只读世界
+  工具 `get_player_snapshot`、`get_look_block`、`get_inventory_snapshot`、`find_entities`，
   命令工具 `run_command`（`server` / `addon` 两种执行通道），以及 `wiki_search` /
   `wiki_get_page`。新增只读能力直接扩展；写入、Shell、SubAgent、Code Mode 等有副作用或
   高权限能力必须先设计审批、超时与失败语义，不能作为普通工具直接暴露。
+- `agent.enabled_tools` / `agent.disabled_tools` 是配置期开关（改 `config.json` 后重启）：
+  `enabled_tools` 存在时以它为准；未知工具名在启动阶段失败并指出字段与工具名；被禁用的
+  工具会向系统提示词追加一行"本次未启用"说明，该字符串仍同时用于 Agent 构造与上下文预算。
 - `run_command` 的命令策略在宿主侧执行：`services/agent/command_policy.py` 读取
   `agent.command_denylist`，命中时不发送请求。SDK 与 Addon 不做命令过滤。
 - 系统提示词来自 `agent.system_prompt_file`（默认 `prompts/system.md`）指定的单个文件，
@@ -139,10 +145,7 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `services/agent/providers.py` | `ModelRegistry`：四协议显式构造、provider vendor / `DeepSeekProvider` 与客户端关闭 |
 | `services/agent/prompts.py` | `load_system_prompt`：加载 `agent.system_prompt_file` 指定的单个文件 |
 | `services/agent/context.py` | 整轮上下文裁剪 |
-| `services/agent/tools.py` | `AgentDeps` 与 `get_player_snapshot` 工具 |
-| `services/agent/tools_command.py` | `run_command` 工具（server / addon） |
-| `services/agent/tools_world.py` | `get_look_block` / `get_inventory_snapshot` / `find_entities` |
-| `services/agent/tools_wiki.py` | `wiki_search` / `wiki_get_page` 工具 |
+| `services/agent/tools/` | 工具包：`deps.py`（`AgentDeps`）、`world.py`（四个只读世界工具）/ `command.py` / `wiki.py`（工具实现）、`manager.py`（`ToolSpec` / `TOOL_REGISTRY` / `ToolManager`） |
 | `services/agent/command_policy.py` | 宿主命令 denylist 解析与检查 |
 | `services/agent/wiki.py` | Wiki HTTP 客户端与不可用占位实现 |
 | `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表/历史读取 |
@@ -207,6 +210,11 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
   （`stop` / `reload` / `kick` / `op` / `deop` / `permission` / `allowlist` /
   `whitelist`）；大小写不敏感，前导 `/` 会被忽略，命中时不发送请求。基岩版没有
   Java 的 `ban` / `ban-ip`（封禁靠 `allowlist` + `kick`）。
+- `agent.enabled_tools` / `agent.disabled_tools`：配置期工具开关，默认全部启用
+  （`enabled_tools: null`、`disabled_tools: []`）；`enabled_tools` 存在时以它为准，
+  `disabled_tools` 被忽略并记一条 warning；`enabled_tools: []` 表示不注册任何工具。
+  未知工具名在启动阶段失败并指出字段与工具名；`python cli.py info` 会打印启用与未启用
+  的工具。
 - `providers.<name>.vendor`：仅 `deepseek`，且只能用于 OpenAI 兼容协议。
 - `minecraft.command_tree`：层级命令树，节点 key 是稳定 ID，匹配只用 `aliases`；节点可带
   `type` / `children`。支持的 `type` 由 `config/settings.py` 的 `SUPPORTED_COMMAND_TYPES`

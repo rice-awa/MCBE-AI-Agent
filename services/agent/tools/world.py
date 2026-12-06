@@ -1,15 +1,21 @@
 """只读世界工具。
 
-三个工具都只查询 ``AgentDeps.player_name`` 绑定的玩家，模型参数里没有可自由
-选择的玩家名。世界能力不可用时返回结构化 ``unavailable``，不抛给模型。
+四个工具都只查询 ``AgentDeps.player_name`` 绑定的玩家，模型参数里没有可自由选择的
+玩家名；返回值是结构化结果，不是预格式化文本。``get_player_snapshot`` 走
+``AgentDeps.snapshots``，其余三个走 ``AgentDeps.world``。世界能力不可用或请求异常时
+返回结构化的失败 / 结果未知状态，不把异常抛给模型。
 """
 
 from __future__ import annotations
 
 from pydantic_ai import RunContext
 
-from services.agent.contracts import SnapshotStatus, WorldQueryOutcome
-from services.agent.tools import AgentDeps
+from services.agent.contracts import (
+    PlayerSnapshotOutcome,
+    SnapshotStatus,
+    WorldQueryOutcome,
+)
+from services.agent.tools.deps import AgentDeps
 
 
 def _failed(player_name: str, message: str) -> WorldQueryOutcome:
@@ -18,6 +24,26 @@ def _failed(player_name: str, message: str) -> WorldQueryOutcome:
         target=player_name,
         message=message,
     )
+
+
+async def get_player_snapshot(ctx: RunContext[AgentDeps]) -> dict[str, object]:
+    """获取当前玩家本人的 Minecraft 世界快照（位置、维度、生命值、游戏模式等）。
+
+    只在回答依赖玩家当前世界状态时调用。工具结果会给出 status、target、message
+    与可选的 data；status 不是 ok 时必须如实说明，不要猜测缺失的数据。
+    """
+
+    try:
+        outcome = await ctx.deps.snapshots.fetch_player_snapshot(
+            ctx.deps.connection_id, ctx.deps.player_name
+        )
+    except Exception as exc:  # noqa: BLE001 - 世界能力不可用时转为结构化结果
+        outcome = PlayerSnapshotOutcome(
+            status=SnapshotStatus.UNKNOWN,
+            target=ctx.deps.player_name,
+            message=f"快照请求异常（{type(exc).__name__}），无法确认是否已执行。",
+        )
+    return outcome.as_tool_result()
 
 
 async def get_look_block(
@@ -91,4 +117,9 @@ async def find_entities(
     return outcome.as_tool_result()
 
 
-__all__ = ["find_entities", "get_inventory_snapshot", "get_look_block"]
+__all__ = [
+    "find_entities",
+    "get_inventory_snapshot",
+    "get_look_block",
+    "get_player_snapshot",
+]

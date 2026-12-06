@@ -53,10 +53,12 @@ WebSocket 服务。
 
 `services/agent/agent_core.py`：
 
-- `build_agent(settings, *, instructions)` 构造 `Agent[AgentDeps, str]`：instructions、工具集合、
-  重试次数；instructions 由 `services/agent/prompts.py` 在启动时从 `agent.system_prompt_file`
-  指定的单个文件加载一次，Agent 构造与上下文裁剪共用同一份文本。内置只读工具
-  `get_player_snapshot` 在 `services/agent/tools.py` 定义，新增工具沿用相同契约。
+- `build_agent(settings, *, instructions, tools)` 构造 `Agent[AgentDeps, str]`：instructions、
+  工具集合（来自 `ToolManager.functions()`）、重试次数；instructions 由
+  `services/agent/prompts.py` 在启动时从 `agent.system_prompt_file` 指定的单个文件加载一次，
+  `AgentApplication` 再把管理器的"本次未启用"说明（如果有）拼到同一字符串后面，Agent 构造与
+  上下文裁剪共用这一份文本。工具定义在 `services/agent/tools/` 包内，由 `TOOL_REGISTRY`
+  登记，新增工具沿用相同契约（宿主绑定身份、结构化结果、区分失败与结果未知）。
 - `run_agent(...)` 使用 `agent.run_stream_events(...)`，每次运行创建独立的 `UsageLimits`。
   只有最终 `AgentRunResultEvent` 算成功；取消、超时、usage limit 和异常分别映射到明确的
   `RunOutcome` 终止状态，不得伪造成成功。`agent.show_thinking` 开启时思考增量映射为

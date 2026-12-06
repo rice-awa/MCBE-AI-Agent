@@ -1,7 +1,8 @@
 """Agent 内核的离线确定性测试。
 
 覆盖：普通问答不调工具、状态问答调工具并依据结果回答、工具失败不编造、
-两玩家历史隔离、同玩家串行、整轮裁剪与工具配对、四协议构造与缓存键。
+工具开关决定模型可见的工具集合、两玩家历史隔离、同玩家串行、整轮裁剪与工具配对、
+四协议构造与缓存键。
 """
 
 from __future__ import annotations
@@ -400,6 +401,83 @@ async def test_same_player_is_serial_other_players_parallel(tmp_path: Path) -> N
     assert started.index("A1") < started.index("A2")
     assert started.index("B1") < started.index("A2")
     await app.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 工具注册
+# ---------------------------------------------------------------------------
+
+TOOL_ORDER = [
+    "get_player_snapshot",
+    "get_look_block",
+    "get_inventory_snapshot",
+    "find_entities",
+    "run_command",
+    "wiki_search",
+    "wiki_get_page",
+]
+
+
+async def _run_once(
+    tmp_path: Path, **agent_overrides: Any
+) -> tuple[list[str], str | None]:
+    """跑一轮并返回模型实际看到的工具名与 instructions。"""
+
+    offered: list[list[str]] = []
+    instructions: list[str | None] = []
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        offered.append([tool.name for tool in info.function_tools])
+        instructions.append(info.instructions)
+        yield "ok"
+
+    app = AgentApplication(
+        _settings(tmp_path, **agent_overrides),
+        FakeSnapshotGateway(),
+        model_factory=_model_factory(stream),
+    )
+    collector = Collector()
+    app.submit(
+        connection_id=uuid4(),
+        player_name="Alice",
+        conversation_id=None,
+        text="你好",
+        sink=collector,
+    )
+    await collector.wait_terminal(1)
+    await app.shutdown()
+    return offered[0], instructions[0]
+
+
+@pytest.mark.asyncio
+async def test_default_config_offers_every_tool_in_order(tmp_path: Path) -> None:
+    offered, instructions = await _run_once(tmp_path)
+
+    assert offered == TOOL_ORDER
+    assert instructions is not None
+    assert "本次未启用以下工具" not in instructions
+
+
+@pytest.mark.asyncio
+async def test_disabled_tool_is_not_offered_to_the_model(tmp_path: Path) -> None:
+    offered, instructions = await _run_once(
+        tmp_path, disabled_tools=["run_command"]
+    )
+
+    assert offered == [name for name in TOOL_ORDER if name != "run_command"]
+    assert instructions is not None
+    assert "本次未启用以下工具：run_command。" in instructions
+
+
+@pytest.mark.asyncio
+async def test_enabled_tools_limit_the_offered_tools(tmp_path: Path) -> None:
+    offered, instructions = await _run_once(tmp_path, enabled_tools=["wiki_search"])
+
+    assert offered == ["wiki_search"]
+    assert instructions is not None
+    assert "本次未启用以下工具" in instructions
 
 
 # ---------------------------------------------------------------------------

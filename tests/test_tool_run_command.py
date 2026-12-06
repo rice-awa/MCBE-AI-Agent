@@ -14,8 +14,7 @@ from services.agent.contracts import (
     SnapshotBinding,
     WorldQueryOutcome,
 )
-from services.agent.tools import AgentDeps
-from services.agent.tools_command import run_command
+from services.agent.tools import AgentDeps, run_command
 from services.agent.wiki import UnavailableWikiGateway
 
 

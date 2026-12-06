@@ -180,6 +180,85 @@ def test_blank_command_denylist_entry_is_rejected() -> None:
         Settings.model_validate({"agent": {"command_denylist": ["stop", "   "]}})
 
 
+def test_tool_switch_defaults_enable_every_tool() -> None:
+    settings = Settings()
+
+    assert settings.agent.enabled_tools is None
+    assert settings.agent.disabled_tools == []
+
+
+def test_tool_switch_entries_are_trimmed() -> None:
+    settings = Settings.model_validate(
+        {
+            "agent": {
+                "enabled_tools": [" wiki_search "],
+                "disabled_tools": [" run_command "],
+            }
+        }
+    )
+
+    assert settings.agent.enabled_tools == ["wiki_search"]
+    assert settings.agent.disabled_tools == ["run_command"]
+
+
+@pytest.mark.parametrize("field", ["enabled_tools", "disabled_tools"])
+def test_blank_tool_switch_entry_is_rejected(field: str) -> None:
+    with pytest.raises(ValidationError, match=field):
+        Settings.model_validate({"agent": {field: ["wiki_search", "   "]}})
+
+
+def test_example_config_declares_tool_switches(tmp_path: Path) -> None:
+    data = _example(tmp_path)
+
+    assert data["agent"]["enabled_tools"] is None
+    assert data["agent"]["disabled_tools"] == []
+
+
+def test_info_command_lists_enabled_and_disabled_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["agent"]["disabled_tools"] = ["run_command"]
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code == 0
+    assert "启用工具: get_player_snapshot" in result.output
+    assert "未启用工具: run_command" in result.output
+
+
+def test_serve_fails_before_listening_on_unknown_tool_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    monkeypatch.setattr("cli.setup_logging", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "config.observability.setup_logfire", lambda settings: None
+    )
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["agent"]["disabled_tools"] = ["run_commands"]
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(cli, ["serve"])
+
+    assert result.exit_code == 1
+    assert "工具配置错误" in result.output
+    assert "agent.disabled_tools" in result.output
+    assert "run_commands" in result.output
+
+
 @pytest.mark.parametrize("value", ["", "foo", 3])
 def test_invalid_thinking_value_fails(value: object) -> None:
     with pytest.raises(ValidationError, match="thinking"):

@@ -305,6 +305,10 @@ class AgentConfig(BaseModel):
     command_denylist: list[str] = Field(
         default_factory=lambda: list(DEFAULT_COMMAND_DENYLIST)
     )
+    # 工具开关（配置期生效，改配置后重启）：enabled_tools 存在时以它为准，
+    # disabled_tools 被忽略。工具名是否存在于注册表由工具管理器在启动边界判断。
+    enabled_tools: list[str] | None = None
+    disabled_tools: list[str] = Field(default_factory=list)
 
     @field_validator("wiki_base_url")
     @classmethod
@@ -325,6 +329,20 @@ class AgentConfig(BaseModel):
                 raise ValueError("command_denylist entries must be non-empty strings")
             token = item.strip().lower()
             normalized.append(token[1:] if token.startswith("/") else token)
+        return normalized
+
+    @field_validator("enabled_tools", "disabled_tools")
+    @classmethod
+    def _normalize_tool_names(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if not isinstance(value, list):
+            raise ValueError("tool lists must be lists of tool names")
+        normalized: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("tool name entries must be non-empty strings")
+            normalized.append(item.strip())
         return normalized
 
     @field_validator("system_prompt_file", mode="before")

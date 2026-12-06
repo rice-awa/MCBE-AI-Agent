@@ -1,14 +1,14 @@
 """Minecraft Wiki 工具。
 
-只保留两个入口：搜索与分页取页。服务健康检查、页面存在性和命名空间映射不再
-暴露给模型；搜索失败/页面不存在会在结构化结果里说明。
+``wiki_search`` 搜索页面，``wiki_get_page`` 按 ``offset`` 分页读取页面内容；
+搜索失败或页面不存在会在结构化结果里说明。
 """
 
 from __future__ import annotations
 
 from pydantic_ai import RunContext
 
-from services.agent.tools import AgentDeps
+from services.agent.tools.deps import AgentDeps
 
 _FORMATS = frozenset({"wikitext", "markdown"})
 

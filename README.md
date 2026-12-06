@@ -6,7 +6,8 @@ MCBEWS/2 线协议、连接与 LLM 完全解耦、多人会话隔离、四协议
 Pydantic AI Agent 内核。
 
 > **升级提示（2026-11 重构）**：本项目已移除 MCBEWS/1、Runtime Harness、工具审批、写世界
-> 能力、模板/变量、MCP、Wiki、Trace 与原生 Ollama。旧 `config.json` 的扁平 provider 字段
+> 能力、模板/变量、MCP、Trace 与原生 Ollama；Wiki 检索工具在之后的迭代中已回归（见下文
+> 「Agent 内核」的工具集）。旧 `config.json` 的扁平 provider 字段
 > **不再兼容**，必须按本 README 的 `providers` 实例格式重写；`data/` 下旧对话历史不会被读取
 > 或迁移。升级前请自行备份 `config.json`、`.env` 与 `data/`。服务端不会删除这些文件。
 >
@@ -37,13 +38,19 @@ Pydantic AI Agent 内核。
 ### 🤖 Agent 内核
 - **Pydantic AI 2.x**: `run_stream_events` 流式运行，成功只以最终 `AgentRunResultEvent` 为准。
 - **提示词文件化**: 系统提示词来自单文件 `prompts/system.md`，启动时加载一次，Agent 构造
-  与上下文预算共用同一份文本。
+  与上下文预算共用同一份文本；存在被禁用的工具时，会向同一份文本追加一行"本次未启用"
+  说明，`prompts/system.md` 本身不需要改。
 - **统一思考配置**: `agent.thinking` 映射到 pydantic-ai `ModelSettings.thinking`；
   `agent.thinking_summary` 默认不传，显式 `true` 才请求可读思考摘要；`agent.show_thinking`
   开启时思考内容只以灰色 tellraw 出现在游戏内，不进入 DDUI 事件流。
-- **内置只读工具**: `get_player_snapshot`（位置、生命值、维度、游戏模式、标签）。
-  工具不可用、未执行、失败或结果未知时会如实告知模型，不编造。新增工具沿用同一套
-  结构化结果与失败语义。
+- **工具集**: 工具定义集中在 `services/agent/tools/` 包，由 `ToolManager` 统一注册。当前包含
+  只读世界工具 `get_player_snapshot`（位置、维度、生命值、游戏模式、标签）、
+  `get_look_block`（视线命中方块）、`get_inventory_snapshot`（背包）、
+  `find_entities`（附近实体），命令工具 `run_command`（`server` 原生命令通道 / `addon`
+  附加包通道），以及 Wiki 工具 `wiki_search` / `wiki_get_page`（页面按 `offset` 分页读取）。
+  工具不可用、未执行、失败或结果未知时会如实告知模型，不编造；新增工具沿用同一套
+  结构化结果与失败语义。`agent.enabled_tools` / `agent.disabled_tools` 可在配置期启用或
+  禁用单个工具。
 - **上下文管理**: 每轮从当前会话 JSONL 加载后整轮裁剪，保留 tool-call/result 配对并至少
   保留最新一轮；不做自动摘要。只有成功的轮次会追加到磁盘。
 - **流式回复**: 增量合并后按句/长度刷新，完成帧只发一次 `text.done` 与 usage。
@@ -61,6 +68,7 @@ MCBE-AI-Agent/
 ├── services/
 │   ├── gateway/               # MCBEWS/2 适配：server/hook/business/delivery/auth/session
 │   ├── agent/                 # AgentApplication、Agent 内核、Provider、上下文、JSONL 历史
+│   │   └── tools/             # 工具定义（deps/world/command/wiki）与 ToolManager
 │   └── auth/                  # 按玩家签发/校验 JWT
 ├── prompts/system.md          # 系统提示词（启动时加载一次）
 ├── MCBE-AI-Agent-addon/       # Minecraft 行为包 + 资源包工程（含 DDUI）
@@ -149,7 +157,7 @@ DEEPSEEK_API_KEY=your-api-key-here
 ### 4. 查看与测试
 
 ```bash
-python cli.py info                  # 查看 provider 实例
+python cli.py info                  # 查看 provider 实例与启用/未启用工具
 python cli.py test-provider main    # 用一次真实请求测试连接
 ```
 
@@ -305,6 +313,8 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 | `agent.wiki_base_url` / `agent.wiki_timeout_seconds` | Wiki 服务地址与请求超时 | `https://mcwiki.rice-awa.top` / `10` |
 | `agent.wiki_max_chars` | 单次 `wiki_get_page` 返回字符上限 | `8000` |
 | `agent.command_denylist` | 宿主命令 denylist（大小写不敏感，前导 `/` 会被忽略） | 见示例 |
+| `agent.enabled_tools` | 显式启用的工具名列表；存在时以它为准，`disabled_tools` 被忽略 | `null`（全部启用） |
+| `agent.disabled_tools` | 禁用的工具名列表；未知工具名会让启动失败并指出字段 | `[]` |
 | `flow_control.*` | 出站长文本分片与刷新节奏 | 见示例 |
 | `websocket.*` | ping / 队列 / 大小限制 | 见示例 |
 | `minecraft.command_tree` | 层级命令树：稳定节点 ID + `aliases` / `type` / `children` | 见示例 |
