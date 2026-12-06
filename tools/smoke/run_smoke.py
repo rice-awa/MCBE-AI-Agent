@@ -1197,7 +1197,7 @@ def phase_abnormal(r: Runner) -> None:
             r.game.submit("AI 聊天 我现在在什么维度？坐标和玩家名是什么？")
             notice = r.logs.wait(
                 mark,
-                lambda i: "正在读取你的世界状态" in LogBuffer.line_blob(i),
+                lambda i: "🔧 get_player_snapshot" in LogBuffer.line_blob(i),
                 timeout=r.cfg.timeout,
             )
             done = r.logs.wait(mark, lambda i: "text.done" in LogBuffer.line_blob(i),
