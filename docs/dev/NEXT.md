@@ -5,10 +5,7 @@
 
 ## 待做
 
-（无。原有三项——`<system_remind>` 上下文注入通道、让 Agent 看见错误反馈、与重构前基线比对
-功能差异——已转为 Trellis 任务并在 `CHANGELOG.md` 登记：
-`.trellis/tasks/12-06-system-remind-channel`、`.trellis/tasks/12-06-agent-error-feedback`、
-`.trellis/tasks/12-06-baseline-feature-diff`。）
+（无。）
 
 ## 待修
 
@@ -31,6 +28,8 @@
 
 ## 后续考虑
 
+- 「`<system_remind>` 注入通道」「让 Agent 看见错误反馈」「与重构前基线比对」三项已拆成
+  Trellis 任务并归档（`.trellis/tasks/archive/`），**尚未实现**；需要时从归档取回再排期。
 - Python CI 目前只跑 3.11，本地开发环境是 3.14；是否加 3.12 / 3.14 matrix 待定。
 - `docs/dev/agent-tools-migration.md`、`docs/dev/review/*` 仍引用已删除的 Harness
   模块，属于历史记录，清理与否待定。

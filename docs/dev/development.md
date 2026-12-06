@@ -150,18 +150,8 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 
 - 只有 `outcome.success` 时追加；失败、超时、取消不写 JSONL，也不修改下一次成功轮次使用
   的上下文。
-- 加载时跳过损坏或半截行，按顺序拼接 `turn.messages`；确定性裁剪只在内存 / prompt 中执行，
-  压缩摘要另以 `summary` 行落盘。
-- 压缩成功时追加一行摘要（不删除、不改写已有 `turn` 行）：
-
-```json
-{"kind":"summary","version":1,"run_id":"...","timestamp":"...","messages":[...],"kept_messages":12,"covered_turns":8,"provider":"main","model":"...","usage":{"i":0,"o":0}}
-```
-
-  `messages` 是压缩后历史的前缀（摘要消息，含 harness 的 `CompactionPart` 元数据），
-  `kept_messages` 是摘要之后保留的原文消息条数，`covered_turns` 是累计被摘要覆盖的轮次。
-  `load()` 应用**最后一条** summary 行：摘要前缀 + 全部 turn 消息的末 `kept_messages` 条，
-  并剥掉前导孤立的 `ToolReturnPart`；`list()` / `recent_turns()` 的轮次计数不变。
+- 加载时跳过损坏或半截行，按顺序拼接 `turn.messages`；确定性裁剪只在内存 / prompt 中执行。
+  压缩摘要以 `summary` 行追加，详见下文「上下文压缩」。
 - 旧的 `data/conversations_v2/**/*.json` 不读取、不迁移。
 
 ## 上下文压缩（摘要式 compaction）
@@ -197,9 +187,11 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   `#stop` 或断线取消会中断压缩，不写摘要行、不改变历史，按现有取消语义终止本轮。
 - **增量摘要**：已有摘要 + 本次新折叠的轮次生成新摘要；摘要正文超过
   `summary_max_tokens` 时截断，但保留 part 元数据，避免退化为全量摘要。
-- **存储**：不改写、不删除任何已有 `turn` 行；以新行类型 `{"kind":"summary",...}` 追加
-  到同一 JSONL。`load()` 应用最后一条 summary 行 = 摘要前缀 + 末 `kept_messages` 条原文；
-  `AI 对话 list` 的轮次计数不变。摘要只在成功后写入，失败 / 超时 / 取消不写任何行。
+- **存储**：不改写、不删除任何已有 `turn` 行；成功后追加一行
+  `{"kind":"summary","version":1,"messages":[...],"covered_messages":10,"kept_messages":12,"covered_turns":8,...}`。
+  `load()` 应用最后一条 summary 行 = 摘要前缀 + `turn` 消息流中 `covered_messages` 之后的
+  原文（旧行无该字段时回退为末 `kept_messages` 条）；`AI 对话 list` 轮次计数不变。
+  摘要只在成功后写入，失败 / 超时 / 取消不写任何行。
 - **审计**：产生 `step.compaction_started` / `step.compaction_finished` /
   `step.compaction_failed` 事件，轨迹新增 `compact` 步骤行（kind=`compact`，标签
   「压缩」）。审计关闭（`logfire.audit_db: null`）时一律 no-op。

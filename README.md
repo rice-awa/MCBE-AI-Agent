@@ -293,16 +293,16 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 
 - 只有 `outcome.success` 才追加；失败、超时、取消不写 JSONL，也不会改变下一次成功轮次的
   上下文。
-- 加载时跳过损坏或半截行；上下文裁剪只在内存和 prompt 中执行，磁盘保留完整聊天记录。
-- 压缩成功时还会追加一行摘要（不删除、不改写已有 `turn` 行）：
+- 加载时跳过损坏或半截行；确定性裁剪只在内存和 prompt 中执行，磁盘保留完整聊天记录。
+- 压缩成功时追加一行摘要（不删除、不改写已有 `turn` 行）：
 
 ```json
-{"kind":"summary","version":1,"run_id":"...","timestamp":"...","messages":[...],"kept_messages":12,"covered_turns":8,"provider":"main","model":"...","usage":{"i":0,"o":0}}
+{"kind":"summary","version":1,"run_id":"...","timestamp":"...","messages":[...],"covered_messages":10,"kept_messages":12,"covered_turns":8,"provider":"main","model":"...","usage":{"i":0,"o":0}}
 ```
 
-  `load()` 会应用**最后一条** summary 行：摘要前缀 + 全部 `turn` 消息的末
-  `kept_messages` 条原文；`AI 对话 list` 的轮次计数不受影响。摘要只在成功后写入，失败、
-  超时、取消不写任何行。
+  `load()` 应用**最后一条** summary 行：摘要前缀 + 未被摘要覆盖的尾部原文
+  （`turn` 消息取 `covered_messages` 之后的部分）；`AI 对话 list` 的轮次计数不受影响。
+  摘要只在成功后写入，失败、超时、取消不写任何行。
 - 旧 `.json` 对话文件不读取、不迁移。
 
 ## 配置

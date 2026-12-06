@@ -86,6 +86,13 @@
   并校验提交的 `tools/audit/static/index.html` 与源码构建结果一致、产物不含外链
   `<script src>` / `<link rel="stylesheet">`。
 
+### 🧭 规划
+
+- 以下三项已拆成 Trellis 任务（`.trellis/tasks/12-06-system-remind-channel`、
+  `12-06-agent-error-feedback`、`12-06-baseline-feature-diff`），本轮只完成规划与归档，
+  **尚未实现**：统一的 `<system_remind>` 上下文注入通道；让 Agent 看见错误反馈；
+  与重构前基线比对功能差异。
+
 ### 📚 文档
 
 - 开发文档迁到 `docs/dev/`（开发指南、工具迁移、评审记录、冒烟提示词）；

@@ -104,8 +104,8 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   `TIMEOUT`。未超预算时零额外 LLM 调用，行为与旧版一致。无论是否压缩，最终裁剪都保留
   tool-call/result 配对，至少保留最新一轮。
 - 压缩结果以 `{"kind":"summary",...}` 行追加到同一 JSONL，**不改写、不删除**已有 `turn`
-  行；`load()` 应用最后一条 summary 行 = 摘要前缀 + 全部 turn 消息的末 `kept_messages` 条
-  原文。`AI 对话 list` 的轮次计数不变。`agent.compaction.notify_in_game=true` 时，压缩
+  行；`load()` 应用最后一条 summary 行 = 摘要前缀 + `turn` 消息流中 `covered_messages`
+  之后的原文（绝对边界，追加轮次后不会丢尾）。`AI 对话 list` 的轮次计数不变。`agent.compaction.notify_in_game=true` 时，压缩
   开始与失败降级各发一条灰色 tellraw（不进入答案流）。审计产生
   `step.compaction_started` / `step.compaction_finished` / `step.compaction_failed` 与轨迹
   `compact` 步骤；审计关闭时 no-op。
