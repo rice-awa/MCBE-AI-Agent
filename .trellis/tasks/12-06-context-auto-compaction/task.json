@@ -3,7 +3,7 @@
   "name": "context-auto-compaction",
   "title": "上下文自动压缩（摘要式 compaction）",
   "description": "为 Agent 历史上下文增加摘要式自动压缩，替代当前只丢旧轮次的确定性裁剪",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": null,
