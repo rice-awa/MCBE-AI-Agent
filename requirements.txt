@@ -1,7 +1,7 @@
 # Core dependencies
 click>=8.0
 # MCBEWS/2 transport; consume the released wheel, not a nested editable checkout.
-mcbe-ws-sdk==0.3.1
+mcbe-ws-sdk==0.4.0
 pydantic>=2.0
 # Pydantic AI 2.x (Core only; the Harness is intentionally not installed).
 pydantic-ai==2.77.0
