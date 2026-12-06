@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### 📦 依赖
+
+- 升级 `mcbe-ws-sdk` 到 `0.4.1`。SDK 修掉了观察事件 lane 的溢出：没有订阅者的事件不再
+  提交，`event_queue_maxsize` 默认从 256 提到 1024。宿主的命令配对不受影响（tracked
+  response 在事件发出前就已 resolve）。本次是纯 Python 修复，SDK Addon 与 pack 版本
+  `1.1.2` 未变，已安装的部署不需要重新导入包。
+
 ### 🤖 Agent 工具
 
 - 新增 `run_command`（`executor="server"` 走原生命令通道，`"addon"` 走
