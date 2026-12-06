@@ -44,7 +44,9 @@ _DEFAULT_AGENT_COLOR = "§a"
 _DEFAULT_ERROR_COLOR = "§c"
 _TOOL_COLOR = "§7"
 _THINKING_COLOR = "§7"
-_THINKING_PREFIX = "思考: "
+# 思考块用标记行包裹，方便客户端识别；不再加中文前缀。
+_THINKING_START = "|thinking-start|"
+_THINKING_END = "|thinking-end|"
 
 
 def _compact_usage(usage: Any) -> dict[str, int]:
@@ -114,7 +116,7 @@ class TextDelivery:
         self._pending = ""
         self._full = ""
         self._thinking_pending = ""
-        self._thinking_started = False
+        self._thinking_open = False
 
     async def __call__(self, event: AgentEvent) -> None:
         await self.handle(event)
@@ -132,6 +134,8 @@ class TextDelivery:
             await self._on_failed(event)
 
     async def _on_delta(self, event: TextDelta) -> None:
+        # 正文开始前先收尾思考块，避免答案被包在标记里面。
+        await self._finish_thinking()
         self._full += event.text
         self._pending += event.text
         self._publish(
@@ -153,6 +157,7 @@ class TextDelivery:
             await self._flush_thinking()
 
     async def _on_tool(self, event: ToolStatus) -> None:
+        await self._finish_thinking()
         self._publish(
             {
                 "type": "tool.status",
@@ -168,7 +173,7 @@ class TextDelivery:
             await self._send_tellraw(_TOOL_OBSERVE_NOTICE, _TOOL_COLOR)
 
     async def _on_completed(self, event: RunCompleted) -> None:
-        await self._flush_thinking()
+        await self._finish_thinking()
         await self._flush()
         if not self._full and event.text:
             # Some non-streaming paths only surface the text on the final
@@ -187,7 +192,7 @@ class TextDelivery:
         )
 
     async def _on_failed(self, event: RunFailed) -> None:
-        await self._flush_thinking()
+        await self._finish_thinking()
         await self._flush()
         self._publish(
             {
@@ -218,9 +223,18 @@ class TextDelivery:
         if not self._thinking_pending:
             return
         text, self._thinking_pending = self._thinking_pending, ""
-        prefix = "" if self._thinking_started else _THINKING_PREFIX
-        self._thinking_started = True
-        await self._send_tellraw(f"{prefix}{text}", _THINKING_COLOR)
+        if not self._thinking_open:
+            self._thinking_open = True
+            await self._send_tellraw(_THINKING_START, _THINKING_COLOR)
+        await self._send_tellraw(text, _THINKING_COLOR)
+
+    async def _finish_thinking(self) -> None:
+        """Close an open thinking block, if one has content."""
+        await self._flush_thinking()
+        if not self._thinking_open:
+            return
+        self._thinking_open = False
+        await self._send_tellraw(_THINKING_END, _THINKING_COLOR)
 
     async def _send_tellraw(self, text: str, color: str) -> None:
         if self._tellraw is None:

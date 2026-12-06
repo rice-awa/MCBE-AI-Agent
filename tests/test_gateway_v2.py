@@ -526,8 +526,10 @@ async def test_text_delivery_streams_thinking_gray_without_bus_items():
 
     assert [item["type"] for item in items] == ["text.done"]
     assert sent == [
-        ("思考: 先想。", "§7"),
+        ("|thinking-start|", "§7"),
+        ("先想。", "§7"),
         ("再想", "§7"),
+        ("|thinking-end|", "§7"),
         ("答案。", "§a"),
     ]
 
@@ -546,8 +548,32 @@ async def test_text_delivery_flushes_thinking_before_failure():
     await delivery(RunFailed("Alice", "c1", "r1", "TIMEOUT", "请求超时"))
 
     assert sent == [
-        ("思考: 没想完", "§7"),
+        ("|thinking-start|", "§7"),
+        ("没想完", "§7"),
+        ("|thinking-end|", "§7"),
         ("请求超时（TIMEOUT）", "§c"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_text_delivery_closes_thinking_block_before_answer():
+    sent: list[tuple[str, str]] = []
+
+    async def tellraw(text: str, color: str = "") -> None:
+        sent.append((text, color))
+
+    delivery = TextDelivery(
+        player_name="Alice", conversation_id="c1", tellraw=tellraw
+    )
+    await delivery(ThinkingDelta("Alice", "c1", "r1", "先想。"))
+    await delivery(TextDelta("Alice", "c1", "r1", "你好。"))
+    await delivery(RunCompleted("Alice", "c1", "r1", "你好。", {}))
+
+    assert sent == [
+        ("|thinking-start|", "§7"),
+        ("先想。", "§7"),
+        ("|thinking-end|", "§7"),
+        ("你好。", "§a"),
     ]
 
 
