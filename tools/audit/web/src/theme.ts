@@ -38,6 +38,34 @@ export function applyThemeToDocument(mode: ThemeMode): void {
   document.documentElement.style.colorScheme = mode;
 }
 
+/** 切换主题期间挂在 <html> 上的 class（样式在 styles/tokens.css）。 */
+const THEME_SWITCH_CLASS = "audit-theme-switching";
+/** 略大于 --dur-base（200ms）：等颜色过渡跑完再撤掉 class。 */
+const THEME_SWITCH_MS = 260;
+let themeSwitchTimer: number | undefined;
+
+/**
+ * 带过渡地切换主题。
+ *
+ * 颜色过渡只在切换的这一小段时间里对全页生效（`html.audit-theme-switching *`），
+ * 平时不生效，所以不影响「高频交互瞬时」的那些决定。
+ *
+ * 必须先挂 class 再强制一次样式计算：两者放在同一帧里，浏览器只看得到新颜色，
+ * 不会启动过渡。
+ */
+export function transitionThemeToDocument(mode: ThemeMode): void {
+  const root = document.documentElement;
+  if (root.dataset.theme === mode) return;
+  root.classList.add(THEME_SWITCH_CLASS);
+  // 强制样式计算：让「旧颜色 + 已有 transition」成为过渡的起点。
+  void root.offsetWidth;
+  applyThemeToDocument(mode);
+  window.clearTimeout(themeSwitchTimer);
+  themeSwitchTimer = window.setTimeout(() => {
+    root.classList.remove(THEME_SWITCH_CLASS);
+  }, THEME_SWITCH_MS);
+}
+
 const CJK_FONT_FAMILY =
   '"PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", ' +
   "system-ui, -apple-system, \"Segoe UI\", sans-serif";

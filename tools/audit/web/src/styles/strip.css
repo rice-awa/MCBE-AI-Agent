@@ -2,9 +2,10 @@
  * 时间概览条（src/components/strip/TimelineStrip.tsx）。
  * 颜色 / 间距 / 圆角 / 阴影 / 动效全部取 tokens.css；这里不写裸色值。
  *
- * 动效（design.md §7）：hover 指示线、拖选选区、投影切换都**不做动画**；
- * 只有 tooltip 的出现 / 消失走 opacity + transform（可能被快速重复触发，所以用
- * transition 而不是 keyframes）。浮层是唯一用阴影的地方。
+ * 动效（design.md §7 + 本轮修订）：hover 指示线、拖选选区**不做动画**；
+ * 投影切换只让画布整体交叉淡入（条的几何不动）；tooltip 的出现 / 消失走
+ * opacity + transform（可能被快速重复触发，所以用 transition 而不是 keyframes）。
+ * 浮层是唯一用阴影的地方。
  */
 
 /* ── 外框与顶栏 ─────────────────────────────────────────────────────── */
@@ -173,6 +174,14 @@
   background: var(--surface-2);
   overflow: hidden;
   user-select: none;
+  /* 投影切换：画布整体交叉淡入（条的几何不动画，否则读时间轴会读错）。 */
+  opacity: 1;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.strip-canvas.is-fading {
+  opacity: 0;
+  transition: none;
 }
 
 /* hover 指示线与 tooltip 由 JS 的 mousemove 驱动，只有精细指针会触发；

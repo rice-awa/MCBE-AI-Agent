@@ -1,6 +1,7 @@
 import { useRef, useState, type ReactNode } from "react";
 import { fmtClock, fmtSeconds, fmtTokens, prettyJson, TURN_STATUS_LABEL } from "../../format";
 import { CopyButton, Duration, JsonBlock, KindTag } from "../atoms";
+import { ResizeHandle } from "../ResizeHandle";
 import type {
   SessionSummary,
   StepKind,
@@ -12,14 +13,25 @@ import type {
 import { InspectorTabs, tabsFor, type InspectorTabId } from "./InspectorTabs";
 import "../../styles/inspector.css";
 
+/** 抽屉左边缘的拖动把柄；不传则不渲染。 */
+export interface InspectorResize {
+  value: number;
+  min: number;
+  max: number;
+  defaultValue: number;
+  onChange: (value: number) => void;
+  onCommit: () => void;
+}
+
 export interface InspectorProps {
-  /** null → 空态。 */
+  /** null → 抽屉收起（关闭后仍保留上一条内容，滑出过程不闪空态）。 */
   step: TrajectoryStep | null;
   turn: TrajectoryTurn | null;
   session: SessionSummary | null;
   onClose: () => void;
-  /** 窄屏：渲染成覆盖层（带遮罩 + 滑入）。宽屏传 false，是静态侧栏。 */
-  overlay?: boolean;
+  /** true：带遮罩并阻断背后的点击（窄屏）；false：浮动抽屉，背后的账本仍可见可点（宽屏）。 */
+  scrim?: boolean;
+  resize?: InspectorResize;
   className?: string;
 }
 
@@ -452,13 +464,17 @@ function CloseIcon() {
 }
 
 /**
- * 右侧步骤详情面板。
+ * 右侧步骤详情抽屉。
  *
- * - 宽屏（`overlay=false`）：静态侧栏，开合与 tab 切换都不做动画；只在换到另一个步骤时
- *   给内容区一次 opacity 淡入（design.md §7）。
- * - 窄屏（`overlay=true`）：覆盖层，面板 translateX 滑入 + 遮罩淡入；关闭走同一条路径反向。
- *   面板始终挂载（靠 `visibility` 与 `is-open` 控制），关闭时保留上一条步骤的内容，
- *   这样滑出过程里不会闪成空态，也不需要 JS 计时器。
+ * 永远是覆盖层（`position: fixed` + translateX 滑入），不再是常驻列：
+ *
+ * - 宽屏（`scrim=false`）：浮动抽屉，**没有遮罩**，账本仍在它背后可见可点——
+ *   浏览整条轨迹的同时瞄一眼详情。
+ * - 窄屏（`scrim=true`）：带遮罩并阻断背后的点击。
+ *
+ * 面板始终挂载（靠 `visibility` 与 `is-open` 控制）：关闭时保留上一条步骤的内容，
+ * 滑出过程不闪空态，也不需要 JS 计时器。没有选中步骤时里面渲染 `null`——
+ * 不再有「点账本里的任意一行…」的常驻空态。
  *
  * Esc 关闭由宿主（App）统一处理：面板内的 keydown 会冒泡到 window，宿主监听即可。
  */
@@ -467,7 +483,8 @@ export function Inspector({
   turn,
   session,
   onClose,
-  overlay = false,
+  scrim = false,
+  resize,
   className,
 }: InspectorProps) {
   // 同 kind 换行保留 tab；换 kind 回到「概览」。
@@ -476,7 +493,7 @@ export function Inspector({
     id: "sum",
   });
 
-  // 覆盖层关闭时继续渲染上一条内容，滑出过程不闪空态。
+  // 关闭后继续渲染上一条内容，滑出过程不闪空态。
   const last = useRef<{
     step: TrajectoryStep | null;
     turn: TrajectoryTurn | null;
@@ -484,9 +501,9 @@ export function Inspector({
   }>({ step: null, turn: null, session: null });
   if (step) last.current = { step, turn, session };
 
-  const shown = step ?? (overlay ? last.current.step : null);
-  const shownTurn = step ? turn : overlay ? last.current.turn : null;
-  const shownSession = step ? session : overlay ? last.current.session : null;
+  const shown = step ?? last.current.step;
+  const shownTurn = step ? turn : last.current.turn;
+  const shownSession = step ? session : last.current.session;
 
   const tabs = shown ? tabsFor(shown.kind) : [];
   const activeTab: InspectorTabId =
@@ -495,8 +512,9 @@ export function Inspector({
 
   const rootClass = [
     "audit-insp",
-    overlay ? "audit-insp--overlay" : "",
-    overlay && open ? "is-open" : "",
+    "audit-insp--overlay",
+    scrim ? "audit-insp--narrow" : "audit-insp--float",
+    open ? "is-open" : "",
     className ?? "",
   ]
     .filter(Boolean)
@@ -506,14 +524,26 @@ export function Inspector({
 
   return (
     <>
-      {overlay ? (
+      {scrim ? (
         <div
           className={`audit-insp-scrim${open ? " is-open" : ""}`}
           onClick={onClose}
           aria-hidden="true"
         />
       ) : null}
-      <aside className={rootClass} aria-label="步骤详情">
+      <aside className={rootClass} aria-label="步骤详情" aria-hidden={!open}>
+        {resize ? (
+          <ResizeHandle
+            label="详情抽屉宽度"
+            panel="right"
+            value={resize.value}
+            min={resize.min}
+            max={resize.max}
+            defaultValue={resize.defaultValue}
+            onChange={resize.onChange}
+            onCommit={resize.onCommit}
+          />
+        ) : null}
         {shown ? (
           <>
             <header className="audit-insp-head">
@@ -543,23 +573,17 @@ export function Inspector({
               id={panelId}
               aria-labelledby={`${panelId}-tab-${activeTab}`}
             >
-              {/* key 只跟步骤走：换步骤淡入一次，换 tab 不淡入。 */}
-              <div className="audit-insp-fade" key={shown.id}>
-                <TabBody
-                  tab={activeTab}
-                  step={shown}
-                  turn={shownTurn}
-                  session={shownSession}
-                />
-              </div>
+              {/* 抽屉内部切换（换行 / 换 tab）**不做任何动画**：内容里有语法着色的
+                  JSON，淡入会让高亮闪一下。只有抽屉自身的开合做位移。 */}
+              <TabBody
+                tab={activeTab}
+                step={shown}
+                turn={shownTurn}
+                session={shownSession}
+              />
             </div>
           </>
-        ) : (
-          <div className="audit-insp-empty">
-            <p>点账本里的任意一行，这里显示它的详情。</p>
-            <p className="audit-insp-empty-keys">↑ ↓ 切换行 · Esc 关闭</p>
-          </div>
-        )}
+        ) : null}
       </aside>
     </>
   );

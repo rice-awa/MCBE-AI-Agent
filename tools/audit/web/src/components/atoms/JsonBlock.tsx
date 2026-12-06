@@ -14,8 +14,10 @@ function tokenize(src: string): ReactNode[] {
   while ((m = TOKEN.exec(src))) {
     if (m.index > last) out.push(src.slice(last, m.index));
     if (m[1] !== undefined) {
+      // 字符串后面跟着冒号 → 键（.jk）；否则是字符串值（.js）。
+      // 冒号本身保持纯文本，不单独着色（与 prototype/trajectory.html 的 hl() 一致）。
       out.push(
-        <span key={key++} className="jk">
+        <span key={key++} className={m[2] !== undefined ? "jk" : "js"}>
           {m[1]}
         </span>,
       );

@@ -63,7 +63,7 @@ export function TopBar({
         {LIVE_TEXT[live]}
         {runningCount > 0 ? ` · ${runningCount} 个运行中` : ""}
       </span>
-      <div className="audit-seg" role="tablist" aria-label="视图">
+      <div className="audit-seg" role="tablist" aria-label="视图" data-active={view}>
         <button type="button" role="tab" aria-selected={view === "sessions"} className={view === "sessions" ? "on" : ""} onClick={() => onViewChange("sessions")}>
           会话
         </button>

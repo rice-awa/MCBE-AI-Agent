@@ -18,6 +18,11 @@ export interface LedgerProps {
   query: string;
   /** 可见行顺序变化时上报，供 App 做 ↑↓ 键盘导航 */
   onVisibleStepsChange?: (stepIds: string[]) => void;
+  /**
+   * 最近一次选中是谁触发的。`keyboard`（↑↓）时行底色瞬时切换，
+   * `pointer`（点击 / Enter）时走 --dur-fast 的颜色过渡——见 styles/ledger.css。
+   */
+  selectBy?: "pointer" | "keyboard";
   className?: string;
 }
 
@@ -51,6 +56,7 @@ export function Ledger({
   visibleStepIds,
   query,
   onVisibleStepsChange,
+  selectBy = "pointer",
   className,
 }: LedgerProps) {
   const [expandedThinkIds, setExpandedThinkIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -178,7 +184,10 @@ export function Ledger({
   const shown = visibleIds.length;
 
   return (
-    <div className={["audit-ledger", className ?? ""].filter(Boolean).join(" ")}>
+    <div
+      className={["audit-ledger", className ?? ""].filter(Boolean).join(" ")}
+      data-select-by={selectBy}
+    >
       {filtering ? (
         <div className="audit-ledger__hint">
           已过滤：显示 {shown} 步
@@ -207,8 +216,10 @@ export function Ledger({
               collapsed={folded}
               onToggle={() => onToggleTurn(view.turn.request_id)}
             />
-            {folded ? null : (
-              <div className="audit-turn__body">
+            {/* 折叠用手风琴：内容始终挂载，靠 grid-template-rows 0fr → 1fr 过渡。
+                收起时加 inert，0 高度的行既不可点也不进 tab 顺序。 */}
+            <div className="audit-turn__wrap">
+              <div className="audit-turn__body" inert={folded}>
                 {view.rows.map((step) => (
                   <LedgerRow
                     key={step.id}
@@ -220,7 +231,7 @@ export function Ledger({
                   />
                 ))}
               </div>
-            )}
+            </div>
           </section>
         );
       })}

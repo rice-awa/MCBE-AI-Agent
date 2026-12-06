@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Inspector } from "../src/components/inspector/Inspector";
+import "../src/styles/app.css";
 import { KindTag } from "../src/components/atoms";
 import { fmtClock } from "../src/format";
 import type { TrajectoryStep, TrajectoryTurn } from "../src/types";
@@ -106,6 +107,7 @@ const CSS = `
   .h-btn[aria-pressed="true"] { color: var(--brand); border-color: var(--brand-soft); background: var(--brand-soft); }
   .h-main { flex: 1; min-height: 0; display: flex; }
   .h-list { flex: 1; min-width: 0; overflow: auto; padding: 8px 0 24px; }
+  /* 抽屉是 fixed 覆盖层，不占布局：列表独占整宽，和真机一样。 */
   .h-turn { padding: 8px 14px 4px; font: 600 11px var(--mono); color: var(--text-3); }
   .h-row { display: flex; align-items: center; gap: 8px; width: 100%; height: var(--row-h);
            padding: 0 14px; text-align: left; font-size: 12px; color: var(--text-2); }
@@ -113,13 +115,12 @@ const CSS = `
   .h-row .n { width: 22px; font-family: var(--mono); color: var(--text-3); }
   .h-row .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .h-row .c { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
-  .h-insp { flex: none; width: var(--insp-w); height: 100%; }
-  @media (max-width: 860px) { .h-insp { width: min(var(--insp-w), 92vw); } }
 `;
 
 function Harness() {
   const [stepId, setStepId] = useState<string | null>(ALL_STEPS[0]?.id ?? null);
-  const [overlay, setOverlay] = useState(false);
+  const [scrim, setScrim] = useState(false);
+  const [width, setWidth] = useState(480);
   const [theme, setTheme] = useState<"light" | "dark">("light");
 
   useEffect(() => {
@@ -162,10 +163,10 @@ function Harness() {
         <button
           type="button"
           className="h-btn"
-          aria-pressed={overlay}
-          onClick={() => setOverlay((v) => !v)}
+          aria-pressed={scrim}
+          onClick={() => setScrim((v) => !v)}
         >
-          overlay {overlay ? "on" : "off"}
+          scrim {scrim ? "on" : "off"}
         </button>
         <button
           type="button"
@@ -175,7 +176,7 @@ function Harness() {
           {theme === "light" ? "深色" : "浅色"}
         </button>
         <button type="button" className="h-btn" onClick={() => setStepId(null)}>
-          关闭（空态）
+          关闭
         </button>
       </div>
       <div className="h-main">
@@ -202,16 +203,22 @@ function Harness() {
             </div>
           ))}
         </div>
-        <div className="h-insp">
-          <Inspector
-            step={step}
-            turn={turn}
-            session={FIXTURE_SESSION}
-            overlay={overlay}
-            onClose={() => setStepId(null)}
-          />
-        </div>
       </div>
+      <Inspector
+        step={step}
+        turn={turn}
+        session={FIXTURE_SESSION}
+        scrim={scrim}
+        onClose={() => setStepId(null)}
+        resize={{
+          value: width,
+          min: 320,
+          max: 720,
+          defaultValue: 480,
+          onChange: setWidth,
+          onCommit: () => undefined,
+        }}
+      />
     </div>
   );
 }

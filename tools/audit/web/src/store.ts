@@ -399,7 +399,10 @@ const laterServerTime = (current: number | null, incoming: number) =>
 function reducer(state: AuditState, action: Action): AuditState {
   switch (action.type) {
     case "view":
-      return { ...state, view: action.view };
+      // 「全部请求」里没有账本，选中行也没有意义：清掉它，Esc / 深链 / 抽屉状态才一致。
+      return action.view === "requests"
+        ? { ...state, view: action.view, selectedStepId: null }
+        : { ...state, view: action.view };
     case "query":
       return { ...state, query: action.query };
     case "mode":
