@@ -1,8 +1,8 @@
 """``AgentApplication``：队列、每玩家串行、取消与会话历史的所有者。
 
 Gateway 只调用 ``submit`` / ``session`` / ``ensure_session`` /
-``cancel_connection`` / ``cancel_player``；本模块不导入 SDK DTO、DDUI 类型或
-分片逻辑。
+``cancel_connection`` / ``cancel_player`` / ``request_stop``；本模块不导入 SDK
+DTO、DDUI 类型或分片逻辑。
 
 会话生命周期：
 
@@ -24,7 +24,11 @@ from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import Model
 
 from config.logging import get_logger
-from config.observability import record_request_finished, record_request_start
+from config.observability import (
+    record_request_finished,
+    record_request_start,
+    step_event_recorder,
+)
 from config.settings import ProviderConfig, Settings
 from services.agent.agent_core import RunOutcome, build_agent, run_agent, sanitize_error
 from services.agent.context import bound_turns, trim_history_with_model
@@ -99,6 +103,8 @@ class AgentApplication:
         self._connection_tasks: dict[UUID, set[asyncio.Task[None]]] = defaultdict(set)
         self._cancelled_connections: set[UUID] = set()
         self._cancelled_order: deque[UUID] = deque()
+        self._stop_waiters: set[asyncio.Task[None]] = set()
+        self._finished_runs: set[str] = set()
         self._shutdown = False
 
     # -- 生命周期 ---------------------------------------------------------
@@ -193,7 +199,9 @@ class AgentApplication:
         self._tasks[player_key].add(task)
         self._connection_tasks[connection_id].add(task)
         task.add_done_callback(
-            lambda finished: self._forget_task(player_key, connection_id, finished)
+            lambda finished: self._forget_task(
+                player_key, connection_id, finished, response_id
+            )
         )
         return SubmitResult.ok(response_id)
 
@@ -214,6 +222,14 @@ class AgentApplication:
         provider_label = provider_name or self._settings.default_provider
         audit_finished = False
         terminal_sent = False
+
+        def finish(**kwargs: Any) -> None:
+            # 记终态的同时登记：``_forget_task`` 靠它判断「这一轮是否已经有终态」。
+            # 用「已记录」而不是「已开始」判定，才能同时覆盖从未开始就被取消、
+            # 以及取消处理里再被取消（终态没来得及写）两种情况。
+            self._finished_runs.add(response_id)
+            record_request_finished(**kwargs)
+
         # 已写入 JSONL、但尚未记录终态/发出终止事件的轮次；取消时需要回滚。
         turn_run_id: str | None = None
         conversation = conversation_id
@@ -227,7 +243,7 @@ class AgentApplication:
         try:
             async with self._lock_for(player_key):
                 if self._is_stale(player_key, generation):
-                    record_request_finished(
+                    finish(
                         request_id=response_id,
                         success=False,
                         code="CANCELLED",
@@ -280,11 +296,13 @@ class AgentApplication:
                     conversation_id=conversation,
                     response_id=response_id,
                     provider_name=provider_label,
+                    # 步骤级审计：审计关闭时是 None，Agent 事件循环直接跳过。
+                    audit=step_event_recorder(response_id),
                 )
 
                 # 失败/超时/使用量超限：立即记录失败终态，部分输出进入审计。
                 if not outcome.success:
-                    record_request_finished(
+                    finish(
                         request_id=response_id,
                         success=False,
                         text=outcome.partial_text,
@@ -295,7 +313,6 @@ class AgentApplication:
                     # 断线/取消/切换会话后旧结果不得再发事件。
                     if self._is_stale(player_key, generation):
                         return
-                    terminal_sent = True
                     await self._emit(
                         sink,
                         RunFailed(
@@ -310,7 +327,7 @@ class AgentApplication:
 
                 # 成功文本在写盘成功前不算完成：切换会话/取消后不得落盘。
                 if self._is_stale(player_key, generation):
-                    record_request_finished(
+                    finish(
                         request_id=response_id,
                         success=False,
                         text=outcome.text,
@@ -332,7 +349,7 @@ class AgentApplication:
                 )
                 if not committed:
                     # 落盘失败时审计不能被留成 ``ok``：本轮没有进入会话历史。
-                    record_request_finished(
+                    finish(
                         request_id=response_id,
                         success=False,
                         text=outcome.text,
@@ -362,7 +379,7 @@ class AgentApplication:
                         player_name, conversation, response_id
                     )
                     turn_run_id = None
-                    record_request_finished(
+                    finish(
                         request_id=response_id,
                         success=False,
                         text=outcome.text,
@@ -373,7 +390,7 @@ class AgentApplication:
                     return
 
                 # JSONL 已提交后才把审计标成成功，成功只记录这一次。
-                record_request_finished(
+                finish(
                     request_id=response_id,
                     success=True,
                     text=outcome.text,
@@ -381,7 +398,6 @@ class AgentApplication:
                 )
                 audit_finished = True
                 turn_run_id = None
-                terminal_sent = True
                 await self._emit(
                     sink,
                     RunCompleted(
@@ -392,6 +408,9 @@ class AgentApplication:
                         usage=dict(outcome.usage),
                     ),
                 )
+                # 标记放在 emit 之后：stop 落在「审计已 ok、事件还没发出去」的窗口时，
+                # 取消处理仍会补一个终态，玩家不会被晾在没有收尾的流里。
+                terminal_sent = True
         except asyncio.CancelledError:
             # 写入已提交但终态尚未记录：回滚该轮，避免取消的轮次留在 JSONL。
             if turn_run_id is not None:
@@ -399,7 +418,7 @@ class AgentApplication:
                     player_name, conversation, turn_run_id
                 )
             if not audit_finished:
-                record_request_finished(
+                finish(
                     request_id=response_id,
                     success=False,
                     text="".join(streamed),
@@ -427,7 +446,7 @@ class AgentApplication:
                     player_name, conversation, turn_run_id
                 )
             if not audit_finished:
-                record_request_finished(
+                finish(
                     request_id=response_id,
                     success=False,
                     text="".join(streamed),
@@ -739,6 +758,51 @@ class AgentApplication:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._purge_player(player_key)
 
+    def request_stop(self, connection_id: UUID, player_name: str) -> bool:
+        """取消该玩家在本连接上排队/运行中的轮次，立即返回是否确有轮次。
+
+        与 ``cancel_player`` 的区别：
+
+        * 不递增 generation，被取消的轮次仍会向自己的 sink 发
+          ``RunFailed(CANCELLED)``，文本流能正常收尾，玩家也能看到提示；
+        * 不清理 active 会话与锁——``stop`` 不是会话切换，当前对话必须保留；
+        * 不等待任务结束（钩子内禁止等待 Agent 任务），收尾交给后台任务。
+
+        只影响 ``(connection_id, player_name)``：同连接其他玩家与其他连接都不受影响。
+        """
+
+        player = (player_name or "").strip()
+        if not player:
+            return False
+        player_key: PlayerKey = (connection_id, player)
+        tasks = [
+            task for task in self._tasks.get(player_key, ()) if not task.done()
+        ]
+        if not tasks:
+            return False
+        for task in tasks:
+            task.cancel()
+        waiter = asyncio.get_running_loop().create_task(
+            self._await_stopped(player_key, tasks)
+        )
+        # 事件循环只持有弱引用，必须自己留住这个后台任务。
+        self._stop_waiters.add(waiter)
+        waiter.add_done_callback(self._stop_waiters.discard)
+        return True
+
+    async def _await_stopped(
+        self, player_key: PlayerKey, tasks: list[asyncio.Task[None]]
+    ) -> None:
+        """后台等待 ``request_stop`` 取消的任务收尾；不改变任何终态。"""
+
+        await asyncio.gather(*tasks, return_exceptions=True)
+        # 还没开始执行就被取消的任务不会跑到 ``finally``，排队计数按存活任务
+        # 重算，否则该玩家之后会一直被判定为 BUSY。
+        alive = [
+            task for task in self._tasks.get(player_key, ()) if not task.done()
+        ]
+        self._pending[player_key] = len(alive)
+
     # -- 查询 -------------------------------------------------------------
     def active_conversation(
         self, connection_id: UUID, player_name: str
@@ -834,6 +898,7 @@ class AgentApplication:
         player_key: PlayerKey,
         connection_id: UUID,
         task: asyncio.Task[None],
+        response_id: str,
     ) -> None:
         bucket = self._tasks.get(player_key)
         if bucket is not None:
@@ -845,6 +910,19 @@ class AgentApplication:
             connection_bucket.discard(task)
             if not connection_bucket:
                 self._connection_tasks.pop(connection_id, None)
+        # 任务结束时还没有任何终态，审计会永远停在 running。两种情况都会走到这里：
+        # 排队中（一次事件循环都没跑）就被取消——协程体一行都不会执行；以及取消
+        # 处理里又被取消（第二次 ``cancel()`` 打在 ``except`` 的 await 上），终态
+        # 没来得及写。所有取消路径（stop / cancel_player / cancel_connection /
+        # shutdown）都经过这里，所以终态统一在这里补。
+        if response_id not in self._finished_runs:
+            record_request_finished(
+                request_id=response_id,
+                success=False,
+                code="CANCELLED",
+                message="本次请求已取消",
+            )
+        self._finished_runs.discard(response_id)
 
     @staticmethod
     def _session_error(action: str, code: str, message: str) -> SessionResult:

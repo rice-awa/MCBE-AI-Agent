@@ -176,11 +176,17 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
 | `@ai <内容>` / `<内容> @ai` | 消息任意位置的提及触发聊天（大小写不敏感，`＠ai` 亦可） |
 | `AI 对话 <子命令>` | 管理对话：`new` / `clear` / `resume <数字>` / `list` |
 | `切换模型 <实例名\|list>` | 切换当前玩家的 provider 实例 |
+| `#stop` / `#停止` | 取消本玩家正在运行/排队的请求；保留当前会话，已流出的文本保留，审计落 `error_code=CANCELLED` |
 | `帮助` | 显示帮助信息 |
 
 会话动作别名：`new`（新建/新）、`clear`（清空/清除）、`resume`（恢复/切换/switch）、
 `list`（列表）；会话根别名含 `会话` / `conversation` / `conv`。`@ai` 优先于命令解析，
 `@ai AI 对话 list` 是聊天内容而不是命令。
+
+`#stop` 的别名带 `#` 前缀：SDK 的命令解析是整词前缀匹配，裸 `stop` / `停止` 会把玩家
+正常聊天里的这两个词当成命令吞掉。`stop` 走 `AgentApplication.request_stop`，与
+`cancel_player` 不同——不递增 generation、不清 active 会话、不等待任务结束，所以被取消的
+轮次仍会向自己的 sink 发终态、文本流能正常收尾。
 
 `AGENT 聊天`、`AGENT 对话`、`AGENT 保存`、`AGENT 连续模式`、`AGENT 上下文` 以及
 `save/restore/delete/status/saved` 均已删除；模板、变量、MCP、广播、审批和 `运行命令`

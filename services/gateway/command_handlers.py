@@ -6,8 +6,8 @@ those actions onto per-player runtime state and the ``AgentApplication``.
 
 Supported actions: ``login``, ``chat``, ``conversation`` (plus the
 ``conversation.new`` / ``conversation.clear`` / ``conversation.resume`` /
-``conversation.list`` leaves), ``switch_model`` and ``help``.  Old command
-types (templates, variables, MCP, broadcast, approvals, direct command
+``conversation.list`` leaves), ``switch_model``, ``stop`` and ``help``.  Old
+command types (templates, variables, MCP, broadcast, approvals, direct command
 execution, save/context/continuous mode) are no longer registered.
 """
 
@@ -143,6 +143,8 @@ class HostCommandHandlers:
             )
         elif cmd_type == "switch_model":
             await self.handle_switch_model(state, content, player_name=player_name)
+        elif cmd_type == "stop":
+            await self.handle_stop(state, content, player_name=player_name)
         elif cmd_type == "help":
             await self.handle_help(state, player_name=player_name)
         else:
@@ -429,6 +431,29 @@ class HostCommandHandlers:
             return
         runtime.current_provider = name
         await self._reply(state, player_name, f"已切换到模型实例: {name}", level="success")
+
+    async def handle_stop(
+        self, state: ConnectionState, content: str, *, player_name: str
+    ) -> None:
+        """取消发起者自己在本连接上正在运行的 Agent 轮次。
+
+        只作用于 ``(state.id, player_name)``：同连接的其他玩家与其他连接都不受
+        影响。取消是同步触发的，不等待 Agent 任务结束；被取消的轮次由它自己
+        以 ``CANCELLED`` 收尾（审计 ``error_code=CANCELLED``、保留已流出的文本）。
+        重复调用是幂等的：没有运行中的轮次时只给一条 info 提示。
+        """
+
+        del content  # stop 不接受参数
+        if not self.check_auth(state, player_name):
+            await self._reply(state, player_name, "请先登录", level="error")
+            return
+
+        if self._agent_app.request_stop(state.id, player_name):
+            await self._reply(
+                state, player_name, "已取消正在运行的请求", level="success"
+            )
+            return
+        await self._reply(state, player_name, "当前没有正在运行的请求")
 
     async def handle_help(
         self, state: ConnectionState, *, player_name: str
