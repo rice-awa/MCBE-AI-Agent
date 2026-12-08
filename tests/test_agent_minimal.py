@@ -18,6 +18,7 @@ from uuid import UUID, uuid4
 import pytest
 from pydantic_ai import RequestUsage
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -1132,7 +1133,11 @@ async def test_jsonl_keeps_full_history(tmp_path: Path) -> None:
         seen.append(_user_texts(messages))
         yield "ok"
 
-    settings = _settings(tmp_path, max_history_turns=1)
+    settings = _settings(
+        tmp_path,
+        max_history_turns=1,
+        compaction={"enabled": False},
+    )
     app = AgentApplication(
         settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
     )
@@ -1160,6 +1165,115 @@ async def test_jsonl_keeps_full_history(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_compaction_enabled_does_not_hard_cap_turns(tmp_path: Path) -> None:
+    """启用压缩时 ``max_history_turns`` 不再硬截断未超预算的历史（D5）。"""
+
+    seen: list[list[str]] = []
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[str, DeltaToolCall]]:
+        seen.append(_user_texts(messages))
+        yield "ok"
+
+    settings = _settings(
+        tmp_path,
+        max_history_turns=1,
+        compaction={"enabled": True},
+    )
+    app = AgentApplication(
+        settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
+    )
+    connection_id = uuid4()
+    for prompt in ("A1", "A2", "A3"):
+        collector = Collector()
+        app.submit(
+            connection_id=connection_id,
+            player_name="Alice",
+            conversation_id=None,
+            text=prompt,
+            sink=collector,
+        )
+        await collector.wait_terminal(1)
+
+    # 预算充足（默认 context_window 足够大），不触发压缩，也不按轮数硬截断：
+    # 第三轮能看到全部历史 A1/A2/A3。
+    assert seen[-1] == ["A1", "A2", "A3"]
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_application_compacts_and_persists_summary(tmp_path: Path) -> None:
+    """端到端：超预算触发压缩 → 落 summary 行 → 下一轮 load 复用它（不重复压缩）。"""
+
+    seen: list[list[ModelMessage]] = []
+
+    def nonstream(messages: Any, info: Any) -> ModelResponse:
+        # 摘要模型（compact_now 走非流式 request）返回一段摘要。
+        return ModelResponse(parts=[TextPart(content="SUMMARY-OF-EARLY-TURNS")])
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str]:
+        seen.append(list(messages))
+        yield "ok"
+
+    def factory(config: Any) -> FunctionModel:
+        return FunctionModel(function=nonstream, stream_function=stream, model_name=config.model)
+
+    settings = Settings.model_validate(
+        {
+            "providers": {
+                "default": "main",
+                "main": {
+                    "protocol": "openai-chat-completions",
+                    "model": "test-model",
+                    "context_window": 400,
+                },
+            },
+            "agent": {
+                "max_history_turns": 1,
+                "context_output_reserve_tokens": 0,
+                "compaction": {"enabled": True, "notify_in_game": False, "summary_max_tokens": 100},
+            },
+            "storage": {"conversations_dir": str(tmp_path / "conversations")},
+        }
+    )
+    app = AgentApplication(settings, FakeSnapshotGateway(), model_factory=factory)
+    connection_id = uuid4()
+    prompts = [f"A{i}-" + "x" * 80 for i in range(1, 8)]
+    for prompt in prompts:
+        collector = Collector()
+        app.submit(
+            connection_id=connection_id,
+            player_name="Alice",
+            conversation_id=None,
+            text=prompt,
+            sink=collector,
+        )
+        await collector.wait_terminal(1)
+
+    conversation = app.active_conversation(connection_id, "Alice")
+    assert conversation
+    path = ConversationStore(settings.storage.conversations_dir)._conversation_path(
+        "Alice", conversation
+    )
+    lines = path.read_text(encoding="utf-8").splitlines()
+    # 至少写入过一条 summary 行；所有 turn 行都还在（未被改写删除）。
+    assert any('"kind": "summary"' in line for line in lines)
+    turn_users = [json.loads(line).get("user") for line in lines if '"kind": "turn"' in line]
+    assert turn_users == prompts
+    # 最后一轮模型看到的历史里含摘要正文（压缩生效并被复用）。
+    has_summary = any(
+        isinstance(part, CompactionPart) and "SUMMARY-OF-EARLY-TURNS" in (part.content or "")
+        for message in seen[-1]
+        for part in getattr(message, "parts", ())
+    )
+    assert has_summary
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_runtime_context_trimming_keeps_recent_turns(tmp_path: Path) -> None:
     seen: list[list[str]] = []
 
@@ -1179,7 +1293,10 @@ async def test_runtime_context_trimming_keeps_recent_turns(tmp_path: Path) -> No
                     "context_window": 30,
                 },
             },
-            "agent": {"context_output_reserve_tokens": 0},
+            "agent": {
+                "context_output_reserve_tokens": 0,
+                "compaction": {"enabled": False},
+            },
             "storage": {"conversations_dir": str(tmp_path / "conversations")},
         }
     )

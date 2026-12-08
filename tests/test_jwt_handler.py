@@ -158,6 +158,38 @@ def test_refresh_returns_none_for_missing_or_expired_tokens(tmp_path: Path) -> N
     assert handler.refresh("Alice") is None
 
 
+def test_renew_if_due_rotates_only_near_expiry(tmp_path: Path) -> None:
+    handler, settings = _handler(tmp_path)
+    far = pyjwt.encode(
+        {"sub": "Alice", "exp": 4_102_444_800, "iat": 1},
+        settings.jwt_secret,
+        algorithm=settings.jwt_algorithm,
+    )
+    handler.remember("Alice", far)
+
+    assert handler.renew_if_due("Alice", min_remaining=60) is False
+    assert handler.restore("Alice") == far
+
+    # The caller has already established the live session, so even an expired
+    # file token is renewable while the player is still online.
+    handler.remember("Alice", _expired_token(settings))
+
+    assert handler.renew_if_due("Alice", min_remaining=60) is True
+    renewed = handler.restore("Alice")
+    assert renewed is not None and renewed != far
+    assert handler.verify("Alice", renewed) is True
+
+
+def test_renew_if_due_ignores_missing_and_mismatched_tokens(tmp_path: Path) -> None:
+    handler, settings = _handler(tmp_path)
+
+    assert handler.renew_if_due("Alice", min_remaining=60) is False
+
+    handler.remember("Alice", _expired_token(settings, "Bob"))
+    assert handler.renew_if_due("Alice", min_remaining=60) is False
+    assert handler.restore("Alice") is not None
+
+
 def test_cleanup_expired_removes_only_expired_players(tmp_path: Path) -> None:
     handler, settings = _handler(tmp_path)
     valid = handler.issue("Alice")

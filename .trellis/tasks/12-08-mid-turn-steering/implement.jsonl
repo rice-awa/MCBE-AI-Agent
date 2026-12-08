@@ -1,0 +1,5 @@
+{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python3 .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file": ".trellis/spec/backend/runtime-architecture.md", "reason": "Agent/Gateway 边界、每玩家串行队列与非阻塞钩子约定"}
+{"file": ".trellis/spec/backend/configuration-and-secrets.md", "reason": "新增 agent.mid_turn 配置项的建模与校验约定"}
+{"file": ".trellis/spec/backend/session-and-identity.md", "reason": "每玩家运行时、取消与 generation 语义"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "测试与代码质量要求"}

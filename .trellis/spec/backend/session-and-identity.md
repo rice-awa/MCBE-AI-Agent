@@ -31,7 +31,8 @@ Session 与工具调用的业务 `player_name`、`conversation_id` 必须来自�
 - `#登录 <密码>` 成功后为该玩家签发绑定 `player_name` 的 JWT，并写入
   `storage.tokens_file`（格式 `{"version": 2, "players": {...}}`）。每条入站消息先经
   `ensure_authenticated` 恢复：`dev_mode` 直接通过；有效 token 自动认证并滑动续期；
-  旧 `uuid → token` 列表格式视为不存在，不迁移。
+  旧 `uuid → token` 列表格式视为不存在，不迁移。已登录时 `#登录` 只提示无需重复登录；
+  在线期间连接钩子的后台任务在 token 临期时换发，保证重连仍可自动恢复。
 - 每个玩家的对话数字 ID 从 1 开始、单调递增、不复用，持久化在会话 JSONL 头。
 
 禁止使用 SDK `ConnectionState.player_name` 做业务分支；该属性不保证代表多人世界中的真实

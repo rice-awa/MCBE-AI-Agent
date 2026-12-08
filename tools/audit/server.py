@@ -258,8 +258,9 @@ def build_trajectory(store: AuditStore, request_id: str) -> dict[str, Any] | Non
     if request is None:
         return None
     spans = store.get_spans(str(request.get("trace_id") or ""))
+    events = store.get_events(request_id)
     payload = build_trajectory_response(
-        request, spans, request.get("input_messages_json")
+        request, spans, request.get("input_messages_json"), events
     )
     # 概览条的 actual 投影要用服务端时间画运行中步骤的右边界；浏览器的
     # Date.now() 与服务端 t0 / t1 不可比。

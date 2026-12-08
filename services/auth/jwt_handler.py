@@ -133,6 +133,41 @@ class JWTHandler:
         logger.debug("token_refreshed", player_name=player_name.strip())
         return renewed
 
+    def renew_if_due(self, player_name: str, *, min_remaining: float) -> bool:
+        """在线续期：令牌剩余寿命不足 ``min_remaining`` 秒时换发新令牌。
+
+        调用方已确认该玩家在当前连接上处于登录状态，因此以在线会话为准：
+        即使持久化令牌已经过期，只要 ``sub`` 仍匹配，也可以换发。返回是否
+        真正签发并落盘了新令牌。
+        """
+
+        name = player_name.strip()
+        token = self.restore(name)
+        if token is None:
+            return False
+        try:
+            payload = jwt.decode(
+                token,
+                self.secret_key,
+                algorithms=[self._algorithm],
+                options={"verify_exp": False},
+            )
+        except jwt.InvalidTokenError:
+            return False
+        if payload.get("sub") != name:
+            return False
+        expires_at = payload.get("exp")
+        if not isinstance(expires_at, (int, float)):
+            return False
+        if expires_at - time.time() > min_remaining:
+            return False
+        renewed = self.issue(name)
+        if not self.remember(name, renewed):
+            logger.warning("token_renew_failed", player_name=name)
+            return False
+        logger.debug("token_renewed", player_name=name)
+        return True
+
     def forget(self, player_name: str) -> None:
         """删除玩家的持久化令牌。"""
         name = player_name.strip()

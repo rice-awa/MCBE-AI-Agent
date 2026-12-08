@@ -100,6 +100,7 @@ const KIND_ORDER: Record<StepKind, number> = {
   sub: 4,
   answer: 5,
   error: 6,
+  compact: 7,
 };
 
 /** 后端把 NULL / '' / '(default)' 归一成 '(default)'。 */
@@ -335,7 +336,12 @@ function applyFrame(state: AuditState, frame: AuditEventFrame): AuditState {
   if (!turn) return state;
 
   if (row) turn = patchTurn(turn, row);
-  if (frame.step) turn = applyStepEvent(turn, frame.step, frame.created_at);
+  // 压缩事件不是工具步骤：`step.compaction_failed` 也带 code / message，若走
+  // applyStepEvent 会被当成 `step.error` 把整轮标成失败。compact 行由终态重取的
+  // trajectory 提供（见 tools/audit/trajectory.py）。
+  if (frame.step && !frame.event.startsWith("step.compaction_")) {
+    turn = applyStepEvent(turn, frame.step, frame.created_at);
+  }
   if (frame.delta) turn = applyTextDelta(turn, frame.delta, frame.created_at);
   if (frame.span) turn = applySpan(turn, frame.span);
 

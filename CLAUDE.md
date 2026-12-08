@@ -24,7 +24,7 @@ save/restore/delete 会话动作均已删除。
 
 ```bash
 python cli.py init                     # 从示例生成 config.json 与 .env
-python cli.py info                     # 查看 provider 实例、配置摘要与启用/未启用工具
+python cli.py info                     # 查看 provider 实例、配置摘要、压缩开关与启用/未启用工具
 python cli.py test-provider <name>     # 用一次真实请求测试 provider
 python cli.py serve [--dev] [--audit]  # 启动 Host + Agent（--audit 同时开审计前端）
 pytest                                 # 运行离线测试
@@ -52,7 +52,7 @@ HostGatewayServer（services/gateway/）
       ▼
 AgentApplication（services/agent/application.py）
   ├─ 每玩家串行队列 + 取消 + generation token
-  ├─ ensure_session / JSONL 轮次追加 / 整轮裁剪
+  ├─ ensure_session / JSONL 轮次追加 / 摘要式压缩 + 整轮裁剪
   └─ Agent 内核（run_stream_events）+ 工具集合
       ▼
 ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
@@ -65,7 +65,8 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 - **聊天触发**: `chat_mentions`（默认 `@ai` / `＠ai`，大小写不敏感）优先于命令树；清洗
   后剥离最长聊天前缀再提交。没有提及或可识别命令的普通聊天不触发 Agent。
 - **按玩家认证**: `PlayerRuntime.authenticated` 属于玩家而不是连接；`#登录` 签发绑定
-  `sub=player_name` 的 JWT，重连后第一条消息自动恢复并滑动续期；`dev_mode` 自动认证。
+  `sub=player_name` 的 JWT，重连后第一条消息自动恢复并滑动续期，在线期间临期由连接
+  钩子的后台任务换发；已登录时 `#登录` 只提示无需重复登录。`dev_mode` 自动认证。
   命令与 `host.*` 业务都必须经过 `services/gateway/auth.py` 的 `ensure_authenticated`。
 - **会话生命周期**: 每次新连接 active 会话为空，第一次交互才创建；玩家内数字 ID 从 1
   独立编号、只增不复用；`new` / `clear` 开新空会话，`resume <数字>` 切回旧会话。
@@ -96,9 +97,19 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   `agent.command_denylist`，命中时不发送请求。SDK 与 Addon 不做命令过滤。
 - 系统提示词来自 `agent.system_prompt_file`（默认 `prompts/system.md`）指定的单个文件，
   启动时读取一次；文件缺失、不是文件或空白时 `serve` 在监听前退出。Agent 构造与上下文
-  裁剪必须共用同一份文本，不热重载。
-- 上下文管理为整轮裁剪：从当前会话 JSONL 加载后，保留 tool-call/result 配对，至少保留最新
-  一轮；预算 = `context_window - context_output_reserve_tokens - instructions`；不做自动摘要。
+  预算必须共用同一份文本，不热重载。
+- 上下文管理：预算 = `context_window - context_output_reserve_tokens - instructions`。载入
+  历史超出预算时，先做摘要式压缩（`agent.compaction.enabled`，默认开启）：保留最近
+  `max_history_turns` 轮原文，更早的轮次折叠成一条摘要；摘要失败 / 超时 / 返回空时降级为
+  确定性整轮裁剪（`trim_history_with_model`），本轮照常运行，不会变成 `LLM_ERROR` /
+  `TIMEOUT`。未超预算时零额外 LLM 调用，行为与旧版一致。无论是否压缩，最终裁剪都保留
+  tool-call/result 配对，至少保留最新一轮。
+- 压缩结果以 `{"kind":"summary",...}` 行追加到同一 JSONL，**不改写、不删除**已有 `turn`
+  行；`load()` 应用最后一条 summary 行 = 摘要前缀 + `turn` 消息流中 `covered_messages`
+  之后的原文（绝对边界，追加轮次后不会丢尾）。`AI 对话 list` 的轮次计数不变。`agent.compaction.notify_in_game=true` 时，压缩
+  开始与失败降级各发一条灰色 tellraw（不进入答案流）。审计产生
+  `step.compaction_started` / `step.compaction_finished` / `step.compaction_failed` 与轨迹
+  `compact` 步骤；审计关闭时 no-op。
 - 思考强度由全局 `agent.thinking` 映射到 pydantic-ai `ModelSettings.thinking`；思考内容默认
   不输出到游戏内。`agent.show_thinking=true` 时只追加灰色 tellraw，不发布 `host.events`
   思考事件，也不改变 JSONL 中的思考消息。`agent.thinking_summary` 默认 `null`，只有显式
@@ -144,7 +155,8 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `services/agent/agent_core.py` | Pydantic AI Agent 构建与运行 |
 | `services/agent/providers.py` | `ModelRegistry`：四协议显式构造、provider vendor / `DeepSeekProvider` 与客户端关闭 |
 | `services/agent/prompts.py` | `load_system_prompt`：加载 `agent.system_prompt_file` 指定的单个文件 |
-| `services/agent/context.py` | 整轮上下文裁剪 |
+| `services/agent/context.py` | 整轮上下文裁剪与 token 预算 |
+| `services/agent/compaction.py` | 摘要式上下文压缩：惰性触发、尾部轮次保留、摘要落盘与失败降级 |
 | `services/agent/tools/` | 工具包：`deps.py`（`AgentDeps`）、`world.py`（四个只读世界工具）/ `command.py` / `wiki.py`（工具实现）、`manager.py`（`ToolSpec` / `TOOL_REGISTRY` / `ToolManager`） |
 | `services/agent/command_policy.py` | 宿主命令 denylist 解析与检查 |
 | `services/agent/wiki.py` | Wiki HTTP 客户端与不可用占位实现 |
@@ -207,6 +219,17 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
 
 - `agent.system_prompt_file`：系统提示词单文件，默认 `prompts/system.md`；文件缺失、不是
   文件或为空白时 `serve` 在监听前退出。旧 `agent.instructions` / `agent.prompt_dir` 不再接受。
+- `agent.max_history_turns`：默认 `20`；语义为**压缩时保留原文的尾部轮数**，不再作为未超
+  预算时的硬截断。
+- `agent.compaction`：摘要式上下文压缩，默认
+  `{"enabled": true, "notify_in_game": true, "summary_max_tokens": 1200,
+  "timeout_seconds": 30.0, "provider": null}`。触发是**惰性**的：仅当载入历史（含已有摘要）
+  估算 token 超过预算时才调用摘要模型，未超预算时零额外 LLM 调用。`provider` 为 `null`
+  时使用本轮 provider 实例，否则必须是已配置的实例名（启动时校验）。摘要失败 / 超时 / 返回
+  空时降级为确定性裁剪，本轮照常运行；`#stop` 或断线取消会中断压缩，不写摘要行、不改变
+  历史。`enabled=false` 时完全走旧路径（`bound_turns` + 裁剪），但 `load()` 仍应用已有
+  summary 行。摘要以新行类型 `{"kind":"summary",...}` 追加到同一 JSONL，不改写 `turn` 行；
+  `python cli.py info` 会打印压缩开关与生效的 provider。
 - `agent.thinking`：`true` / `false` / `minimal` / `low` / `medium` / `high` / `xhigh` /
   `max`，默认 `true`；`agent.show_thinking` 只控制游戏内灰色思考输出，默认 `false`，不参与
   模型请求；`agent.thinking_summary` 默认 `null`，显式 `true` 才请求可读思考摘要。

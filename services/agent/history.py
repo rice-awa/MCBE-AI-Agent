@@ -32,7 +32,7 @@ from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
 
-from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
+from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ToolReturnPart
 
 from config.logging import get_logger
 
@@ -254,6 +254,113 @@ class ConversationStore:
             new_lines.append(json.dumps(turn, ensure_ascii=False) + "\n")
             self._write_lines(path, new_lines)
 
+    def append_summary(
+        self,
+        player_name: str,
+        conversation_id: str,
+        *,
+        run_id: str,
+        messages: Sequence[ModelMessage],
+        kept_messages: int,
+        covered_turns: int,
+        provider: str | None,
+        model: str | None,
+        usage: dict[str, int] | None,
+    ) -> None:
+        """Append a summary row replacing a prefix of the stored turns.
+
+        ``messages`` is the compacted summary prefix; ``kept_messages`` is the
+        verbatim tail length kept after it. The absolute boundary
+        ``covered_messages`` is derived here from the on-disk ``turn`` stream
+        (``len(turn_messages) - kept_messages``) rather than trusting the caller:
+        the caller only ever sees the *effective* history (summary prefix + tail),
+        so ``len(input) - kept_messages`` would undercount by the previous summary
+        prefix on every compaction after the first. Deriving it from the turn rows
+        keeps ``load()``'s ``prefix + turn_messages[covered:]`` contract exact for
+        repeated compactions. ``turn`` rows are never rewritten.
+        """
+
+        with self._player_lock(player_name):
+            path = self._conversation_path(player_name, conversation_id)
+            lines = self._read_lines(path)
+            meta = self._read_meta(path, lines)
+            body = lines[1:] if lines else []
+            if meta is None:
+                meta = self._new_meta(
+                    player_name, conversation_id, self._next_numeric(player_name)
+                )
+            meta["updated_at"] = _now_iso()
+
+            turn_messages = self._collect_turn_messages(
+                lines, player_name=player_name, conversation_id=conversation_id
+            )
+            covered_messages = max(0, len(turn_messages) - int(kept_messages))
+
+            summary = {
+                "kind": "summary",
+                "version": _FORMAT_VERSION,
+                "run_id": run_id,
+                "timestamp": _now_iso(),
+                "messages": ModelMessagesTypeAdapter.dump_python(
+                    list(messages), mode="json"
+                ),
+                "covered_messages": int(covered_messages),
+                "kept_messages": int(kept_messages),
+                "covered_turns": int(covered_turns),
+                "provider": provider,
+                "model": model,
+                "usage": {
+                    "i": int((usage or {}).get("i", 0)),
+                    "o": int((usage or {}).get("o", 0)),
+                },
+            }
+            new_lines = [json.dumps(meta, ensure_ascii=False) + "\n", *body]
+            new_lines.append(json.dumps(summary, ensure_ascii=False) + "\n")
+            self._write_lines(path, new_lines)
+
+    @staticmethod
+    def _latest_summary(lines: Sequence[str]) -> dict[str, Any] | None:
+        """Return the last valid ``summary`` row, or ``None``.
+
+        Validity: ``messages`` is a list and either ``covered_messages`` (absolute
+        prefix boundary) or ``kept_messages`` (legacy tail count) is a non-negative
+        int. Corrupt summary rows are ignored so a damaged line cannot break loading.
+        """
+
+        latest: dict[str, Any] | None = None
+        for line in lines:
+            raw = _parse_line(line)
+            if raw is None or raw.get("kind") != "summary":
+                continue
+            raw_messages = raw.get("messages")
+            if not isinstance(raw_messages, list):
+                continue
+            covered = raw.get("covered_messages")
+            kept = raw.get("kept_messages")
+            has_covered = isinstance(covered, int) and not isinstance(covered, bool) and covered >= 0
+            has_kept = isinstance(kept, int) and not isinstance(kept, bool) and kept >= 0
+            if not has_covered and not has_kept:
+                continue
+            latest = raw
+        return latest
+
+    def latest_summary_covered_turns(
+        self, player_name: str, conversation_id: str
+    ) -> int:
+        """上一次压缩累计覆盖的轮次数（无摘要行时为 0），供增量摘要累计。"""
+
+        path = self._conversation_path(player_name, conversation_id)
+        lines = self._read_lines(path)
+        if not lines:
+            return 0
+        summary = self._latest_summary(lines[1:])
+        if summary is None:
+            return 0
+        covered = summary.get("covered_turns")
+        if isinstance(covered, int) and not isinstance(covered, bool) and covered >= 0:
+            return covered
+        return 0
+
     def remove_turn(
         self, player_name: str, conversation_id: str, run_id: str
     ) -> bool:
@@ -303,19 +410,21 @@ class ConversationStore:
             self._write_lines(path, new_lines)
             return True
 
-    def load(self, player_name: str, conversation_id: str) -> _MessageList:
-        """Return all valid turn messages concatenated in file order."""
+    @staticmethod
+    def _collect_turn_messages(
+        lines: Sequence[str], *, player_name: str, conversation_id: str
+    ) -> list[ModelMessage]:
+        """Parse every valid ``turn`` row into one concatenated message stream.
 
-        path = self._conversation_path(player_name, conversation_id)
-        lines = self._read_lines(path)
-        if not lines:
-            return []
+        This is the frame ``covered_messages`` indexes into, so both ``load()`` and
+        ``append_summary()`` must use this exact parsing/skip behaviour.
+        """
 
-        messages: list[ModelMessage] = []
+        turn_messages: list[ModelMessage] = []
         for line in lines[1:]:
             raw = _parse_line(line)
             if raw is None or raw.get("kind") != "turn":
-                if line.strip():
+                if line.strip() and not (raw and raw.get("kind") == "summary"):
                     logger.debug(
                         "conversation_turn_skipped",
                         player_name=player_name,
@@ -326,7 +435,7 @@ class ConversationStore:
             if not isinstance(raw_messages, list):
                 continue
             try:
-                messages.extend(
+                turn_messages.extend(
                     ModelMessagesTypeAdapter.validate_python(raw_messages)
                 )
             except Exception:  # noqa: BLE001 - 损坏轮次跳过，不拖垮整个会话
@@ -336,7 +445,62 @@ class ConversationStore:
                     conversation_id=conversation_id,
                 )
                 continue
-        return messages
+        return turn_messages
+
+    def load(self, player_name: str, conversation_id: str) -> _MessageList:
+        """Return the effective history: latest summary prefix + trailing turns.
+
+        ``turn`` rows are always the full record; when a ``summary`` row is present
+        the compacted prefix it carries replaces the first ``covered_messages``
+        messages of the accumulated ``turn`` stream, and the rest is appended
+        verbatim.  Rows without ``covered_messages`` (legacy) fall back to the last
+        ``kept_messages`` messages.  Nothing after the boundary is ever dropped.
+        """
+
+        path = self._conversation_path(player_name, conversation_id)
+        lines = self._read_lines(path)
+        if not lines:
+            return []
+
+        turn_messages = self._collect_turn_messages(
+            lines, player_name=player_name, conversation_id=conversation_id
+        )
+        summary = self._latest_summary(lines[1:])
+        if summary is None:
+            return turn_messages
+
+        try:
+            summary_prefix = list(
+                ModelMessagesTypeAdapter.validate_python(summary.get("messages") or [])
+            )
+        except Exception:  # noqa: BLE001 - 摘要损坏时退回全量 turn
+            logger.debug(
+                "conversation_summary_invalid",
+                player_name=player_name,
+                conversation_id=conversation_id,
+            )
+            return turn_messages
+
+        kept = summary.get("kept_messages")
+        covered = summary.get("covered_messages")
+        if isinstance(covered, int) and not isinstance(covered, bool) and covered >= 0:
+            # 绝对边界：摘要替换掉前 ``covered`` 条 turn 消息，其余原样保留。
+            tail = turn_messages[covered:]
+        elif isinstance(kept, int) and not isinstance(kept, bool) and kept >= 0:
+            # 旧行无 covered_messages：退化为「末 kept 条」。
+            tail = turn_messages[-kept:] if kept else []
+        else:
+            return turn_messages
+        history = summary_prefix + tail
+        # 绝不从孤立的工具结果开始；摘要前缀之后若残留半个工具配对会在此剥掉。
+        while history and self._starts_with_tool_return(history[0]):
+            history.pop(0)
+        return history
+
+    @staticmethod
+    def _starts_with_tool_return(message: ModelMessage) -> bool:
+        parts = getattr(message, "parts", ())
+        return bool(parts) and isinstance(parts[0], ToolReturnPart)
 
     def list(
         self,

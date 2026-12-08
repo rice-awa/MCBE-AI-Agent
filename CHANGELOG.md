@@ -4,6 +4,31 @@
 
 ## [Unreleased]
 
+### 🔐 登录与认证
+
+- 已登录（本连接已认证，或缓存 token 仍有效）时再次发送 `#登录`，改为提示
+  「你已登录，无需重复登录」，不再重复校验密码或签发新 token。
+- 玩家在线期间，连接钩子的后台任务会按 `jwt_expiration` 自适应周期检查持久化 token，
+  剩余寿命不足一半（至少 30 秒）时自动换发，避免长时间在线后断线重连被要求重新登录。
+
+### 🧠 Agent 上下文
+
+- 新增摘要式上下文自动压缩（`agent.compaction`，默认开启）：载入历史超出 prompt 预算时，
+  用 `pydantic-ai-harness` 的 `compact_now` 把最旧的整轮折叠成一条摘要、保留最近
+  `max_history_turns` 轮原文，替代原来「直接丢弃旧轮次」的确定性裁剪。未超预算时零额外
+  LLM 调用，行为与旧版一致。摘要失败 / 超时 / 返回空时降级为确定性裁剪，本轮照常运行，
+  不会变成 `LLM_ERROR` / `TIMEOUT`；`#stop` 或断线取消会中断压缩，不写摘要行、不改历史。
+- 摘要以 `{"kind":"summary",...}` 行追加到同一 JSONL，**不改写、不删除**已有 `turn` 行；
+  `load()` 以绝对边界 `covered_messages` 重建历史（摘要前缀 + 未被覆盖的尾部原文），
+  追加轮次后不会静默丢尾。`AI 对话 list` 轮次计数不变。`resume <数字>` 与重启复用已落盘
+  摘要做增量摘要。
+- 新增依赖 `pydantic-ai-harness==0.77.0`（与 `pydantic-ai==2.77.0` 严格同版本配对）。
+- `agent.max_history_turns` 语义改为「压缩时保留原文的尾部轮数」，不再作为未超预算时的硬截断。
+- `agent.compaction.notify_in_game=true` 时，压缩开始与失败降级各发一条灰色 tellraw
+  （不进入答案流）。审计新增 `step.compaction_started` / `step.compaction_finished` /
+  `step.compaction_failed` 事件与轨迹 `compact` 步骤。
+- `python cli.py info` 增加压缩开关与生效 provider 输出。
+
 ### 📦 依赖
 
 - 升级 `mcbe-ws-sdk` 到 `0.4.1`。SDK 修掉了观察事件 lane 的溢出：没有订阅者的事件不再
@@ -67,6 +92,13 @@
 - 新增 `.github/workflows/ci-audit-web.yml`：pnpm 冻结安装、`pnpm typecheck`、`pnpm build`，
   并校验提交的 `tools/audit/static/index.html` 与源码构建结果一致、产物不含外链
   `<script src>` / `<link rel="stylesheet">`。
+
+### 🧭 规划
+
+- 以下三项已拆成 Trellis 任务（`.trellis/tasks/12-06-system-remind-channel`、
+  `12-06-agent-error-feedback`、`12-06-baseline-feature-diff`），本轮只完成规划与归档，
+  **尚未实现**：统一的 `<system_remind>` 上下文注入通道；让 Agent 看见错误反馈；
+  与重构前基线比对功能差异。
 
 ### 📚 文档
 

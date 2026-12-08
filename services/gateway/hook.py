@@ -20,7 +20,10 @@ mention nor a recognised command never reaches the model.
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import suppress
 from typing import Any
+from uuid import UUID
 
 from mcbe_ws_sdk import FlowControlSettings, NoOpHook
 from mcbe_ws_sdk.command.registry import ParsedCommand
@@ -35,6 +38,7 @@ from _version import __version__
 from config.logging import get_logger
 from config.settings import Settings
 from services.gateway.agent_gateway import V2SnapshotGateway
+from services.gateway.auth import token_renewal_interval
 from services.gateway.command_handlers import HostCommandHandlers
 from services.gateway.delivery import make_tellraw_sender
 from services.gateway.events import EventBusRegistry
@@ -144,6 +148,7 @@ class HostConnectionHook(NoOpHook):
         self._flow = flow
         self._log_raw = log_raw
         self._chat_prefixes = chat_prefixes(settings)
+        self._renewal_tasks: dict[UUID, asyncio.Task[None]] = {}
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -164,9 +169,18 @@ class HostConnectionHook(NoOpHook):
                 connection_id=str(state.id),
                 message="开发模式: 自动认证",
             )
+        self._renewal_tasks[state.id] = asyncio.create_task(
+            self._renew_online_tokens(state.id),
+            name=f"auth-renewal:{state.id}",
+        )
         logger.info("client_connected", connection_id=str(state.id))
 
     async def on_disconnected(self, state: ConnectionState) -> None:
+        renewal = self._renewal_tasks.pop(state.id, None)
+        if renewal is not None:
+            renewal.cancel()
+            with suppress(asyncio.CancelledError):
+                await renewal
         try:
             await self._agent_app.cancel_connection(state.id)
         except Exception as exc:  # noqa: BLE001 - teardown must continue
@@ -178,6 +192,21 @@ class HostConnectionHook(NoOpHook):
         self._buses.close(state.id)
         self._sessions.remove(state.id)
         logger.info("client_disconnected", connection_id=str(state.id))
+
+    async def _renew_online_tokens(self, connection_id: UUID) -> None:
+        """在线期间周期换发临期令牌；失败只记日志，不影响连接。"""
+
+        interval = token_renewal_interval(self._settings.jwt_expiration)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                self._handlers.renew_online_tokens(connection_id)
+            except Exception as exc:  # noqa: BLE001 - 续期失败不打断连接
+                logger.warning(
+                    "auth_renewal_failed",
+                    connection_id=str(connection_id),
+                    error_type=type(exc).__name__,
+                )
 
     # -- inbound --------------------------------------------------------------
 

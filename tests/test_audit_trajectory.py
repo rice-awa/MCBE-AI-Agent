@@ -20,6 +20,8 @@ from tools.audit.trajectory import (
 )
 
 BASE_NS = 1_796_000_000_000_000_000
+#: 请求 ``started_at``（秒）；压缩事件的时间戳与它同一条 epoch 标尺。
+STARTED = BASE_NS / 1_000_000_000
 
 
 def _ns(seconds: float) -> int:
@@ -121,6 +123,17 @@ def _messages() -> list[dict[str, Any]]:
 
 def _by_kind(steps: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     return [step for step in steps if step["kind"] == kind]
+
+
+def _event(seq: int, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """``store.get_events`` 的一行：payload 总会带 request_id（见 observability）。"""
+
+    return {
+        "seq": seq,
+        "type": event_type,
+        "payload": {"request_id": "req-1", **payload},
+        "created_at": payload.get("t0", 0.0),
+    }
 
 
 def test_tool_call_part_is_joined_to_execute_tool_span() -> None:
@@ -615,6 +628,238 @@ def test_tool_status_and_channel_helpers() -> None:
     assert tool_channel("wiki_get_page", None, None) == "http"
     assert tool_channel("find_entities", None, None) == "addon"
     assert tool_channel("unknown_tool", None, None) is None
+
+
+def test_compaction_finished_event_produces_compact_step() -> None:
+    events = [
+        _event(
+            1,
+            "step.compaction_started",
+            {
+                "t0": STARTED + 1.0,
+                "kept_turns": 3,
+                "from_turns": 9,
+                "provider": "main",
+                "model": "deepseek-v4-flash",
+            },
+        ),
+        _event(
+            2,
+            "step.compaction_finished",
+            {
+                "t0": STARTED + 1.0,
+                "t1": STARTED + 2.5,
+                "duration_ms": 1500,
+                "summary_chars": 320,
+                "kept_messages": 12,
+                "covered_turns": 6,
+                "usage": {"in": 800, "out": 120},
+                "ok": True,
+            },
+        ),
+    ]
+
+    steps = build_trajectory(_request(), [_root({})], _messages(), events)
+    compacts = _by_kind(steps, "compact")
+
+    assert len(compacts) == 1
+    step = compacts[0]
+    assert step["id"] == "req-1:compact:0"
+    assert step["kind"] == "compact"
+    assert step["status"] == "ok"
+    assert step["t0"] == STARTED + 1.0
+    assert step["t1"] == STARTED + 2.5
+    assert step["turn"] == 1
+    # 与其它 kind 相同的骨架字段：没有 span 时显式给 null。
+    assert step["span_id"] is None
+    assert step["parent_span_id"] is None
+    assert step["from_turns"] == 9
+    assert step["kept_turns"] == 3
+    assert step["provider"] == "main"
+    assert step["model"] == "deepseek-v4-flash"
+    assert step["summary_chars"] == 320
+    assert step["kept_messages"] == 12
+    assert step["covered_turns"] == 6
+    assert step["usage"] == {"in": 800, "out": 120}
+    assert step["duration_ms"] == 1500
+    # 事件没带摘要正文：退化为可读统计概述，不编造正文。
+    assert step["text"] == "摘要 320 字符，保留 12 条消息，覆盖 6 轮"
+    # 时间取事件而不是轮次 started_at：compact 排在轮次内容之后。
+    kinds = [item["kind"] for item in steps]
+    assert kinds.index("compact") > kinds.index("answer")
+
+
+def test_compaction_summary_text_is_used_when_present() -> None:
+    events = [
+        _event(
+            1,
+            "step.compaction_started",
+            {"t0": STARTED + 1.0, "kept_turns": 2, "from_turns": 8},
+        ),
+        _event(
+            2,
+            "step.compaction_finished",
+            {"t0": STARTED + 1.0, "t1": STARTED + 2.0, "summary": "用户询问了位置……"},
+        ),
+    ]
+
+    step = _by_kind(build_trajectory(_request(), [], None, events), "compact")[0]
+    assert step["text"] == "用户询问了位置……"
+
+
+def test_compaction_failure_becomes_error_compact_step() -> None:
+    events = [
+        _event(
+            1,
+            "step.compaction_started",
+            {"t0": STARTED + 1.0, "kept_turns": 4, "from_turns": 8},
+        ),
+        _event(
+            2,
+            "step.compaction_failed",
+            {
+                "t0": STARTED + 1.0,
+                "t1": STARTED + 1.4,
+                "duration_ms": 400,
+                "code": "TimeoutError",
+                "message": "摘要超时",
+                "fallback": "trim",
+            },
+        ),
+    ]
+
+    step = _by_kind(build_trajectory(_request(), [], None, events), "compact")[0]
+    assert step["status"] == "error"
+    assert step["t0"] == STARTED + 1.0
+    assert step["t1"] == STARTED + 1.4
+    assert step["code"] == "TimeoutError"
+    assert step["message"] == "摘要超时"
+    assert step["fallback"] == "trim"
+    assert step["duration_ms"] == 400
+    # 失败原因只在 code / message，不把它伪造成摘要正文。
+    assert step["text"] is None
+
+
+def test_compaction_started_without_terminal_stays_running() -> None:
+    events = [
+        _event(
+            1,
+            "step.compaction_started",
+            {"t0": STARTED + 1.0, "kept_turns": 5, "from_turns": 10},
+        )
+    ]
+
+    step = _by_kind(
+        build_trajectory(_request(status="running"), [_root({})], None, events),
+        "compact",
+    )[0]
+    assert step["status"] == "running"
+    assert step["t1"] is None
+    assert step["from_turns"] == 10
+    assert step["kept_turns"] == 5
+
+
+def test_compaction_terminal_without_started_still_yields_step() -> None:
+    events = [
+        _event(
+            1,
+            "step.compaction_failed",
+            {
+                "t0": STARTED + 2.0,
+                "t1": STARTED + 2.1,
+                "code": "RuntimeError",
+                "message": "boom",
+                "fallback": "trim",
+            },
+        )
+    ]
+
+    step = _by_kind(build_trajectory(_request(), [], None, events), "compact")[0]
+    assert step["id"] == "req-1:compact:0"
+    assert step["status"] == "error"
+    # 没有 started 时用收尾事件的 t0。
+    assert step["t0"] == STARTED + 2.0
+    assert step["t1"] == STARTED + 2.1
+
+
+def test_compaction_step_requires_compaction_events() -> None:
+    # events 缺省 → 旧行为，不产生 compact 行。
+    assert _by_kind(build_trajectory(_request(), [_root({})], _messages()), "compact") == []
+    # 其它 step.* 事件不会误生成 compact 行。
+    events = [
+        _event(
+            1,
+            "step.tool_started",
+            {"t0": STARTED + 1.0, "tool": "run_command", "call_id": "call_1"},
+        ),
+        _event(2, "step.text", {"kind": "text", "index": 0, "delta": "x"}),
+    ]
+    assert _by_kind(build_trajectory(_request(), [_root({})], _messages(), events), "compact") == []
+
+
+def test_compact_signature_does_not_change_without_events() -> None:
+    """只有新增可选参数：省略 / 显式 None 与旧调用完全等价。"""
+
+    spans = [_root({"pydantic_ai.new_message_index": 2})]
+    omitted = build_trajectory(_request(), spans, _messages())
+    explicit = build_trajectory(_request(), spans, _messages(), None)
+    assert omitted == explicit
+
+
+def test_compact_sorts_after_error_on_same_t0() -> None:
+    request = _request(
+        status="error",
+        error_code="UPSTREAM",
+        error_message="boom",
+        ended_at=STARTED + 2.0,
+    )
+    events = [
+        _event(
+            1,
+            "step.compaction_finished",
+            {"t0": STARTED + 2.0, "t1": STARTED + 2.5, "summary_chars": 5},
+        )
+    ]
+
+    kinds = [step["kind"] for step in build_trajectory(request, [], None, events)]
+    assert kinds.index("error") < kinds.index("compact")
+    assert kinds[-2:] == ["error", "compact"]
+
+
+def test_multiple_compaction_cycles_get_indexed_ids() -> None:
+    events = [
+        _event(1, "step.compaction_started", {"t0": STARTED + 1.0}),
+        _event(
+            2,
+            "step.compaction_finished",
+            {"t0": STARTED + 1.0, "t1": STARTED + 1.5},
+        ),
+        _event(3, "step.compaction_started", {"t0": STARTED + 3.0}),
+        _event(
+            4,
+            "step.compaction_failed",
+            {"t0": STARTED + 3.0, "t1": STARTED + 3.2, "code": "X"},
+        ),
+    ]
+
+    compacts = _by_kind(build_trajectory(_request(), [], None, events), "compact")
+    assert [step["id"] for step in compacts] == ["req-1:compact:0", "req-1:compact:1"]
+    assert [step["status"] for step in compacts] == ["ok", "error"]
+
+
+def test_trajectory_response_forwards_events() -> None:
+    events = [
+        _event(
+            1,
+            "step.compaction_finished",
+            {"t0": STARTED + 1.0, "t1": STARTED + 2.0, "summary_chars": 10},
+        )
+    ]
+
+    response = build_trajectory_response(_request(), [_root({})], None, events)
+    compacts = _by_kind(response["steps"], "compact")
+    assert len(compacts) == 1
+    assert compacts[0]["id"] == "req-1:compact:0"
 
 
 def test_empty_request_yields_no_steps() -> None:

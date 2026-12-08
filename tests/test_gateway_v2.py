@@ -43,6 +43,7 @@ from services.agent.contracts import (
     WorldBinding,
 )
 from services.agent.events import (
+    Notice,
     RunCompleted,
     RunFailed,
     SessionResult,
@@ -85,6 +86,8 @@ class FakeJWT:
         self.tokens: dict[str, str] = {}
         self.issued: list[str] = []
         self.refreshed: list[str] = []
+        self.renewed: list[str] = []
+        self.renew_due = False
 
     def verify_password(self, provided: str) -> bool:
         return provided == self.password
@@ -113,6 +116,13 @@ class FakeJWT:
         renewed = f"{token}-r"
         self.tokens[player_name] = renewed
         return renewed
+
+    def renew_if_due(self, player_name: str, *, min_remaining: float) -> bool:
+        if not self.renew_due:
+            return False
+        self.renewed.append(player_name)
+        self.tokens[player_name] = self.issue(player_name)
+        return True
 
     def forget(self, player_name: str) -> None:
         self.tokens.pop(player_name, None)
@@ -482,6 +492,41 @@ async def test_text_delivery_reports_tool_and_failure():
         ('🔧 run_command {"command": "say hi"}', "§e"),
         ("请求超时（TIMEOUT）", "§c"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_text_delivery_notice_is_tellraw_only():
+    """压缩提示只发灰色 tellraw，不进入答案流 / DDUI 事件（R3）。"""
+
+    bus = ConnectionEventBus(maxsize=16)
+    items: list[dict[str, object]] = []
+
+    async def consume() -> None:
+        async for item in bus.subscribe():
+            items.append(item)
+
+    task = asyncio.create_task(consume())
+    await asyncio.sleep(0)
+
+    told: list[tuple[str, str]] = []
+
+    async def tellraw(text: str, color: str = "") -> None:
+        told.append((text, color))
+
+    delivery = TextDelivery(
+        player_name="Alice", conversation_id="c1", bus=bus, tellraw=tellraw
+    )
+    await delivery(Notice("Alice", "c1", "r1", "会话已自动开始压缩"))
+    await delivery(TextDelta("Alice", "c1", "r1", "你好。"))
+    await delivery(RunCompleted("Alice", "c1", "r1", "你好。", {"i": 1, "o": 1}))
+    await asyncio.sleep(0)
+    bus.close()
+    await asyncio.wait_for(task, timeout=1)
+
+    # 提示不产生 DDUI 事件，也不混进 ``text.done`` 的答案正文。
+    assert [item["type"] for item in items] == ["text.delta", "text.done"]
+    assert items[-1]["text"] == "你好。"
+    assert told == [("会话已自动开始压缩", "§7"), ("你好。", "§a")]
 
 
 @pytest.mark.asyncio
@@ -1857,6 +1902,63 @@ async def test_dev_mode_authenticates_without_a_token():
     assert sessions.player(cid, "Alice").authenticated is True
 
 
+@pytest.mark.asyncio
+async def test_login_when_already_authenticated_reports_without_rotating(tmp_path):
+    settings = _settings_with_tokens(tmp_path)
+    jwt = JWTHandler(settings)
+    sessions = HostSessionStore()
+    cid = uuid4()
+    sessions.create(cid)
+    sent: list[str] = []
+    state = _state(cid, sent)
+    handlers = _handlers(settings, sessions, EventBusRegistry(), FakeAgentApp(), jwt=jwt)
+
+    await handlers.handle_login(state, settings.default_password, player_name="Alice")
+    token = jwt.restore("Alice")
+    assert token is not None
+
+    await handlers.handle_login(state, "wrong-password", player_name="Alice")
+
+    assert any("无需重复登录" in line for line in _command_lines(sent))
+    assert jwt.restore("Alice") == token
+
+
+@pytest.mark.asyncio
+async def test_login_with_cached_token_reports_already_logged_in(tmp_path):
+    settings = _settings_with_tokens(tmp_path)
+    jwt = JWTHandler(settings)
+    jwt.remember("Alice", jwt.issue("Alice"))
+
+    sessions = HostSessionStore()
+    cid = uuid4()
+    sessions.create(cid)
+    sent: list[str] = []
+    state = _state(cid, sent)
+    handlers = _handlers(settings, sessions, EventBusRegistry(), FakeAgentApp(), jwt=jwt)
+
+    await handlers.handle_login(state, "wrong-password", player_name="Alice")
+
+    assert any("无需重复登录" in line for line in _command_lines(sent))
+    assert sessions.player(cid, "Alice").authenticated is True
+
+
+@pytest.mark.asyncio
+async def test_online_renewal_only_touches_authenticated_players(tmp_path):
+    settings = _settings_with_tokens(tmp_path)
+    jwt = FakeJWT()
+    jwt.renew_due = True
+    sessions = HostSessionStore()
+    cid = uuid4()
+    sessions.create(cid)
+    handlers = _handlers(settings, sessions, EventBusRegistry(), FakeAgentApp(), jwt=jwt)
+
+    sessions.player(cid, "Alice").authenticated = True
+    sessions.player(cid, "Bob")
+
+    assert handlers.renew_online_tokens(cid) == 1
+    assert jwt.renewed == ["Alice"]
+
+
 # ---------------------------------------------------------------------------
 # Hook teardown
 # ---------------------------------------------------------------------------
@@ -1916,6 +2018,11 @@ async def test_connected_creates_state_and_notifies_addon():
     assert buses.get(cid) is not None
     assert snapshots.notified == [cid]
     assert any("成功连接" in line for line in _command_lines(sent))
+    assert cid in hook._renewal_tasks
+
+    await hook.on_disconnected(state)
+
+    assert cid not in hook._renewal_tasks
 
 
 # ---------------------------------------------------------------------------

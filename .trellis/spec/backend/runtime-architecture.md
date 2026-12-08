@@ -65,7 +65,10 @@ WebSocket 服务。
   `ThinkingDelta`，只交给 Gateway 的游戏内 tellraw，不发布 DDUI 事件。
 - 上下文在运行前由 `services/agent/context.py` 整轮裁剪：保留 tool-call/result 配对，
   至少保留最新一轮；预算 = `context_window - context_output_reserve_tokens - instructions`。
-  `Model.count_tokens` 可用时使用真实计数，否则使用保守估算；不做自动摘要。
+  `Model.count_tokens` 可用时使用真实计数，否则使用保守估算。启用
+  `agent.compaction`（默认开启）时，超预算的历史先由 `services/agent/compaction.py`
+  把最旧整轮摘要成一条 `CompactionPart` 消息、保留最近 `max_history_turns` 轮原文，
+  再交给最终裁剪兜底；摘要失败 / 超时降级为纯裁剪，不改变本轮终态。
 
 ## SDK 适配边界
 

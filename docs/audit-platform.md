@@ -122,18 +122,20 @@ SQLite 三张表（`tools/audit/store.py`）：
 | `tool` | `tool_call` part ↔ `execute_tool` span（按 `gen_ai.tool.call.id` 关联） | 参数、结果、通道（`server` / `addon` / `http`） |
 | `sub` | `opentelemetry.instrumentation.httpx` span | 挂在最近的 tool / model 祖先上 |
 | `answer` | 本轮 assistant 文本 part | 最终回答 |
+| `compact` | 该请求的 `step.compaction_*` 事件 | 摘要式上下文压缩：`text` 为摘要正文，`status` 取 `ok` / `error` / `running`，失败带 `code` / `message` |
 | `error` | 终态为 error | `code` / `message`，`stack` 取根 span 的异常堆栈 |
 
 - 步骤 id 在会话内稳定唯一：`${request_id}:user:0` · `:answer:0` · `:think:${index}` ·
-  `:tool:${call_id}` · `:sub:${span_id}` · `:model:${span_id}` · `:error:0`。
-  前端按 id 合并 SSE 增量，所以后端必须用同一方案。
+  `:tool:${call_id}` · `:sub:${span_id}` · `:model:${span_id}` · `:compact:0` ·
+  `:error:0`。前端按 id 合并 SSE 增量，所以后端必须用同一方案。
 - 时间戳一律由后端给（epoch 秒）。运行中的步骤 `t1` 为 `null`，界面不得为它伪造递增耗时；
   需要「此刻」时用响应里的 `server_time` 或 SSE 帧的 `created_at`，不用浏览器时钟。
 - model 步骤额外带 `tools` / `request_params` / `input_messages` / `output_messages` /
   `system_instructions`（对应 span 属性，缺失即省略）。限长按**字段**做：字符串 >4000 字符
   变成 `{"__truncated__", "size", "preview"}`，数组 >50 项保留前 50 项并追加
   `{"__truncated__", "omitted"}`；不切序列化后的 JSON，保证仍可解析。
-- 排序：`t0` → kind 优先级（`user < think < model < tool < sub < answer < error`）→ 产生顺序。
+- 排序：`t0` → kind 优先级（`user < think < model < tool < sub < answer < error <
+  compact`）→ 产生顺序。
 
 ## HTTP API
 
@@ -163,11 +165,13 @@ SSE 每 150ms 轮询 `events` 表，心跳 10 秒；事件帧带自增 `id`，�
 | `request.started` / `request.finished` / `request.failed` | 精简请求行（不含 `input_messages_json` / `attributes_json` / `system_prompt`，单帧可达数百 KB） |
 | `request.updated` | 精简请求行 + span 增量（`scope` / `call_id` 用于把 span 并回已有步骤） |
 | `step.tool_started` / `step.tool_finished` / `step.error` | `{request_id, t0, t1?, tool?, call_id?, channel?, args?, outcome?, duration_ms?, result?, code?, message?}` |
+| `step.compaction_started` / `step.compaction_finished` / `step.compaction_failed` | `{request_id, t0, t1?, kept_turns?, from_turns?, kept_messages?, covered_turns?, provider?, model?, duration_ms?, summary_chars?, usage?, ok?, code?, message?, fallback?}`；失败降级时 `fallback: "trim"` |
 | `step.text` | 思考/正文增量 `{request_id, kind, index, delta, seq}`，后端按 ~150ms 合并 |
 
-`step.*` 事件由 `services/agent/agent_core.py` 的 `run_stream_events` 循环直接发出（经
-`config/observability.py` 的 `record_step_event`），因此工具调用与正文增量在 span 结束前
-就可见；审计关闭时 recorder 为 `None`，事件循环直接跳过。
+`step.*` 事件经 `config/observability.py` 的 `record_step_event` 写入：工具调用与正文增量
+由 `services/agent/agent_core.py` 的 `run_stream_events` 循环直接发出，`step.compaction_*`
+由 `AgentApplication._run` 在压缩前后发出，因此它们在 span 结束前就可见；审计关闭时
+recorder 为 `None`，事件循环直接跳过。
 
 ## 前端
 
@@ -242,7 +246,9 @@ pytest
 - `tests/test_audit_api.py`：JSON API、静态页、404、SSE `Last-Event-ID` 续传，
   以及 `/api/sessions` 列表/筛选/分页、会话详情、URL 编码、trajectory 端点；
 - `tests/test_audit_trajectory.py`：步骤拼装——kind 映射、tool ↔ span 关联、id 方案、
-  排序、model 真实属性与按字段限长；
+  排序、model 真实属性与按字段限长、`compact` 步骤；
+- `tests/test_compaction.py`：摘要式压缩的触发边界、尾部轮数、摘要超限截断、增量摘要、
+  失败 / 超时 / 取消降级、存储往返与审计事件（全部 `FunctionModel`）；
 - `tests/test_audit_integration.py`：产品启动配置下真实 span 落库，
   `AgentApplication` 受理即写 `running`、结束写终态，以及运行期间的 step 事件；
 - `tests/test_observability.py`：审计默认开启、环境变量覆盖、关闭开关、失败降级、step 事件限长；
@@ -291,3 +297,5 @@ pnpm build
 - 真实 MCBE 客户端流量下的 step 事件时序与界面实时表现**未实机验证**：数据通路已用离线
   `FunctionModel` 与 `tests/test_audit_integration.py` 验证，真实浏览器 `EventSource` 只验证过
   连接与帧格式，没有在真实 Agent 运行期间观察过增量合并。
+- 摘要式压缩在真实 MCBE 客户端下的时长、`#stop` 打断与断线取消行为**未实机验证**；审计
+  `compact` 步骤仅由离线 `FunctionModel` 与单元测试覆盖。

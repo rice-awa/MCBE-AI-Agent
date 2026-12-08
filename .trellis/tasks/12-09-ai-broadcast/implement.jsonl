@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/runtime-architecture.md", "reason": "Gateway 与 Agent 边界、EventSink 事件流、tellraw/分片归 SDK"}
+{"file": ".trellis/spec/backend/configuration-and-secrets.md", "reason": "新增 auth.admins / storage.broadcast_file 的建模与校验约定"}
+{"file": ".trellis/spec/backend/session-and-identity.md", "reason": "每玩家身份、认证与管理员名单的归属"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "测试与代码质量要求"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "广播跨 Gateway/Addon/SDK 的层次边界"}
