@@ -33,9 +33,12 @@ from pydantic_ai import (
 from pydantic_ai.exceptions import AgentRunError, ModelHTTPError, UsageLimitExceeded
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import Model
+from pydantic_ai.tools import RunContext
+from pydantic_ai_harness.system_reminders import SystemReminders
 
 from config.settings import Settings
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
+from services.agent.reminders import strip_reminder_parts
 from services.agent.tools import AgentDeps, ToolManager
 
 logger = logging.getLogger(__name__)
@@ -77,12 +80,22 @@ class RunOutcome:
 AGENT_NAME = "mcbe-ai-agent"
 
 
+def _deps_reminder(ctx: RunContext[AgentDeps]) -> str | None:
+    """把本轮组装好的 ``<system_remind>`` 文本交给 harness。
+
+    回调只读 deps，不做 I/O；``None`` 或空串时不注入。
+    """
+
+    return ctx.deps.reminder_text or None
+
+
 def build_agent(
     settings: Settings, *, instructions: str, tools: ToolManager
 ) -> Agent[AgentDeps, str]:
     """构造无状态 Agent；Model 与运行期设置都在每次运行传入。
 
-    工具集合完全由 ``ToolManager`` 给出；本函数不维护工具清单。
+    工具集合完全由 ``ToolManager`` 给出；本函数不维护工具清单。动态提醒读取
+    ``AgentDeps.reminder_text``，由宿主在每轮组装时写入。
     """
 
     return Agent(
@@ -92,6 +105,9 @@ def build_agent(
         instructions=instructions,
         tools=tools.functions(),
         retries=settings.agent.agent_retries,
+        capabilities=[
+            SystemReminders(dynamic_reminders=[_deps_reminder]),
+        ],
     )
 
 
@@ -463,7 +479,9 @@ async def run_agent(
             "i": int(final.usage.input_tokens or 0),
             "o": int(final.usage.output_tokens or 0),
         },
-        messages=list(final.new_messages()),
+        # ReminderPart 是 request-scoped 的 harness part；剔除后再交给调用方落库，
+        # 保证提醒不会混进 JSONL 的 messages。
+        messages=strip_reminder_parts(final.new_messages()),
         partial_text="".join(streamed),
     )
 

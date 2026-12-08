@@ -54,6 +54,7 @@ from services.agent.events import (
 from services.agent.history import ConversationStore
 from services.agent.prompts import load_system_prompt
 from services.agent.providers import ModelRegistry
+from services.agent.reminders import Reminder, build_reminder_text
 from services.agent.tools import AgentDeps, ToolManager
 from services.agent.wiki import UnavailableWikiGateway
 
@@ -68,6 +69,8 @@ ModelFactory = Callable[[ProviderConfig], Model]
 _CLOSED_CONNECTION_MEMORY = 256
 _HISTORY_TURNS_FOR_DDUI = 20
 _SESSION_ACTIONS = frozenset({"list", "new", "clear", "resume", "history"})
+#: 审计里保存的注入文本预览上限；完整文本只存在于本次请求。
+_REMINDER_PREVIEW_CHARS = 200
 
 
 class AgentApplication:
@@ -296,13 +299,37 @@ class AgentApplication:
                         history, max_turns=self._settings.agent.max_history_turns
                     )
 
+                # 提醒在最终裁剪之前组装：文本只通过 reserve_text 占用预算，
+                # 不参与压缩，也不会被当成历史轮次。
+                agent_cfg = self._settings.agent
+                durable_reminders = await asyncio.to_thread(
+                    self._store.latest_durable_reminders,
+                    player_name,
+                    conversation,
+                )
+                reminder_items: list[Reminder] = [*durable_reminders]
+                reminder_text = build_reminder_text(
+                    reminder_items, max_tokens=agent_cfg.reminder_max_tokens
+                )
+                record_step_event(
+                    response_id,
+                    "step.reminder",
+                    {
+                        "keys": [item.key for item in reminder_items],
+                        "chars": len(reminder_text) if reminder_text else 0,
+                        "injected": reminder_text is not None,
+                        "preview": (reminder_text or "")[:_REMINDER_PREVIEW_CHARS],
+                    },
+                )
+
                 trimmed = await trim_history_with_model(
                     history,
                     model=model,
                     model_settings=model_settings,
                     context_window=config.context_window,
-                    output_reserve=self._settings.agent.context_output_reserve_tokens,
+                    output_reserve=agent_cfg.context_output_reserve_tokens,
                     instructions=self._instructions,
+                    reserve_text=reminder_text or "",
                 )
 
                 outcome: RunOutcome = await run_agent(
@@ -320,6 +347,7 @@ class AgentApplication:
                         command_denylist=tuple(
                             self._settings.agent.command_denylist
                         ),
+                        reminder_text=reminder_text,
                     ),
                     settings=self._settings,
                     sink=capture_sink,
@@ -377,6 +405,7 @@ class AgentApplication:
                     assistant=outcome.text,
                     usage=outcome.usage,
                     messages=outcome.messages,
+                    reminders=reminder_items,
                 )
                 if not committed:
                     # 落盘失败时审计不能被留成 ``ok``：本轮没有进入会话历史。
@@ -675,6 +704,7 @@ class AgentApplication:
         assistant: str,
         usage: dict[str, int] | None,
         messages: list[ModelMessage],
+        reminders: list[Reminder] | None = None,
     ) -> tuple[bool, str | None]:
         """Append one successful turn; cancellation-safe.
 
@@ -695,6 +725,7 @@ class AgentApplication:
                 assistant=assistant,
                 usage=usage,
                 messages=messages,
+                reminders=reminders,
             )
         )
         try:

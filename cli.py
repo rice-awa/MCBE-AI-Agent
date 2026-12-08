@@ -284,6 +284,7 @@ def info() -> None:
         f" / 保留尾部轮数={settings.agent.max_history_turns}"
         f" / 摘要上限={compaction.summary_max_tokens} tokens"
     )
+    click.echo(f"提醒注入预算: {settings.agent.reminder_max_tokens} tokens")
     click.echo(f"开发模式: {'已启用 ⚠️' if settings.dev_mode else '未启用'}")
 
 

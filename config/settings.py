@@ -325,6 +325,8 @@ class AgentConfig(BaseModel):
     thinking_summary: bool | None = None
     max_history_turns: int = Field(default=20, ge=1)
     context_output_reserve_tokens: int = Field(default=1024, ge=0)
+    # 每轮注入的 <system_remind> 文本预算（token，与裁剪同一估算口径）。
+    reminder_max_tokens: int = Field(default=400, ge=1)
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
     request_limit: int = Field(default=8, ge=1)
     tool_calls_limit: int = Field(default=4, ge=1)

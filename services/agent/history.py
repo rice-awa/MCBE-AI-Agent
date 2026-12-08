@@ -35,6 +35,7 @@ from uuid import uuid4
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ToolReturnPart
 
 from config.logging import get_logger
+from services.agent.reminders import Reminder
 
 logger = get_logger(__name__)
 
@@ -215,8 +216,14 @@ class ConversationStore:
         assistant: str,
         usage: dict[str, int] | None,
         messages: Sequence[ModelMessage],
+        reminders: Sequence[Reminder] | None = None,
     ) -> None:
-        """Append one successful turn; failures never call this method."""
+        """Append one successful turn; failures never call this method.
+
+        ``reminders`` 只写入结构化 durable 条目（``key`` / ``text`` / ``priority``）；
+        volatile 条目被忽略。不写渲染后的 ``<system_remind>`` 文本，也不混进
+        ``messages``。没有 durable 条目不写该字段，保持旧行的形状。
+        """
 
         with self._player_lock(player_name):
             path = self._conversation_path(player_name, conversation_id)
@@ -250,9 +257,59 @@ class ConversationStore:
                     list(messages), mode="json"
                 ),
             }
+            durable = [
+                item for item in (reminders or ()) if item.durability == "durable"
+            ]
+            if durable:
+                turn["reminders"] = [
+                    {
+                        "key": item.key,
+                        "text": item.text,
+                        "priority": item.priority,
+                    }
+                    for item in durable
+                ]
             new_lines = [json.dumps(meta, ensure_ascii=False) + "\n", *body]
             new_lines.append(json.dumps(turn, ensure_ascii=False) + "\n")
             self._write_lines(path, new_lines)
+
+    def latest_durable_reminders(
+        self, player_name: str, conversation_id: str
+    ) -> list[Reminder]:
+        """最后一条 ``turn`` 行携带的 durable 提醒；没有时返回空列表。
+
+        ``summary`` 行不携带提醒；损坏条目被跳过，不影响会话读取。
+        """
+
+        path = self._conversation_path(player_name, conversation_id)
+        for line in reversed(self._read_lines(path)[1:]):
+            raw = _parse_line(line)
+            if raw is None or raw.get("kind") != "turn":
+                continue
+            entries = raw.get("reminders")
+            if not isinstance(entries, list):
+                return []
+            reminders: list[Reminder] = []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                key = entry.get("key")
+                text = entry.get("text")
+                priority = entry.get("priority", 0)
+                if not isinstance(key, str) or not isinstance(text, str):
+                    continue
+                if not isinstance(priority, int) or isinstance(priority, bool):
+                    priority = 0
+                reminders.append(
+                    Reminder(
+                        key=key,
+                        text=text,
+                        priority=priority,
+                        durability="durable",
+                    )
+                )
+            return reminders
+        return []
 
     def append_summary(
         self,

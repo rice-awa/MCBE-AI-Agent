@@ -37,7 +37,7 @@ from pydantic_ai_harness.compaction import (
 
 from config.logging import get_logger
 from config.settings import CompactionConfig
-from services.agent.context import _estimate_text, estimate_tokens, split_turns, token_budget
+from services.agent.context import estimate_text_tokens, estimate_tokens, split_turns, token_budget
 
 logger = get_logger(__name__)
 
@@ -183,11 +183,11 @@ def _summary_text(messages: Sequence[ModelMessage]) -> str:
 
 
 def _truncate_text_to_tokens(text: str, token_budget: int) -> str:
-    """按 ``_estimate_text`` 同口径把文本截到 ``token_budget`` token 以内。"""
+    """按 ``estimate_text_tokens`` 同口径把文本截到 ``token_budget`` token 以内。"""
 
     if token_budget <= 0:
         return ""
-    if _estimate_text(text) <= token_budget:
+    if estimate_text_tokens(text) <= token_budget:
         return text
     ascii_chars = 0
     non_ascii_chars = 0
@@ -216,7 +216,7 @@ def truncate_summary(
     if estimate_tokens(prefix) <= max_tokens:
         return prefix
     content_tokens = sum(
-        _estimate_text(part.content)
+        estimate_text_tokens(part.content)
         for message in prefix
         if isinstance(message, ModelRequest)
         for part in message.parts
@@ -241,7 +241,7 @@ def truncate_summary(
                 remaining = max(0, remaining)
                 new_content = _truncate_text_to_tokens(part.content, remaining)
                 # 截断后这部分内容已用掉 remaining 的全部预算，后续不再分配。
-                remaining -= _estimate_text(new_content)
+                remaining -= estimate_text_tokens(new_content)
                 new_parts.append(replace(part, content=new_content))
             else:
                 new_parts.append(part)

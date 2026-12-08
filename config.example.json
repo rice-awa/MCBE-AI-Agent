@@ -52,6 +52,7 @@
     "show_thinking": false,
     "max_history_turns": 20,
     "context_output_reserve_tokens": 1024,
+    "reminder_max_tokens": 400,
     "compaction": {
       "enabled": true,
       "notify_in_game": true,
