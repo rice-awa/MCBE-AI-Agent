@@ -59,6 +59,10 @@
       "timeout_seconds": 30.0,
       "provider": null
     },
+    "mid_turn": {
+      "mode": "steer",
+      "notify_in_game": true
+    },
     "request_limit": 10,
     "tool_calls_limit": 40,
     "run_timeout": 180.0,

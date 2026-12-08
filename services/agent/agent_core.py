@@ -31,11 +31,12 @@ from pydantic_ai import (
     UsageLimits,
 )
 from pydantic_ai.exceptions import AgentRunError, ModelHTTPError, UsageLimitExceeded
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, UserPromptPart
 from pydantic_ai.models import Model
 
 from config.settings import Settings
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
+from services.agent.steering import SteeringCapability
 from services.agent.tools import AgentDeps, ToolManager
 
 logger = logging.getLogger(__name__)
@@ -92,6 +93,7 @@ def build_agent(
         instructions=instructions,
         tools=tools.functions(),
         retries=settings.agent.agent_retries,
+        capabilities=[SteeringCapability()],
     )
 
 
@@ -422,6 +424,25 @@ async def run_agent(
                             tool_name=tool_name,
                             state="completed" if outcome == "success" else "failed",
                         ),
+                    )
+                elif isinstance(event, EnqueuedMessagesEvent):
+                    parts = event.parts or tuple(
+                        part
+                        for message in event.messages
+                        for part in getattr(message, "parts", ())
+                    )
+                    _audit_emit(
+                        audit,
+                        "step.steered",
+                        {
+                            "enqueue_id": event.enqueue_id,
+                            "text_chars": sum(
+                                len(part.content)
+                                for part in parts
+                                if isinstance(part, UserPromptPart)
+                                and isinstance(part.content, str)
+                            ),
+                        },
                     )
                 elif isinstance(event, AgentRunResultEvent):
                     final = event.result

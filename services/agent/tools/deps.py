@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from config.settings import DEFAULT_COMMAND_DENYLIST
@@ -15,6 +16,9 @@ from services.agent.contracts import (
     WikiGateway,
     WorldGateway,
 )
+
+if TYPE_CHECKING:
+    from services.agent.steering import SteerInbox
 
 
 @dataclass(slots=True)
@@ -29,6 +33,8 @@ class AgentDeps:
     # Fail closed: a run path that forgets to inject settings still gets the
     # default denylist instead of an unrestricted command channel.
     command_denylist: tuple[str, ...] = DEFAULT_COMMAND_DENYLIST
+    # 本轮活跃 run 的中途消息入口；为 None 时 SteeringCapability 不注入任何内容。
+    steering: SteerInbox | None = None
 
 
 __all__ = ["AgentDeps"]
