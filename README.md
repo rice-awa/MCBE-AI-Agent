@@ -330,6 +330,8 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 | `agent.compaction.summary_max_tokens` | 摘要正文 token 上限 | `1200` |
 | `agent.compaction.timeout_seconds` | 摘要调用超时（秒） | `30.0` |
 | `agent.compaction.provider` | 摘要使用的 provider 实例；`null` = 本轮实例 | `null` |
+| `agent.mid_turn.mode` | 回合中途消息语义：`steer` 注入当前 run，`queue` 排在当前轮之后 | `steer` |
+| `agent.mid_turn.notify_in_game` | steer 受理时发一条灰色 tellraw 提示 | `true` |
 | `agent.context_output_reserve_tokens` | 为输出预留的 token | `1024` |
 | `agent.request_limit` / `tool_calls_limit` | 单次运行限制 | `8` / `4` |
 | `agent.run_timeout` / `request_timeout` | 超时（秒） | `180` / `90` |
