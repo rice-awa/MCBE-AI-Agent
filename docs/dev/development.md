@@ -113,6 +113,9 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 - `ensure_authenticated` 的顺序是：已认证 → `dev_mode` 自动认证 → 该玩家名存在且未过期的
   token（自动认证并滑动续期）→ 要求登录。
 - 每个玩家的第一条消息（命令或聊天）都会走登录恢复，因此重连后不需要重新输入密码。
+- 已登录时 `#登录` 只提示「你已登录，无需重复登录」，不重新签发 token。
+- 玩家在线期间，连接钩子的后台任务按 `jwt_expiration` 自适应周期检查：持久化 token
+  剩余寿命不足一半（至少 30 秒）时换发新 token，避免长时间在线后重连被要求重新登录。
 - 新的 `host.*` 业务入口必须调用同一个 `ensure_authenticated`，不要按连接判断认证。
 
 ## 会话与存储

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
+from uuid import UUID
 
 from mcbe_ws_sdk import FlowControlSettings
 from mcbe_ws_sdk.command.registry import ParsedCommand
@@ -24,7 +25,7 @@ from config.logging import get_logger
 from config.settings import CommandNode, Settings
 from core.session import PlayerRuntime
 from services.auth.jwt_handler import JWTHandler
-from services.gateway.auth import ensure_authenticated
+from services.gateway.auth import ensure_authenticated, token_renewal_window
 from services.gateway.delivery import TextDelivery, make_tellraw_sender
 from services.gateway.events import EventBusRegistry
 from services.gateway.session_store import HostSessionStore
@@ -168,9 +169,41 @@ class HostCommandHandlers:
             player_name=player_name,
         )
 
+    def renew_online_tokens(self, connection_id: UUID) -> int:
+        """为在线且已登录的玩家换发临期令牌，返回换发数量。
+
+        由连接钩子的后台任务周期调用：玩家在线期间保持持久化令牌新鲜，避免
+        长时间在线后断线重连被要求重新 ``#登录``。
+        """
+
+        runtime = self._sessions.get(connection_id)
+        if runtime is None:
+            return 0
+        window = token_renewal_window(self._settings.jwt_expiration)
+        renewed = 0
+        for player in runtime.players.values():
+            if not player.authenticated:
+                continue
+            if self._jwt.renew_if_due(player.player_name, min_remaining=window):
+                renewed += 1
+        return renewed
+
     async def handle_login(
         self, state: ConnectionState, password: str, *, player_name: str
     ) -> None:
+        runtime = self._player(state, player_name)
+        # 本连接已登录，或缓存令牌仍有效：直接告知，不重复签发令牌。
+        if ensure_authenticated(
+            settings=self._settings,
+            jwt_handler=self._jwt,
+            runtime=runtime,
+            player_name=player_name,
+        ):
+            await self._reply(
+                state, player_name, "你已登录，无需重复登录", level="info"
+            )
+            return
+
         password = password.strip()
         if not password:
             await self._reply(state, player_name, "请输入密码", level="error")
@@ -179,7 +212,6 @@ class HostCommandHandlers:
             await self._reply(state, player_name, "密码错误", level="error")
             return
 
-        runtime = self._player(state, player_name)
         runtime.authenticated = True
         token = self._jwt.issue(player_name)
         if self._jwt.remember(player_name, token):

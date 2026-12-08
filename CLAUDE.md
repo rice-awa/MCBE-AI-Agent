@@ -65,7 +65,8 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 - **聊天触发**: `chat_mentions`（默认 `@ai` / `＠ai`，大小写不敏感）优先于命令树；清洗
   后剥离最长聊天前缀再提交。没有提及或可识别命令的普通聊天不触发 Agent。
 - **按玩家认证**: `PlayerRuntime.authenticated` 属于玩家而不是连接；`#登录` 签发绑定
-  `sub=player_name` 的 JWT，重连后第一条消息自动恢复并滑动续期；`dev_mode` 自动认证。
+  `sub=player_name` 的 JWT，重连后第一条消息自动恢复并滑动续期，在线期间临期由连接
+  钩子的后台任务换发；已登录时 `#登录` 只提示无需重复登录。`dev_mode` 自动认证。
   命令与 `host.*` 业务都必须经过 `services/gateway/auth.py` 的 `ensure_authenticated`。
 - **会话生命周期**: 每次新连接 active 会话为空，第一次交互才创建；玩家内数字 ID 从 1
   独立编号、只增不复用；`new` / `clear` 开新空会话，`resume <数字>` 切回旧会话。
