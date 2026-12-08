@@ -134,6 +134,9 @@
   `docs/` 保留面向使用者的部署与使用指南。
 - README / `CLAUDE.md` / 开发指南改为描述当前工具集与 `services/agent/tools/` 包，新增工具
   的指引指向包内模块与 `TOOL_REGISTRY`；修正指向已移动文件的路径。
+- 新增 [`docs/dev/migration-from-pre-refactor.md`](docs/dev/migration-from-pre-refactor.md)：
+  对照重构前基线（`c8a4300`）逐项记录命令 / 会话 / 工具 / 认证 / 审计 / 配置六维的
+  保留 / 行为变化 / 删除与升级须知。
 
 ## [2.6.0] - 2026-12-02
 

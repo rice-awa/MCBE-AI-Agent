@@ -30,8 +30,8 @@
 
 ## 后续考虑
 
-- 「与重构前基线比对」已拆成 Trellis 任务并归档（`.trellis/tasks/archive/`），
-  **尚未实现**；需要时从归档取回再排期。「让 Agent 看见错误反馈」已实现，见上。
+- 「与重构前基线比对」已完成，见 [`migration-from-pre-refactor.md`](migration-from-pre-refactor.md)
+  （命令 / 会话 / 工具 / 认证 / 审计 / 配置六维差异与升级须知）。
 - Python CI 目前只跑 3.11，本地开发环境是 3.14；是否加 3.12 / 3.14 matrix 待定。
 - `docs/dev/agent-tools-migration.md`、`docs/dev/review/*` 仍引用已删除的 Harness
   模块，属于历史记录，清理与否待定。
