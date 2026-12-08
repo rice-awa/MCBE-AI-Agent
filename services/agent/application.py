@@ -42,6 +42,7 @@ from services.agent.contracts import (
     WorldBinding,
     WorldGateway,
 )
+from services.agent.error_feedback import LastOutcome, feedback_reminder
 from services.agent.events import (
     EventSink,
     Notice,
@@ -122,6 +123,8 @@ class AgentApplication:
         self._cancelled_order: deque[UUID] = deque()
         self._stop_waiters: set[asyncio.Task[None]] = set()
         self._finished_runs: set[str] = set()
+        # 每玩家上一轮终态：只在同连接内有效，断线重连后随运行时一起丢弃。
+        self._last_outcome: dict[PlayerKey, LastOutcome] = {}
         self._shutdown = False
 
     # -- 生命周期 ---------------------------------------------------------
@@ -239,6 +242,15 @@ class AgentApplication:
         provider_label = provider_name or self._settings.default_provider
         audit_finished = False
         terminal_sent = False
+        # 本轮进入历史后才算成功；在此之前的所有退出路径都记成非 ok 终态。
+        recorded_outcome = False
+
+        # ---- 内部函数 ----
+
+        def _record_outcome(outcome: LastOutcome) -> None:
+            """写下本轮的上一轮终态：成功清空，失败/取消/超时留待下一轮注入。"""
+
+            self._last_outcome[player_key] = outcome
 
         def finish(**kwargs: Any) -> None:
             # 记终态的同时登记：``_forget_task`` 靠它判断「这一轮是否已经有终态」。
@@ -308,6 +320,11 @@ class AgentApplication:
                     conversation,
                 )
                 reminder_items: list[Reminder] = [*durable_reminders]
+                # 上一轮失败/取消/超时：注入一次 volatile 提醒，取走即消费，不在下一轮重放。
+                previous = self._last_outcome.pop(player_key, None)
+                error_feedback = feedback_reminder(previous)
+                if error_feedback is not None:
+                    reminder_items.append(error_feedback)
                 reminder_text = build_reminder_text(
                     reminder_items, max_tokens=agent_cfg.reminder_max_tokens
                 )
@@ -321,6 +338,17 @@ class AgentApplication:
                         "preview": (reminder_text or "")[:_REMINDER_PREVIEW_CHARS],
                     },
                 )
+                if previous is not None and previous.kind != "ok":
+                    record_step_event(
+                        response_id,
+                        "step.error_feedback",
+                        {
+                            "kind": previous.kind,
+                            "code": previous.code,
+                            "message": (previous.message or "")[:_REMINDER_PREVIEW_CHARS],
+                            "injected": error_feedback is not None,
+                        },
+                    )
 
                 trimmed = await trim_history_with_model(
                     history,
@@ -369,6 +397,12 @@ class AgentApplication:
                         message=outcome.error_message,
                     )
                     audit_finished = True
+                    recorded_outcome = True
+                    _record_outcome(
+                        LastOutcome.from_error(
+                            outcome.error_code, outcome.error_message
+                        )
+                    )
                     # 断线/取消/切换会话后旧结果不得再发事件。
                     if self._is_stale(player_key, generation):
                         return
@@ -394,6 +428,8 @@ class AgentApplication:
                         message="本次请求已取消",
                     )
                     audit_finished = True
+                    recorded_outcome = True
+                    _record_outcome(LastOutcome.cancelled())
                     return
 
                 # 只有成功的整轮才追加 JSONL；失败不修改历史。
@@ -417,6 +453,12 @@ class AgentApplication:
                         message=append_error or "无法保存对话记录",
                     )
                     audit_finished = True
+                    recorded_outcome = True
+                    _record_outcome(
+                        LastOutcome.from_error(
+                            "SESSION_ERROR", append_error or "无法保存对话记录"
+                        )
+                    )
                     if not self._is_stale(player_key, generation):
                         terminal_sent = True
                         await self._emit(
@@ -447,6 +489,8 @@ class AgentApplication:
                         message="本次请求已取消",
                     )
                     audit_finished = True
+                    recorded_outcome = True
+                    _record_outcome(LastOutcome.cancelled())
                     return
 
                 # JSONL 已提交后才把审计标成成功，成功只记录这一次。
@@ -457,6 +501,8 @@ class AgentApplication:
                     usage=outcome.usage,
                 )
                 audit_finished = True
+                recorded_outcome = True
+                _record_outcome(LastOutcome.ok())
                 turn_run_id = None
                 await self._emit(
                     sink,
@@ -499,6 +545,11 @@ class AgentApplication:
                         message="本次请求已取消",
                     ),
                 )
+            if not recorded_outcome and player_key in self._locks:
+                # 会话切换 / 断线会先 ``_purge_player`` 再取消任务；运行时已经不存在，
+                # 不再写回缓存。``#stop`` 保留运行时，因此被 stop 的轮次会留下提醒。
+                _record_outcome(LastOutcome.cancelled())
+                recorded_outcome = True
             raise
         except Exception as exc:  # noqa: BLE001 - 转为脱敏终态
             if turn_run_id is not None:
@@ -513,6 +564,11 @@ class AgentApplication:
                     code="LLM_ERROR",
                     message=sanitize_error(exc),
                 )
+            if not recorded_outcome and player_key in self._locks:
+                _record_outcome(
+                    LastOutcome.from_error("LLM_ERROR", sanitize_error(exc))
+                )
+                recorded_outcome = True
             if not terminal_sent and not self._is_stale(player_key, generation):
                 terminal_sent = True
                 await self._emit(
@@ -526,6 +582,13 @@ class AgentApplication:
                     ),
                 )
         finally:
+            if not recorded_outcome and player_key in self._locks:
+                # 兜底：任何没走到已知终态的退出（例如任务在拿到锁之前就被取消）
+                # 都记成失败，下一轮据此告诉模型上一轮没有完成。运行时已被清理时
+                # （会话切换 / 断线）不写，提醒不跨重连保留。
+                _record_outcome(
+                    LastOutcome.from_error("LLM_ERROR", "本轮运行异常中断")
+                )
             self._pending[player_key] = max(0, self._pending.get(player_key, 1) - 1)
 
     async def _maybe_compact_history(
@@ -1107,6 +1170,7 @@ class AgentApplication:
             self._tasks,
             self._locks,
             self._session_locks,
+            self._last_outcome,
         ):
             for key in mapping:
                 if key[0] == connection_id:
@@ -1120,6 +1184,8 @@ class AgentApplication:
         self._generations.pop(player_key, None)
         self._pending.pop(player_key, None)
         self._tasks.pop(player_key, None)
+        # 运行时随连接/会话重置：上一轮错误提醒不跨重连保留（见 docs/dev/development.md）。
+        self._last_outcome.pop(player_key, None)
 
     def _forget_task(
         self,
