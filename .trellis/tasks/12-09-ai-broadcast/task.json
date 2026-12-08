@@ -3,7 +3,7 @@
   "name": "ai-broadcast",
   "title": "AI 消息广播：全服 / 指定玩家",
   "description": "默认只有请求者可见 Agent 输出；管理员可在游戏内开启全服 @a 广播，或只广播指定玩家的 AI 问答（提问 + 回答）。广播策略全局持久化，管理命令按 auth.admins 鉴权。",
-  "status": "planning",
+  "status": "completed",
   "dev_type": null,
   "scope": null,
   "package": null,

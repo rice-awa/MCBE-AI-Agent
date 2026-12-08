@@ -25,6 +25,20 @@
 - 审计新增 `step.steered`；`python cli.py info` 打印 `mid_turn` 模式；系统提示词说明
   执行途中的用户消息是修正 / 补充。
 
+### 📢 AI 消息广播
+
+- 新增服务器级 AI 消息广播：`#广播 全服 on|off` 让所有已认证玩家的问答以 `@a` 广播，
+  `#广播 玩家 <名字> on|off` 只广播名单内玩家；`#广播 状态` / `列表` / `重置` 查看与管理。
+  默认两者都关闭，玩家与 AI 的对话仍只有请求者可见。
+- 广播只在成功轮次（JSONL 已提交）后发送，内容为提问与回答两条 tellraw，并标注提问者；
+  失败、超时、取消、思考与工具状态不广播。发送 best-effort，失败只记日志，不影响请求者的
+  回答、历史与终态。
+- 新增 `auth.admins`（管理员名单，`dev_mode` 除外）与 `storage.broadcast_file`
+  （默认 `data/broadcast.json`，临时文件 + `os.replace` 原子写入）；启动时加载一次，
+  文件损坏回落默认关闭。
+- 新增 `#广播` / `#broadcast` 命令节点（`type="broadcast"`，带 `#` 前缀避免吞掉聊天）；
+  `python cli.py info` 打印管理员名单、广播状态文件与当前状态。
+
 ### 🧠 Agent 上下文
 
 - 新增摘要式上下文自动压缩（`agent.compaction`，默认开启）：载入历史超出 prompt 预算时，

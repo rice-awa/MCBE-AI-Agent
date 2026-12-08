@@ -7,7 +7,8 @@
     "jwt_secret": "${SECRET_KEY}",
     "jwt_expiration": 1800,
     "jwt_algorithm": "HS256",
-    "default_password": "${WEBSOCKET_PASSWORD}"
+    "default_password": "${WEBSOCKET_PASSWORD}",
+    "admins": []
   },
   "providers": {
     "default": "main",
@@ -164,6 +165,12 @@
         "type": "stop",
         "description": "停止当前正在运行的请求"
       },
+      "broadcast": {
+        "aliases": ["#广播", "#broadcast"],
+        "type": "broadcast",
+        "description": "（管理员）管理 AI 消息广播",
+        "usage": "<状态|全服 on|off|玩家 <名字> on|off|列表|重置>"
+      },
       "help": {
         "aliases": ["帮助"],
         "type": "help",
@@ -182,7 +189,8 @@
   },
   "storage": {
     "conversations_dir": "data/conversations_v2",
-    "tokens_file": "data/tokens.json"
+    "tokens_file": "data/tokens.json",
+    "broadcast_file": "data/broadcast.json"
   },
   "logging": {
     "level": "INFO",

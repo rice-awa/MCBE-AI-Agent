@@ -161,7 +161,8 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `services/gateway/auth.py` | `ensure_authenticated`：命令与 host.* 共用的按玩家认证/恢复 |
 | `services/gateway/settings_map.py` | `compile_command_tree`：层级命令树 → SDK 扁平命令表 |
 | `services/gateway/delivery.py` | 文本流增量合并与 tellraw 发送 |
-| `services/gateway/command_handlers.py` | 游戏内命令业务（登录 / 聊天 / 会话 / 模型 / 帮助） |
+| `services/gateway/broadcast.py` | 广播策略持久化（`BroadcastPolicy` / `BroadcastStore`）与 `BroadcastSink` 包装器 |
+| `services/gateway/command_handlers.py` | 游戏内命令业务（登录 / 聊天 / 会话 / 模型 / 广播 / 帮助） |
 | `services/gateway/session_store.py` | 宿主连接与每玩家运行时（认证 / active 会话 / provider） |
 | `services/gateway/agent_gateway.py` | `V2SnapshotGateway`：get_player_snapshot 适配 |
 | `services/agent/application.py` | `AgentApplication`：队列、锁、取消、`ensure_session`、会话管理 |
@@ -204,6 +205,7 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
 | `AI 对话 <子命令>` | 管理对话：`new` / `clear` / `resume <数字>` / `list` |
 | `切换模型 <实例名\|list>` | 切换当前玩家的 provider 实例 |
 | `#stop` / `#停止` | 取消本玩家正在运行/排队的请求；保留当前会话，已流出的文本保留，审计落 `error_code=CANCELLED` |
+| `#广播 <子命令>` | 管理员管理 AI 广播：`状态` / `全服 on\|off` / `玩家 <名字> on\|off` / `列表` / `重置` |
 | `帮助` | 显示帮助信息 |
 
 会话动作别名：`new`（新建/新）、`clear`（清空/清除）、`resume`（恢复/切换/switch）、
@@ -215,8 +217,14 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
 `cancel_player` 不同——不递增 generation、不清 active 会话、不等待任务结束，所以被取消的
 轮次仍会向自己的 sink 发终态、文本流能正常收尾。
 
+`#广播` 同样带 `#` 前缀，是单个命令节点（`type="broadcast"`），子命令在
+`HostCommandHandlers.handle_broadcast` 内解析。管理员 = `dev_mode` 或玩家名在
+`auth.admins` 中（大小写不敏感）。广播只在成功轮次（`RunCompleted`，JSONL 已提交）后以
+`@a` 额外发送提问与回答，best-effort，不影响请求者的回答、历史与终态；判定在 submit 时
+做一次，轮次中途改策略下一轮生效。
+
 `AGENT 聊天`、`AGENT 对话`、`AGENT 保存`、`AGENT 连续模式`、`AGENT 上下文` 以及
-`save/restore/delete/status/saved` 均已删除；模板、变量、MCP、广播、审批和 `运行命令`
+`save/restore/delete/status/saved` 均已删除；模板、变量、MCP、旧的广播动作、审批和 `运行命令`
 也不再注册。旧配置中的这些条目会在编译期告警并忽略，不会静默执行。
 
 ## Configuration
@@ -274,7 +282,10 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
 - `minecraft.chat_mentions`：聊天提及标记，默认 `["@ai", "＠ai"]`，大小写不敏感。
 - `storage.conversations_dir`：JSONL 会话根目录（默认 `data/conversations_v2`）；
   `storage.tokens_file`：按玩家索引的 JWT 文件（默认 `data/tokens.json`，格式
-  `{"version": 2, "players": {...}}`）。
+  `{"version": 2, "players": {...}}`）；`storage.broadcast_file`：广播策略文件（默认
+  `data/broadcast.json`，形状 `{"all": bool, "players": [...]}`，临时文件 + `os.replace`）。
+- `auth.admins`：管理员玩家名列表，默认 `[]`；启动时去空白、拒绝空项、按 `casefold`
+  去重，匹配同样大小写不敏感，存储保留配置中的原文。`dev_mode` 下所有玩家都是管理员。
 - 旧的扁平 `minecraft.commands` 形态不再接受；启动错误会提示改用 `command_tree`。
 
 JSON 字符串可用 `${VAR}` 引用 `.env` 或进程环境变量；缺失或空值会导致启动失败并显示

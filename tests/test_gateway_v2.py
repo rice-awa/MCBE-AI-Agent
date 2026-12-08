@@ -1547,7 +1547,14 @@ def test_command_node_rejects_unknown_fields():
 def test_default_settings_expose_command_tree_and_mentions():
     minecraft = Settings().minecraft
 
-    assert set(minecraft.command_tree) == {"login", "ai", "model", "stop", "help"}
+    assert set(minecraft.command_tree) == {
+        "login",
+        "ai",
+        "model",
+        "stop",
+        "broadcast",
+        "help",
+    }
     assert minecraft.chat_mentions == ["@ai", "＠ai"]
     assert minecraft.command_tree["ai"].aliases == ["AI", "Assistant"]
 
@@ -1572,6 +1579,7 @@ def test_help_lists_canonical_command_paths():
         "• AI 对话 <new|clear|resume|list> - 管理对话",
         "• 切换模型 <实例名|list> - 切换 provider 实例",
         "• #stop - 停止当前正在运行的请求",
+        "• #广播 <状态|全服 on|off|玩家 <名字> on|off|列表|重置> - （管理员）管理 AI 消息广播",
         "• 帮助 - 显示帮助",
     ]
 

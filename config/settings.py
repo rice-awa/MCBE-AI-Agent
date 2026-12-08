@@ -463,6 +463,8 @@ class StorageConfig(BaseModel):
 
     conversations_dir: Path = Path("data/conversations_v2")
     tokens_file: Path = Path("data/tokens.json")
+    # 广播策略的落盘位置（``{"all": bool, "players": [...]}``）。
+    broadcast_file: Path = Path("data/broadcast.json")
 
 
 SUPPORTED_COMMAND_TYPES = frozenset(
@@ -476,6 +478,7 @@ SUPPORTED_COMMAND_TYPES = frozenset(
         "conversation.list",
         "switch_model",
         "stop",
+        "broadcast",
         "help",
     }
 )
@@ -581,6 +584,13 @@ def _default_command_tree() -> dict[str, CommandNode]:
             aliases=["#stop", "#停止"],
             type="stop",
             description="停止当前正在运行的请求",
+        ),
+        "broadcast": CommandNode(
+            # 与 ``#stop`` 同理带 ``#`` 前缀：裸 ``广播`` 会吞掉正常聊天。
+            aliases=["#广播", "#broadcast"],
+            type="broadcast",
+            description="（管理员）管理 AI 消息广播",
+            usage="<状态|全服 on|off|玩家 <名字> on|off|列表|重置>",
         ),
         "help": CommandNode(
             aliases=["帮助"],
@@ -703,6 +713,26 @@ class AuthConfig(BaseModel):
     jwt_expiration: int = 1800
     jwt_algorithm: str = "HS256"
     default_password: str = Field(default="123456", repr=False)
+    # 管理员玩家名（大小写不敏感）。``dev_mode`` 下所有玩家都是管理员。
+    admins: list[str] = Field(default_factory=list)
+
+    @field_validator("admins")
+    @classmethod
+    def _valid_admins(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for entry in value:
+            if not isinstance(entry, str):
+                raise ValueError("auth.admins entries must be strings")
+            name = entry.strip()
+            if not name:
+                raise ValueError("auth.admins entries must not be blank")
+            folded = name.casefold()
+            if folded in seen:
+                continue
+            seen.add(folded)
+            cleaned.append(name)
+        return cleaned
 
 
 class ServerConfig(BaseModel):

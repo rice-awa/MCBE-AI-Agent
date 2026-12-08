@@ -229,11 +229,27 @@ token 仍有效）时再次发送 `#登录` 只提示「你已登录，无需重
 | `AI 对话 <子命令>` | 管理当前玩家的对话 | `new/clear/resume/list` |
 | `切换模型 <实例名\|list>` | 切换当前玩家的 provider 实例 | `<实例名\|list>` |
 | `#stop` / `#停止` | 取消本玩家正在运行或排队的请求，保留当前会话 | - |
+| `#广播 ...` | 管理员管理 AI 消息广播（全服 / 指定玩家） | 见下文 |
 | `帮助` | 显示帮助信息 | - |
 
 `#stop` 的别名带 `#` 前缀：SDK 命令解析是整词前缀匹配，裸 `stop` / `停止` 会把玩家正常
 聊天里的这两个词当成命令吞掉。取消不递增 generation、不清空当前会话，已流出的文本保留，
 被取消的轮次在审计里记为 `CANCELLED`。
+
+`#广播` 只对管理员生效（`auth.admins`，`dev_mode` 下所有人都是管理员）。子命令：
+
+| 命令 | 行为 |
+|------|------|
+| `#广播` / `#广播 状态` | 显示全服开关与指定玩家列表 |
+| `#广播 全服 on\|off` | 开关全服广播（也接受 `开/关`、`true/false`） |
+| `#广播 玩家 <名字> on\|off` | 加入 / 移出指定玩家列表 |
+| `#广播 列表` | 列出指定玩家 |
+| `#广播 重置` | 关闭全服广播并清空列表 |
+
+广播状态保存到 `storage.broadcast_file`，重启后保留；默认两者都关闭，玩家与 AI 的对话只有
+请求者可见。命中策略的问答在**成功轮次**结束后，以 `@a` 额外发送提问与回答两条 tellraw，
+请求者本人也会收到一份副本。失败、超时、取消、思考与工具状态不广播；广播发送失败只记日志，
+不影响请求者的回答与历史。
 
 根别名默认是 `AI` 和 `Assistant`；聊天动作别名是 `聊天` / `chat` / `聊`；会话动作别名是
 `对话` / `会话` / `conversation` / `conv`；子命令别名：
@@ -256,7 +272,7 @@ Assistant conv list       # 别名组合同样可用
 ```
 
 `AGENT 聊天`、`AGENT 对话`、`AGENT 保存`、`AGENT 连续模式`、`AGENT 上下文`，以及
-`save` / `restore` / `delete` / `status` / `saved` 子命令都已删除；模板、变量、MCP、广播、
+`save` / `restore` / `delete` / `status` / `saved` 子命令都已删除；模板、变量、MCP、旧的广播动作、
 审批、`运行命令` 也不再注册。旧 `config.json` 中的这些命令条目会在启动时被忽略并记录
 告警，不会静默执行。
 
@@ -348,6 +364,8 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 | `minecraft.chat_mentions` | 触发聊天的提及标记（大小写不敏感） | `["@ai", "＠ai"]` |
 | `storage.conversations_dir` | JSONL 对话历史根目录 | `data/conversations_v2` |
 | `storage.tokens_file` | 按玩家持久化的 JWT 文件 | `data/tokens.json` |
+| `storage.broadcast_file` | AI 广播策略文件（原子写入，启动时加载一次） | `data/broadcast.json` |
+| `auth.admins` | 管理员玩家名列表（大小写不敏感，`dev_mode` 下无需配置） | `[]` |
 | `logging.*` | 级别、文件、原始日志开关 | `INFO`；raw log 默认 `false` |
 | `logfire.*` | Logfire 上传与本地审计（`audit_db`）开关 | 启用；本地审计写 `data/audit.sqlite3` |
 | `dev_mode` | 开发模式（跳过登录） | `false` |
