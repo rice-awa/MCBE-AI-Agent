@@ -117,6 +117,12 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   以结构化条目写入 `turn` 行的 `reminders` 字段并在下一轮重新组装，渲染文本与提醒 part
   不进入 JSONL 的 `messages`（`run_agent` 用 `strip_reminder_parts()` 兜底）。审计记录
   `step.reminder`。
+- 错误反馈：`services/agent/error_feedback.py` 把每玩家上一轮的终态
+  （`ok` / `failed` / `cancelled` / `timeout`）缓存为 `LastOutcome`；下一轮组装时若上轮非
+  `ok`，追加一条 `volatile` 的 `prev_error` 提醒（一次性，取出即消费），渲染文案为
+  「上一轮对话被中断/超时/失败…」。成功轮次清空错误标记、不注入。缓存键沿用
+  `(connection_id, player_name)`，只同连接内有效；断线重连或切换对话会重置运行时、提醒
+  丢失。提醒不写 JSONL、不计轮次；审计记录 `step.error_feedback`。
 - 思考强度由全局 `agent.thinking` 映射到 pydantic-ai `ModelSettings.thinking`；思考内容默认
   不输出到游戏内。`agent.show_thinking=true` 时只追加灰色 tellraw，不发布 `host.events`
   思考事件，也不改变 JSONL 中的思考消息。`agent.thinking_summary` 默认 `null`，只有显式
@@ -165,6 +171,7 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `services/agent/context.py` | 整轮上下文裁剪与 token 预算 |
 | `services/agent/compaction.py` | 摘要式上下文压缩：惰性触发、尾部轮次保留、摘要落盘与失败降级 |
 | `services/agent/reminders.py` | `<system_remind>` 注入通道：去重 / 优先级 / 预算、渲染与持久化前剔除 |
+| `services/agent/error_feedback.py` | 上一轮失败/取消/超时的终态缓存与 `volatile` 提醒渲染 |
 | `services/agent/tools/` | 工具包：`deps.py`（`AgentDeps`）、`world.py`（四个只读世界工具）/ `command.py` / `wiki.py`（工具实现）、`manager.py`（`ToolSpec` / `TOOL_REGISTRY` / `ToolManager`） |
 | `services/agent/command_policy.py` | 宿主命令 denylist 解析与检查 |
 | `services/agent/wiki.py` | Wiki HTTP 客户端与不可用占位实现 |

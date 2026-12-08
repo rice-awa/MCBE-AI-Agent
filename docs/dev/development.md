@@ -58,6 +58,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | `services/agent/` | Model registry、摘要式压缩 / 上下文裁剪、Agent 内核、AgentApplication |
 | `services/agent/compaction.py` | 摘要式上下文压缩：惰性触发、尾部轮次保留、摘要落盘与失败降级 |
 | `services/agent/reminders.py` | `<system_remind>` 注入通道：去重 / 优先级 / 预算、渲染与持久化前剔除 |
+| `services/agent/error_feedback.py` | 上一轮失败/取消/超时的终态缓存与 `volatile` 提醒渲染 |
 | `services/agent/tools/` | 工具定义（`deps` / `world` / `command` / `wiki`）与 `manager.py` 的 `ToolManager` 注册表 |
 | `services/agent/prompts.py` | 加载 `agent.system_prompt_file` 指定的单个文件；启动时读取一次 |
 | `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表与历史读取 |
@@ -225,6 +226,31 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   审计关闭时 no-op。
 - **未实机验证**：`<system_remind>` 在四个真实 provider 协议上的渲染与接受度、真实 MCBE
   客户端下的端到端注入与多轮压缩组合尚未实机验证；离线测试使用 `FunctionModel`。
+
+## 上一轮错误反馈
+
+失败 / 超时 / 取消的轮次不写 JSONL，模型在下一轮上下文里看不到这些结果。
+`services/agent/error_feedback.py` 把每轮终态转成一条 `volatile` 提醒，由上面的注入通道
+在本轮组装时带上，让模型知道上一轮发生了什么。
+
+- **状态缓存**：`AgentApplication` 以 `(connection_id, player_name)` 为键保存
+  `LastOutcome(kind, code, message)`，`kind` 为 `ok` / `failed` / `cancelled` / `timeout`。
+  成功轮次记 `ok`；失败（含 `SESSION_ERROR`）、超时、`#stop` 取消分别记对应 kind。
+- **一次性**：下一轮组装时若上轮非 `ok`，插入 `Reminder(key="prev_error",
+  durability="volatile")` 并在取出时消费；随后再下一轮不再注入。成功轮次不注入。
+- **渲染**：`上一轮对话被中断(#stop/CANCELLED)，未完成。` /
+  `上一轮对话因超时(TIMEOUT)中断。` / `上一轮对话失败(<code>)：<message>。`。文案由通道
+  统一包进 `<system_remind>`。
+- **不落盘**：提醒是 `volatile`，不写 `turn` 行、不进入 `messages`，也不计入
+  `AI 对话 list` 的轮次；失败轮次仍不补写成成功历史。
+- **保留范围**：只在同连接的玩家运行时内有效。断线重连会重置运行时，提醒随之丢失；
+  跨重连或跨重启不做持久化（需要时另存独立文件，本实现未做）。`AI 对话 new/clear/resume`
+  会先 `cancel_player` 并清理运行时，因此切换对话也会丢弃待注入的错误反馈——提醒不跨对话
+  继续。
+- **审计**：由通道产生 `step.reminder`，另记 `step.error_feedback`
+  （`kind` / `code` / `message` / `injected`）说明来源终态；审计关闭时 no-op。
+- **未实机验证**：真实客户端下 `#stop` / 断线后重连的错误提醒表现尚未实机验证，离线测试
+  使用 `FunctionModel`。
 
 ## 添加新的 LLM Provider 实例
 
