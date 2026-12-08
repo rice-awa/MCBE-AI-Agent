@@ -53,7 +53,8 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | `core/session.py` | 连接 / 玩家运行时标识；认证与 active 会话挂在玩家上 |
 | `services/gateway/` | MCBEWS/2 适配：server / hook / business / delivery / auth / session store |
 | `services/gateway/settings_map.py` | `compile_command_tree`：把层级命令树编译成 SDK `CommandRegistry` 的扁平表 |
-| `services/gateway/command_handlers.py` | 游戏内命令动作、帮助输出、会话与模型切换 |
+| `services/gateway/command_handlers.py` | 游戏内命令动作、帮助输出、会话、模型切换与广播管理 |
+| `services/gateway/broadcast.py` | 广播策略持久化、`BroadcastSink` 包装器与管理员判定 |
 | `services/agent/` | Model registry、摘要式压缩 / 上下文裁剪、Agent 内核、AgentApplication |
 | `services/agent/compaction.py` | 摘要式上下文压缩：惰性触发、尾部轮次保留、摘要落盘与失败降级 |
 | `services/agent/tools/` | 工具定义（`deps` / `world` / `command` / `wiki`）与 `manager.py` 的 `ToolManager` 注册表 |
@@ -91,7 +92,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 3. 既无提及也无命令的普通聊天不会触发 Agent，只会执行登录恢复。
 
 `@ai` 优先于命令：`@ai AI 对话 list` 是聊天内容 `对话 list`，不会执行会话命令。
-默认命令面是 `#登录`、`AI`（`聊天` / `对话` 子节点）、`切换模型`、`帮助`。
+默认命令面是 `#登录`、`AI`（`聊天` / `对话` 子节点）、`切换模型`、`#stop`、`#广播`、`帮助`。
 
 新增命令时：
 
@@ -99,6 +100,22 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 2. 在 `SUPPORTED_COMMAND_TYPES` 中加入新的 `type`；
 3. 在 `HostCommandHandlers.handle_command` 中分派并实现动作；
 4. 补相邻测试（编译、别名、冲突、权限）。
+
+## 广播
+
+- `services/gateway/broadcast.py` 的 `BroadcastPolicy` 持有全局策略并负责落盘；启动时由
+  `HostGatewayServer` 加载一次，文件缺失或损坏回落默认关闭并记 warning，不阻止 `serve`。
+- 游戏内聊天与 DDUI 两条路径在构建 sink 时按 `policy.mode_for(player)` 决定是否包
+  `BroadcastSink`；判定只做一次，轮次中途改策略下一轮生效。
+- `BroadcastSink` 转发所有事件给内层 `TextDelivery`，只在 `RunCompleted` 时通过请求者连接的
+  SDK delivery 向 `@a` 发两条 tellraw（提问与回答）。异常吞掉并记 `broadcast_failed`；
+  成功记 `broadcast_sent`。
+- `reset()` 转发给内层 `reset`（存在时），并在复用 sink 重排下一轮时停止广播，避免旧提问
+  配新回答。
+- 管理命令 `#广播` 用 `is_admin(settings, player_name)` 鉴权；`#广播 玩家 <名字> on` 对已存在
+  玩家保持幂等，存储保留管理员输入的原始大小写。
+- **未实机验证**：`tellraw @a` 在真实 MCBE 服务器上的覆盖范围、请求者副本行为与长回答分片
+  尚未实机验证。
 
 ## 登录与认证
 
