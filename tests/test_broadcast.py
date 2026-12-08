@@ -1,0 +1,630 @@
+"""离线测试：AI 消息广播策略、持久化、权限、命令解析与 sink 转发。
+
+不连接真实 Minecraft / provider；``@a`` 发送用记录器代替 SDK delivery。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from mcbe_ws_sdk import ConnectionState, FlowControlSettings
+
+from config.settings import MinecraftConfig, Settings
+from services.agent.events import (
+    Notice,
+    RunCompleted,
+    RunFailed,
+    SubmitResult,
+    TextDelta,
+)
+from services.auth.jwt_handler import JWTHandler
+from services.gateway.broadcast import (
+    BroadcastPolicy,
+    BroadcastSink,
+    BroadcastState,
+    BroadcastStateWriteError,
+    BroadcastStore,
+    is_admin,
+)
+from services.gateway.command_handlers import HostCommandHandlers
+from services.gateway.delivery import TextDelivery
+from services.gateway.events import EventBusRegistry
+from services.gateway.session_store import HostSessionStore
+from services.gateway.settings_map import build_gateway_settings
+
+
+class RecordingSender:
+    """Stand-in for a ``TellrawSender``; records every ``(text, color)``."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    async def __call__(self, text: str, color: str = "") -> None:
+        self.calls.append((text, color))
+
+
+class FailingSender(RecordingSender):
+    async def __call__(self, text: str, color: str = "") -> None:
+        raise RuntimeError("outbound failure")
+
+
+class InnerSink:
+    """Minimal event sink that records events and optional resets."""
+
+    def __init__(self) -> None:
+        self.events: list[object] = []
+        self.resets = 0
+
+    async def __call__(self, event: object) -> None:
+        self.events.append(event)
+
+    def reset(self) -> None:
+        self.resets += 1
+
+
+class FakeAgentApp:
+    def __init__(self) -> None:
+        self.submits: list[dict[str, object]] = []
+
+    def submit(self, **kwargs: object) -> SubmitResult:
+        self.submits.append(kwargs)
+        return SubmitResult.ok("resp-1")
+
+    async def ensure_session(self, connection_id: object, player_name: str) -> str:
+        return "c-1"
+
+
+def _settings(**kwargs: object) -> Settings:
+    settings = Settings(dev_mode=bool(kwargs.pop("dev_mode", False)))
+    for key, value in kwargs.items():
+        setattr(settings.auth, key, value)
+    return settings
+
+
+def _completed(text: str = "答案") -> RunCompleted:
+    return RunCompleted(
+        player_name="Alice",
+        conversation_id="c-1",
+        response_id="r-1",
+        text=text,
+        usage={"i": 1, "o": 1},
+    )
+
+
+def _policy(tmp_path: Path) -> BroadcastPolicy:
+    return BroadcastPolicy.load(tmp_path / "broadcast.json")
+
+
+# ---------------------------------------------------------------------------
+# 判定
+# ---------------------------------------------------------------------------
+
+
+def test_default_state_broadcasts_nobody(tmp_path: Path) -> None:
+    policy = _policy(tmp_path)
+
+    assert policy.state == BroadcastState()
+    assert policy.mode_for("Alice") is None
+
+
+def test_all_broadcasts_everyone_and_player_list_is_case_insensitive(
+    tmp_path: Path,
+) -> None:
+    policy = BroadcastPolicy(
+        BroadcastStore(tmp_path / "b.json"),
+        BroadcastState(all=True, players=[]),
+    )
+    assert policy.mode_for("Anyone") == "all"
+
+    policy = BroadcastPolicy(
+        BroadcastStore(tmp_path / "b.json"),
+        BroadcastState(all=False, players=["Alice"]),
+    )
+    assert policy.mode_for("alice") == "player"
+    assert policy.mode_for("ALICE") == "player"
+    assert policy.mode_for("Bob") is None
+    assert policy.mode_for("") is None
+
+
+# ---------------------------------------------------------------------------
+# 持久化
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_update_persists_state_and_survives_reload(tmp_path: Path) -> None:
+    policy = _policy(tmp_path)
+
+    await policy.update(
+        lambda state: BroadcastState(all=True, players=["Alice", "Bob"])
+    )
+
+    raw = json.loads((tmp_path / "broadcast.json").read_text(encoding="utf-8"))
+    assert raw == {"all": True, "players": ["Alice", "Bob"]}
+
+    reloaded = _policy(tmp_path)
+    assert reloaded.state == BroadcastState(all=True, players=["Alice", "Bob"])
+    assert reloaded.mode_for("bob") == "all"
+
+
+def test_corrupt_state_file_falls_back_to_default(tmp_path: Path) -> None:
+    (tmp_path / "broadcast.json").write_text("{not json", encoding="utf-8")
+
+    policy = _policy(tmp_path)
+
+    assert policy.state == BroadcastState()
+    assert policy.mode_for("Alice") is None
+
+
+@pytest.mark.asyncio
+async def test_failed_write_keeps_memory_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = _policy(tmp_path)
+    await policy.update(lambda state: BroadcastState(all=True, players=[]))
+
+    def boom(state: BroadcastState) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(policy.store, "save", boom)
+
+    with pytest.raises(BroadcastStateWriteError):
+        await policy.update(lambda state: BroadcastState())
+
+    assert policy.state == BroadcastState(all=True, players=[])
+    # 磁盘上仍是上次成功写入的内容。
+    assert _policy(tmp_path).state.all is True
+
+
+@pytest.mark.asyncio
+async def test_concurrent_updates_do_not_lose_entries(tmp_path: Path) -> None:
+    policy = _policy(tmp_path)
+
+    async def add(name: str) -> None:
+        await policy.update(
+            lambda state: BroadcastState(
+                all=state.all, players=[*state.players, name]
+            )
+        )
+
+    await asyncio.gather(add("Alice"), add("Bob"), add("Carol"))
+
+    assert policy.state.players == ["Alice", "Bob", "Carol"]
+
+
+# ---------------------------------------------------------------------------
+# 管理员
+# ---------------------------------------------------------------------------
+
+
+def test_admin_matching_is_case_insensitive_and_dev_mode_wins() -> None:
+    settings = _settings(dev_mode=False, admins=["Alice", " Bob "])
+
+    assert is_admin(settings, "alice") is True
+    assert is_admin(settings, "ALICE") is True
+    assert is_admin(settings, "bob") is True
+    assert is_admin(settings, "Carol") is False
+
+    assert is_admin(_settings(dev_mode=True, admins=[]), "Carol") is True
+
+
+def test_auth_admins_validator_trims_and_rejects_blanks() -> None:
+    settings = Settings.model_validate({"auth": {"admins": [" Alice ", "alice", "Bob"]}})
+    assert settings.auth.admins == ["Alice", "Bob"]
+
+    with pytest.raises(ValueError):
+        Settings.model_validate({"auth": {"admins": ["Alice", "  "]}})
+
+
+# ---------------------------------------------------------------------------
+# BroadcastSink
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sink_forwards_every_event_and_broadcasts_on_completion() -> None:
+    inner = InnerSink()
+    sender = RecordingSender()
+    sink = BroadcastSink(
+        inner,
+        player_name="Alice",
+        question="你好",
+        sender=sender,
+        info_color="§b",
+        agent_color="§a",
+        mode="all",
+    )
+
+    delta = TextDelta(
+        player_name="Alice",
+        conversation_id="c-1",
+        response_id="r-1",
+        text="部分",
+    )
+    notice = Notice(
+        player_name="Alice", conversation_id="c-1", response_id="r-1", text="提示"
+    )
+    completed = _completed("答案")
+
+    for event in (delta, notice, completed):
+        await sink(event)
+
+    assert inner.events == [delta, notice, completed]
+    assert sender.calls == [
+        ("【AI广播】Alice 问：你好", "§b"),
+        ("【AI广播】AI 答：答案", "§a"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sink_never_broadcasts_failed_turn() -> None:
+    inner = InnerSink()
+    sender = RecordingSender()
+    sink = BroadcastSink(
+        inner,
+        player_name="Alice",
+        question="你好",
+        sender=sender,
+        info_color="§b",
+        agent_color="§a",
+        mode="player",
+    )
+
+    await sink(
+        RunFailed(
+            player_name="Alice",
+            conversation_id="c-1",
+            response_id="r-1",
+            code="TIMEOUT",
+            message="超时",
+        )
+    )
+
+    assert len(inner.events) == 1
+    assert sender.calls == []
+
+
+@pytest.mark.asyncio
+async def test_sink_swallows_sender_failure() -> None:
+    inner = InnerSink()
+    sink = BroadcastSink(
+        inner,
+        player_name="Alice",
+        question="你好",
+        sender=FailingSender(),
+        info_color="§b",
+        agent_color="§a",
+        mode="all",
+    )
+
+    await sink(_completed())  # 不抛异常
+
+    assert len(inner.events) == 1
+
+
+@pytest.mark.asyncio
+async def test_sink_reset_forwards_and_drops_stale_question() -> None:
+    inner = InnerSink()
+    sender = RecordingSender()
+    sink = BroadcastSink(
+        inner,
+        player_name="Alice",
+        question="旧问题",
+        sender=sender,
+        info_color="§b",
+        agent_color="§a",
+        mode="all",
+    )
+
+    sink.reset()  # 兼容尚未实现 reset 的内层 sink：no-op
+    await sink(_completed("新答案"))
+
+    assert inner.resets == 1
+    assert sender.calls == []
+
+
+def test_sink_reset_tolerates_inner_without_reset() -> None:
+    async def plain(event: object) -> None:
+        return None
+
+    sink = BroadcastSink(
+        plain,
+        player_name="Alice",
+        question="q",
+        sender=RecordingSender(),
+        info_color="§b",
+        agent_color="§a",
+        mode="all",
+    )
+
+    sink.reset()  # 不抛异常
+
+
+# ---------------------------------------------------------------------------
+# 命令解析与权限
+# ---------------------------------------------------------------------------
+
+
+class _State:
+    """Build a sendable ``ConnectionState`` that records tellraw command lines."""
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+        self.state = self._build()
+
+    def _build(self) -> ConnectionState:
+        async def send(payload: str) -> None:
+            self.sent.append(payload)
+
+        return ConnectionState(id=uuid4(), send_payload=send, send_bulk=send)
+
+    def lines(self) -> list[str]:
+        lines: list[str] = []
+        for payload in self.sent:
+            try:
+                lines.append(str(json.loads(payload)["body"]["commandLine"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return lines
+
+
+def _handlers(
+    settings: Settings,
+    policy: BroadcastPolicy,
+    *,
+    agent_app: FakeAgentApp | None = None,
+) -> tuple[HostCommandHandlers, HostSessionStore]:
+    sessions = HostSessionStore(dev_mode=settings.dev_mode)
+    handlers = HostCommandHandlers(
+        settings=settings,
+        jwt_handler=JWTHandler(settings),
+        sessions=sessions,
+        buses=EventBusRegistry(),
+        agent_app=agent_app or FakeAgentApp(),
+        flow=_flow(settings),
+        broadcast_policy=policy,
+    )
+    return handlers, sessions
+
+
+def _flow(settings: Settings) -> FlowControlSettings:
+    return build_gateway_settings(settings).flow
+
+
+def _prepared(
+    settings: Settings,
+    policy: BroadcastPolicy,
+    *,
+    agent_app: FakeAgentApp | None = None,
+) -> tuple[HostCommandHandlers, _State, HostSessionStore]:
+    handlers, sessions = _handlers(settings, policy, agent_app=agent_app)
+    recorder = _State()
+    sessions.create(recorder.state.id)
+    sessions.player(recorder.state.id, "Alice").authenticated = True
+    sessions.player(recorder.state.id, "Bob").authenticated = True
+    return handlers, recorder, sessions
+
+
+@pytest.mark.asyncio
+async def test_non_admin_broadcast_is_rejected_without_state_change(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(dev_mode=False, admins=["Alice"])
+    policy = _policy(tmp_path)
+    handlers, recorder, _ = _prepared(settings, policy)
+
+    await handlers.handle_command(
+        recorder.state, "broadcast", "全服 on", player_name="Bob"
+    )
+
+    assert any("无权限" in line for line in recorder.lines())
+    assert policy.state == BroadcastState()
+
+
+@pytest.mark.asyncio
+async def test_admin_toggles_all_scope(tmp_path: Path) -> None:
+    settings = _settings(dev_mode=False, admins=["alice"])
+    policy = _policy(tmp_path)
+    handlers, recorder, _ = _prepared(settings, policy)
+
+    for content in ("全服 on", "全服 开", "全服 true"):
+        await handlers.handle_command(
+            recorder.state, "broadcast", content, player_name="Alice"
+        )
+    assert policy.state.all is True
+    assert any("已开启" in line for line in recorder.lines())
+
+    await handlers.handle_command(
+        recorder.state, "broadcast", "全服 off", player_name="Alice"
+    )
+    assert policy.state.all is False
+
+    # 落盘可重载。
+    assert _policy(tmp_path).state.all is False
+
+
+@pytest.mark.asyncio
+async def test_admin_manages_player_list_idempotently(tmp_path: Path) -> None:
+    settings = _settings(dev_mode=True)
+    policy = _policy(tmp_path)
+    handlers, recorder, _ = _prepared(settings, policy)
+
+    await handlers.handle_command(
+        recorder.state, "broadcast", "玩家 Bob on", player_name="Alice"
+    )
+    await handlers.handle_command(
+        recorder.state, "broadcast", "玩家 bob on", player_name="Alice"
+    )
+    assert policy.state.players == ["Bob"]
+
+    await handlers.handle_command(
+        recorder.state, "broadcast", "玩家 BOB off", player_name="Alice"
+    )
+    assert policy.state.players == []
+
+
+@pytest.mark.asyncio
+async def test_invalid_input_replies_usage_and_keeps_state(tmp_path: Path) -> None:
+    settings = _settings(dev_mode=True)
+    policy = _policy(tmp_path)
+    handlers, recorder, _ = _prepared(settings, policy)
+    await policy.update(lambda state: BroadcastState(all=True, players=["Alice"]))
+
+    for content in ("全服 maybe", "玩家 Bob", "玩家 on", "未知", "状态 extra"):
+        recorder.sent.clear()
+        await handlers.handle_command(
+            recorder.state, "broadcast", content, player_name="Alice"
+        )
+        assert any("#广播" in line for line in recorder.lines()), content
+
+    assert policy.state == BroadcastState(all=True, players=["Alice"])
+
+
+@pytest.mark.asyncio
+async def test_status_list_and_reset(tmp_path: Path) -> None:
+    settings = _settings(dev_mode=True)
+    policy = _policy(tmp_path)
+    handlers, recorder, _ = _prepared(settings, policy)
+    await policy.update(lambda state: BroadcastState(all=True, players=["Alice", "Bob"]))
+
+    await handlers.handle_command(recorder.state, "broadcast", "", player_name="Alice")
+    output = "\n".join(recorder.lines())
+    assert "全服=开启" in output
+    assert "Alice、Bob" in output
+
+    recorder.sent.clear()
+    await handlers.handle_command(
+        recorder.state, "broadcast", "列表", player_name="Alice"
+    )
+    assert any("Alice、Bob" in line for line in recorder.lines())
+
+    await handlers.handle_command(
+        recorder.state, "broadcast", "重置", player_name="Alice"
+    )
+    assert policy.state == BroadcastState()
+
+
+@pytest.mark.asyncio
+async def test_write_failure_reports_error_and_keeps_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(dev_mode=True)
+    policy = _policy(tmp_path)
+    handlers, recorder, _ = _prepared(settings, policy)
+
+    def boom(state: BroadcastState) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(policy.store, "save", boom)
+
+    await handlers.handle_command(
+        recorder.state, "broadcast", "全服 on", player_name="Alice"
+    )
+
+    assert any("保存失败" in line for line in recorder.lines())
+    assert policy.state == BroadcastState()
+
+
+# ---------------------------------------------------------------------------
+# 两条聊天路径的 sink 包装
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_command_chat_wraps_sink_only_when_policy_matches(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(dev_mode=True)
+    settings.minecraft = MinecraftConfig()
+    policy = _policy(tmp_path)
+    app = FakeAgentApp()
+    handlers, recorder, sessions = _prepared(
+        settings, policy, agent_app=app
+    )
+
+    await handlers.handle_command(
+        recorder.state, "chat", "你好", player_name="Alice"
+    )
+
+    await policy.update(lambda state: BroadcastState(all=True, players=[]))
+    await handlers.handle_command(
+        recorder.state, "chat", "再问一次", player_name="Alice"
+    )
+
+    sinks = [call["sink"] for call in app.submits]
+    assert not isinstance(sinks[0], BroadcastSink)
+    assert isinstance(sinks[1], BroadcastSink)
+
+
+@pytest.mark.asyncio
+async def test_ddui_chat_wraps_sink_only_when_policy_matches(
+    tmp_path: Path,
+) -> None:
+    from mcbe_ws_sdk import CapabilityContext
+
+    from services.gateway.business import HostBusiness
+    from services.gateway.settings_map import build_gateway_settings
+
+    settings = _settings(dev_mode=True)
+    policy = _policy(tmp_path)
+    app = FakeAgentApp()
+    sessions = HostSessionStore(dev_mode=True)
+    cid = uuid4()
+    sessions.create(cid)
+    registry = SimpleNamespace(register=lambda *a, **k: None)
+    streams = SimpleNamespace(register=lambda *a, **k: None)
+    business = HostBusiness(
+        registry=registry,  # type: ignore[arg-type]
+        streams=streams,  # type: ignore[arg-type]
+        manager=None,
+        sessions=sessions,
+        buses=EventBusRegistry(),
+        agent_app=app,
+        settings=settings,
+        jwt_handler=JWTHandler(settings),
+        flow=build_gateway_settings(settings).flow,
+        broadcast_policy=policy,
+    )
+    context = CapabilityContext(connection_id=str(cid))
+    payload = {"player_name": "Alice", "message": "你好"}
+
+    await business._handle_chat_submit("host.chat.submit", payload, context)  # noqa: SLF001
+    await policy.update(lambda state: BroadcastState(all=False, players=["alice"]))
+    await business._handle_chat_submit("host.chat.submit", payload, context)  # noqa: SLF001
+
+    assert not isinstance(app.submits[0]["sink"], BroadcastSink)
+    assert isinstance(app.submits[1]["sink"], BroadcastSink)
+
+
+@pytest.mark.asyncio
+async def test_wrapped_delivery_still_streams_to_the_requester() -> None:
+    sender = RecordingSender()
+    delivery = TextDelivery(
+        player_name="Alice", conversation_id="c-1", tellraw=sender
+    )
+    inner = InnerSink()
+
+    async def forward(event: object) -> None:
+        await inner(event)
+        await delivery(event)  # type: ignore[arg-type]
+
+    sink = BroadcastSink(
+        forward,
+        player_name="Alice",
+        question="q",
+        sender=RecordingSender(),
+        info_color="§b",
+        agent_color="§a",
+        mode="all",
+    )
+    delta = TextDelta(
+        player_name="Alice", conversation_id="c-1", response_id="r-1", text="答案。"
+    )
+    await sink(delta)
+
+    assert [call[0] for call in sender.calls] == ["答案。"]
