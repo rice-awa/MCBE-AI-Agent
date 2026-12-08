@@ -1,1 +1,4 @@
-{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python3 .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file": ".trellis/spec/backend/runtime-architecture.md", "reason": "Agent 运行路径、非阻塞钩子与 AgentApplication 异步边界"}
+{"file": ".trellis/spec/backend/configuration-and-secrets.md", "reason": "新增 agent.reminder_max_tokens 配置项的建模约定"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "测试与代码质量要求"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "注入失败/取消不得改变既有终态语义"}

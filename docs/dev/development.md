@@ -7,7 +7,8 @@
 - Python 3.11+，建议使用虚拟环境
 - 依赖安装：`pip install -r requirements.txt`
 - `pydantic-ai` 与 `pydantic-ai-harness` 严格同版本配对（`2.77.x ↔ 0.77.x`），升级必须
-  同步；代码只使用 `pydantic_ai_harness.compaction` 子模块。
+  同步；代码只使用 `pydantic_ai_harness.compaction` 与
+  `pydantic_ai_harness.system_reminders` 子模块。
 - 配置初始化：`python cli.py init`（生成 `config.json` 与 `.env`，均不入库）
 
 常用命令：
@@ -56,6 +57,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | `services/gateway/command_handlers.py` | 游戏内命令动作、帮助输出、会话与模型切换 |
 | `services/agent/` | Model registry、摘要式压缩 / 上下文裁剪、Agent 内核、AgentApplication |
 | `services/agent/compaction.py` | 摘要式上下文压缩：惰性触发、尾部轮次保留、摘要落盘与失败降级 |
+| `services/agent/reminders.py` | `<system_remind>` 注入通道：去重 / 优先级 / 预算、渲染与持久化前剔除 |
 | `services/agent/tools/` | 工具定义（`deps` / `world` / `command` / `wiki`）与 `manager.py` 的 `ToolManager` 注册表 |
 | `services/agent/prompts.py` | 加载 `agent.system_prompt_file` 指定的单个文件；启动时读取一次 |
 | `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表与历史读取 |
@@ -172,7 +174,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 "compaction": {
   "enabled": true,                 // 默认开启；关闭时走旧路径(bound_turns + 裁剪)
   "notify_in_game": true,          // 开始 / 失败降级时游戏内灰色 tellraw
-  "summary_max_tokens": 1200,      // 摘要正文上限（现有 _estimate_text 口径）
+  "summary_max_tokens": 1200,      // 摘要正文上限（estimate_text_tokens 口径）
   "timeout_seconds": 30.0,         // 摘要调用超时
   "provider": null                 // null = 本轮 provider 实例；可填任意已配置实例名
 }
@@ -200,6 +202,29 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   「压缩」）。审计关闭（`logfire.audit_db: null`）时一律 no-op。
 - **未实机验证**：真实 MCBE 客户端下的压缩时长、`#stop` 打断与断线取消行为尚未实机验证；
   离线测试使用 `FunctionModel`，不请求真实付费 API。
+
+## 上下文注入（system_remind）
+
+每轮组装请求时，可以按需向模型追加一段短文本，包在 `<system_remind>` 里。入口唯一：
+`services/agent/reminders.py` 的 `build_reminder_text(items, max_tokens=...)`。
+
+- **条目**：`Reminder(key, text, priority, durability)`。按 `key` 去重（priority 高者胜，
+  同 priority 取后出现者）；按 priority 降序累加，超出 `agent.reminder_max_tokens`
+  （默认 400）时丢弃低优先级条目，但始终保留最高优先级的一条。
+- **注入位置**：`AgentApplication` 在最终裁剪前组装文本，写入 `AgentDeps.reminder_text`；
+  `build_agent` 挂 `SystemReminders(dynamic_reminders=[...])`，文本以 request-scoped part
+  出现在本次 model request 尾部，不修改 instructions，也不进入下一轮请求。
+- **volatile / durable**：`volatile` 只本轮可见；`durable` 以结构化条目
+  （`key` / `text` / `priority`）写入 `turn` 行的可选 `reminders` 字段，下一轮重新组装。
+  渲染后的 `<system_remind>` 文本、`ReminderPart` / `GeneratedReminderPart` 都不进入
+  JSONL 的 `messages`；`run_agent` 在返回 `RunOutcome.messages` 前调用
+  `strip_reminder_parts()` 兜底。
+- **预算**：提醒文本通过 `trim_history_with_model(reserve_text=...)` 计入裁剪预算，
+  使用与 `token_budget()` 相同的 `estimate_text_tokens` 口径，不引入 tokenizer 依赖。
+- **审计**：每次组装记录 `step.reminder`（`keys` / `chars` / `injected` / `preview`）；
+  审计关闭时 no-op。
+- **未实机验证**：`<system_remind>` 在四个真实 provider 协议上的渲染与接受度、真实 MCBE
+  客户端下的端到端注入与多轮压缩组合尚未实机验证；离线测试使用 `FunctionModel`。
 
 ## 添加新的 LLM Provider 实例
 

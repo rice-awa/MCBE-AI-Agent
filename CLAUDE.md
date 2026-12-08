@@ -110,6 +110,13 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   开始与失败降级各发一条灰色 tellraw（不进入答案流）。审计产生
   `step.compaction_started` / `step.compaction_finished` / `step.compaction_failed` 与轨迹
   `compact` 步骤；审计关闭时 no-op。
+- 上下文注入：`services/agent/reminders.py` 是唯一入口，把若干 `Reminder` 条目合并成一段
+  `<system_remind>` 文本，经 `AgentDeps.reminder_text` 交给 `build_agent` 挂载的
+  `SystemReminders`，以 request-scoped part 注入本次请求。条目按 key 去重、按 priority
+  截断，预算由 `agent.reminder_max_tokens`（默认 400）控制。volatile 只本轮可见；durable
+  以结构化条目写入 `turn` 行的 `reminders` 字段并在下一轮重新组装，渲染文本与提醒 part
+  不进入 JSONL 的 `messages`（`run_agent` 用 `strip_reminder_parts()` 兜底）。审计记录
+  `step.reminder`。
 - 思考强度由全局 `agent.thinking` 映射到 pydantic-ai `ModelSettings.thinking`；思考内容默认
   不输出到游戏内。`agent.show_thinking=true` 时只追加灰色 tellraw，不发布 `host.events`
   思考事件，也不改变 JSONL 中的思考消息。`agent.thinking_summary` 默认 `null`，只有显式
@@ -157,6 +164,7 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `services/agent/prompts.py` | `load_system_prompt`：加载 `agent.system_prompt_file` 指定的单个文件 |
 | `services/agent/context.py` | 整轮上下文裁剪与 token 预算 |
 | `services/agent/compaction.py` | 摘要式上下文压缩：惰性触发、尾部轮次保留、摘要落盘与失败降级 |
+| `services/agent/reminders.py` | `<system_remind>` 注入通道：去重 / 优先级 / 预算、渲染与持久化前剔除 |
 | `services/agent/tools/` | 工具包：`deps.py`（`AgentDeps`）、`world.py`（四个只读世界工具）/ `command.py` / `wiki.py`（工具实现）、`manager.py`（`ToolSpec` / `TOOL_REGISTRY` / `ToolManager`） |
 | `services/agent/command_policy.py` | 宿主命令 denylist 解析与检查 |
 | `services/agent/wiki.py` | Wiki HTTP 客户端与不可用占位实现 |
@@ -221,6 +229,8 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
   文件或为空白时 `serve` 在监听前退出。旧 `agent.instructions` / `agent.prompt_dir` 不再接受。
 - `agent.max_history_turns`：默认 `20`；语义为**压缩时保留原文的尾部轮数**，不再作为未超
   预算时的硬截断。
+- `agent.reminder_max_tokens`：每轮 `<system_remind>` 注入文本的 token 预算，默认 `400`，
+  必须 ≥ 1；与上下文裁剪共用 `estimate_text_tokens` 估算口径。
 - `agent.compaction`：摘要式上下文压缩，默认
   `{"enabled": true, "notify_in_game": true, "summary_max_tokens": 1200,
   "timeout_seconds": 30.0, "provider": null}`。触发是**惰性**的：仅当载入历史（含已有摘要）
