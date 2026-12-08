@@ -285,6 +285,11 @@ def info() -> None:
         f" / 摘要上限={compaction.summary_max_tokens} tokens"
     )
     click.echo(f"提醒注入预算: {settings.agent.reminder_max_tokens} tokens")
+    mid_turn = settings.agent.mid_turn
+    click.echo(
+        f"回合中途消息: {mid_turn.mode}"
+        f" / 游戏内提示={'开启' if mid_turn.notify_in_game else '关闭'}"
+    )
     click.echo(f"开发模式: {'已启用 ⚠️' if settings.dev_mode else '未启用'}")
 
 

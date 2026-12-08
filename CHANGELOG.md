@@ -11,6 +11,20 @@
 - 玩家在线期间，连接钩子的后台任务会按 `jwt_expiration` 自适应周期检查持久化 token，
   剩余寿命不足一半（至少 30 秒）时自动换发，避免长时间在线后断线重连被要求重新登录。
 
+### 💬 回合中途消息
+
+- 新增 `agent.mid_turn`（默认 `{"mode": "steer", "notify_in_game": true}`）：玩家在
+  Agent 执行途中再发一条消息时，`steer` 把它注入当前 run 的下一次 model request
+  （通常是下一次工具调用之后；最后一条回复流式期间到达会再发起一次请求），`queue`
+  保留原行为，作为独立的一轮排在当前轮之后。
+- steer 不创建新 task、不改变 `response_id`、不递增 generation；消息随本轮
+  `new_messages()` 写入 JSONL `turn`，不额外落盘。容量复用
+  `agent.max_pending_per_player`，超限返回 `BUSY`，受理时返回
+  `accepted=True, reason="STEERED"`。`#stop` / 断线丢弃未送达消息；正常完成或失败后
+  残留消息在 `TextDelivery.reset()` 后重排为下一轮。
+- 审计新增 `step.steered`；`python cli.py info` 打印 `mid_turn` 模式；系统提示词说明
+  执行途中的用户消息是修正 / 补充。
+
 ### 🧠 Agent 上下文
 
 - 新增摘要式上下文自动压缩（`agent.compaction`，默认开启）：载入历史超出 prompt 预算时，

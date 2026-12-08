@@ -47,7 +47,7 @@ from services.agent.contracts import (
     SnapshotBinding,
     SnapshotStatus,
 )
-from services.agent.events import RunCompleted, RunFailed, ToolStatus
+from services.agent.events import Notice, RunCompleted, RunFailed, ToolStatus
 from services.agent.history import ConversationStore
 from services.agent.providers import ModelRegistry
 
@@ -359,8 +359,11 @@ async def test_same_player_is_serial_other_players_parallel(tmp_path: Path) -> N
             await gate.wait()
         yield "ok"
 
+    # 串行排队是 queue 模式的语义；steer 模式下第二条消息会注入当前 run。
     app = AgentApplication(
-        _settings(tmp_path), gateway, model_factory=_model_factory(stream)
+        _settings(tmp_path, mid_turn={"mode": "queue"}),
+        gateway,
+        model_factory=_model_factory(stream),
     )
     connection_id = uuid4()
 
@@ -1232,7 +1235,8 @@ async def test_application_compacts_and_persists_summary(tmp_path: Path) -> None
                 "main": {
                     "protocol": "openai-chat-completions",
                     "model": "test-model",
-                    "context_window": 400,
+                    # 预算必须小于历史、大于 instructions（默认提示词）才会触发压缩。
+                    "context_window": 460,
                 },
             },
             "agent": {
@@ -1321,6 +1325,344 @@ async def test_runtime_context_trimming_keeps_recent_turns(tmp_path: Path) -> No
 
     # 每轮预算只够最新一轮历史，因此模型只看到上一轮 + 本轮。
     assert seen[-1] == ["A3", "A4"]
+    await app.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 回合中途消息（steering / queue）
+# ---------------------------------------------------------------------------
+
+
+class BlockingSnapshotGateway(FakeSnapshotGateway):
+    """工具执行期间停住，给测试留出提交第二条消息的窗口。"""
+
+    def __init__(self, entered: asyncio.Event, release: asyncio.Event) -> None:
+        super().__init__()
+        self._entered = entered
+        self._release = release
+
+    async def fetch_player_snapshot(
+        self, connection_id: UUID, player_name: str
+    ) -> PlayerSnapshotOutcome:
+        self._entered.set()
+        await self._release.wait()
+        return await super().fetch_player_snapshot(connection_id, player_name)
+
+
+@pytest.mark.asyncio
+async def test_steer_mode_injects_second_message_into_active_run(
+    tmp_path: Path,
+) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    requests: list[list[ModelMessage]] = []
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        requests.append(list(messages))
+        if _last_tool_return(messages) is None:
+            yield {
+                0: DeltaToolCall(
+                    name="get_player_snapshot", json_args="{}", tool_call_id="call-1"
+                )
+            }
+            return
+        yield "已按补充内容继续。"
+
+    settings = _settings(tmp_path)
+    app = AgentApplication(
+        settings,
+        BlockingSnapshotGateway(entered, release),
+        model_factory=_model_factory(stream),
+    )
+    connection_id = uuid4()
+    collector = Collector()
+    first = app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="原始任务",
+        sink=collector,
+    )
+    assert first.accepted is True
+    assert first.reason == "ACCEPTED"
+    await asyncio.wait_for(entered.wait(), 5)
+
+    steer_sink = Collector()
+    second = app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="STEER: 改用另一扇门",
+        sink=steer_sink,
+    )
+    assert second.accepted is True
+    assert second.reason == "STEERED"
+    assert second.response_id is None
+
+    release.set()
+    await collector.wait_terminal(1)
+    await _wait_until(lambda: any(isinstance(e, Notice) for e in steer_sink.events))
+
+    # 不产生新一轮：只有一个终态，response_id 不变。
+    assert len(collector.terminals()) == 1
+    terminal = collector.terminals()[0]
+    assert isinstance(terminal, RunCompleted)
+    assert terminal.response_id == first.response_id
+    assert any("已加入当前回合" in event.text for event in steer_sink.events if isinstance(event, Notice))
+
+    # 模型在下一次请求里看到了中途消息，且它随本轮 JSONL 落盘。
+    assert "STEER: 改用另一扇门" in _user_texts(requests[-1])
+    store = ConversationStore(settings.storage.conversations_dir)
+    entries = store.list("Alice")
+    assert len(entries) == 1
+    conversation = str(entries[0]["conversation_id"])
+    assert "STEER: 改用另一扇门" in _user_texts(store.load("Alice", conversation))
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_queue_mode_keeps_mid_turn_message_as_separate_turn(
+    tmp_path: Path,
+) -> None:
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        prompt = _last_user_text(messages)
+        if prompt == "第一轮":
+            started.set()
+            await gate.wait()
+        yield f"答复:{prompt}"
+
+    settings = _settings(tmp_path, mid_turn={"mode": "queue"})
+    app = AgentApplication(
+        settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
+    )
+    connection_id = uuid4()
+    first = Collector()
+    first_result = app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="第一轮",
+        sink=first,
+    )
+    await asyncio.wait_for(started.wait(), 5)
+
+    second = Collector()
+    second_result = app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="第二轮",
+        sink=second,
+    )
+    assert second_result.accepted is True
+    assert second_result.reason == "ACCEPTED"
+    assert second_result.response_id
+    assert second_result.response_id != first_result.response_id
+
+    gate.set()
+    await first.wait_terminal(1)
+    await second.wait_terminal(1)
+
+    store = ConversationStore(settings.storage.conversations_dir)
+    entries = store.list("Alice")
+    assert len(entries) == 1
+    assert entries[0]["message_count"] == 2
+    conversation = str(entries[0]["conversation_id"])
+    assert _user_texts(store.load("Alice", conversation)) == ["第一轮", "第二轮"]
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_steer_capacity_returns_busy(tmp_path: Path) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        if _last_tool_return(messages) is None:
+            yield {
+                0: DeltaToolCall(
+                    name="get_player_snapshot", json_args="{}", tool_call_id="call-1"
+                )
+            }
+            return
+        yield "ok"
+
+    settings = _settings(tmp_path, max_pending_per_player=2)
+    app = AgentApplication(
+        settings,
+        BlockingSnapshotGateway(entered, release),
+        model_factory=_model_factory(stream),
+    )
+    connection_id = uuid4()
+    collector = Collector()
+    app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="原始任务",
+        sink=collector,
+    )
+    await asyncio.wait_for(entered.wait(), 5)
+
+    first = app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="S1",
+        sink=Collector(),
+    )
+    assert first.reason == "STEERED"
+    # 运行中的一轮 + 已排队的一条已经占满 max_pending_per_player。
+    second = app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="S2",
+        sink=Collector(),
+    )
+    assert second.accepted is False
+    assert second.reason == "BUSY"
+
+    release.set()
+    await collector.wait_terminal(1)
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_stop_discards_pending_steer_without_new_turn(
+    tmp_path: Path,
+) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    requests: list[str] = []
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        requests.append(_last_user_text(messages))
+        if _last_tool_return(messages) is None:
+            yield {
+                0: DeltaToolCall(
+                    name="get_player_snapshot", json_args="{}", tool_call_id="call-1"
+                )
+            }
+            return
+        yield "ok"
+
+    settings = _settings(tmp_path)
+    app = AgentApplication(
+        settings,
+        BlockingSnapshotGateway(entered, release),
+        model_factory=_model_factory(stream),
+    )
+    connection_id = uuid4()
+    collector = Collector()
+    app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="原始任务",
+        sink=collector,
+    )
+    await asyncio.wait_for(entered.wait(), 5)
+    steered = app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="STEER: 还没送达",
+        sink=Collector(),
+    )
+    assert steered.reason == "STEERED"
+
+    assert app.request_stop(connection_id, "Alice") is True
+    await collector.wait_terminal(1)
+    terminal = collector.terminals()[0]
+    assert isinstance(terminal, RunFailed)
+    assert terminal.code == "CANCELLED"
+
+    await _wait_until(lambda: not app._steer_inboxes)
+    await asyncio.sleep(0.05)
+    # 残留的 steer 消息被丢弃，不会自动开启新一轮。
+    assert requests == ["原始任务"]
+    store = ConversationStore(settings.storage.conversations_dir)
+    assert all(entry["message_count"] == 0 for entry in store.list("Alice"))
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_residual_steer_is_requeued_after_completion(
+    tmp_path: Path,
+) -> None:
+    requests: list[str] = []
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        requests.append(_last_user_text(messages))
+        yield "ok"
+
+    settings = _settings(tmp_path)
+    app = AgentApplication(
+        settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
+    )
+    connection_id = uuid4()
+    player_key = (connection_id, "Alice")
+
+    class ResidualSink(Collector):
+        """在 RunCompleted 时模拟「收尾窗口里又到达一条消息」。"""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.inbox: Any = None
+            self.reset_calls = 0
+            self.pushed = False
+
+        def reset(self) -> None:
+            self.reset_calls += 1
+
+        async def __call__(self, event: Any) -> None:
+            if self.inbox is None:
+                self.inbox = app._steer_inboxes.get(player_key)
+            await super().__call__(event)
+            if (
+                isinstance(event, RunCompleted)
+                and self.inbox is not None
+                and not self.pushed
+            ):
+                self.pushed = True
+                self.inbox.push("残留的中途消息")
+
+    sink = ResidualSink()
+    app.submit(
+        connection_id=connection_id,
+        player_name="Alice",
+        conversation_id=None,
+        text="第一轮",
+        sink=sink,
+    )
+    await sink.wait_terminal(2)
+
+    assert requests == ["第一轮", "残留的中途消息"]
+    assert sink.reset_calls >= 1
+    store = ConversationStore(settings.storage.conversations_dir)
+    entries = store.list("Alice")
+    assert len(entries) == 1
+    assert entries[0]["message_count"] == 2
+    conversation = str(entries[0]["conversation_id"])
+    assert _user_texts(store.load("Alice", conversation)) == [
+        "第一轮",
+        "残留的中途消息",
+    ]
+    assert app._steer_inboxes == {}
     await app.shutdown()
 
 

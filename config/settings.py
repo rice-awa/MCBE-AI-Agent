@@ -312,6 +312,26 @@ class CompactionConfig(BaseModel):
         return value.strip()
 
 
+class MidTurnConfig(BaseModel):
+    """回合中途消息的受理语义。
+
+    ``steer``：玩家在活跃 run 期间再发一条消息时，把它注入当前 run 的下一次
+    model request；``queue``：作为独立的一轮排在当前轮之后（原有行为）。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["steer", "queue"] = "steer"
+    notify_in_game: bool = True
+
+    @field_validator("notify_in_game", mode="before")
+    @classmethod
+    def _strict_bool(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("must be a boolean")
+        return value
+
+
 class AgentConfig(BaseModel):
     """Agent 的运行配置。"""
 
@@ -328,6 +348,7 @@ class AgentConfig(BaseModel):
     # 每轮注入的 <system_remind> 文本预算（token，与裁剪同一估算口径）。
     reminder_max_tokens: int = Field(default=400, ge=1)
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
+    mid_turn: MidTurnConfig = Field(default_factory=MidTurnConfig)
     request_limit: int = Field(default=8, ge=1)
     tool_calls_limit: int = Field(default=4, ge=1)
     run_timeout: float = Field(default=180.0, gt=0)

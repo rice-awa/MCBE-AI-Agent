@@ -247,6 +247,12 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
   历史。`enabled=false` 时完全走旧路径（`bound_turns` + 裁剪），但 `load()` 仍应用已有
   summary 行。摘要以新行类型 `{"kind":"summary",...}` 追加到同一 JSONL，不改写 `turn` 行；
   `python cli.py info` 会打印压缩开关与生效的 provider。
+- `agent.mid_turn`：回合中途消息语义，默认 `{"mode": "steer", "notify_in_game": true}`。
+  `steer` 时玩家在活跃 run 期间再发一条消息会注入当前 run 的下一次 model request（不创建
+  新 task、不改变 `response_id`、不递增 generation）；`queue` 时作为独立的一轮排在当前轮
+  之后。容量复用 `agent.max_pending_per_player`，超限返回 `BUSY`；`#stop` / 断线丢弃
+  未送达消息，正常结束或失败则重排为下一轮。审计写 `step.steered`，`python cli.py info`
+  打印当前模式。
 - `agent.thinking`：`true` / `false` / `minimal` / `low` / `medium` / `high` / `xhigh` /
   `max`，默认 `true`；`agent.show_thinking` 只控制游戏内灰色思考输出，默认 `false`，不参与
   模型请求；`agent.thinking_summary` 默认 `null`，显式 `true` 才请求可读思考摘要。

@@ -59,6 +59,8 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | `services/agent/compaction.py` | 摘要式上下文压缩：惰性触发、尾部轮次保留、摘要落盘与失败降级 |
 | `services/agent/reminders.py` | `<system_remind>` 注入通道：去重 / 优先级 / 预算、渲染与持久化前剔除 |
 | `services/agent/error_feedback.py` | 上一轮失败/取消/超时的终态缓存与 `volatile` 提醒渲染 |
+| `services/agent/steering.py` | 回合中途消息：`SteerInbox` 与注入当前 run 的 `SteeringCapability` |
+| `services/gateway/broadcast.py` | AI 消息广播：策略持久化与 `BroadcastSink` sink 包装 |
 | `services/agent/tools/` | 工具定义（`deps` / `world` / `command` / `wiki`）与 `manager.py` 的 `ToolManager` 注册表 |
 | `services/agent/prompts.py` | 加载 `agent.system_prompt_file` 指定的单个文件；启动时读取一次 |
 | `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表与历史读取 |
@@ -251,6 +253,33 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   （`kind` / `code` / `message` / `injected`）说明来源终态；审计关闭时 no-op。
 - **未实机验证**：真实客户端下 `#stop` / 断线后重连的错误提醒表现尚未实机验证，离线测试
   使用 `FunctionModel`。
+## 回合中途消息（steering / queue）
+
+玩家在 Agent 执行途中再发一条消息时，默认以 `steer` 注入当前 run：实现位于
+`services/agent/steering.py` 的 `SteerInbox` + `SteeringCapability`，在
+`before_model_request` / `after_model_request` 两个钩子里取走消息并
+`ctx.enqueue(..., priority="asap")`。消息出现在下一次 model request（通常是下一次工具调用
+之后）；若在最后一条回复流式期间到达，会 redirect 出一次额外请求。steer 不创建新 task、
+不改变 `response_id`、不递增 generation，消息随本轮 `new_messages()` 写入 JSONL `turn`。
+
+配置（`config.json` → `agent`）：
+
+```jsonc
+"mid_turn": {
+  "mode": "steer",        // steer | queue；queue 是旧行为：独立的一轮排在当前轮之后
+  "notify_in_game": true  // steer 受理时发一条灰色 tellraw
+}
+```
+
+- 只有该玩家存在活跃 run（已注册 inbox）时才走 steer；compaction / trim 等 run 开始前的
+  窗口与 `mode="queue"` 一样走普通排队。
+- 容量复用 `agent.max_pending_per_player`，超限返回 `BUSY`；`submit` 返回
+  `accepted=True, reason="STEERED"`。
+- `#stop` / 断线取消时未送达的 steer 消息丢弃，不自动续跑；正常完成或失败结束时，残留
+  消息在 `TextDelivery.reset()` 后作为下一轮重新入队。
+- 审计新增 `step.steered`（`enqueue_id`、`text_chars`），审计关闭时 no-op。
+- **未实机验证**：真实 MCBE 客户端下「工具执行中再发一条」与「流式回复中再发一条」的
+  端到端行为尚未实机验证；离线测试使用 `FunctionModel`。
 
 ## 添加新的 LLM Provider 实例
 
