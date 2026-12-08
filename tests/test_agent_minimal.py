@@ -829,8 +829,12 @@ async def test_failed_stream_is_not_written_and_next_turn_uses_last_success(
             assert isinstance(terminal, RunFailed)
             assert terminal.code == "LLM_ERROR"
 
-    # 失败轮次不进入下一次 prompt，也不写 JSONL。
-    assert seen[-1] == ["A1", "A2"]
+    # 失败轮次不进入下一次 prompt 的历史，也不写 JSONL；只额外注入一条 volatile 错误提醒。
+    history_texts = [
+        text for text in seen[-1] if "system_remind" not in text
+    ]
+    assert history_texts == ["A1", "A2"]
+    assert any("上一轮对话失败(LLM_ERROR)" in text for text in seen[-1])
     conversation = app.active_conversation(connection_id, "Alice")
     assert conversation
     store = ConversationStore(settings.storage.conversations_dir)

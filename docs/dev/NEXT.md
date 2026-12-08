@@ -16,6 +16,9 @@
 - **`<system_remind>` 注入通道**：离线测试使用 `FunctionModel`；`<system_remind>` 在四个
   真实 provider 协议上的渲染与接受度、真实 MCBE 客户端下的端到端注入与多轮压缩组合
   **未实机验证**。任务记录见 `.trellis/tasks/12-06-system-remind-channel/`。
+- **上一轮错误反馈**：真实客户端下 `#stop` 取消后下一轮的错误提醒、以及断线重连后提醒
+  丢失（运行时重置）的表现**未实机验证**；离线测试使用 `FunctionModel`。任务记录见
+  `.trellis/tasks/12-06-agent-error-feedback/`。
 - **上下文压缩实机验证**：摘要式 compaction 已实现，方案与验收见
   `.trellis/tasks/12-06-context-auto-compaction/`；真实 MCBE 客户端下的压缩时长、
   `#stop` 打断与断线取消行为**未实机验证**，离线测试使用 `FunctionModel`。
@@ -27,8 +30,8 @@
 
 ## 后续考虑
 
-- 「让 Agent 看见错误反馈」「与重构前基线比对」两项已拆成 Trellis 任务并归档
-  （`.trellis/tasks/archive/`），**尚未实现**；需要时从归档取回再排期。
+- 「与重构前基线比对」已拆成 Trellis 任务并归档（`.trellis/tasks/archive/`），
+  **尚未实现**；需要时从归档取回再排期。「让 Agent 看见错误反馈」已实现，见上。
 - Python CI 目前只跑 3.11，本地开发环境是 3.14；是否加 3.12 / 3.14 matrix 待定。
 - `docs/dev/agent-tools-migration.md`、`docs/dev/review/*` 仍引用已删除的 Harness
   模块，属于历史记录，清理与否待定。
