@@ -60,3 +60,39 @@ cd MCBE-AI-Agent-addon && ./node_modules/.bin/vitest run
 2. Skill 示例全部通过共享 guards；`info` 能看到 Skill。
 3. 真实冒烟有 MCP 调用证据，不是只跑离线测试。
 4. 文档中的旧“不恢复 MCP”约束已更新。
+
+## 验证结果（2026-12-11）
+
+### 离线
+
+- `.venv/bin/python -m pytest -q` → **636 passed**（MCP/Skill/工作区全部合入 dev 后）。
+- `MCBE-AI-Agent-addon` → `vitest run` **192 passed / 18 files**；生产构建 `main.js` 174439 B。
+- `python cli.py info`：`sapi_docs` 探测就绪（11 个工具），`Skills: dynamic-js（按需加载）`，
+  `动态 JS 执行 / 工作区` 均显示未启用及上限。
+
+### 真实 API key（主机侧 R4）
+
+脚本：`/tmp/smoke_mcp.py`（不入库），真实 provider `main`（DeepSeek `deepseek-v4-flash`，
+OpenAI 兼容协议），MCP 开启、Skills 接入、动态 JS 工具关闭。
+
+- MCP 握手成功：`sapi_docs` ready，11 个工具。
+- 模型实际调用：`search_docs` ×2、`get_symbol` ×1、`load_capability` ×1。
+- 结果：`World.getAllPlayers` 签名确认无参、返回 `Player[]`；Skill 正文加载成功，
+  模型正确复述禁用语法（`import`/`export`/`eval`/`Function`/`while`/`do`/C 风格 `for`）
+  与 `ctx.repeat` ≤256、`ctx.after` 替代方式。
+- 判定：`{"mcp_called": true, "skill_called": true}`。
+
+### 设备侧：NOT VERIFIED（设备版本低于基线）
+
+- 设备 MCBE **1.21.132.1**（Android 8 / SDK 26），仓库基线是 **1.26.30**
+  （`@minecraft/server 2.8.0`、`server-ui 2.1.0`，SDK `manifest.test.ts` 锁定）。
+- 内容日志实证：`failed to create context` → `requested invalid version [2.8.0] of
+  [@minecraft/server]`（可用 2.4.0 / 2.5.0-beta）与 `[2.1.0] of [@minecraft/server-ui]`
+  （可用 2.0.0 / 2.1.0-beta）→ `run failed, no runtime or context available`。
+  脚本上下文从未创建，`startAddon` / `initializeToolPlayer` 不会执行。
+- 临时对齐到 `2.5.0-beta` / `2.1.0-beta` 不可行：该版本的 `server-ui` 缺 DDUI
+  （`CustomForm` / `Observable*` / `DataDrivenScreenClosedReason`，5 个 TS2305 编译错误），
+  重写 UI 层不属于本任务范围。
+- 设备无法升级：`Minecraft 1.26.60.4` APK 要求 Android 9（SDK 29），设备是 Android 8。
+- 因此 `execute_js` / 订阅 / 取消的设备侧冒烟**未实机验证**；步骤见
+  `docs/dev/dynamic-js-probe.md`，换 ≥1.26.30 设备后按此执行。
