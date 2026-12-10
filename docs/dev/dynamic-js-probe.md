@@ -69,6 +69,18 @@ P0-1 为 `false` 时停止后续验证，把结论回填到
 - BDS 专属行为（watchdog、`server.properties`）不在本文目标内；如需 BDS 结论必须单独
   标注环境与版本。
 
+## 当前测试设备的环境限制（2026-12-11）
+
+- 设备 MCBE 1.21.132.1（Android 8 / SDK 26）低于仓库基线 1.26.30。引擎拒绝创建脚本上下文：
+  `requested invalid version [2.8.0] of [@minecraft/server]`、
+  `[2.1.0] of [@minecraft/server-ui]` → `run failed, no runtime or context available`。
+- 临时把 manifest 对齐到 `2.5.0-beta` / `2.1.0-beta` 后上下文能创建，但插件在模块实例化阶段
+  失败：`SyntaxError: Could not find export 'CustomForm' in module '@minecraft/server-ui'`。
+  该版本的 `server-ui` 不含 DDUI（`CustomForm` / `Observable*` /
+  `DataDrivenScreenClosedReason`），必须换用 ≥1.26.30 的设备才能执行本表。
+- 新版客户端（1.26.60.4）APK 要求 Android 9（SDK 29），该设备无法升级。
+- 因此下表所有项目维持"未实机验证"；主机侧 MCP / Skill 已用真实 API key 验证（见任务产物）。
+
 ## 回填方式
 
 每完成一项，把"实测"列的"未实机验证"替换为 `通过` / `失败` 与一句观察（客户端版本、
