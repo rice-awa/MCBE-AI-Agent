@@ -423,11 +423,14 @@ TOOL_ORDER = [
     "subscribe_js",
     "unsubscribe_js",
     "list_js_subscriptions",
+    "workspace_lock",
+    "workspace_unlock",
+    "workspace_status",
 ]
-# ``agent.dynamic_js.enabled`` defaults to false, so the four dynamic tools are
-# registered but never offered to the model.
+# ``agent.dynamic_js.enabled`` / ``agent.workspace.enabled`` default to false, so
+# these tools are registered but never offered to the model.
 DEFAULT_TOOL_ORDER = TOOL_ORDER[:7]
-DYNAMIC_JS_TOOLS = TOOL_ORDER[7:]
+DYNAMIC_JS_TOOLS = TOOL_ORDER[7:11]
 
 
 async def _run_once(

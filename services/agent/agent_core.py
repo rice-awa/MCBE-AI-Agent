@@ -31,10 +31,12 @@ from pydantic_ai import (
     ThinkingPartDelta,
     UsageLimits,
 )
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import AgentRunError, ModelHTTPError, UsageLimitExceeded
 from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.tools import RunContext
+from pydantic_ai.workspaces import WorkspaceBackend
 from pydantic_ai_harness.system_reminders import SystemReminders
 
 from config.settings import Settings
@@ -94,12 +96,17 @@ def _deps_reminder(ctx: RunContext[AgentDeps]) -> str | None:
 
 
 def build_agent(
-    settings: Settings, *, instructions: str, tools: ToolManager
+    settings: Settings,
+    *,
+    instructions: str,
+    tools: ToolManager,
+    capabilities: Sequence[AbstractCapability[AgentDeps]] = (),
 ) -> Agent[AgentDeps, str]:
     """构造无状态 Agent；Model 与运行期设置都在每次运行传入。
 
     工具集合完全由 ``ToolManager`` 给出；本函数不维护工具清单。动态提醒读取
-    ``AgentDeps.reminder_text``，由宿主在每轮组装时写入。
+    ``AgentDeps.reminder_text``，由宿主在每轮组装时写入。``capabilities`` 是宿主
+    附加能力（例如工作区 ``FileSystem``）；为空时行为与旧版一致。
     """
 
     return Agent(
@@ -112,6 +119,7 @@ def build_agent(
         capabilities=[
             SystemReminders(dynamic_reminders=[_deps_reminder]),
             SteeringCapability(),
+            *capabilities,
         ],
     )
 
@@ -272,13 +280,15 @@ async def run_agent(
     response_id: str = "",
     provider_name: str = "",
     audit: AuditStepSink | None = None,
+    workspace: WorkspaceBackend | None = None,
 ) -> RunOutcome:
     """流式运行一次 Agent，返回唯一终态。
 
     每轮使用独立的 ``UsageLimits``，不把跨轮累计用量当作单轮预算。
 
     ``audit`` 是可选的步骤级审计回调（同步、不 await、不抛异常）；审计关闭时为
-    ``None``，事件循环里直接跳过，不影响产品路径。
+    ``None``，事件循环里直接跳过，不影响产品路径。``workspace`` 由宿主在工作区
+    启用时传入同一个世界级根目录的 backend。
     """
 
     metadata: dict[str, str] = {}
@@ -349,6 +359,7 @@ async def run_agent(
                 tool_calls_limit=settings.agent.tool_calls_limit,
             ),
             timeout=settings.agent.run_timeout,
+            workspace=workspace,
         ) as events:
             async for event in events:
                 if isinstance(event, PartStartEvent):

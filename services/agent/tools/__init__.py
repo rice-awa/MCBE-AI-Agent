@@ -21,6 +21,11 @@ from services.agent.tools.manager import (
     ToolSpec,
 )
 from services.agent.tools.wiki import wiki_get_page, wiki_search
+from services.agent.tools.workspace import (
+    workspace_lock,
+    workspace_status,
+    workspace_unlock,
+)
 from services.agent.tools.world import (
     find_entities,
     get_inventory_snapshot,
@@ -46,4 +51,7 @@ __all__ = [
     "unsubscribe_js",
     "wiki_get_page",
     "wiki_search",
+    "workspace_lock",
+    "workspace_status",
+    "workspace_unlock",
 ]

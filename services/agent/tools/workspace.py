@@ -1,0 +1,126 @@
+"""世界级工作区写锁工具。
+
+三个工具只操作 ``AgentDeps.workspace_lock``；玩家身份来自 ``AgentDeps``。
+写锁只在工作区功能开启时注册（``ToolManager`` 负责开关），这里仍做一次管理员与
+可用性兜底，避免配置层被绕过时静默成功。
+"""
+
+from __future__ import annotations
+
+from pydantic_ai import RunContext
+
+from services.agent.tools.deps import AgentDeps
+from services.agent.workspace_lock import WorkspaceLock
+
+_UNAVAILABLE = "工作区功能未启用。"
+_NOT_ADMIN = "工作区工具仅管理员可用。"
+
+
+def _lock_of(ctx: RunContext[AgentDeps]) -> tuple[WorkspaceLock | None, dict[str, object] | None]:
+    """返回可用锁；不可用时给出结构化失败信封。"""
+
+    if not ctx.deps.is_admin:
+        return None, {
+            "ok": False,
+            "status": "rejected",
+            "message": _NOT_ADMIN,
+        }
+    lock = ctx.deps.workspace_lock
+    if lock is None:
+        return None, {
+            "ok": False,
+            "status": "unavailable",
+            "message": _UNAVAILABLE,
+        }
+    return lock, None
+
+
+def _round_seconds(value: float | None) -> float | None:
+    return None if value is None else round(value, 1)
+
+
+async def workspace_lock(ctx: RunContext[AgentDeps]) -> dict[str, object]:
+    """获取或续期世界级工作区写锁（仅管理员）。
+
+    同一时间只有一个玩家能写工作区。没有人持有时获取成功；自己已持有时续期；
+    被其他玩家持有时立即返回持有人与剩余租约，不会阻塞等待。写完文件后调用
+    ``workspace_unlock`` 释放。
+    """
+
+    lock, error = _lock_of(ctx)
+    if error is not None:
+        return error
+    assert lock is not None
+    player = ctx.deps.player_name
+    result = await lock.acquire(player)
+    if not result.acquired:
+        holder = result.state.holder or "其他玩家"
+        return {
+            "ok": False,
+            "status": "busy",
+            "holder": holder,
+            "expires_in": _round_seconds(result.state.expires_in),
+            "message": (
+                f"工作区写锁由 {holder} 持有，剩余 "
+                f"{_round_seconds(result.state.expires_in)} 秒。"
+                "不要等待，先做只读工作或说明情况。"
+            ),
+        }
+    return {
+        "ok": True,
+        "status": "renewed" if result.renewed else "acquired",
+        "holder": player,
+        "expires_in": _round_seconds(result.state.expires_in),
+        "message": "已持有工作区写锁。" if result.renewed else "已获取工作区写锁。",
+    }
+
+
+async def workspace_unlock(ctx: RunContext[AgentDeps]) -> dict[str, object]:
+    """释放世界级工作区写锁（仅管理员）。
+
+    管理员可以释放任意玩家持有的锁；没有锁时返回 ``not_held``，不视为错误。
+    """
+
+    lock, error = _lock_of(ctx)
+    if error is not None:
+        return error
+    assert lock is not None
+    released = await lock.release(
+        ctx.deps.player_name, force=ctx.deps.is_admin
+    )
+    state = await lock.status()
+    return {
+        "ok": True,
+        "status": "released" if released else "not_held",
+        "holder": state.holder,
+        "message": "工作区写锁已释放。" if released else "当前没有人持有工作区写锁。",
+    }
+
+
+async def workspace_status(ctx: RunContext[AgentDeps]) -> dict[str, object]:
+    """查看世界级工作区写锁状态（仅管理员）。
+
+    返回是否被持有、持有人、剩余租约，以及当前玩家是否就是持有人。
+    """
+
+    lock, error = _lock_of(ctx)
+    if error is not None:
+        return error
+    assert lock is not None
+    state = await lock.status()
+    return {
+        "ok": True,
+        "status": "held" if state.held else "free",
+        "held": state.held,
+        "holder": state.holder,
+        "expires_in": _round_seconds(state.expires_in),
+        "mine": state.holder == ctx.deps.player_name,
+        "message": (
+            f"工作区写锁由 {state.holder} 持有。"
+            if state.held
+            else "当前没有人持有工作区写锁。"
+        ),
+    }
+
+
+__all__ = ["workspace_lock", "workspace_status", "workspace_unlock"]

@@ -18,6 +18,7 @@ from services.agent.contracts import (
     WikiGateway,
     WorldGateway,
 )
+from services.agent.workspace_lock import WorkspaceLock
 
 if TYPE_CHECKING:
     from services.agent.steering import SteerInbox
@@ -43,6 +44,10 @@ class AgentDeps:
     reminder_taken: bool = False
     # 本轮活跃 run 的中途消息入口；为 None 时 SteeringCapability 不注入任何内容。
     steering: SteerInbox | None = None
+    # 工作区管理员门禁：非管理员看不到文件工具，也调用不到锁工具。
+    is_admin: bool = False
+    # 世界级写锁；工作区关闭时为 None，写类文件工具也不会被注册。
+    workspace_lock: WorkspaceLock | None = None
 
     def take_reminder(self) -> str | None:
         """取走本轮的提醒文本：第一次调用返回内容，之后一律 ``None``。"""

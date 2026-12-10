@@ -27,6 +27,7 @@ from services.agent.contracts import (
 from services.agent.prompts import PromptConfigurationError
 from services.agent.tools import ToolConfigurationError, ToolManager
 from services.agent.wiki import HttpWikiGateway
+from services.agent.workspace import WorkspaceConfigurationError
 from services.auth.jwt_handler import JWTHandler
 from services.gateway.broadcast import BroadcastPolicy
 from services.gateway.server import HostGatewayServer
@@ -348,6 +349,9 @@ def serve(
     except ToolConfigurationError as exc:
         click.echo(f"❌ 工具配置错误: {exc}", err=True)
         raise SystemExit(1) from exc
+    except WorkspaceConfigurationError as exc:
+        click.echo(f"❌ 工作区初始化失败: {exc}", err=True)
+        raise SystemExit(1) from exc
     except KeyboardInterrupt:
         click.echo("\n已停止。")
     finally:
@@ -435,6 +439,26 @@ def info() -> None:
     click.echo(
         "  动态 JS 工具: "
         + ("、".join(dynamic_enabled) if dynamic_enabled else "未启用")
+    )
+    workspace = settings.agent.workspace
+    workspace_tool_names = {
+        "workspace_lock",
+        "workspace_unlock",
+        "workspace_status",
+    }
+    workspace_enabled = [
+        spec.name for spec in tools.enabled if spec.name in workspace_tool_names
+    ]
+    click.echo(f"工作区: {'已启用' if workspace.enabled else '未启用'}")
+    click.echo(f"  根目录: {workspace.root_dir}")
+    click.echo(f"  写锁租约: {workspace.lock_lease_seconds:g} 秒")
+    click.echo(
+        "  文件工具: "
+        + ("8 个（仅管理员）" if workspace.enabled else "未启用")
+    )
+    click.echo(
+        "  工作区工具: "
+        + ("、".join(workspace_enabled) if workspace_enabled else "未启用")
     )
     compaction = settings.agent.compaction
     click.echo(
