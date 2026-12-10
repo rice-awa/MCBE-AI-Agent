@@ -26,6 +26,7 @@ from services.agent.contracts import (
     CommandStatus,
     DynamicCodeStatus,
 )
+from services.agent.dynamic_js.guards import GuardRulesError
 from services.gateway.business import HostBusiness
 from services.gateway.dynamic_code import V2DynamicCodeGateway
 from services.gateway.events import EventBusRegistry
@@ -382,6 +383,7 @@ async def test_subscribe_forces_the_player_owner(tmp_path: Path) -> None:
         "active": True,
     }
     assert bridge.calls[0][2]["owner"] == "player:Admin"
+    assert bridge.calls[0][2]["max_subscriptions"] == 32
     [line] = _audit(audit_path)
     assert line["kind"] == "subscribe"
     assert line["grants"] == ["world_write"]
@@ -467,6 +469,56 @@ async def test_unsubscribe_removes_an_owned_entry(tmp_path: Path) -> None:
         "eval_registry",
         "eval_unsubscribe",
     ]
+    assert bridge.calls[1][2] == {"key": "demo", "owner": "player:Admin"}
+
+
+@pytest.mark.asyncio
+async def test_another_admin_cannot_unsubscribe_someone_elses_key(
+    tmp_path: Path,
+) -> None:
+    bridge = FakeBridge()
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_registry":
+            return {
+                "result": {
+                    "ok": True,
+                    "entries": [
+                        {
+                            "key": "demo",
+                            "signal": "s",
+                            "owner": "player:Admin",
+                            "hits": 1,
+                        }
+                    ],
+                }
+            }
+        return {"result": {"ok": True, "key": "demo", "removed": True}}
+
+    bridge.handler = handler
+    settings = Settings.model_validate(
+        {
+            "auth": {"admins": ["Admin", "Bob"]},
+            "agent": {
+                "dynamic_js": {
+                    "enabled": True,
+                    "guards_file": str(GUARDS_FILE),
+                    "audit_file": str(audit_path),
+                }
+            },
+        }
+    )
+    gateway = V2DynamicCodeGateway(bridge, settings)
+
+    outcome = await gateway.unsubscribe(uuid4(), "Bob", key="demo")
+
+    assert outcome.status is DynamicCodeStatus.REJECTED
+    assert outcome.reason == "NOT_FOUND"
+    assert [call[1] for call in bridge.calls] == ["eval_registry"]
+    [line] = _audit(audit_path)
+    assert line["kind"] == "unsubscribe"
+    assert line["reason"] == "NOT_FOUND"
 
 
 @pytest.mark.asyncio
@@ -719,3 +771,65 @@ async def test_host_command_request_reports_an_unbound_world() -> None:
 
     assert result["ok"] is False
     assert result["reason"] == "UNAVAILABLE"
+
+
+# ---------------------------------------------------------------------------
+# Startup validation (independent of the enabled switch)
+# ---------------------------------------------------------------------------
+
+
+def test_gateway_requires_the_guards_file_even_when_disabled(tmp_path: Path) -> None:
+    settings = Settings.model_validate(
+        {
+            "agent": {
+                "dynamic_js": {
+                    "enabled": False,
+                    "guards_file": str(tmp_path / "missing-guards.json"),
+                    "audit_file": str(tmp_path / "audit.jsonl"),
+                }
+            }
+        }
+    )
+
+    with pytest.raises(GuardRulesError, match="missing-guards.json"):
+        V2DynamicCodeGateway(FakeBridge(), settings)
+
+
+def test_gateway_rejects_a_malformed_guards_file_even_when_disabled(
+    tmp_path: Path,
+) -> None:
+    broken = tmp_path / "guards.json"
+    broken.write_text("{not json", encoding="utf-8")
+    settings = Settings.model_validate(
+        {
+            "agent": {
+                "dynamic_js": {
+                    "enabled": False,
+                    "guards_file": str(broken),
+                    "audit_file": str(tmp_path / "audit.jsonl"),
+                }
+            }
+        }
+    )
+
+    with pytest.raises(GuardRulesError, match="valid JSON"):
+        V2DynamicCodeGateway(FakeBridge(), settings)
+
+
+def test_gateway_requires_the_audit_parent_even_when_disabled(
+    tmp_path: Path,
+) -> None:
+    settings = Settings.model_validate(
+        {
+            "agent": {
+                "dynamic_js": {
+                    "enabled": False,
+                    "guards_file": str(GUARDS_FILE),
+                    "audit_file": str(tmp_path / "missing" / "audit.jsonl"),
+                }
+            }
+        }
+    )
+
+    with pytest.raises(ValueError, match="parent directory"):
+        V2DynamicCodeGateway(FakeBridge(), settings)

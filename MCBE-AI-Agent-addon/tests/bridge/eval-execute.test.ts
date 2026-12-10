@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { __resetMinecraftServerMock, __setMockPlayers, world } from "@minecraft/server";
+import { __resetMinecraftServerMock, __setMockPlayers, system, world } from "@minecraft/server";
+import { V2RequestCancellation } from "../../../mcbe-ws-sdk/addon/scripts/bridge/capabilityRegistry";
 import { utf8ByteLength } from "../../../mcbe-ws-sdk/addon/scripts/bridge/chunking";
 
 import {
@@ -168,6 +169,37 @@ describe("eval_execute", () => {
     });
 
     expect(handleEvalCancel({ id: "req-cancel" })).toEqual({ ok: true, cancelled: true });
+    release({ result: { ok: true } });
+    await expect(run).resolves.toMatchObject({ ok: false, reason: "CANCELLED" });
+  });
+
+  it("cancels through context.cancellation.onCancel and clears timers", async () => {
+    const cancellation = new V2RequestCancellation();
+    const clearRun = vi.spyOn(system, "clearRun");
+    let release!: (value: unknown) => void;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const request = vi.fn(() => pending);
+    const context = {
+      ...(makeContext(request) as unknown as Record<string, unknown>),
+      cancellation,
+    } as unknown as CapabilityContext;
+
+    const run = handleEvalExecute(
+      {
+        code: 'ctx.after(5, () => {}); await ctx.cmd("say hi"); return 1;',
+        grants: ["command"],
+        request_id: "req-sdk-cancel",
+      },
+      context
+    );
+    await waitFor(() => {
+      if (request.mock.calls.length === 0) throw new Error("execution is not awaiting the command");
+    });
+
+    cancellation.cancel();
+    expect(clearRun).toHaveBeenCalled();
     release({ result: { ok: true } });
     await expect(run).resolves.toMatchObject({ ok: false, reason: "CANCELLED" });
   });

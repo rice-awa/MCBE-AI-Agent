@@ -120,11 +120,16 @@ class V2DynamicCodeGateway:
         self._bridge = bridge
         self._settings = settings
         self._config = settings.agent.dynamic_js
-        self._rules: GuardRules | None = (
-            load_guard_rules(self._config.guards_file)
-            if self._config.enabled
-            else None
-        )
+        # Both paths are deployment assets, not runtime feature toggles: a
+        # missing guards file or audit directory must stop ``serve`` whether
+        # dynamic JS is enabled or not.
+        self._rules: GuardRules = load_guard_rules(self._config.guards_file)
+        audit_parent = Path(self._config.audit_file).parent
+        if not audit_parent.is_dir():
+            raise ValueError(
+                "agent.dynamic_js.audit_file parent directory does not exist: "
+                f"{audit_parent}"
+            )
         self._cancel_watchers: set[asyncio.Task[None]] = set()
 
     # -- public capabilities --------------------------------------------------
@@ -213,6 +218,7 @@ class V2DynamicCodeGateway:
             "signal": signal,
             "code": code,
             "owner": _owner(player_name),
+            "max_subscriptions": self._config.max_subscriptions,
         }
         result, outcome = await self._call(
             connection_id,
@@ -298,7 +304,7 @@ class V2DynamicCodeGateway:
             connection_id,
             player_name,
             method="eval_unsubscribe",
-            params={"key": key},
+            params={"key": key, "owner": _owner(player_name)},
             kind="unsubscribe",
             code="",
             mode="",
@@ -414,7 +420,7 @@ class V2DynamicCodeGateway:
             )
 
         rules = self._rules
-        if code and rules is not None:
+        if code:
             violation = check_code(code, rules)
             if violation is not None:
                 await self._audit_rejection(

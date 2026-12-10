@@ -8,10 +8,11 @@ regular expression over the source would reject harmless text such as
 ``"while (true)"`` or a comment.
 
 ``while`` / ``do`` are rejected only in statement position: a property access
-(``obj.while``) and an object-literal key (``{ do: 1 }``) are allowed.  ``for``
-is rejected unless the parenthesised header contains a top-level ``of`` /
-``in``, which keeps ``for (const x of xs)`` while rejecting ``for (;;)`` and
-``for (let i = 0; ...)``.
+(``obj.while``) and an object-literal key (``{ do: 1 }``) are allowed, where a
+key means the keyword is immediately followed by ``:`` and preceded by ``{`` or
+``,``.  ``for`` is rejected unless the parenthesised header contains a top-level
+``of`` / ``in``, which keeps ``for (const x of xs)`` while rejecting ``for (;;)``
+and ``for (let i = 0; ...)``.
 """
 
 from __future__ import annotations
@@ -363,7 +364,14 @@ def _is_member_or_key(tokens: tuple[_Token, ...], index: int) -> bool:
     following = tokens[index + 1] if index + 1 < len(tokens) else None
     if previous is not None and previous.kind == "punct" and previous.value == ".":
         return True
-    return following is not None and following.kind == "punct" and following.value == ":"
+    return (
+        previous is not None
+        and previous.kind == "punct"
+        and previous.value in {"{", ","}
+        and following is not None
+        and following.kind == "punct"
+        and following.value == ":"
+    )
 
 
 def _for_header_allows(tokens: tuple[_Token, ...], index: int) -> bool:

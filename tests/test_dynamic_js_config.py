@@ -51,7 +51,7 @@ def test_defaults_are_disabled_and_bounded() -> None:
     "overrides",
     [
         {"max_code_bytes": 0},
-        {"max_code_bytes": 65537},
+        {"max_code_bytes": 16385},
         {"timeout_ms": 0},
         {"timeout_ms": 99},
         {"timeout_ms": 3001},
