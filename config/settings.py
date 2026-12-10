@@ -768,7 +768,9 @@ class LogfireConfig(BaseModel):
 class AuthConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    jwt_secret: str = Field(default="change-me-in-production", repr=False)
+    jwt_secret: str = Field(
+        default="change-me-to-a-random-32-byte-secret", repr=False
+    )
     jwt_expiration: int = 1800
     jwt_algorithm: str = "HS256"
     default_password: str = Field(default="123456", repr=False)

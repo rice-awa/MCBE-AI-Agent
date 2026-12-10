@@ -123,10 +123,14 @@ python cli.py init
 先编辑 `.env`：
 
 ```env
-SECRET_KEY=your-secret-key
+SECRET_KEY=<至少 32 字节随机串，python cli.py init 已自动生成>
 WEBSOCKET_PASSWORD=your-password
 DEEPSEEK_API_KEY=your-api-key-here
 ```
+
+`SECRET_KEY` 用于签发 JWT，不能留空或使用示例值：`python cli.py init` 会自动生成，
+手动创建时可用 `python -c "import secrets; print(secrets.token_urlsafe(48))"` 生成。
+更换密钥会让所有已签发的登录令牌失效，玩家需要重新 `#登录`。
 
 再按需编辑 `config.json` 的 `providers`：
 

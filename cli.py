@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
 import shutil
 import signal
 import threading
@@ -27,6 +28,14 @@ from services.gateway.broadcast import BroadcastPolicy
 from services.gateway.server import HostGatewayServer
 
 logger = get_logger(__name__)
+
+_KNOWN_WEAK_JWT_SECRETS = frozenset(
+    {
+        "change-me-in-production",
+        "change-me-to-a-random-32-byte-secret",
+        "your-secret-key",
+    }
+)
 
 
 class Application:
@@ -103,6 +112,20 @@ def cli() -> None:
     """MCBE AI Agent 命令行。"""
 
 
+def _write_generated_secret(path: Path) -> None:
+    """把 .env 中的 SECRET_KEY 占位符替换为随机密钥。"""
+
+    generated = f"SECRET_KEY={secrets.token_urlsafe(48)}\n"
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if line.startswith("SECRET_KEY="):
+            lines[index] = generated
+            break
+    else:
+        lines.append(generated)
+    path.write_text("".join(lines), encoding="utf-8")
+
+
 @cli.command()
 def init() -> None:
     """从示例生成 config.json 与 .env（不会覆盖已存在的文件）。"""
@@ -126,7 +149,8 @@ def init() -> None:
         click.echo(f"⚠️  {DOTENV_FILE} 已存在，跳过。")
     else:
         shutil.copyfile(env_example, DOTENV_FILE)
-        click.echo(f"✅ 已生成 {DOTENV_FILE}")
+        _write_generated_secret(DOTENV_FILE)
+        click.echo(f"✅ 已生成 {DOTENV_FILE}（SECRET_KEY 已随机生成）")
 
     click.echo(
         "下一步：在 .env 填入至少一个 API Key（不填也能启动，只是对应实例不可用），"
@@ -156,6 +180,26 @@ def _echo_missing_provider_keys(settings: Settings) -> None:
         "   填好对应变量后这些实例才可用；服务会继续启动。",
         err=True,
     )
+
+
+def _echo_weak_jwt_secret(settings: Settings) -> None:
+    """JWT 密钥过短或仍是模板占位符时给出可操作警告。"""
+
+    secret = settings.jwt_secret
+    length = len(secret.encode())
+    if length >= 32 and secret not in _KNOWN_WEAK_JWT_SECRETS:
+        return
+    click.echo(
+        f"⚠️  JWT 签名密钥不安全（当前 {length} 字节，HS256 建议至少 32 字节，"
+        "且不要使用模板默认值）。",
+        err=True,
+    )
+    click.echo(
+        '   生成随机密钥：python -c "import secrets; '
+        'print(secrets.token_urlsafe(48))"，写入 .env 的 SECRET_KEY。',
+        err=True,
+    )
+    click.echo("   更换密钥后，已登录玩家需要重新 #登录。", err=True)
 
 
 def _start_audit_viewer(settings: Settings, *, port: int = 8765) -> tuple[Any, Any]:
@@ -242,6 +286,7 @@ def serve(
         settings.dev_mode = True
 
     _echo_missing_provider_keys(settings)
+    _echo_weak_jwt_secret(settings)
 
     os.environ.setdefault("LOG_LEVEL", settings.logging.level)
     setup_logging(
@@ -287,6 +332,7 @@ def info() -> None:
     except (FileNotFoundError, ValueError) as exc:
         click.echo(f"❌ 配置加载失败: {exc}", err=True)
         raise SystemExit(1) from exc
+    _echo_weak_jwt_secret(settings)
     click.echo(f"版本: {__version__}")
     click.echo(f"服务器地址: {settings.host}:{settings.port}")
     click.echo(f"默认 provider: {settings.default_provider}")
