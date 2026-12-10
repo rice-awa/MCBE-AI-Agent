@@ -7,8 +7,9 @@ Addon 的 TypeScript 代码见 [`../addon/index.md`](../addon/index.md)，Python
 之间的共同约束见 [`../guides/cross-layer-thinking-guide.md`](../guides/cross-layer-thinking-guide.md)。
 
 架构为 MCBEWS/2 传输层与 Pydantic AI Agent 内核。旧 MCBEWS/1、Runtime Harness、审批、
-写世界工具、模板/变量、MCP、Trace 已删除，不提供兼容分支；Wiki 检索工具已回归，工具定义
-集中在 `services/agent/tools/` 包并由工具管理器统一注册。
+写世界工具、模板/变量、Trace、旧 MCP 运行时已删除，不提供兼容分支；内置只读 `sapi_docs`
+MCP 与 `skills/dynamic-js` Agent Skill 已接入，Wiki 检索工具已回归，工具定义集中在
+`services/agent/tools/` 包并由工具管理器统一注册。
 
 ## 开发前检查
 

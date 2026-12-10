@@ -29,6 +29,8 @@ def _example(tmp_path: Path) -> dict:
             "context_window": 128000,
         },
     }
+    # 离线测试不联网：info 的 MCP 探测显式关闭。
+    data.setdefault("agent", {})["mcp"] = {"enabled": False}
     (tmp_path / "config.json").write_text(
         json.dumps(data, ensure_ascii=False), encoding="utf-8"
     )

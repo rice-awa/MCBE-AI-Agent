@@ -12,8 +12,10 @@ MCBE AI Agent 是一个 Minecraft Bedrock Edition AI 聊天机器人服务器，
 - **主要依赖**: click, httpx, httpx2, PyJWT, structlog, websockets
 
 架构由 MCBEWS/2 传输层与 Pydantic AI Agent 内核组成。旧 MCBEWS/1、Runtime Harness、
-独立审批流、写世界工具、模板/变量、MCP、Trace 均已删除，不提供兼容层；Wiki 检索工具已回归，
-新增能力按现有工具与业务方法契约扩展。
+独立审批流、写世界工具、模板/变量、Trace、旧的 MCP 运行时均已删除，不提供兼容层；
+内置只读 `sapi_docs` MCP（默认 `https://sapi.dogelake.cn/mcp`）与随仓库发布的
+`skills/dynamic-js` Agent Skill 已接入，Wiki 检索工具也已回归，新增能力按现有工具与
+业务方法契约扩展。
 
 聊天由 `AI <内容>` / `AI 聊天 <内容>` 或消息中的 `@ai` / `＠ai` 触发；普通聊天不送 AI。
 认证按玩家名持久化（JWT + `storage.tokens_file`），每次新连接从空会话开始，成功轮次以
@@ -93,6 +95,15 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   Code Mode 等有副作用或高权限能力必须先设计审批、超时与失败语义，不能作为普通工具直接
   暴露。动态 JS 是唯一的例外：默认关闭、仅管理员可用、不设逐次审批，靠管理员门禁 +
   准入 guards + `host.command.request` 的 denylist 控制。
+- MCP 是只读查询能力，不是聊天主链路：`services/agent/mcp.py` 用 pydantic-ai
+  `MCPToolset` 逐 server 构造（HTTP streamable 或 stdio），启动时带超时探测，失败只跳过
+  该 server 并记 warning；运行期连接失败降级为本轮无 MCP 工具，`AI 你好` 等聊天不受影响。
+  关闭 `agent.mcp.enabled` 时不构造 client、不发连接、不显示任何 MCP 工具。MCP 工具名与
+  `TOOL_REGISTRY` 冲突时启动失败并指出名称。
+- Agent Skill 随仓库发布在 `skills/dynamic-js/SKILL.md`，由
+  `pydantic_ai_harness.skills.Skills` 以 deferred capability 接入：系统提示只出现名称与
+  描述，正文按需加载，不常驻上下文。Skill 解析失败（缺 `description`、YAML 非法、目录
+  缺失）在 `serve` 监听前失败；`python cli.py info` 显示已加载的 Skill。
 - `agent.enabled_tools` / `agent.disabled_tools` 是配置期开关（改 `config.json` 后重启）：
   `enabled_tools` 存在时以它为准；未知工具名在启动阶段失败并指出字段与工具名；被禁用的
   工具会向系统提示词追加一行"本次未启用"说明，该字符串仍同时用于 Agent 构造与上下文预算。
@@ -183,6 +194,9 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `services/agent/dynamic_js/guards.py` | 动态 JS 准入规则：共享规则文件加载与 Python tokenizer |
 | `services/agent/command_policy.py` | 宿主命令 denylist 解析与检查 |
 | `services/agent/wiki.py` | Wiki HTTP 客户端与不可用占位实现 |
+| `services/agent/mcp.py` | MCPToolset 构造、有界启动探测、运行期降级与工具名冲突检查 |
+| `services/agent/skills.py` | `Skills` 接入：仓库内 `skills/`、仓库根 workspace 与启动解析 |
+| `skills/dynamic-js/SKILL.md` | 动态 JS Agent Skill：SAPI 查询顺序、硬约束与 guards 示例 |
 | `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表/历史读取 |
 | `services/agent/contracts.py` | `SnapshotGateway` / `WorldGateway` / `DynamicCodeGateway` 协议与对应晚绑定 Binding |
 | `MCBE-AI-Agent-addon/` | 行为包 + 资源包（直接引用同 tag SDK TS 源） |
@@ -273,6 +287,14 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
   模型请求；`agent.thinking_summary` 默认 `null`，显式 `true` 才请求可读思考摘要。
 - `agent.wiki_base_url` / `agent.wiki_timeout_seconds` / `agent.wiki_max_chars`：Wiki 检索
   服务地址、超时与单页返回字符上限；Wiki 不可用时工具返回 `unavailable`，不影响聊天。
+- `agent.mcp`：`{"enabled": true, "servers": [...]}`。每个 server 有唯一的 `name`
+  （作为 `MCPToolset` 的 `id`）、`transport`（`http` / `stdio`）、`enabled` 与
+  `timeout_seconds`；`http` 必须有 `url`，`stdio` 必须有 `command`，两种 transport
+  的字段互斥，混用或缺失在启动边界失败。默认内置 `sapi_docs` HTTP server 指向
+  `https://sapi.dogelake.cn/mcp`，只读查询 SAPI，可追加 stdio server。关闭
+  `enabled` 或单个 server 时不构造 client、零网络请求。`serve` 启动时逐个探测并在日志
+  记录状态；`python cli.py info` 会联网探测并显示每个 server 的 name / transport /
+  状态 / 工具名。
 - `agent.command_denylist`：宿主命令 denylist，默认只拦截基岩版服务器与权限管理命令
   （`stop` / `reload` / `kick` / `op` / `deop` / `permission` / `allowlist` /
   `whitelist`）；大小写不敏感，前导 `/` 会被忽略，命中时不发送请求。基岩版没有

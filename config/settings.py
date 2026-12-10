@@ -462,6 +462,132 @@ class DynamicJsConfig(BaseModel):
         return self
 
 
+class McpServerConfig(BaseModel):
+    """一个 MCP server：HTTP（streamable）或 stdio。
+
+    两种 transport 的字段互斥：``http`` 必须有 ``url``，不得带 ``command`` /
+    ``args`` / ``env`` / ``cwd``；``stdio`` 必须有 ``command``，不得带 ``url``。
+    缺字段或混用字段在启动边界失败，避免配置看起来生效但实际没连上。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    transport: Literal["http", "stdio"] = "http"
+    enabled: bool = True
+    url: str | None = None
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+    cwd: str | None = None
+    timeout_seconds: float = Field(default=10.0, gt=0)
+
+    @field_validator("name", "command", "url", "cwd", mode="before")
+    @classmethod
+    def _normalize_text(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("must be a string")
+        return value.strip()
+
+    @field_validator("name", "command", "url", "cwd")
+    @classmethod
+    def _non_blank_text(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _strict_bool(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("must be a boolean")
+        return value
+
+    @field_validator("env")
+    @classmethod
+    def _env_values_are_strings(cls, value: dict[str, str]) -> dict[str, str]:
+        for key, item in value.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("env keys must be non-empty strings")
+            if not isinstance(item, str):
+                raise ValueError("env values must be strings")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_transport_fields(self) -> McpServerConfig:
+        if self.name is None or not self.name.strip():
+            raise ValueError("agent.mcp.servers[].name must not be blank")
+        if self.transport == "http":
+            if self.url is None:
+                raise ValueError(
+                    "agent.mcp server with transport='http' requires 'url'"
+                )
+            if not self.url.startswith(("http://", "https://")):
+                raise ValueError(
+                    "agent.mcp server 'url' must start with http:// or https://"
+                )
+            if self.command is not None or self.args or self.env or self.cwd:
+                raise ValueError(
+                    "agent.mcp server with transport='http' must not set "
+                    "command/args/env/cwd"
+                )
+        else:
+            if self.command is None:
+                raise ValueError(
+                    "agent.mcp server with transport='stdio' requires 'command'"
+                )
+            if self.url is not None:
+                raise ValueError(
+                    "agent.mcp server with transport='stdio' must not set 'url'"
+                )
+        return self
+
+
+def _default_mcp_servers() -> list[McpServerConfig]:
+    """内置只读 SAPI 文档 MCP；关闭 ``agent.mcp.enabled`` 时零网络请求。"""
+
+    return [
+        McpServerConfig(
+            name="sapi_docs",
+            transport="http",
+            enabled=True,
+            url="https://sapi.dogelake.cn/mcp",
+            timeout_seconds=10.0,
+        )
+    ]
+
+
+class McpConfig(BaseModel):
+    """MCP 接入配置（只读查询；不提供写入能力）。
+
+    ``enabled`` 为 ``false`` 时不构造 client、不发起连接、不显示任何 MCP 工具。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    servers: list[McpServerConfig] = Field(default_factory=_default_mcp_servers)
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _strict_bool(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("must be a boolean")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_unique_names(self) -> McpConfig:
+        names = [server.name for server in self.servers]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ValueError(
+                "agent.mcp.servers names must be unique: " + ", ".join(duplicates)
+            )
+        return self
+
+
 class AgentConfig(BaseModel):
     """Agent 的运行配置。"""
 
@@ -488,6 +614,7 @@ class AgentConfig(BaseModel):
     wiki_base_url: str = "https://mcwiki.rice-awa.top"
     wiki_timeout_seconds: float = Field(default=10.0, gt=0)
     wiki_max_chars: int = Field(default=8000, ge=500)
+    mcp: McpConfig = Field(default_factory=McpConfig)
     dynamic_js: DynamicJsConfig = Field(default_factory=DynamicJsConfig)
     command_denylist: list[str] = Field(
         default_factory=lambda: list(DEFAULT_COMMAND_DENYLIST)

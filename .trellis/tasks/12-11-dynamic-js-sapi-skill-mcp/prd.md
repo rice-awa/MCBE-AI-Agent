@@ -9,7 +9,7 @@
 ## 已确认约束
 
 - MCP 复用 pydantic-ai V2 的 `MCPToolset`（streamable HTTP 与 stdio 两种 transport），不自造 JSON-RPC 客户端。
-- Skill 复用 `pydantic_ai_harness.skills.Skills`（延迟加载、`list_skills` / `load_skill`），不自造技能加载器。
+- Skill 复用 `pydantic_ai_harness.skills.Skills`（延迟加载；operator 权限下模型通过 `load_capability` 加载），不自造技能加载器。
 - 内置 MCP 默认 `https://sapi.dogelake.cn/mcp`（HTTP）；配置同时支持用户追加 `stdio` server（`command` / `args` / `env` / `cwd`），两类 transport 共用同一份接入与探测逻辑。
 - Skill 随仓库发布，目录 `skills/dynamic-js/SKILL.md`；内容必须包含：前置条件、查询 SAPI 的顺序、`execute_js` / `subscribe_js` 的硬约束、至少 4 个通过 guards 的示例。
 - 依赖真实 API Key 做一次端到端冒烟：真实模型 → MCP 查询 → `execute_js` → 设备回包。
@@ -45,7 +45,7 @@
   - 订阅：key 幂等、上限 32、只支持 `afterEvents`、回调异常被吞、playerLeave 清理、`/reload` 后失效。
   - 失败语义：`UNKNOWN` 表示可能已执行，不要自动重试有副作用的代码。
   - 至少 4 个示例：读取玩家位置/维度、生成实体、放置方块、订阅 `world.afterEvents.playerSpawn`；示例必须通过共享 guards。
-- 通过 `Skills(directories=["skills"], workspace=LocalWorkspaceBackend(<repo>))` 接入；Skill 正文不常驻系统提示，由模型按需 `load_skill`。
+- 通过 `Skills(directories=["skills"], workspace=LocalWorkspaceBackend(<repo>))` 接入；Skill 正文不常驻系统提示，由模型按需通过 `load_capability` 加载。
 
 ### R3 提示词与工具协同
 
@@ -71,7 +71,7 @@
 
 - [ ] `agent.mcp.enabled=false` 时无 MCP 连接、无 MCP 工具、`info` 显示关闭。
 - [ ] 默认配置下 `info` 显示 sapi-docs 地址与探测结果；探测失败不影响 Host 启动。
-- [ ] `skills/dynamic-js/SKILL.md` 可被 `Skills` 解析；`list_skills` 能看到，`load_skill` 能读到正文。
+- [ ] `skills/dynamic-js/SKILL.md` 可被 `Skills` 解析；`load_capability` 能列出并读到正文。
 - [ ] Skill 中所有代码示例通过 Host/Addon 共享 guards（pytest 逐条断言）。
 - [ ] 离线测试覆盖配置、MCP 开关、Skill 解析、工具名冲突；不请求真实网络。
 - [ ] 真实 API 冒烟完成并留证据；未实测项明确标注。

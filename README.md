@@ -6,8 +6,9 @@ MCBEWS/2 线协议、连接与 LLM 完全解耦、多人会话隔离、四协议
 Pydantic AI Agent 内核。
 
 > **升级提示（2026-11 重构）**：本项目已移除 MCBEWS/1、Runtime Harness、工具审批、写世界
-> 能力、模板/变量、MCP、Trace 与原生 Ollama；Wiki 检索工具在之后的迭代中已回归（见下文
-> 「Agent 内核」的工具集）。旧 `config.json` 的扁平 provider 字段
+> 能力、模板/变量、Trace、旧 MCP 运行时与原生 Ollama；Wiki 检索工具在之后的迭代中已回归，
+> 内置只读 `sapi_docs` MCP 与 `skills/dynamic-js` Agent Skill 也已接入（见下文
+> 「Agent 内核」）。旧 `config.json` 的扁平 provider 字段
 > **不再兼容**，必须按本 README 的 `providers` 实例格式重写；`data/` 下旧对话历史不会被读取
 > 或迁移。升级前请自行备份 `config.json`、`.env` 与 `data/`。服务端不会删除这些文件。
 >
@@ -279,8 +280,8 @@ Assistant conv list       # 别名组合同样可用
 ```
 
 `AGENT 聊天`、`AGENT 对话`、`AGENT 保存`、`AGENT 连续模式`、`AGENT 上下文`，以及
-`save` / `restore` / `delete` / `status` / `saved` 子命令都已删除；模板、变量、MCP、旧的广播动作、
-审批、`运行命令` 也不再注册。旧 `config.json` 中的这些命令条目会在启动时被忽略并记录
+`save` / `restore` / `delete` / `status` / `saved` 子命令都已删除；模板、变量、旧 MCP 命令、
+旧的广播动作、审批、`运行命令` 也不再注册。旧 `config.json` 中的这些命令条目会在启动时被忽略并记录
 告警，不会静默执行。
 
 ### 多人会话说明
@@ -362,6 +363,8 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 | `agent.max_pending_per_player` | 每玩家排队上限 | `4` |
 | `agent.wiki_base_url` / `agent.wiki_timeout_seconds` | Wiki 服务地址与请求超时 | `https://mcwiki.rice-awa.top` / `10` |
 | `agent.wiki_max_chars` | 单次 `wiki_get_page` 返回字符上限 | `8000` |
+| `agent.mcp.enabled` | MCP 总开关；关闭时零网络请求、不显示 MCP 工具 | `true` |
+| `agent.mcp.servers[]` | 每个 server 的 `name` / `transport`（`http` / `stdio`）/ `enabled` / `timeout_seconds`；`http` 用 `url`，`stdio` 用 `command` / `args` / `env` / `cwd`，字段互斥 | 内置 `sapi_docs` HTTP server |
 | `agent.command_denylist` | 宿主命令 denylist（大小写不敏感，前导 `/` 会被忽略） | 见示例 |
 | `agent.enabled_tools` | 显式启用的工具名列表；存在时以它为准，`disabled_tools` 被忽略 | `null`（全部启用） |
 | `agent.disabled_tools` | 禁用的工具名列表；未知工具名会让启动失败并指出字段 | `[]` |

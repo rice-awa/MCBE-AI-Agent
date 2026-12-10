@@ -220,6 +220,8 @@ def _example_config(tmp_path: Path, **dynamic_overrides: object) -> None:
         },
     }
     data["agent"]["dynamic_js"].update(dynamic_overrides)
+    # 离线测试不联网：info 的 MCP 探测显式关闭。
+    data["agent"]["mcp"] = {"enabled": False}
     (tmp_path / "config.json").write_text(
         json.dumps(data, ensure_ascii=False), encoding="utf-8"
     )

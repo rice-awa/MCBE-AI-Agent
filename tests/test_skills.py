@@ -1,0 +1,109 @@
+"""动态 JS Skill：解析、frontmatter、正文与共享 guards 示例校验。"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+from services.agent.dynamic_js.guards import check_code, load_guard_rules
+from services.agent.skills import (
+    REPO_ROOT,
+    SkillConfigurationError,
+    build_skills,
+    load_skill_catalog,
+)
+
+SKILL_FILE = REPO_ROOT / "skills/dynamic-js/SKILL.md"
+RULES_FILE = (
+    REPO_ROOT
+    / "MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/guards.rules.json"
+)
+
+
+def _examples() -> list[str]:
+    text = SKILL_FILE.read_text(encoding="utf-8")
+    return re.findall(r"```js\n(.*?)```", text, re.S)
+
+
+def test_skill_file_has_frontmatter_and_name() -> None:
+    text = SKILL_FILE.read_text(encoding="utf-8")
+
+    assert text.startswith("---\n")
+    assert "name: dynamic-js" in text.split("---", 2)[1]
+    assert "description:" in text.split("---", 2)[1]
+
+
+@pytest.mark.asyncio
+async def test_skills_catalog_lists_dynamic_js() -> None:
+    catalog = await load_skill_catalog(build_skills())
+
+    names = [skill.name for skill in catalog.skills]
+    assert names == ["dynamic-js"]
+    skill = catalog.skills[0]
+    assert skill.description
+    assert skill.when_to_use
+    assert skill.model_invocable is True
+    assert skill.path.endswith("skills/dynamic-js/SKILL.md")
+    assert skill.body.startswith("# dynamic-js")
+
+
+@pytest.mark.asyncio
+async def test_skill_body_covers_constraints() -> None:
+    catalog = await load_skill_catalog(build_skills())
+    body = catalog.skills[0].body
+
+    for required in (
+        "execute_js",
+        "subscribe_js",
+        "ctx.repeat",
+        "ctx.after",
+        "GUARD_REJECTED",
+        "UNKNOWN",
+        "playerLeave",
+        "sapi-docs",
+    ):
+        assert required in body
+
+
+def test_skill_has_at_least_four_examples() -> None:
+    assert len(_examples()) >= 4
+
+
+@pytest.mark.parametrize("code", _examples())
+def test_every_skill_example_passes_shared_guards(code: str) -> None:
+    rules = load_guard_rules(RULES_FILE)
+
+    violation = check_code(code, rules)
+
+    assert violation is None, violation.detail if violation else ""
+
+
+def test_build_skills_rejects_missing_directory(tmp_path: Path) -> None:
+    with pytest.raises(SkillConfigurationError, match="skills directory not found"):
+        build_skills(root=tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_invalid_skill_frontmatter_is_a_deployment_error(
+    tmp_path: Path,
+) -> None:
+    skill_dir = tmp_path / "skills" / "broken"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: broken\n---\nbody without description\n", encoding="utf-8"
+    )
+
+    skills = build_skills(root=tmp_path)
+    with pytest.raises(SkillConfigurationError, match="invalid Agent Skill.*broken"):
+        await load_skill_catalog(skills)
+
+
+@pytest.mark.asyncio
+async def test_empty_skill_directory_is_a_deployment_error(tmp_path: Path) -> None:
+    (tmp_path / "skills").mkdir()
+
+    skills = build_skills(root=tmp_path)
+    with pytest.raises(SkillConfigurationError, match="no Agent Skill"):
+        await load_skill_catalog(skills)

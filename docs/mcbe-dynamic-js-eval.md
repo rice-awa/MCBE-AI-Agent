@@ -1148,14 +1148,39 @@ P0 只要改一行 manifest，先在客户端托管世界的单人测试存档�
 ## 16. 未纳入一期但值得保留的增强
 
 - **离线 mock 预检**：用 `minecraft-server-jest` / `minecraft-vitest-mocks` 在 Node 里跑一遍生成代码，提前抓 `undefined.location` 这类错误，减少上服炸的概率。成本低，收益直接。
-- **tsc 类型预检**：把 `@minecraft/server` 的 d.ts 放进临时工程，`tsc --noEmit` 检查生成代码，能抓 API 名写错、参数类型错、用了已删除成员。每次多几百毫秒，适合 `mode:"strict"`。
+- **tsc 类型预检**：把 `@minecraft/server` 的 d.ts 放进临时工程，`tsc --noEmit` 检查生成代码，能抓 API 名写错、参数类型错、用了已删除成员。每次多几百毫秒，适合 `mode:"strict"`。（未采用；当前实现改为 MCP 查询 + Skill，见第 17 章。）
 - **订阅持久化**：把 `key/signal/code` 存 dynamic property（单条 ≤ 32767 字符），启动时重放，实现"行为跨重启存活"。
 - **BDS 扩展**：`server-net` 大代码通道（第 9 章）、`server.properties` watchdog 调参（第 11 章）、专用服务器多玩家 / 多世界；方法契约与 Host 工具不变，只替换传输与运行环境。
 - **执行器独立小包**：`capabilities` 是包级开关，拆包能把 eval 权限隔离在一个小权限面里（D5）。
 
 ---
 
-## 17. 参考
+## 17. SAPI 查询与动态 JS Skill（当前实现）
+
+早期方案考虑把 `@minecraft/server` 的 d.ts 放进临时工程做 `tsc --noEmit`，或在本地维护
+d.ts 索引。该方案没有落地，当前实现改为两条互补能力：
+
+1. **sapi-docs MCP**：`agent.mcp` 默认启用内置 `sapi_docs` HTTP server
+   （`https://sapi.dogelake.cn/mcp`），通过 pydantic-ai `MCPToolset` 接入，只读查询当前
+   游戏版本的 SAPI。模型在写代码前先用 `resolve_versions` / `get_versions` 确认版本，
+   再用 `search_docs` / `get_symbol` / `get_examples` 核对名称、签名与事件字段。
+   MCP 不可达只跳过该 server，不影响聊天与执行器。
+2. **dynamic-js Agent Skill**：`skills/dynamic-js/SKILL.md` 由
+   `pydantic_ai_harness.skills.Skills` 以 deferred capability 接入。系统提示只出现名称与
+   描述，正文在任务需要时加载；正文包含前置条件、SAPI 查询顺序、`execute_js` /
+   `subscribe_js` 的硬约束、失败语义与通过共享 guards 的示例。示例由 pytest 逐条用
+   `services/agent/dynamic_js/guards.py` 与 Addon 共享的规则文件校验，避免文档漂移。
+
+仍然成立 / 被证伪的假设：
+
+- §8.1 关于钻石没有使用行为、`itemStartUse` 不可靠的判断保留；Skill 明确要求先查 SAPI。
+- 「必须依赖本地 d.ts 才能防止 API 写错」被证伪：MCP 查询加 Skill 约束已覆盖该需求，
+  且不需要在每次执行前跑 tsc。
+- 「MCP 不可用会拖垮聊天」被证伪：启动探测失败即跳过，运行期连接失败降级为空工具集。
+
+---
+
+## 18. 参考
 
 **本仓库**
 

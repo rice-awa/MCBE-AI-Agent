@@ -87,7 +87,7 @@ skills = Skills(
 )
 ```
 
-- `Skills` 在每次 run 开始时读取 `skills/dynamic-js/SKILL.md`，向模型提供 `list_skills` / `load_skill`，正文按需加载。
+- `Skills` 在每次 run 开始时读取 `skills/dynamic-js/SKILL.md`；workspace 默认 operator 权限下，模型通过 `load_capability` 按需加载正文（`list_skills` / `load_skill` 只出现在降低权限的 skill 上）。
 - Skill 目录随仓库发布；`SKILL.md` 使用 frontmatter：`name: dynamic-js`、`description`、`when_to_use`。
 - 解析失败（缺 `description`、YAML 非法）时启动失败并指出文件；`missing_directories="skip"` 只用于可选目录，内置 `skills/` 缺失应视为配置错误。
 - 不把 Skill 正文拼进 `prompts/system.md`；系统提示只写“何时加载”。
