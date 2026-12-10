@@ -11,7 +11,9 @@
     "return xs.map((x) => x * 2);",
     "ctx.repeat(3, (i) => ctx.log(i)); return 'ok';",
     "const values = [1, 2]; for (const v of values) { ctx.log(v); } return true;",
-    "const s = `nested ${ { do: 1 }.do } value`; return s;"
+    "const s = `nested ${ { do: 1 }.do } value`; return s;",
+    "const ratio = value / /while/.test(text); return ratio;",
+    "const ratio = 2 / /do/.test(text); return ratio;"
   ],
   "rejected": [
     "while (true) {}",
@@ -31,6 +33,8 @@
     "const r = /x/; while (true) { break; }",
     "import('some-module');",
     "function f() { while (true) {} }",
-    "const f = () => { while (true) {} };"
+    "const f = () => { while (true) {} };",
+    "const e = \\u0065val; return e('1+1');",
+    "const g = \\u0067lobalThis; return g;"
   ]
 }

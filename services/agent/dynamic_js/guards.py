@@ -35,8 +35,10 @@ _NUMBER_RE = re.compile(
     r"(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)"
 )
 
-# ``/`` starts a regex literal after these tokens; otherwise it is division.
-_REGEX_PREV_PUNCT = frozenset("([{,;:=!?&|+-*%^~<>")
+# ``/`` starts a regex literal after any punctuator except a closing bracket,
+# matching the Addon tokenizer.  A plain whitelist diverges on inputs such as
+# ``value / /while/.test(text)`` where the second slash opens a regex.
+_REGEX_PREV_FORBIDDEN_PUNCT = frozenset({")", "]", "}"})
 _REGEX_PREV_KEYWORDS = frozenset(
     {
         "await",
@@ -132,6 +134,14 @@ def check_code(code: str, rules: GuardRules) -> GuardViolation | None:
     tokens = tokenize(code)
 
     for token in tokens:
+        # A backslash outside string / template / regex literals can only be an
+        # identifier escape (a Unicode-escaped spelling of eval), so reject it
+        # instead of trying to decode every banned name.
+        if token.kind == "punct" and token.value == "\\":
+            return GuardViolation(
+                reason=_GUARD_REJECTED,
+                detail="禁止使用转义序列拼写标识符",
+            )
         if token.kind == "ident" and token.value in rules.banned_identifiers:
             return GuardViolation(
                 reason=_GUARD_REJECTED,
@@ -326,7 +336,7 @@ def _regex_allowed(previous: _Token | None) -> bool:
     if previous is None:
         return True
     if previous.kind == "punct":
-        return previous.value in _REGEX_PREV_PUNCT
+        return previous.value not in _REGEX_PREV_FORBIDDEN_PUNCT
     if previous.kind == "ident":
         return previous.value in _REGEX_PREV_KEYWORDS
     return False

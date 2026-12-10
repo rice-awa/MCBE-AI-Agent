@@ -211,6 +211,12 @@ export function checkCode(source: string): GuardResult {
   const bannedKeywords = new Set(rules.banned_keywords);
 
   for (const token of tokens) {
+    // Outside string / template / regex literals a backslash can only be an
+    // identifier escape (a Unicode-escaped spelling of eval), so reject it
+    // rather than decoding every banned name.
+    if (token.type === "punct" && token.value === "\\") {
+      return { ok: false, message: "banned escape: identifier escapes are not allowed" };
+    }
     if (token.type === "ident" && bannedIdentifiers.has(token.value)) {
       return { ok: false, message: `banned identifier: ${token.value}` };
     }
