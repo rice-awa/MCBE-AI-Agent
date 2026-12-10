@@ -128,7 +128,34 @@ def init() -> None:
         shutil.copyfile(env_example, DOTENV_FILE)
         click.echo(f"✅ 已生成 {DOTENV_FILE}")
 
-    click.echo("下一步：编辑 .env 填入 API Key，然后运行 `python cli.py serve`。")
+    click.echo(
+        "下一步：在 .env 填入至少一个 API Key（不填也能启动，只是对应实例不可用），"
+        "然后运行 `python cli.py serve`。"
+    )
+
+
+def _missing_key_hint(var: str | None) -> str:
+    """把缺失凭据的变量名格式化成一句可操作提示。"""
+
+    if not var:
+        return "在 config.json 的 api_key 填写 Key，或改为 ${VAR} 引用 .env"
+    return f"在 .env 中填写 {var}"
+
+
+def _echo_missing_provider_keys(settings: Settings) -> None:
+    """启动时提示缺少 API Key 的实例；这些实例不影响服务启动。"""
+
+    missing = settings.providers.missing_api_keys()
+    if not missing:
+        return
+    detail = "、".join(
+        f"{name}（{var or '配置为空'}）" for name, var in missing.items()
+    )
+    click.echo(f"⚠️  以下 provider 实例缺少 API Key：{detail}", err=True)
+    click.echo(
+        "   填好对应变量后这些实例才可用；服务会继续启动。",
+        err=True,
+    )
 
 
 def _start_audit_viewer(settings: Settings, *, port: int = 8765) -> tuple[Any, Any]:
@@ -214,6 +241,8 @@ def serve(
     if dev:
         settings.dev_mode = True
 
+    _echo_missing_provider_keys(settings)
+
     os.environ.setdefault("LOG_LEVEL", settings.logging.level)
     setup_logging(
         settings=settings,
@@ -262,11 +291,21 @@ def info() -> None:
     click.echo(f"服务器地址: {settings.host}:{settings.port}")
     click.echo(f"默认 provider: {settings.default_provider}")
     click.echo("可用 provider 实例:")
+    missing_keys = settings.providers.missing_api_keys()
     for name in settings.providers.names():
         provider = settings.providers.get(name)
+        key_state = (
+            f" / 缺少 API Key（{missing_keys[name] or '配置为空'}）"
+            if name in missing_keys
+            else ""
+        )
         click.echo(
             f"  - {name}: {provider.protocol} / {provider.model}"
-            f" / base_url={provider.base_url or '<default>'}"
+            f" / base_url={provider.base_url or '<default>'}{key_state}"
+        )
+    if missing_keys:
+        click.echo(
+            "  提示：在 .env 填好上述变量的任意一个即可使用对应实例；服务仍可启动。"
         )
     click.echo(f"对话目录: {settings.storage.conversations_dir}")
     admins = ", ".join(settings.auth.admins)
@@ -320,6 +359,13 @@ def test_provider(provider_name: str | None) -> None:
     except KeyError as exc:
         click.echo(f"❌ {exc}", err=True)
         raise SystemExit(1) from exc
+    missing = settings.providers.missing_api_keys()
+    if name in missing:
+        click.echo(
+            f"❌ {name} 缺少 API Key：请{_missing_key_hint(missing[name])}。",
+            err=True,
+        )
+        raise SystemExit(1)
 
     async def _check() -> None:
         from pydantic_ai import Agent

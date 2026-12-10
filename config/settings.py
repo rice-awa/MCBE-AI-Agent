@@ -50,7 +50,14 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
 PROTOCOLS = (
     "openai-chat-completions",
@@ -152,6 +159,46 @@ def _resolve_env_refs(value: Any, env: dict[str, str], path: str = "") -> Any:
     return _ENV_REF_PATTERN.sub(replace, value)
 
 
+def _provider_api_key_var(value: Any) -> str | None:
+    """``api_key`` 整串就是一个 ``${VAR}`` 时返回变量名。"""
+
+    if not isinstance(value, str):
+        return None
+    match = _ENV_REF_PATTERN.fullmatch(value.strip())
+    return match.group(1) if match is not None else None
+
+
+def _drop_blank_provider_keys(
+    raw: dict[str, Any], env: dict[str, str]
+) -> dict[str, str | None]:
+    """把解析不出值的 provider ``api_key`` 降级为 ``None``，返回实例 → 变量名。
+
+    只有 ``providers.<name>.api_key`` 才放宽：整串是 ``${VAR}`` 且变量缺失或为空，
+    或配置里直接写成空字符串时，只让该实例暂不可用并给出警告，不阻塞启动。返回值是
+    实例名 → 需要填写的环境变量名，配置本身为空时为 ``None``。其他位置的 ``${VAR}``
+    （``auth`` 的密钥与密码等）仍由 ``_resolve_env_refs`` 严格解析，缺失必须失败。
+    """
+
+    providers = raw.get("providers")
+    if not isinstance(providers, dict):
+        return {}
+    missing: dict[str, str | None] = {}
+    for name, instance in providers.items():
+        if name == "default" or not isinstance(instance, dict):
+            continue
+        value = instance.get("api_key")
+        if isinstance(value, str) and not value.strip():
+            instance["api_key"] = None
+            missing[str(name)] = None
+            continue
+        env_name = _provider_api_key_var(value)
+        if env_name is None or env.get(env_name):
+            continue
+        instance["api_key"] = None
+        missing[str(name)] = env_name
+    return missing
+
+
 # ---------------------------------------------------------------------------
 # Provider 配置
 # ---------------------------------------------------------------------------
@@ -212,6 +259,8 @@ class ProvidersConfig(BaseModel):
 
     default: str = "main"
     instances: dict[str, ProviderConfig] = Field(default_factory=dict)
+    # 由 ``load_settings`` 注入：实例名 → 缺失（或为空）的 API Key 环境变量名。
+    _missing_api_keys: dict[str, str | None] = PrivateAttr(default_factory=dict)
 
     @model_validator(mode="before")
     @classmethod
@@ -247,6 +296,16 @@ class ProvidersConfig(BaseModel):
 
     def names(self) -> list[str]:
         return list(self.instances)
+
+    def record_missing_api_keys(self, missing: dict[str, str | None]) -> None:
+        """加载期记录：实例名 → 解析不到值的环境变量名（配置为空时为 ``None``）。"""
+
+        self._missing_api_keys = dict(missing)
+
+    def missing_api_keys(self) -> dict[str, str | None]:
+        """缺少 API Key 的实例 → 需要填写的环境变量名；可用于启动警告。"""
+
+        return dict(self._missing_api_keys)
 
 
 def _default_providers() -> ProvidersConfig:
@@ -826,7 +885,12 @@ class Settings(BaseModel):
 
 
 def load_settings(path: Path = CONFIG_FILE) -> Settings:
-    """读取并校验 ``config.json``；``${VAR}`` 从 ``.env`` / 环境变量解析。"""
+    """读取并校验 ``config.json``；``${VAR}`` 从 ``.env`` / 环境变量解析。
+
+    provider 的 ``api_key`` 引用到空值（缺失或空字符串）时不阻塞启动：该实例的
+    ``api_key`` 为 ``None``，并通过 ``providers.missing_api_keys()`` 暴露，供 CLI
+    警告与 ``test-provider`` 提示。其他位置的 ``${VAR}`` 仍然严格解析。
+    """
 
     if not path.exists():
         raise FileNotFoundError(
@@ -836,21 +900,25 @@ def load_settings(path: Path = CONFIG_FILE) -> Settings:
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("config.json root must be an object")
+    env = _secret_environment()
+    missing_keys = _drop_blank_provider_keys(raw, env)
     try:
-        resolved = _resolve_env_refs(raw, _secret_environment())
-        return Settings.model_validate(resolved)
+        resolved = _resolve_env_refs(raw, env)
+        settings = Settings.model_validate(resolved)
     except Exception as exc:
         raise ValueError(
-            "config.json is invalid. The new provider shape is:\n"
-            '  "providers": {"default": "main", "main": {"protocol": '
-            '"openai-chat-completions", "model": "...", "api_key": "${OPENAI_API_KEY}", '
-            '"base_url": null, "timeout": 60, "context_window": 128000}}\n'
-            "In-game commands now use the hierarchical "
-            '"minecraft.command_tree" (nodes with "aliases" / "type" / '
-            '"children") plus "minecraft.chat_mentions"; the flat '
-            '"minecraft.commands" form is no longer accepted.\n'
-            f"Underlying error: {exc}"
+            "config.json is invalid:\n"
+            f"  {exc}\n"
+            "提示：\"providers\" 每个实例都要显式声明 \"protocol\"，例如\n"
+            '  "main": {"protocol": "openai-chat-completions", "model": "...", '
+            '"api_key": "${OPENAI_API_KEY}", "base_url": null, "timeout": 60, '
+            '"context_window": 128000}\n'
+            "游戏内命令使用层级 \"minecraft.command_tree\"（节点含 "
+            "\"aliases\" / \"type\" / \"children\"）加 \"minecraft.chat_mentions\"，"
+            "旧的扁平 \"minecraft.commands\" 不再接受。"
         ) from exc
+    settings.providers.record_missing_api_keys(missing_keys)
+    return settings
 
 
 @lru_cache

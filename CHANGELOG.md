@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+### ⚙️ 配置
+
+- provider 的 `api_key` 引用到空值（`.env` 变量缺失或为空）时不再阻塞启动：该实例的
+  `api_key` 置为 `None` 并记录到 `providers.missing_api_keys()`，`serve` 启动时打印
+  `⚠️ 以下 provider 实例缺少 API Key`，`python cli.py info` 在实例行标注缺失变量，
+  `test-provider <实例>` 直接提示需要填写的环境变量名。按示例配置初始化后，只需填好
+  一个 provider 的 Key 即可启动。
+- `auth` 等其他位置的 `${VAR}` 缺失或为空仍是启动错误，继续显示 JSON 路径与变量名。
+- 配置加载失败的提示改为先展示真实错误，再给出 provider 形状与 `command_tree` 提示，
+  不再把与错因无关的长文案放在前面。
+
 ## [2.7.0] - 2026-12-10
 
 ### 🔐 登录与认证

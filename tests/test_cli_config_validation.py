@@ -8,7 +8,7 @@ from click.testing import CliRunner
 from pydantic import ValidationError
 
 from cli import cli
-from config.settings import Settings, get_settings
+from config.settings import Settings, get_settings, load_settings
 
 
 def _example(tmp_path: Path) -> dict:
@@ -382,7 +382,7 @@ def test_missing_env_reference_names_the_path(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
     get_settings.cache_clear()
     data = _example(tmp_path)
-    data["providers"]["main"]["api_key"] = "${DEFINITELY_MISSING_KEY}"
+    data["auth"]["jwt_secret"] = "${DEFINITELY_MISSING_KEY}"
     (tmp_path / "config.json").write_text(
         json.dumps(data, ensure_ascii=False), encoding="utf-8"
     )
@@ -391,4 +391,99 @@ def test_missing_env_reference_names_the_path(tmp_path, monkeypatch) -> None:
 
     assert result.exit_code != 0
     assert "DEFINITELY_MISSING_KEY" in result.output
-    assert "providers.main.api_key" in result.output
+    assert "auth.jwt_secret" in result.output
+
+
+def test_missing_provider_key_warns_without_blocking_startup(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    monkeypatch.delenv("TEST_PROVIDER_KEY", raising=False)
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["providers"]["main"]["api_key"] = "${TEST_PROVIDER_KEY}"
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    settings = load_settings()
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert settings.provider("main").api_key is None
+    assert settings.providers.missing_api_keys() == {"main": "TEST_PROVIDER_KEY"}
+    assert result.exit_code == 0
+    assert "TEST_PROVIDER_KEY" in result.output
+
+
+def test_empty_dotenv_provider_key_only_warns(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    monkeypatch.delenv("TEST_PROVIDER_KEY", raising=False)
+    get_settings.cache_clear()
+    (tmp_path / ".env").write_text("TEST_PROVIDER_KEY=\n", encoding="utf-8")
+    data = _example(tmp_path)
+    data["providers"]["main"]["api_key"] = "${TEST_PROVIDER_KEY}"
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    settings = load_settings()
+
+    assert settings.provider("main").api_key is None
+    assert settings.providers.missing_api_keys() == {"main": "TEST_PROVIDER_KEY"}
+
+
+def test_known_provider_key_resolves_normally(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    monkeypatch.setenv("TEST_PROVIDER_KEY", "sk-test")
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["providers"]["main"]["api_key"] = "${TEST_PROVIDER_KEY}"
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    settings = load_settings()
+
+    assert settings.provider("main").api_key == "sk-test"
+    assert settings.providers.missing_api_keys() == {}
+
+
+def test_blank_literal_provider_key_only_warns(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["providers"]["main"]["api_key"] = ""
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    settings = load_settings()
+
+    assert settings.provider("main").api_key is None
+    assert settings.providers.missing_api_keys() == {"main": None}
+
+
+def test_test_provider_reports_missing_key(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    monkeypatch.delenv("TEST_PROVIDER_KEY", raising=False)
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["providers"]["main"]["api_key"] = "${TEST_PROVIDER_KEY}"
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(cli, ["test-provider", "main"])
+
+    assert result.exit_code != 0
+    assert "TEST_PROVIDER_KEY" in result.output

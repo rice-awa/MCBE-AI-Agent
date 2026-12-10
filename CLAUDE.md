@@ -289,7 +289,10 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
 - 旧的扁平 `minecraft.commands` 形态不再接受；启动错误会提示改用 `command_tree`。
 
 JSON 字符串可用 `${VAR}` 引用 `.env` 或进程环境变量；缺失或空值会导致启动失败并显示
-JSON 路径和变量名。旧版扁平 provider 配置（`deepseek_api_key` 等）不再接受。旧
+JSON 路径和变量名。唯一例外是 `providers.<name>.api_key`：整串为 `${VAR}` 且该变量为空
+或缺失时只把该实例的 `api_key` 置为 `None` 并记录到 `providers.missing_api_keys()`，
+`serve` / `info` / `test-provider` 给出警告与提示，不阻塞启动（填好任意一个即用）。
+旧版扁平 provider 配置（`deepseek_api_key` 等）不再接受。旧
 `tokens.json` 的 `{uuid, token}` 列表格式会被忽略，升级后需要重新 `#登录` 一次。
 
 ## Development Workflow (Git)

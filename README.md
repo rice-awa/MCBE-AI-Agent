@@ -147,7 +147,10 @@ DEEPSEEK_API_KEY=your-api-key-here
 }
 ```
 
-`${VAR}` 指向的变量缺失或为空时，启动会失败并显示对应 JSON 路径和变量名。
+`${VAR}` 指向的变量缺失或为空时：`api_key` 只让该 provider 实例暂不可用（启动时打印
+`⚠️ 以下 provider 实例缺少 API Key`，其余实例照常工作，服务仍会启动）；其他位置的
+`${VAR}`（`auth.jwt_secret`、`auth.default_password` 等）仍然直接导致启动失败并显示
+JSON 路径和变量名。
 `vendor` 是显式的模型语义开关，目前只支持 `deepseek`，且只能用于 OpenAI 兼容协议；
 它让 pydantic-ai 选择内置 `DeepSeekProvider`（自带思考字段与 `reasoning_content`
 回传规则），而不是手动传 ModelProfile。是否实际产生思考仍取决于模型 ID（例如
@@ -493,7 +496,10 @@ tail -f logs/app.log
 错误信息会指出缺失的 JSON 路径或环境变量名。常见原因：
 
 - `config.json` 仍是旧版扁平 provider 格式 → 按本 README 改写为 `providers` 实例。
-- `${VAR}` 引用的变量没有在 `.env` 或进程环境中设置。
+- `${VAR}` 引用的变量没有在 `.env` 或进程环境中设置。provider 的 `api_key` 缺值只警告、
+  不阻塞启动；`auth` 等位置的 `${VAR}` 缺值仍会让启动失败。
+- provider 实例列在 `python cli.py info` 里但带「缺少 API Key」→ 在 `.env` 填好对应变量
+  后重启；不填则切到该实例会失败。
 
 ### 内存 / 并发过高
 
