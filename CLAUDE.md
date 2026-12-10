@@ -83,13 +83,16 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 ## Agent 约束
 
 - 工具定义集中在 `services/agent/tools/` 包（`deps.py` / `world.py` / `command.py` /
-  `wiki.py`），由 `services/agent/tools/manager.py` 的 `ToolManager` 统一注册；
+  `wiki.py` / `dynamic_js.py`），由 `services/agent/tools/manager.py` 的 `ToolManager` 统一注册；
   `agent_core.py` 的 `build_agent` 只从管理器取得工具列表，不再维护硬编码列表。新增工具 =
   在包内加模块 + 在 `TOOL_REGISTRY` 登记一行（工具名必须等于函数名）。当前工具：只读世界
   工具 `get_player_snapshot`、`get_look_block`、`get_inventory_snapshot`、`find_entities`，
-  命令工具 `run_command`（`server` / `addon` 两种执行通道），以及 `wiki_search` /
-  `wiki_get_page`。新增只读能力直接扩展；写入、Shell、SubAgent、Code Mode 等有副作用或
-  高权限能力必须先设计审批、超时与失败语义，不能作为普通工具直接暴露。
+  命令工具 `run_command`（`server` / `addon` 两种执行通道），`wiki_search` /
+  `wiki_get_page`，以及默认关闭的管理员动态 JS 工具 `execute_js` / `subscribe_js` /
+  `unsubscribe_js` / `list_js_subscriptions`。新增只读能力直接扩展；写入、Shell、SubAgent、
+  Code Mode 等有副作用或高权限能力必须先设计审批、超时与失败语义，不能作为普通工具直接
+  暴露。动态 JS 是唯一的例外：默认关闭、仅管理员可用、不设逐次审批，靠管理员门禁 +
+  准入 guards + `host.command.request` 的 denylist 控制。
 - `agent.enabled_tools` / `agent.disabled_tools` 是配置期开关（改 `config.json` 后重启）：
   `enabled_tools` 存在时以它为准；未知工具名在启动阶段失败并指出字段与工具名；被禁用的
   工具会向系统提示词追加一行"本次未启用"说明，该字符串仍同时用于 Agent 构造与上下文预算。
@@ -159,14 +162,15 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `core/session.py` | 连接/玩家运行时标识；认证与 active 会话在 `PlayerRuntime` |
 | `services/gateway/server.py` | `HostGatewayServer`：SDK Facade 生命周期 |
 | `services/gateway/hook.py` | `HostConnectionHook`：五个连接钩子（非阻塞）与 `@ai` 优先分发 |
-| `services/gateway/business.py` | `host.chat.submit` / `host.session.request` / `host.events` |
-| `services/gateway/auth.py` | `ensure_authenticated`：命令与 host.* 共用的按玩家认证/恢复 |
+| `services/gateway/business.py` | `host.chat.submit` / `host.session.request` / `host.events` / `host.command.request` |
+| `services/gateway/auth.py` | `ensure_authenticated`：命令与 host.* 共用的按玩家认证/恢复；`is_admin` 管理员判定 |
 | `services/gateway/settings_map.py` | `compile_command_tree`：层级命令树 → SDK 扁平命令表 |
 | `services/gateway/delivery.py` | 文本流增量合并与 tellraw 发送 |
 | `services/gateway/broadcast.py` | 广播策略持久化（`BroadcastPolicy` / `BroadcastStore`）与 `BroadcastSink` 包装器 |
 | `services/gateway/command_handlers.py` | 游戏内命令业务（登录 / 聊天 / 会话 / 模型 / 广播 / 帮助） |
 | `services/gateway/session_store.py` | 宿主连接与每玩家运行时（认证 / active 会话 / provider） |
 | `services/gateway/agent_gateway.py` | `V2SnapshotGateway`：get_player_snapshot 适配 |
+| `services/gateway/dynamic_code.py` | `V2DynamicCodeGateway`：管理员门禁、guards、`eval_*` 调用、异常映射与审计 |
 | `services/agent/application.py` | `AgentApplication`：队列、锁、取消、`ensure_session`、会话管理 |
 | `services/agent/agent_core.py` | Pydantic AI Agent 构建与运行 |
 | `services/agent/providers.py` | `ModelRegistry`：四协议显式构造、provider vendor / `DeepSeekProvider` 与客户端关闭 |
@@ -175,11 +179,12 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `services/agent/compaction.py` | 摘要式上下文压缩：惰性触发、尾部轮次保留、摘要落盘与失败降级 |
 | `services/agent/reminders.py` | `<system_remind>` 注入通道：去重 / 优先级 / 预算、渲染与持久化前剔除 |
 | `services/agent/error_feedback.py` | 上一轮失败/取消/超时的终态缓存与 `volatile` 提醒渲染 |
-| `services/agent/tools/` | 工具包：`deps.py`（`AgentDeps`）、`world.py`（四个只读世界工具）/ `command.py` / `wiki.py`（工具实现）、`manager.py`（`ToolSpec` / `TOOL_REGISTRY` / `ToolManager`） |
+| `services/agent/tools/` | 工具包：`deps.py`（`AgentDeps`）、`world.py`（四个只读世界工具）/ `command.py` / `wiki.py` / `dynamic_js.py`（工具实现）、`manager.py`（`ToolSpec` / `TOOL_REGISTRY` / `ToolManager`） |
+| `services/agent/dynamic_js/guards.py` | 动态 JS 准入规则：共享规则文件加载与 Python tokenizer |
 | `services/agent/command_policy.py` | 宿主命令 denylist 解析与检查 |
 | `services/agent/wiki.py` | Wiki HTTP 客户端与不可用占位实现 |
 | `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表/历史读取 |
-| `services/agent/contracts.py` | `SnapshotGateway` 协议与晚绑定 `SnapshotBinding` |
+| `services/agent/contracts.py` | `SnapshotGateway` / `WorldGateway` / `DynamicCodeGateway` 协议与对应晚绑定 Binding |
 | `MCBE-AI-Agent-addon/` | 行为包 + 资源包（直接引用同 tag SDK TS 源） |
 | `docs/dev/development.md` | 开发指南 |
 
@@ -277,6 +282,12 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
   `disabled_tools` 被忽略并记一条 warning；`enabled_tools: []` 表示不注册任何工具。
   未知工具名在启动阶段失败并指出字段与工具名；`python cli.py info` 会打印启用与未启用
   的工具。
+- `agent.dynamic_js`：管理员动态 JS 执行，默认 `enabled=false`。关闭时四个动态 JS 工具
+  强制并入 disabled，且优先于 `enabled_tools`；`guards_file` 与 `audit_file` 的父目录在
+  网关构造时无条件校验，缺失会让 `serve` 在监听前退出。`max_code_bytes`（默认 16384）、
+  `timeout_ms`（默认 3000）、`max_subscriptions`（默认 32）、`notify_risk`、`allow_commands`
+  控制上限与行为。`grants` 只是审计标签，不是运行时隔离；非管理员在 Host 侧直接拒绝，
+  不产生 bridge 请求；命令只能走 `ctx.cmd` → `host.command.request` 并复用 denylist。
 - `providers.<name>.vendor`：仅 `deepseek`，且只能用于 OpenAI 兼容协议。
 - `minecraft.command_tree`：层级命令树，节点 key 是稳定 ID，匹配只用 `aliases`；节点可带
   `type` / `children`。支持的 `type` 由 `config/settings.py` 的 `SUPPORTED_COMMAND_TYPES`

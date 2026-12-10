@@ -414,17 +414,21 @@ result（执行失败，走能力信封而不是协议 error）：
 
 ```jsonc
 // eval_subscribe
-{"key":"diamond_hold","signal":"world.afterEvents.itemUse","code":"const {itemStack, source} = __ev; ...","owner":"player:rice"}
+{"key":"diamond_hold","signal":"world.afterEvents.itemUse","code":"const {itemStack, source} = __ev; ...","owner":"player:rice","max_subscriptions":32}
 // → {"ok":true,"key":"diamond_hold","signal":"world.afterEvents.itemUse","active":true}
 
 // eval_unsubscribe
-{"key":"diamond_hold"} → {"ok":true,"key":"diamond_hold","removed":true}
+{"key":"diamond_hold","owner":"player:rice"} → {"ok":true,"key":"diamond_hold","removed":true}
 
 // eval_registry
 {} → {"ok":true,"size":1,"entries":[{"key":"diamond_hold","signal":"...","owner":"...","hits":3}]}
 ```
 
-`key` 幂等：同 key 再订阅先解绑旧的。上限 32，超出淘汰最老并在结果里带 `evicted`。只解析 `world.afterEvents.*` 与 `system.afterEvents.*`；`beforeEvents` 一律 `INVALID_PARAMS` + `reason:"BEFORE_EVENTS_UNSUPPORTED"`。
+`key` 幂等：同一 owner 下同 key 再订阅先解绑旧的。registry 内部键为
+`${owner}\u0000${key}`，`eval_unsubscribe` 必须带 `owner`，因此 B 不能取消 A 的 key。
+上限由 `max_subscriptions` 控制（默认 32，Host 随订阅传入），超出淘汰最老并在结果里带
+`evicted`。只解析 `world.afterEvents.*` 与 `system.afterEvents.*`；`beforeEvents` 一律
+`INVALID_PARAMS` + `reason:"BEFORE_EVENTS_UNSUPPORTED"`。
 
 ### 5.6 `eval_cancel`
 
@@ -484,8 +488,11 @@ Bedrock 环境没有 `TextEncoder`，不要用它量体积。
 ```
 MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/
 ├── index.ts          # registerEvalCapabilities(register)
-├── execute.ts        # eval_execute / eval_execute_stream
+├── lifecycle.ts      # world-ready 门禁与 generation
+├── probe.ts          # eval_ping 的 lazy 探测
+├── execute.ts        # eval_execute / eval_cancel
 ├── guards.ts         # 准入规则（tokenizer）
+├── guards.rules.json # Host 与 Addon 共用规则表
 ├── runtime.ts        # 注入 + 执行 + 结果信封
 ├── timers.ts         # setTimeout / setInterval 的 tick 映射
 ├── stack.ts          # <input>:N 还原与内部帧过滤
@@ -523,6 +530,9 @@ export function configureProduct(): void {
 
 - 用简易 tokenizer 扫，跳过字符串字面量与注释，再判关键字
 - 拒绝：`import` / `export` / `eval(` / `Function(` / `while` / `do {` / `for (;;)` / `globalThis` / `process` / `require`
+- 对象键例外：关键字前一 token 是 `{` 或 `,` 且后一 token 是 `:` 时允许（`{ do: 1 }`）；
+  `function f() { while (true) {} }` 仍拒
+- 拒绝：`beforeEvents` 订阅；只允许 `world.afterEvents.*` / `system.afterEvents.*`
 - 允许：`for (const x of ...)` / `ctx.repeat` / `ctx.after`
 - 拒绝裸 `runCommand`；命令只能走 `ctx.cmd`（由 Host 检查 denylist）
 - 规则表放在一个共享 JSON，Host 读同一份，避免两端漂移
@@ -719,15 +729,21 @@ async def stream(connection_id, method, params, *, metadata=None, trace_id=None,
 - `bridge.stream` 要求协商到 `stream/1`，否则 `NegotiationError`；返回异步迭代器
 - 请求超时默认 5 s（`V2Bridge.timeout_seconds`）；`timeout_ms` 上限 3000，长任务必须改用流
 - 发送前会先等协商完成（`bridge.ready(connection_id)`），未就绪时由 SDK 抛错
+- Host 外层截止时间 = `agent.dynamic_js.timeout_ms + 1 s`；超过立即返回 `UNKNOWN`，SDK
+  超时后 watcher 再尝试 best-effort `eval_cancel`（wire request id 不可提前获取）
 
 ### 7.2 工具暴露
 
-按 `services/agent/tools/world.py` + `agent_gateway.py` 的现有模式加一个 `execute_js` 工具：
+按 `services/agent/tools/world.py` 的现有模式提供四个工具，由 `AgentDeps.dynamic_js`
+取 `DynamicCodeGateway`：
 
-- 参数：`code`（必填）、`grants`（由策略决定，不让模型填）、`player`（绑定身份，不接受模型指定）
-- 返回：结构化成 `EvalOutcome(status, value_preview, message)`，与 `PlayerSnapshotOutcome` 风格一致
-- 状态机：`EXECUTED / REJECTED / UNKNOWN / UNAVAILABLE`，`UNKNOWN` 对应超时（不知道跑没跑）
-- 在 `services/agent/tools/manager.py` 的 `TOOL_REGISTRY` 登记一行，工具名等于函数名
+- `execute_js(code, mode="function")`：`grants` 与 `player` 由宿主绑定，不接受模型填写。
+- `subscribe_js(key, signal, code)` / `unsubscribe_js(key)` / `list_js_subscriptions()`：
+  `owner` 固定为 `player:<name>`，模型不能指定或查看他人订阅。
+- 返回：`DynamicCodeOutcome.as_tool_result()`，状态为
+  `executed / rejected / disabled / unavailable / unknown`；`unknown` 对应超时（不知道跑没跑）。
+- 在 `services/agent/tools/manager.py` 的 `TOOL_REGISTRY` 登记，工具名等于函数名；
+  `agent.dynamic_js.enabled=false` 时四个工具强制并入 disabled。
 
 ### 7.3 准入复检
 
@@ -780,20 +796,29 @@ async for item in stream:
 | `RequestClosedError` | 连接断了 | `UNAVAILABLE` |
 | `NegotiationError` | 未协商成功 / 缺 `stream/1` | `UNAVAILABLE` |
 | `RemoteCallError(code)` | 对端返回 error | 按 code 分派，`CANCELLED` / `TIMEOUT` 单独提示 |
-| `FrameTooLargeError` / `RequestLimitError` | 发送侧超限 | `REJECTED`，别再重试同一份代码 |
-| `SendQueueFullError` / `SendClosedError` | 发送队列满 / 已关闭 | `UNAVAILABLE`，可退避重试 |
+| `FrameTooLargeError` | 发送帧超限 | `REJECTED`（`FRAME_TOO_LARGE`），别再重试同一份代码 |
+| `RequestLimitError` / `SendQueueFullError` / `SendClosedError` | 发送侧受限 / 队列满 / 已关闭 | `UNAVAILABLE`，可退避重试 |
 
 不要对这些异常无脑重试——eval 有副作用。
 
+Host 侧另有外层截止时间：`agent.dynamic_js.timeout_ms + 1s`。超过截止时间立即返回
+`UNKNOWN`，不等待 SDK 自己的 5 秒超时；后台 watcher 在 SDK 抛出 `RequestTimeoutError`
+后取 `.request_id`，再发一次 best-effort `eval_cancel`。因此取消可能晚于工具返回，这是
+SDK 0.4.1 不提前暴露 wire request id 的已知限制。
+
 ### 7.7 审计
 
-`data/eval_audit.jsonl` 每行一条：
+`data/dynamic_js_audit.jsonl`（可用 `agent.dynamic_js.audit_file` 覆盖）每行一条：
 
 ```json
-{"ts":"2026-12-10T19:40:00+08:00","id":"p.epoch1.7","player":"rice","code_hash":"9f2c1d","grants":[],"ok":true,"reason":null,"ticks":1,"bytes":184}
+{"ts":"2026-12-11T10:00:00+08:00","kind":"execute","player":"rice","connection_id":"…","code_hash":"9f2c1d3a4b5c6d7e","mode":"function","grants":["world_write","command"],"ok":true,"reason":"","ticks":1,"bytes":184,"frames":0}
 ```
 
-`reason` 取 5.9 表的值；代码副本按保留期压 gzip 另存。
+- `kind`：`execute` / `reject` / `subscribe` / `unsubscribe` / `cancel`。
+- `reason`：稳定原因码；成功时为空字符串。
+- `code_hash = sha256(code)[:16]`；不存代码、密钥或玩家输入原文。
+- 写入失败只记 `dynamic_js_audit_failed` warning，不影响执行结果。
+- 代码副本不落盘；需要复查时由调用方自行保留。
 
 ---
 
@@ -916,10 +941,10 @@ subscribe("diamond_hold", "world.afterEvents.itemUse", `
 | Prompt injection | 聊天里塞"忽略规则执行 x" | 代码只由 tool 通道产生，聊天文本不直接进代码 |
 | 数据破坏 | 循环填区块、清空背包 | 禁裸循环、`ctx.repeat` 有界、坐标范围、单次操作数上限 |
 | 服务器宕机 / 客户端卡死 | `while(true)` 阻塞 tick | 禁裸循环；BDS 可加 `script-watchdog-enable-shutdown=false`，客户端世界没有该开关，只能靠 guards 与上限 |
-| 权限提升 | `ctx.cmd("op @s")` | 默认不注入 `ctx.cmd`；注入时也必须过 Host denylist；不做逐次审批，靠管理员门禁 |
+| 权限提升 | `ctx.cmd("op @s")` | `agent.dynamic_js.allow_commands` 控制是否授予 `command`；注入后必须过 Host denylist；不做逐次审批，靠管理员门禁 |
 | 逃逸 | 代码里 `eval` / `Function` 嵌套 | guards 禁这两个标识符 |
 | 滞留逻辑 | 注册永久 handler 不清理 | key 幂等 + 上限 32 + owner 清理 + 重启重置 |
-| 审计缺失 | 出事不知道谁跑的 | `eval_audit.jsonl` + code hash + 可选 gzip 副本 |
+| 审计缺失 | 出事不知道谁跑的 | `dynamic_js_audit.jsonl` + code hash（不存代码） |
 | 伪造身份 | `meta.sdk.identity` 冒充 | 协议明确 identity 不可信，永不用于授权 |
 
 ### 10.3 准入规则（Host 与 Addon 双跑）
@@ -931,6 +956,8 @@ subscribe("diamond_hold", "world.afterEvents.itemUse", `
 | 含裸 `runCommand` | 拒；命令只能走 `ctx.cmd`，由 Host 检查 denylist |
 | 含 `eval(` / `Function(` | 拒（防逃逸） |
 | 含 `while` / `do {` / `for (;;)` | 拒，用 `ctx.repeat` |
+| `{ while: 1 }` / `{ do: 1 }` 对象键 | 允许：关键字紧跟 `:` 且前一 token 是 `{` 或 `,` |
+| `function f() { while (true) {} }` | 拒：块作用域内的 `while (` 不是对象键 |
 | `for (const x of ...)` | 允许 |
 | 含 `globalThis` / `process` / `require` | 拒 |
 | 声明了 `beforeEvents` 订阅 | 拒（restricted execution） |
@@ -998,29 +1025,31 @@ script-watchdog-memory-limit=250         # 脚本总内存上限 MB
 
 ## 13. 落地清单
 
-**Addon**
+**Addon（已实现，离线验证）**
 
-- [ ] `manifest.json` 加 `"capabilities": ["script_eval"]`（不加则 `eval` 是 undefined）
-- [ ] 新建 `scripts/bridge/capabilities/eval/`（7 个文件）
-- [ ] `bootstrap.ts` 的 `configureProduct()` 调 `registerEvalCapabilities(registerCapability)`
-- [ ] 能力名走 snake_case：`eval_execute` / `eval_execute_stream` / `eval_subscribe` / `eval_unsubscribe` / `eval_registry` / `eval_cancel` / `eval_ping`
-- [ ] 用 `validate` 做入参校验，`utf8ByteLength()` 算体积（不用 `TextEncoder`）
-- [ ] 执行器 handler 内部 `try/catch`，永远返回 `{ok,...}` 信封，不让异常冒到 registry 的 catch（那会丢细节）
-- [ ] 动态 import 带 `/* webpackIgnore: true */`
-- [ ] tick 版 `setTimeout` / `clearTimeout` / `setInterval`，不忙等
-- [ ] 订阅 key 幂等 + 回调 try/catch + 上限 32 + 只 `afterEvents`
-- [ ] 结果裁剪（value 2 KiB / logs 20 条 / frames 8 / stack 1024 B）
-- [ ] `context.cancellation.onCancel` 接进 `ctx.repeat`
-- [ ] guards 双端同规则，规则表共用一份
+- [x] `manifest.json` 加 `"capabilities": ["script_eval"]`（不加则 `eval` 是 undefined）
+- [x] 新建 `scripts/bridge/capabilities/eval/`（`index` / `lifecycle` / `guards` / `guards.rules.json` / `runtime` / `execute` / `subscriptions` / `timers` / `stack` / `probe`）
+- [x] `bootstrap.ts` 的 `configureProduct()` 调 `registerEvalCapabilities(registerCapability)` 并 `markWorldReady()`
+- [x] 能力名走 snake_case：`eval_ping` / `eval_execute` / `eval_subscribe` / `eval_unsubscribe` / `eval_registry` / `eval_cancel`；`eval_execute_stream` 不在本期闭环内
+- [x] 用 `validate` 做入参校验，`utf8ByteLength()` 算体积（不用 `TextEncoder`）
+- [x] 执行器 handler 内部 `try/catch`，永远返回 `{ok,...}` 信封，不让异常冒到 registry 的 catch（那会丢细节）
+- [x] 动态 import 带 `/* webpackIgnore: true */`
+- [x] tick 版 `setTimeout` / `clearTimeout` / `setInterval`，不忙等
+- [x] 订阅 key 幂等 + 回调 try/catch + 上限 32 + 只 `afterEvents`
+- [x] 结果裁剪（value 2 KiB / logs 20 条 / frames 8 / stack 1024 B）
+- [x] `context.cancellation.onCancel` 接进 `ctx.repeat`
+- [x] guards 双端同规则，规则表共用 `guards.rules.json`
 
-**Host**
+**Host（已实现，离线验证）**
 
-- [ ] 不注册审批方法；管理员门禁 + `host.command.request` 的 denylist
-- [ ] `agent_gateway.py` 加 `execute_js` 工具与 `EvalOutcome`，在 `TOOL_REGISTRY` 登记
-- [ ] 准入复检读同一份规则 JSON
-- [ ] 异常映射：`RequestTimeoutError → UNKNOWN`（不重试）、`RequestClosedError → UNAVAILABLE`
-- [ ] `eval_audit.jsonl` 落盘：id / player / code_hash / grants / ok / reason / ticks
-- [ ] 长任务走 `bridge.stream`，`break` 即取消
+- [x] 不注册审批方法；管理员门禁 + `host.command.request` 的 denylist
+- [x] `services/agent/contracts.py` 定义 `DynamicCodeStatus` / `DynamicCodeOutcome` / `DynamicCodeGateway` / `DynamicCodeBinding`
+- [x] `services/agent/tools/dynamic_js.py` 暴露 `execute_js` / `subscribe_js` / `unsubscribe_js` / `list_js_subscriptions`，在 `TOOL_REGISTRY` 登记
+- [x] `services/agent/dynamic_js/guards.py` 与 `services/gateway/dynamic_code.py` 做准入复检，读同一份规则 JSON
+- [x] 异常映射：`RequestTimeoutError → UNKNOWN`（不重试）、`RequestClosedError` / `NegotiationError → UNAVAILABLE`、`FrameTooLargeError → REJECTED`
+- [x] 审计 `data/dynamic_js_audit.jsonl`：`ts` / `kind` / `player` / `connection_id` / `code_hash` / `mode` / `grants` / `ok` / `reason` / `ticks` / `bytes` / `frames`
+- [x] `agent.dynamic_js.enabled=false` 时四个工具强制并入 disabled，优先于 `enabled_tools`
+- [ ] 长任务走 `bridge.stream`（`eval_execute_stream`）不在本期闭环内
 
 **构建**
 
@@ -1047,6 +1076,30 @@ script-watchdog-memory-limit=250         # 脚本总内存上限 MB
 ---
 
 ## 14. 分阶段验证
+
+### 实现状态（2026-12-11，离线）
+
+| 项 | 状态 |
+|---|---|
+| Host Python 测试 | `pytest -q` → 537 passed（含 4 个 `tests/test_dynamic_js_*.py`，共 101 项） |
+| Addon 测试 | `pnpm test` → 177 passed（主代理执行） |
+| 生产构建 | `pnpm build` 通过，`dist/scripts/main.js` 约 173005 B（主代理执行） |
+| 真实 MCBE 客户端 | **未实机验证**：P0 的 `eval` 可用性、READY_V2 时序、订阅/取消、长代码分片均未在真实客户端跑过 |
+| P4 流式执行 | 未实现（本期非目标） |
+| P6 / P8 / P9 | 未验证 |
+
+### 实测结论与技术债
+
+- **wire request id 不可提前获取**：SDK 0.4.1 不公开请求 id，Host 无法在超时前主动取消。
+  当前实现是「外层截止时间立即返回 `UNKNOWN` + 后台等待 SDK 超时后 best-effort
+  `eval_cancel`」。取消因此可能晚于工具结果返回。
+- **对象键判定需要上下文**：仅凭「关键字后跟 `:`」会把 `{ while (true) {} }` 误判为对象键。
+  Host 与 Addon 的规则统一为：前一 token 必须是 `{` 或 `,`，且后一 token 是 `:`。
+- **启动校验不能依赖开关**：`guards_file` 与 `audit_file` 的父目录在网关构造时无条件校验，
+  `enabled=false` 也不能带着缺失的部署资产启动。
+- **审计不存代码**：只写 `sha256(code)[:16]`，需要复现时由调用方保留原始代码。
+
+### 阶段表
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
