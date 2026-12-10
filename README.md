@@ -1,4 +1,4 @@
-# MCBE AI Agent v2.6.0
+# MCBE AI Agent v2.7.0
 
 基于 **Pydantic AI 2.x** 的 Minecraft Bedrock Edition AI 聊天机器人服务器。这是
 [MCBE WebSocket GPT](https://github.com/rice-awa/MCBE_WebSocket_gpt) 项目的重构版本：
