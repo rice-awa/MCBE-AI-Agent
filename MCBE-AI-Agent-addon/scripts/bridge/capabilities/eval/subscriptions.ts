@@ -19,6 +19,7 @@ import {
 } from "./timers";
 
 export const MAX_SUBSCRIPTIONS = 32;
+export const MAX_SUBSCRIPTIONS_CAP = 256;
 
 type EventLike = {
   subscribe: (callback: (event: unknown) => void) => { unsubscribe?: () => void } | void;
@@ -26,6 +27,7 @@ type EventLike = {
 };
 
 type Subscription = {
+  registryKey: string;
   key: string;
   signal: string;
   owner: string;
@@ -40,6 +42,15 @@ type Subscription = {
 
 const registry = new Map<string, Subscription>();
 let playerLeaveRegistered = false;
+
+function registryKey(owner: string, key: string): string {
+  return `${owner}\u0000${key}`;
+}
+
+function subscriptionLimit(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return MAX_SUBSCRIPTIONS;
+  return Math.min(MAX_SUBSCRIPTIONS_CAP, Math.max(1, Math.floor(value)));
+}
 
 function moduleOf(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
@@ -100,12 +111,12 @@ function notifyHit(entry: Subscription): void {
   }
 }
 
-function removeEntry(key: string): boolean {
-  const entry = registry.get(key);
-  if (!entry) return false;
-  registry.delete(key);
+function removeEntry(composite: string): Subscription | undefined {
+  const entry = registry.get(composite);
+  if (!entry) return undefined;
+  registry.delete(composite);
   entry.unsub();
-  return true;
+  return entry;
 }
 
 export async function handleEvalSubscribe(
@@ -127,6 +138,7 @@ export async function handleEvalSubscribe(
   const signal = typeof payload.signal === "string" ? payload.signal.trim() : "";
   const code = typeof payload.code === "string" ? payload.code : "";
   const owner = typeof payload.owner === "string" ? payload.owner : "";
+  const limit = subscriptionLimit(payload.max_subscriptions);
 
   if (!key || !signal) {
     return { ok: false, reason: "INVALID_PARAMS", error: { code: "INVALID_PARAMS", message: "key and signal are required" } };
@@ -175,7 +187,8 @@ export async function handleEvalSubscribe(
     };
   }
 
-  removeEntry(key);
+  const composite = registryKey(owner, key);
+  removeEntry(composite);
 
   const generation = currentGeneration();
   const timerOwner = createTimerOwner(generation);
@@ -191,6 +204,7 @@ export async function handleEvalSubscribe(
   });
 
   const entry: Subscription = {
+    registryKey: composite,
     key,
     signal,
     owner,
@@ -235,23 +249,23 @@ export async function handleEvalSubscribe(
     clearTimers(entry.timerOwner, entry.system);
   };
 
-  registry.set(key, entry);
+  registry.set(composite, entry);
 
   let evicted: string | undefined;
-  while (registry.size > MAX_SUBSCRIPTIONS) {
+  while (registry.size > limit) {
     const oldest = registry.keys().next().value as string | undefined;
-    if (oldest === undefined || oldest === key) break;
-    removeEntry(oldest);
-    evicted = oldest;
+    if (oldest === undefined || oldest === composite) break;
+    evicted = removeEntry(oldest)?.key;
   }
 
-  return { ok: true, key, signal, active: true, ...(evicted === undefined ? {} : { evicted }) };
+  return { ok: true, key, owner, signal, active: true, ...(evicted === undefined ? {} : { evicted }) };
 }
 
 export function handleEvalUnsubscribe(payload: Record<string, unknown>): Record<string, unknown> {
   const key = typeof payload.key === "string" ? payload.key.trim() : "";
-  const removed = removeEntry(key);
-  return { ok: true, key, removed };
+  const owner = typeof payload.owner === "string" ? payload.owner : "";
+  const removed = removeEntry(registryKey(owner, key)) !== undefined;
+  return { ok: true, key, owner, removed };
 }
 
 export function handleEvalRegistry(): Record<string, unknown> {
@@ -269,11 +283,9 @@ export function handleEvalRegistry(): Record<string, unknown> {
 
 export function clearSubscriptionsForOwner(owner: string): number {
   let removed = 0;
-  for (const [key, entry] of [...registry]) {
+  for (const entry of [...registry.values()]) {
     if (entry.owner !== owner) continue;
-    registry.delete(key);
-    entry.unsub();
-    removed += 1;
+    if (removeEntry(entry.registryKey) !== undefined) removed += 1;
   }
   return removed;
 }
@@ -308,6 +320,6 @@ export function registerPlayerLeaveCleanup(): void {
 
 /** @internal Reset registry bookkeeping between tests. */
 export function resetSubscriptionsForTests(): void {
-  for (const key of [...registry.keys()]) removeEntry(key);
+  for (const composite of [...registry.keys()]) removeEntry(composite);
   playerLeaveRegistered = false;
 }

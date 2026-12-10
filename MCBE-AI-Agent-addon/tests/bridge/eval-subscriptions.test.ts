@@ -27,11 +27,16 @@ function makeHarness(): Harness {
   return { context, notify };
 }
 
-function subscribe(harness: Harness, key: string, code = "", owner = "player:rice"): Promise<Record<string, unknown>> {
-  return handleEvalSubscribe(
-    { key, signal: "world.afterEvents.itemUse", code, owner },
-    harness.context
-  );
+function subscribe(
+  harness: Harness,
+  key: string,
+  code = "",
+  owner = "player:rice",
+  maxSubscriptions?: unknown
+): Promise<Record<string, unknown>> {
+  const payload: Record<string, unknown> = { key, signal: "world.afterEvents.itemUse", code, owner };
+  if (maxSubscriptions !== undefined) payload.max_subscriptions = maxSubscriptions;
+  return handleEvalSubscribe(payload, harness.context);
 }
 
 describe("eval subscriptions", () => {
@@ -50,6 +55,7 @@ describe("eval subscriptions", () => {
     await expect(subscribe(harness, "k1")).resolves.toMatchObject({
       ok: true,
       key: "k1",
+      owner: "player:rice",
       signal: "world.afterEvents.itemUse",
       active: true,
     });
@@ -76,14 +82,45 @@ describe("eval subscriptions", () => {
     expect((handleEvalRegistry().entries as Array<{ hits: number }>)[0].hits).toBe(1);
   });
 
-  it("removes the handler on unsubscribe", async () => {
+  it("removes only the matching (owner, key) on unsubscribe", async () => {
     const harness = makeHarness();
     await subscribe(harness, "k1");
 
-    expect(handleEvalUnsubscribe({ key: "k1" })).toEqual({ ok: true, key: "k1", removed: true });
+    expect(handleEvalUnsubscribe({ key: "k1", owner: "player:rice" })).toEqual({
+      ok: true,
+      key: "k1",
+      owner: "player:rice",
+      removed: true,
+    });
     __emitAfterEvent("itemUse", {});
     expect(handleEvalRegistry().size).toBe(0);
-    expect(handleEvalUnsubscribe({ key: "missing" })).toEqual({ ok: true, key: "missing", removed: false });
+    expect(handleEvalUnsubscribe({ key: "missing", owner: "player:rice" })).toEqual({
+      ok: true,
+      key: "missing",
+      owner: "player:rice",
+      removed: false,
+    });
+  });
+
+  it("keeps the same key isolated per owner", async () => {
+    const harness = makeHarness();
+    await subscribe(harness, "shared", "", "player:rice");
+    await subscribe(harness, "shared", "", "player:alex");
+
+    expect(handleEvalRegistry().size).toBe(2);
+    __emitAfterEvent("itemUse", {});
+    const entries = handleEvalRegistry().entries as Array<{ key: string; owner: string; hits: number }>;
+    expect(entries.find((entry) => entry.owner === "player:rice")?.hits).toBe(1);
+    expect(entries.find((entry) => entry.owner === "player:alex")?.hits).toBe(1);
+
+    expect(handleEvalUnsubscribe({ key: "shared", owner: "player:alex" })).toMatchObject({
+      ok: true,
+      removed: true,
+    });
+    __emitAfterEvent("itemUse", {});
+    const remaining = handleEvalRegistry().entries as Array<{ key: string; owner: string; hits: number }>;
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]).toMatchObject({ key: "shared", owner: "player:rice", hits: 2 });
   });
 
   it("rejects unknown and before-event signals", async () => {
@@ -111,6 +148,55 @@ describe("eval subscriptions", () => {
     const keys = (registry.entries as Array<{ key: string }>).map((entry) => entry.key);
     expect(keys).not.toContain("k0");
     expect(keys).toContain("k32");
+  });
+
+  it("evicts by insertion order across owners, not by raw key", async () => {
+    const harness = makeHarness();
+    for (let index = 0; index < 32; index += 1) {
+      await subscribe(harness, `k${index}`, "", "player:rice");
+    }
+
+    const result = await subscribe(harness, "k0", "", "player:alex");
+    expect(result).toMatchObject({ ok: true, key: "k0", owner: "player:alex", evicted: "k0" });
+
+    const entries = handleEvalRegistry().entries as Array<{ key: string; owner: string }>;
+    expect(entries).toHaveLength(32);
+    expect(entries.some((entry) => entry.key === "k0" && entry.owner === "player:alex")).toBe(true);
+    expect(entries.some((entry) => entry.key === "k0" && entry.owner === "player:rice")).toBe(false);
+  });
+
+  it("honors the max_subscriptions payload limit", async () => {
+    const harness = makeHarness();
+    await subscribe(harness, "k0", "", "player:rice", 2);
+    await subscribe(harness, "k1", "", "player:rice", 2);
+    const third = await subscribe(harness, "k2", "", "player:rice", 2);
+
+    expect(third).toMatchObject({ ok: true, evicted: "k0" });
+    expect(handleEvalRegistry().size).toBe(2);
+  });
+
+  it("clamps a numeric max_subscriptions into 1..256", async () => {
+    const harness = makeHarness();
+    await subscribe(harness, "k0", "", "player:rice", 0);
+    const second = await subscribe(harness, "k1", "", "player:rice", 0);
+
+    expect(second).toMatchObject({ ok: true, evicted: "k0" });
+    expect(handleEvalRegistry().size).toBe(1);
+  });
+
+  it("falls back to 32 when max_subscriptions is invalid", async () => {
+    const harness = makeHarness();
+    await subscribe(harness, "k0", "", "player:rice", "nope");
+    await subscribe(harness, "k1", "", "player:rice", "nope");
+    await subscribe(harness, "k2", "", "player:rice");
+    expect(handleEvalRegistry().size).toBe(3);
+
+    for (let index = 3; index < 32; index += 1) {
+      await subscribe(harness, `k${index}`, "", "player:rice", "nope");
+    }
+    const overflow = await subscribe(harness, "k32", "", "player:rice", "nope");
+    expect(overflow).toMatchObject({ ok: true, evicted: "k0" });
+    expect(handleEvalRegistry().size).toBe(32);
   });
 
   it("keeps dispatching after a handler throws", async () => {
@@ -150,8 +236,8 @@ describe("eval subscriptions", () => {
   it("runs playerLeave cleanup under the generation created by markWorldReady", async () => {
     expect(currentGeneration()).toBeGreaterThan(0);
     const harness = makeHarness();
-    await subscribe(harness, "rice-key", "", "player:rice");
-    await subscribe(harness, "alex-key", "", "player:alex");
+    await subscribe(harness, "shared", "", "player:rice");
+    await subscribe(harness, "shared", "", "player:alex");
 
     registerPlayerLeaveCleanup();
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -159,7 +245,7 @@ describe("eval subscriptions", () => {
 
     const registry = handleEvalRegistry();
     expect(registry.size).toBe(1);
-    expect((registry.entries as Array<{ key: string }>)[0].key).toBe("alex-key");
+    expect((registry.entries as Array<{ owner: string }>)[0].owner).toBe("player:alex");
   });
 
   it("ignores playerLeave cleanup from a superseded generation", async () => {

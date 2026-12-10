@@ -151,7 +151,22 @@ export async function handleEvalExecute(
   running = true;
   activeExecutions.set(requestId, execution);
 
+  const unregisterCancellation = context.cancellation?.onCancel(() => {
+    timerOwner.cancelled = true;
+    clearTimers(timerOwner, execution.system ?? undefined);
+  });
+
   try {
+    if (timerOwner.cancelled) {
+      return finalizeResult({
+        ok: false,
+        reason: "CANCELLED",
+        error: { code: "CANCELLED", message: "cancelled" },
+        frames: [],
+        ticks: 0,
+      });
+    }
+
     let mc: Record<string, unknown>;
     try {
       mc = moduleOf(await import("@minecraft/server" /* webpackIgnore: true */));
@@ -233,6 +248,7 @@ export async function handleEvalExecute(
       return finalizeResult(result);
     }
   } finally {
+    unregisterCancellation?.();
     running = false;
     activeExecutions.delete(requestId);
   }

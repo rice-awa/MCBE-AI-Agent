@@ -34,7 +34,11 @@ export function registerEvalCapabilities(register: RegisterFn): void {
     (_capability, payload) => handleEvalUnsubscribe(payload),
     {
       replace: true,
-      validate: (payload) => (typeof payload.key === "string" && payload.key.trim() ? null : "key is required"),
+      validate: (payload) => {
+        if (typeof payload.key !== "string" || !payload.key.trim()) return "key is required";
+        if (payload.owner !== undefined && typeof payload.owner !== "string") return "owner must be a string";
+        return null;
+      },
     }
   );
 
