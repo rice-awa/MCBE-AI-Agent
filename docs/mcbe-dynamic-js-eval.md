@@ -361,6 +361,7 @@ params：
   "mode": "function",          // function | expr
   "grants": [],                 // [] | ["world_write"] | ["command"]
   "player": "rice",             // 可选，用于解析 player / dimension
+  "request_id": "9f2c1d3a…",   // Host 生成；Addon 作为 activeExecutions 键，供 eval_cancel 定位
   "timeout_ms": 2000            // ≤ 3000
 }
 ```
@@ -729,8 +730,10 @@ async def stream(connection_id, method, params, *, metadata=None, trace_id=None,
 - `bridge.stream` 要求协商到 `stream/1`，否则 `NegotiationError`；返回异步迭代器
 - 请求超时默认 5 s（`V2Bridge.timeout_seconds`）；`timeout_ms` 上限 3000，长任务必须改用流
 - 发送前会先等协商完成（`bridge.ready(connection_id)`），未就绪时由 SDK 抛错
-- Host 外层截止时间 = `agent.dynamic_js.timeout_ms + 1 s`；超过立即返回 `UNKNOWN`，SDK
-  超时后 watcher 再尝试 best-effort `eval_cancel`（wire request id 不可提前获取）
+- Host 外层截止时间 = `agent.dynamic_js.timeout_ms + 1 s`；超过立即返回 `UNKNOWN`，同时
+  以 Host 生成的 `request_id` 发 best-effort `eval_cancel`。`eval_execute` 参数携带同一个
+  `request_id`，Addon 用它作为 `activeExecutions` 的键，因此取消不依赖 SDK 的 wire id，
+  也不会误伤后续执行；SDK 超时 watcher 只在该请求尚未到达 Addon 时重试取消。
 
 ### 7.2 工具暴露
 
@@ -802,16 +805,17 @@ async for item in stream:
 不要对这些异常无脑重试——eval 有副作用。
 
 Host 侧另有外层截止时间：`agent.dynamic_js.timeout_ms + 1s`。超过截止时间立即返回
-`UNKNOWN`，不等待 SDK 自己的 5 秒超时；后台 watcher 在 SDK 抛出 `RequestTimeoutError`
-后取 `.request_id`，再发一次 best-effort `eval_cancel`。因此取消可能晚于工具返回，这是
-SDK 0.4.1 不提前暴露 wire request id 的已知限制。
+`UNKNOWN` 并发出 `eval_cancel`；工具协程被 `#stop` / 断线取消时也会立即 best-effort
+取消。`eval_execute` 携带 Host 生成的 `request_id`，Addon 以它作为执行键，所以取消
+不依赖 SDK 的 wire id；SDK 抛出 `RequestTimeoutError` 后 watcher 只用 wire id 重试一次
+（覆盖请求尚未到达 Addon 的情况），不会取消其他执行。
 
 ### 7.7 审计
 
 `data/dynamic_js_audit.jsonl`（可用 `agent.dynamic_js.audit_file` 覆盖）每行一条：
 
 ```json
-{"ts":"2026-12-11T10:00:00+08:00","kind":"execute","player":"rice","connection_id":"…","code_hash":"9f2c1d3a4b5c6d7e","mode":"function","grants":["world_write","command"],"ok":true,"reason":"","ticks":1,"bytes":184,"frames":0}
+{"ts":"2026-12-11T10:00:00+08:00","kind":"execute","player":"rice","connection_id":"…","code_hash":"9f2c1d3a4b5c6d7e","mode":"function","grants":["world_write","command"],"ok":true,"reason":null,"ticks":1,"bytes":184,"frames":0}
 ```
 
 - `kind`：`execute` / `reject` / `subscribe` / `unsubscribe` / `cancel`。
@@ -960,8 +964,9 @@ subscribe("diamond_hold", "world.afterEvents.itemUse", `
 | `function f() { while (true) {} }` | 拒：块作用域内的 `while (` 不是对象键 |
 | `for (const x of ...)` | 允许 |
 | 含 `globalThis` / `process` / `require` | 拒 |
+| 标识符转义（`eval`） | 拒：字面量之外的 `\` 一律拒绝，避免拼出被禁标识符 |
 | 声明了 `beforeEvents` 订阅 | 拒（restricted execution） |
-| 字符串字面量里的关键词 | 忽略（用简易 tokenizer，别用正则硬匹配） |
+| 字符串 / 模板字面量 / 注释 / 正则里的关键词 | 忽略；模板 `${...}` 表达式递归检查（两端口径一致，含 `除法 / 正则` 场景） |
 
 ### 10.4 grants 分级
 
@@ -1081,18 +1086,20 @@ script-watchdog-memory-limit=250         # 脚本总内存上限 MB
 
 | 项 | 状态 |
 |---|---|
-| Host Python 测试 | `pytest -q` → 538 passed（含 4 个 `tests/test_dynamic_js_*.py`，共 102 项） |
-| Addon 测试 | `pnpm test` → 177 passed（主代理执行） |
-| 生产构建 | `pnpm build` 通过，`dist/scripts/main.js` 约 173005 B（主代理执行） |
-| 真实 MCBE 客户端 | **未实机验证**：P0 的 `eval` 可用性、READY_V2 时序、订阅/取消、长代码分片均未在真实客户端跑过 |
+| Host Python 测试 | `pytest -q` → 545 passed（含 4 个 `tests/test_dynamic_js_*.py`，共 109 项） |
+| Addon 测试 | `pnpm test` → 190 passed（17 个测试文件） |
+| 生产构建 | `pnpm build` 通过，`dist/scripts/main.js` 174601 B |
+| 真实 MCBE 客户端 | **未实机验证**：P0 的 `eval` 可用性、READY_V2 时序、订阅/取消、长代码分片均未在真实客户端跑过。步骤与回填表见 [`docs/dev/dynamic-js-probe.md`](dev/dynamic-js-probe.md) |
 | P4 流式执行 | 未实现（本期非目标） |
 | P6 / P8 / P9 | 未验证 |
 
 ### 实测结论与技术债
 
-- **wire request id 不可提前获取**：SDK 0.4.1 不公开请求 id，Host 无法在超时前主动取消。
-  当前实现是「外层截止时间立即返回 `UNKNOWN` + 后台等待 SDK 超时后 best-effort
-  `eval_cancel`」。取消因此可能晚于工具结果返回。
+- **取消使用 Host 关联 id，而不是 SDK wire id**：SDK 0.4.1 不提前公开 wire request id，
+  因此 Host 在 `eval_execute` 参数里带一个自己生成的 `request_id`，Addon 以它作为执行键。
+  超时或工具被取消时立即发 `eval_cancel {id, request_id}`；SDK 超时 watcher 只在请求尚未
+  到达 Addon（Addon 返回 `cancelled:false`）时用 wire id 重试。这样既不会误取消后续执行，
+  也不需要等待 SDK 超时。
 - **对象键判定需要上下文**：仅凭「关键字后跟 `:`」会把 `{ while (true) {} }` 误判为对象键。
   Host 与 Addon 的规则统一为：前一 token 必须是 `{` 或 `,`，且后一 token 是 `:`。
 - **启动校验不能依赖开关**：`guards_file` 与 `audit_file` 的父目录在网关构造时无条件校验，

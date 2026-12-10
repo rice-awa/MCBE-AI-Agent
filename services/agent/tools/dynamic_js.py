@@ -73,8 +73,10 @@ async def subscribe_js(
         key: 幂等键；同一个 key 再次订阅会替换旧订阅。
         signal: ``world.afterEvents.*`` 或 ``system.afterEvents.*``；不支持
             ``beforeEvents``。
-        code: 事件处理函数体。事件对象是 ``__ev``，其余注入与 ``execute_js``
-            相同。回调异常只会被记录，不会中断事件派发。
+        code: 事件处理函数体。可用 ``world`` / ``system`` 等
+            ``@minecraft/server`` 导出、``ctx`` 与事件对象 ``__ev``；不注入
+            ``player`` / ``dimension``，玩家信息从 ``__ev`` 里取。
+            回调异常只会被记录，不会中断事件派发。
 
     订阅归当前玩家所有，模型不能指定其他 owner。
     """

@@ -275,7 +275,7 @@ async def _handle_command_request(self, _name, payload, context):
 class DynamicJsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool = False
-    max_code_bytes: int = Field(default=16384, ge=1, le=65536)
+    max_code_bytes: int = Field(default=16384, ge=1, le=16384)  # 与 Addon MAX_CODE_BYTES 一致
     timeout_ms: int = Field(default=3000, ge=100, le=3000)
     max_subscriptions: int = Field(default=32, ge=1, le=256)
     guards_file: Path = Path("MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/guards.rules.json")

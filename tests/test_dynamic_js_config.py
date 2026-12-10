@@ -11,6 +11,8 @@ from pydantic import ValidationError
 
 from cli import cli
 from config.settings import DynamicJsConfig, Settings, get_settings
+from services.agent.dynamic_js.guards import GuardRulesError
+from services.gateway.dynamic_code import DynamicJsConfigurationError
 
 ROOT = Path(__file__).resolve().parents[1]
 GUARDS_FILE = (
@@ -305,3 +307,36 @@ def test_serve_has_no_risk_warning_when_disabled(
     result = CliRunner().invoke(cli, ["serve"])
 
     assert "动态 JS 执行已启用" not in result.output
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        GuardRulesError("guard rules file not found: missing.json"),
+        DynamicJsConfigurationError(
+            "agent.dynamic_js.audit_file parent directory does not exist: /nope"
+        ),
+    ],
+)
+def test_serve_reports_dynamic_js_configuration_errors(
+    error: ValueError, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _env(monkeypatch)
+    monkeypatch.setattr("cli.setup_logging", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "config.observability.setup_logfire", lambda settings: None
+    )
+    get_settings.cache_clear()
+    _example_config(tmp_path)
+
+    def boom(settings: object) -> None:
+        raise error
+
+    monkeypatch.setattr("cli.Application", boom)
+
+    result = CliRunner().invoke(cli, ["serve"])
+
+    assert result.exit_code == 1
+    assert "动态 JS 配置错误" in result.output
+    assert str(error) in result.output

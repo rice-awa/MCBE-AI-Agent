@@ -24,11 +24,13 @@ from services.agent.contracts import (
     SnapshotBinding,
     WorldBinding,
 )
+from services.agent.dynamic_js.guards import GuardRulesError
 from services.agent.prompts import PromptConfigurationError
 from services.agent.tools import ToolConfigurationError, ToolManager
 from services.agent.wiki import HttpWikiGateway
 from services.auth.jwt_handler import JWTHandler
 from services.gateway.broadcast import BroadcastPolicy
+from services.gateway.dynamic_code import DynamicJsConfigurationError
 from services.gateway.server import HostGatewayServer
 
 logger = get_logger(__name__)
@@ -347,6 +349,9 @@ def serve(
         raise SystemExit(1) from exc
     except ToolConfigurationError as exc:
         click.echo(f"❌ 工具配置错误: {exc}", err=True)
+        raise SystemExit(1) from exc
+    except (GuardRulesError, DynamicJsConfigurationError) as exc:
+        click.echo(f"❌ 动态 JS 配置错误: {exc}", err=True)
         raise SystemExit(1) from exc
     except KeyboardInterrupt:
         click.echo("\n已停止。")

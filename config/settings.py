@@ -394,8 +394,9 @@ class MidTurnConfig(BaseModel):
 class DynamicJsConfig(BaseModel):
     """管理员动态 JS 执行器（``script_eval``）的开关与上限。
 
-    ``enabled`` 为 ``false`` 时不校验文件路径，避免关闭的功能阻塞启动；启用时
-    ``guards_file`` 必须存在且可解析，``audit_file`` 的父目录必须存在。
+    这里只在 ``enabled=true`` 时校验路径；``V2DynamicCodeGateway`` 在网关构造时
+    无条件读取 ``guards_file`` 并检查 ``audit_file`` 父目录，因为两者是部署资产
+    而不是运行时功能开关。
     """
 
     model_config = ConfigDict(extra="forbid")
