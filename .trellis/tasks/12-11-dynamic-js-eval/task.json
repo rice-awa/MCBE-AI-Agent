@@ -20,7 +20,8 @@
   "subtasks": [],
   "children": [
     "12-11-dynamic-js-executor",
-    "12-11-dynamic-js-sapi-skill-mcp"
+    "12-11-dynamic-js-sapi-skill-mcp",
+    "12-11-dynamic-js-workspace"
   ],
   "parent": null,
   "relatedFiles": [],

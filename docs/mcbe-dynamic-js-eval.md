@@ -1081,7 +1081,7 @@ script-watchdog-memory-limit=250         # 脚本总内存上限 MB
 
 | 项 | 状态 |
 |---|---|
-| Host Python 测试 | `pytest -q` → 537 passed（含 4 个 `tests/test_dynamic_js_*.py`，共 101 项） |
+| Host Python 测试 | `pytest -q` → 538 passed（含 4 个 `tests/test_dynamic_js_*.py`，共 102 项） |
 | Addon 测试 | `pnpm test` → 177 passed（主代理执行） |
 | 生产构建 | `pnpm build` 通过，`dist/scripts/main.js` 约 173005 B（主代理执行） |
 | 真实 MCBE 客户端 | **未实机验证**：P0 的 `eval` 可用性、READY_V2 时序、订阅/取消、长代码分片均未在真实客户端跑过 |
@@ -1098,6 +1098,9 @@ script-watchdog-memory-limit=250         # 脚本总内存上限 MB
 - **启动校验不能依赖开关**：`guards_file` 与 `audit_file` 的父目录在网关构造时无条件校验，
   `enabled=false` 也不能带着缺失的部署资产启动。
 - **审计不存代码**：只写 `sha256(code)[:16]`，需要复现时由调用方保留原始代码。
+- **订阅隔离按 owner 分键**：Addon registry 使用 `${owner}\u0000${key}`，Host 的
+  `eval_unsubscribe` 必须带 `owner`，并且先查 registry 确认归属；两名管理员不能互相取消
+  订阅。上限随 `max_subscriptions` 传入，Host 配置与 Addon 淘汰逻辑不会分叉。
 
 ### 阶段表
 
