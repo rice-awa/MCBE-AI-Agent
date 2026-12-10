@@ -4,6 +4,7 @@
   "productName": "MCBE-AI-Agent",
   "description": "Script bridge and in-game UI for MCBE AI Agent",
   "private": true,
+  "license": "AGPL-3.0-or-later",
   "devDependencies": {
     "@minecraft/core-build-tasks": "^5.7.0",
     "@typescript-eslint/eslint-plugin": "^8.0.0",

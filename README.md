@@ -511,3 +511,15 @@ tail -f logs/app.log
 - [本地审计平台](docs/audit-platform.md)
 - [Termux 部署](docs/termux.md)
 - [协作与 Git 规范](AGENTS.md)
+
+## 许可证
+
+本项目以 [GNU Affero 通用公共许可证 v3.0 或更新版本](https://www.gnu.org/licenses/agpl-3.0.html)
+（SPDX：`AGPL-3.0-or-later`）授权，完整条款见 [LICENSE](LICENSE)。
+
+AGPLv3 在 GPLv3 基础上增加了第 13 条（网络使用）：如果你**修改**了本项目并通过网络向他人
+提供服务（例如自建服务器让玩家远程连接），必须向这些远程用户提供获取完整对应源码的机会。
+仅运行未修改的官方版本不触发第 13 条，但 GPL 的分发义务仍然适用。
+
+2.7.0 之前的版本仍按其发布时的 MIT 许可证授权，已分发的副本不受本次变更影响。
+`mcbe-ws-sdk` 是独立仓库，继续按 MIT 授权。
