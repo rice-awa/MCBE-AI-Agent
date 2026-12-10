@@ -80,7 +80,7 @@ class MockCustomForm {
   #showing = false;
   #programmaticallyClosed = false;
   #fields = new Map<string, MockObservable<unknown>>();
-  #buttons = new Map<string, () => void>();
+  #buttons = new Map<string | MockObservable<unknown>, () => void>();
   #labels: Array<string | MockObservable<unknown>> = [];
   #components: string[] = [];
 
@@ -128,9 +128,9 @@ class MockCustomForm {
     this.#components.push("textField");
     return this;
   }
-  button(label: string, callback: () => void) {
+  button(label: string | MockObservable<unknown>, callback: () => void) {
     this.#buttons.set(label, callback);
-    this.#components.push(`button:${label}`);
+    this.#components.push(`button:${typeof label === "string" ? label : label.getData()}`);
     return this;
   }
 
@@ -147,7 +147,18 @@ class MockCustomForm {
   }
 
   clickButton(label: string): void {
-    this.#buttons.get(label)?.();
+    const direct = this.#buttons.get(label);
+    if (direct) {
+      direct();
+      return;
+    }
+    // Buttons may be registered with a DDUI observable; match by current data.
+    for (const [key, callback] of this.#buttons) {
+      if (typeof key !== "string" && key.getData() === label) {
+        callback();
+        return;
+      }
+    }
   }
 
   show() {
@@ -163,7 +174,7 @@ class MockCustomForm {
         this.#fields.get(label)?.setData(value);
       }
       if (nextInteraction.clickButtonLabel) {
-        this.#buttons.get(nextInteraction.clickButtonLabel)?.();
+        this.clickButton(nextInteraction.clickButtonLabel);
       }
       if (nextInteraction.autoCloseAfterButtonClick) {
         this.#showing = false;

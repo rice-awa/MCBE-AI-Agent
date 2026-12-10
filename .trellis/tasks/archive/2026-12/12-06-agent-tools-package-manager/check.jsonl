@@ -1,0 +1,6 @@
+{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python3 .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "pytest / ruff / mypy 与必须遵守的项目约束"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "结构化结果与启动边界失败约定"}
+{"file": ".trellis/spec/backend/configuration-and-secrets.md", "reason": "新增配置字段的同步要求（example / Settings / 测试 / 文档）"}
+{"file": ".trellis/spec/backend/directory-structure.md", "reason": "模块边界与文档位置"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "单一契约与复用判断"}

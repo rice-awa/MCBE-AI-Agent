@@ -1,6 +1,8 @@
 import type { HistoryItem } from "./history";
 import type { AgentUiStats } from "./stats";
-import { DDUI_PERSISTENCE_VERSION } from "../bridge/protocol";
+
+/** Persisted DDUI state schema version. Local format; not a wire version. */
+export const DDUI_PERSISTENCE_VERSION = 2 as const;
 
 export type BridgeStatus = "disconnected" | "connecting" | "ready" | "sent" | "error";
 
@@ -9,48 +11,32 @@ export type ObservableLike<T> = {
   setData(value: T): void;
 };
 
-/** 待审批工具调用信息（从 addon 侧审批帧解析） */
-export type ApprovalInfo = {
-  approval_id: string;
-  tool_name: string;
-  args_summary: string;
-  reason: string;
-  batch_id: string | null;
-  batch_size: number | null;
-  batch_index: number | null;
-  /** Trusted owner copied from the outer text response frame. */
-  player_name: string;
-  /** Compact wire conversation id; always normalized to a non-empty value. */
-  cid: string;
-  /** Semantic alias retained for UI/domain adapters. */
-  conversation_id: string;
-};
-
-export type AgentUiDelivery = "tellraw" | "scriptevent";
-
-// ── v1 Settings (legacy) ──
+// ── v1 Settings (legacy, read-only) ──
 
 export type AgentUiSettings = {
-  autoSaveHistory: boolean;
   maxHistoryItems: number;
   showToolEvents: boolean;
   responsePreviewLength: number;
-  defaultDelivery: AgentUiDelivery;
 };
 
-// ── v2 Settings (removed maxHistoryItems and responsePreviewLength) ──
+// ── v2 Settings ──
+//
+// Only `showToolEvents` remains a real DDUI preference: turn persistence and
+// delivery are owned by the host, so the old `autoSaveHistory` and
+// `defaultDelivery` toggles were removed rather than left inert.
 
 export type AgentUiSettingsV2 = {
-  autoSaveHistory: boolean;
   showToolEvents: boolean;
-  defaultDelivery: AgentUiDelivery;
 };
 
 // ── Conversation Bucket (v2) ──
 
 export type ConversationBucket = {
   id: string;
-  shortId: number;
+  /** Per-player numeric id assigned by the host; preferred for display. */
+  numericId?: number;
+  /** Host-provided short conversation token; opaque string, display fallback. */
+  shortLabel: string;
   title: string;
   history: HistoryItem[];
   lastActiveAt: number;
@@ -95,8 +81,6 @@ export type AgentUiStateV2 = {
   streamingChars: number;
   /** 实时流式文本内容（用于打字机效果展示） */
   streamingText: string;
-  /** 待审批工具调用（<approval_id, ApprovalInfo>） */
-  pendingApprovals: Map<string, ApprovalInfo>;
   refreshConversation?: () => void;
 };
 
@@ -112,17 +96,13 @@ export type AgentUiStateInput = Partial<{
 // ── Defaults ──
 
 export const DEFAULT_AGENT_UI_SETTINGS: AgentUiSettings = {
-  autoSaveHistory: true,
   maxHistoryItems: 30,
   showToolEvents: true,
   responsePreviewLength: 120,
-  defaultDelivery: "tellraw",
 };
 
 export const DEFAULT_AGENT_UI_SETTINGS_V2: AgentUiSettingsV2 = {
-  autoSaveHistory: true,
   showToolEvents: false,
-  defaultDelivery: "tellraw",
 };
 
 export const DEFAULT_AGENT_UI_STATS: AgentUiStats = {
@@ -191,7 +171,7 @@ export function createAgentUiState(initialState: AgentUiStateInput = {}): AgentU
 export function createAgentUiStateV2(): AgentUiStateV2 {
   const defaultBucket: ConversationBucket = {
     id: "default",
-    shortId: 0,
+    shortLabel: "",
     title: "默认会话",
     history: [],
     lastActiveAt: Date.now(),
@@ -215,8 +195,21 @@ export function createAgentUiStateV2(): AgentUiStateV2 {
     streamingConversationId: null,
     streamingChars: 0,
     streamingText: "",
-    pendingApprovals: new Map(),
   };
+}
+
+/**
+ * Display token for a conversation bucket.
+ *
+ * The host's per-player numeric id is authoritative; the opaque short token is
+ * only a fallback for conversations synced from older hosts.
+ */
+export function bucketDisplayId(bucket: ConversationBucket | undefined): string {
+  if (!bucket) return "";
+  if (typeof bucket.numericId === "number" && Number.isFinite(bucket.numericId)) {
+    return `#${Math.max(0, Math.floor(bucket.numericId))}`;
+  }
+  return bucket.shortLabel ? `#${bucket.shortLabel}` : "";
 }
 
 /**
@@ -229,7 +222,7 @@ export function getActiveBucket(state: AgentUiStateV2): ConversationBucket {
     return (
       state.conversations["default"] ?? {
         id: "default",
-        shortId: 0,
+        shortLabel: "",
         title: "",
         history: [],
         lastActiveAt: Date.now(),

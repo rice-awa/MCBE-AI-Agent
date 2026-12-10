@@ -1,0 +1,234 @@
+import { memo, type KeyboardEvent, type ReactNode } from "react";
+import { compactJson, fmtClock, fmtSeconds, fmtTokens } from "../../format";
+import type { TrajectoryStep } from "../../types";
+import { Duration, KindTag } from "../atoms";
+import { ThinkBlock } from "./ThinkBlock";
+
+interface LedgerRowProps {
+  step: TrajectoryStep;
+  selected: boolean;
+  /** 新进入的行：底色淡出 + 进入动画（由 Ledger 记账并在动画结束后撤销）。 */
+  fresh: boolean;
+  /** 仅 think 行有意义：正文是否展开（Ledger 内部管理）。 */
+  thinkOpen: boolean;
+  onActivate: (step: TrajectoryStep) => void;
+}
+
+/**
+ * 运行中的行：`status === "running"`，或没有结束时刻。
+ *
+ * think 是例外——它没有 block 级时钟（prd R2），后端给的 `t1` 为 null 不代表还在跑，
+ * 所以 think 只认 `status === "running"`，否则已完成的思考会永远脉动。
+ */
+function isRunning(step: TrajectoryStep): boolean {
+  if (step.status === "running") return true;
+  return step.t1 === null && step.kind !== "think";
+}
+
+function resultNode(step: TrajectoryStep, running: boolean): ReactNode {
+  const result = step.result;
+  if (result === undefined || result === null) {
+    return <span className="audit-row__dim">{running ? "运行中…" : "—"}</span>;
+  }
+  if (typeof result === "string") {
+    return <span className={step.status === "error" ? "audit-row__err" : "audit-row__res"}>{result}</span>;
+  }
+  // 失败时优先给人类可读的 message，没有再退回紧凑 JSON
+  if (step.status === "error" && typeof result === "object") {
+    const message = (result as { message?: unknown }).message;
+    if (typeof message === "string" && message.length > 0) {
+      return <span className="audit-row__err">{message}</span>;
+    }
+  }
+  return (
+    <span className={step.status === "error" ? "audit-row__err" : "audit-row__res"}>
+      {compactJson(result)}
+    </span>
+  );
+}
+
+/** httpx 子调用的 span 名只有 GET / POST；补上 host，行首才看得出打的是谁。 */
+function subLabel(step: TrajectoryStep): string {
+  const method = step.tool ?? "—";
+  const url = (step.args as { "http.url"?: unknown } | null | undefined)?.["http.url"];
+  if (typeof url !== "string") return method;
+  try {
+    return `${method} ${new URL(url).host}`;
+  } catch {
+    return method;
+  }
+}
+
+function rowContent(step: TrajectoryStep, running: boolean, thinkOpen: boolean): ReactNode {
+  switch (step.kind) {
+    case "user":
+    case "answer":
+      return <span className="audit-row__text">{step.text ?? ""}</span>;
+
+    case "think": {
+      const text = step.text ?? "";
+      const lines = text.length > 0 ? text.split("\n").length : 0;
+      // 窄列下内容列只剩一百多像素，行数 / 字数先让位——「点击展开」是唯一可点提示，不能被省略号吃掉。
+      return (
+        <span className="audit-row__dim">
+          ▸ 思考过程
+          <span className="audit-row__stats">
+            {" "}
+            · {lines} 行 · {text.length} 字
+          </span>
+          （点击{thinkOpen ? "收起" : "展开"}）
+        </span>
+      );
+    }
+
+    case "model": {
+      const tools = step.tool_names ?? [];
+      const summary =
+        tools.length > 0 ? `决定调用 ${tools.length} 个工具` : step.finish === "stop" ? "生成最终回答" : null;
+      return (
+        <>
+          <span className="audit-row__name">{step.model ?? "—"}</span>
+          {summary ? <span className="audit-row__dim audit-row__gap">{summary}</span> : null}
+          {tools.length > 0 ? (
+            <span className="audit-row__args">
+              {" → "}
+              {tools.join(", ")}
+            </span>
+          ) : null}
+        </>
+      );
+    }
+
+    case "tool":
+    case "sub":
+      return (
+        <>
+          <span className="audit-row__name">{step.kind === "sub" ? subLabel(step) : (step.tool ?? "—")}</span>
+          <span className="audit-row__args"> {compactJson(step.args ?? {})}</span>
+          <span className="audit-row__arrow">→</span>
+          {resultNode(step, running)}
+        </>
+      );
+
+    case "error":
+      return (
+        <>
+          <span className="audit-row__err">{step.code ?? "ERROR"}</span>
+          {step.message ? <span className="audit-row__dim"> {step.message}</span> : null}
+        </>
+      );
+
+    default:
+      return null;
+  }
+}
+
+function withSeps(parts: ReactNode[]): ReactNode[] {
+  const out: ReactNode[] = [];
+  parts.forEach((part, index) => {
+    if (index > 0) {
+      out.push(
+        <span key={`sep-${index}`} className="audit-row__sep">
+          ·
+        </span>,
+      );
+    }
+    out.push(part);
+  });
+  return out;
+}
+
+function rowMetrics(step: TrajectoryStep, running: boolean): ReactNode {
+  switch (step.kind) {
+    case "user":
+    case "answer":
+    case "error":
+      return fmtClock(step.t0);
+
+    case "think":
+      // 没有 block 级时钟：不显示耗时，也不画 `—`（prd R2）。
+      return null;
+
+    case "model": {
+      if (running) return <Duration ms={null} />;
+      const parts: ReactNode[] = [];
+      if (step.ttft != null) {
+        parts.push(<span key="ttft">TTFT {fmtSeconds(step.ttft)}</span>);
+      }
+      if (step.tokens) {
+        parts.push(
+          <span key="tok">
+            {fmtTokens(step.tokens.in)}→{fmtTokens(step.tokens.out)} tok
+          </span>,
+        );
+      }
+      parts.push(<Duration key="dur" ms={step.t1 == null ? null : (step.t1 - step.t0) * 1000} />);
+      return withSeps(parts);
+    }
+
+    case "tool":
+    case "sub":
+      return <Duration ms={running || step.t1 == null ? null : (step.t1 - step.t0) * 1000} />;
+
+    default:
+      return null;
+  }
+}
+
+/**
+ * 账本行：序号 · kind 标签 · 单行截断内容 · 尾部指标。
+ * hover / 选行 / 展开都**不做动画**；只有 `.audit-row--fresh` 带进入动效。
+ */
+function LedgerRowImpl({ step, selected, fresh, thinkOpen, onActivate }: LedgerRowProps) {
+  const running = isRunning(step);
+  const thinkId = `think-${step.id}`;
+
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      onActivate(step);
+    }
+  };
+
+  const classes = [
+    "audit-row",
+    `audit-row--${step.kind}`,
+    step.kind === "sub" ? "audit-row--sub" : "",
+    running ? "audit-row--running" : "",
+    selected ? "audit-row--on" : "",
+    fresh ? "audit-row--fresh" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  return (
+    <>
+      <div
+        className={classes}
+        role="button"
+        tabIndex={0}
+        data-id={step.id}
+        aria-current={selected ? "true" : undefined}
+        aria-expanded={step.kind === "think" ? thinkOpen : undefined}
+        aria-controls={step.kind === "think" ? thinkId : undefined}
+        onClick={() => onActivate(step)}
+        onKeyDown={onKeyDown}
+      >
+        <span className="audit-row__idx">{step.n}</span>
+        <span className="audit-row__kind">
+          <KindTag kind={step.kind} pulsing={running} />
+        </span>
+        <span className="audit-row__content">{rowContent(step, running, thinkOpen)}</span>
+        <span className="audit-row__metrics">{rowMetrics(step, running)}</span>
+      </div>
+      {step.kind === "think" && thinkOpen ? <ThinkBlock id={thinkId} text={step.text ?? ""} /> : null}
+    </>
+  );
+}
+
+/**
+ * memo 是 store 结构共享的兑现点：reducer 保证没变的 step 是同一个对象引用，
+ * `selected` / `fresh` / `thinkOpen` 是原始值，`onActivate` 由 Ledger 用 useCallback 固定。
+ * 没有 memo 的话每帧 SSE 都会重渲染全部行（大轮次 115 行）。
+ */
+export const LedgerRow = memo(LedgerRowImpl);

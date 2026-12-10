@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { encode } from "../../../mcbe-ws-sdk/addon/scripts/bridge/v2/codec";
 import { handleGetLookBlock } from "../../scripts/bridge/capabilities/getLookBlock";
 
 vi.mock("@minecraft/server", () => ({
@@ -11,12 +12,21 @@ vi.mock("@minecraft/server", () => ({
 import { world } from "@minecraft/server";
 
 describe("getLookBlock", () => {
-  it("returns error when target is missing or a selector", () => {
+  it("returns PLAYER_NOT_FOUND when target is missing or a selector", () => {
     (world.getPlayers as ReturnType<typeof vi.fn>).mockReturnValue([]);
 
-    expect(handleGetLookBlock({}).ok).toBe(false);
-    expect(handleGetLookBlock({ target: "@s" }).ok).toBe(false);
-    expect(handleGetLookBlock({ target: "  " }).ok).toBe(false);
+    expect(handleGetLookBlock({})).toMatchObject({
+      ok: false,
+      error: { code: "PLAYER_NOT_FOUND" },
+    });
+    expect(handleGetLookBlock({ target: "@s" })).toMatchObject({
+      ok: false,
+      error: { code: "PLAYER_NOT_FOUND" },
+    });
+    expect(handleGetLookBlock({ target: "  " })).toMatchObject({
+      ok: false,
+      error: { code: "PLAYER_NOT_FOUND" },
+    });
   });
 
   it("returns hit=false when raycast misses", () => {
@@ -76,12 +86,16 @@ describe("getLookBlock", () => {
           dimension: "minecraft:overworld",
         },
         face: "North",
-        faceLocation: { x: 0.512, y: 0.3, z: 0 },
       },
     });
+    // A hit result goes out as a MCBEWS/2 response frame; fractional numbers
+    // or undefined values would fail validation and surface as HANDLER_FAILED.
+    expect(() =>
+      encode({ v: "MCBEWS/2", kind: "response", id: "p.epoch1.1", result: response }),
+    ).not.toThrow();
   });
 
-  it("clamps max_distance into [1, 64]", () => {
+  it("clamps max_distance into [1, 32]", () => {
     const player = {
       name: "Alex",
       getBlockFromViewDirection: vi.fn(() => undefined),
@@ -95,7 +109,7 @@ describe("getLookBlock", () => {
 
     handleGetLookBlock({ target: "Alex", max_distance: 999 });
     expect(player.getBlockFromViewDirection).toHaveBeenLastCalledWith(
-      expect.objectContaining({ maxDistance: 64 }),
+      expect.objectContaining({ maxDistance: 32 }),
     );
   });
 });

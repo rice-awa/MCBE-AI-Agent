@@ -1,0 +1,101 @@
+/**
+ * 纯格式化函数，无依赖。组件之间共用——不要在组件里重复实现同一套。
+ */
+import type { StepKind, TrajectoryStep, TurnStatus } from "./types";
+
+/** 毫秒 → `18ms` / `1.42s`。null / undefined → `—`（运行中；不要伪造耗时）。 */
+export function fmtDuration(ms: number | null | undefined): string {
+  if (ms == null || Number.isNaN(ms)) return "—";
+  if (ms < 1) return "<1ms";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(2)}s`;
+}
+
+/** 秒 → `0.42s`。 */
+export function fmtSeconds(sec: number | null | undefined): string {
+  if (sec == null || Number.isNaN(sec)) return "—";
+  return `${sec.toFixed(2)}s`;
+}
+
+/** token 数 → `96` / `3.2k`。 */
+export function fmtTokens(n: number | null | undefined): string {
+  if (n == null || Number.isNaN(n)) return "—";
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(n);
+}
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+const pad3 = (n: number) => String(n).padStart(3, "0");
+
+/** epoch 秒 → `09:42:13`（可选毫秒）。 */
+export function fmtClock(epochSec: number | null | undefined, withMs = false): string {
+  if (epochSec == null) return "—";
+  const d = new Date(epochSec * 1000);
+  const base = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  return withMs ? `${base}.${pad3(d.getMilliseconds())}` : base;
+}
+
+/** epoch 秒 → `刚刚` / `3 分钟前` / `2 小时前`。`nowSec` 可注入，便于测试与 harness 复现。 */
+export function fmtAgo(epochSec: number | null | undefined, nowSec = Date.now() / 1000): string {
+  if (epochSec == null) return "—";
+  const min = Math.max(0, Math.round((nowSec - epochSec) / 60));
+  if (min < 1) return "刚刚";
+  if (min < 60) return `${min} 分钟前`;
+  const hours = Math.round(min / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  return `${Math.round(hours / 24)} 天前`;
+}
+
+/** 单行 JSON，用于账本行的参数 / 结果预览（CSS 负责省略号）。 */
+export function compactJson(value: unknown): string {
+  if (value === undefined) return "";
+  try {
+    const s = JSON.stringify(value);
+    return s === undefined ? String(value) : s;
+  } catch {
+    return String(value);
+  }
+}
+
+/** 2 空格缩进 JSON，用于 inspector。 */
+export function prettyJson(value: unknown): string {
+  if (value === undefined) return "";
+  try {
+    const s = JSON.stringify(value, null, 2);
+    return s === undefined ? String(value) : s;
+  } catch {
+    return String(value);
+  }
+}
+
+export const STEP_LABEL: Record<StepKind, string> = {
+  user: "USER",
+  model: "MODEL",
+  think: "THINK",
+  tool: "TOOL",
+  sub: "SUB",
+  answer: "ANSWER",
+  error: "ERROR",
+  compact: "压缩",
+};
+
+export const TURN_STATUS_LABEL: Record<TurnStatus, string> = {
+  running: "RUNNING",
+  ok: "OK",
+  error: "ERROR",
+  incomplete: "INCOMPLETE",
+};
+
+/** 账本行内容用的单行文本（给搜索 / 无障碍 / harness 断言用，不用于渲染）。 */
+export function stepSearchText(step: TrajectoryStep): string {
+  const parts: string[] = [step.kind];
+  if (step.text) parts.push(step.text);
+  if (step.model) parts.push(step.model);
+  if (step.tool) parts.push(step.tool);
+  if (step.tool_names?.length) parts.push(...step.tool_names);
+  if (step.code) parts.push(step.code);
+  if (step.message) parts.push(step.message);
+  if (step.args !== undefined) parts.push(compactJson(step.args));
+  if (step.result !== undefined) parts.push(compactJson(step.result));
+  return parts.join(" ").toLowerCase();
+}

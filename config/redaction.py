@@ -208,10 +208,11 @@ def format_body_for_log(
     """格式化 body 摘要：不解析完整语义，仅截断与基础 JSON 紧凑化。"""
     if content is None:
         return None
-    if isinstance(content, bytes):
-        text = content.decode("utf-8", errors="replace")
-    else:
-        text = str(content)
+    text = (
+        content.decode("utf-8", errors="replace")
+        if isinstance(content, bytes)
+        else str(content)
+    )
     text = text.strip()
     if not text:
         return None

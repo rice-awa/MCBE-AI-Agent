@@ -2,6 +2,168 @@
 
 本文件手工维护完整版本历史。GitHub Releases 的 release notes 由 workflow 自动生成，与本文件分工互补。
 
+## [Unreleased]
+
+### 🔐 登录与认证
+
+- 已登录（本连接已认证，或缓存 token 仍有效）时再次发送 `#登录`，改为提示
+  「你已登录，无需重复登录」，不再重复校验密码或签发新 token。
+- 玩家在线期间，连接钩子的后台任务会按 `jwt_expiration` 自适应周期检查持久化 token，
+  剩余寿命不足一半（至少 30 秒）时自动换发，避免长时间在线后断线重连被要求重新登录。
+
+### 💬 回合中途消息
+
+- 新增 `agent.mid_turn`（默认 `{"mode": "steer", "notify_in_game": true}`）：玩家在
+  Agent 执行途中再发一条消息时，`steer` 把它注入当前 run 的下一次 model request
+  （通常是下一次工具调用之后；最后一条回复流式期间到达会再发起一次请求），`queue`
+  保留原行为，作为独立的一轮排在当前轮之后。
+- steer 不创建新 task、不改变 `response_id`、不递增 generation；消息随本轮
+  `new_messages()` 写入 JSONL `turn`，不额外落盘。容量复用
+  `agent.max_pending_per_player`，超限返回 `BUSY`，受理时返回
+  `accepted=True, reason="STEERED"`。`#stop` / 断线丢弃未送达消息；正常完成或失败后
+  残留消息在 `TextDelivery.reset()` 后重排为下一轮。
+- 审计新增 `step.steered`；`python cli.py info` 打印 `mid_turn` 模式；系统提示词说明
+  执行途中的用户消息是修正 / 补充。
+
+### 📢 AI 消息广播
+
+- 新增服务器级 AI 消息广播：`#广播 全服 on|off` 让所有已认证玩家的问答以 `@a` 广播，
+  `#广播 玩家 <名字> on|off` 只广播名单内玩家；`#广播 状态` / `列表` / `重置` 查看与管理。
+  默认两者都关闭，玩家与 AI 的对话仍只有请求者可见。
+- 广播只在成功轮次（JSONL 已提交）后发送，内容为提问与回答两条 tellraw，并标注提问者；
+  失败、超时、取消、思考与工具状态不广播。发送 best-effort，失败只记日志，不影响请求者的
+  回答、历史与终态。
+- 新增 `auth.admins`（管理员名单，`dev_mode` 除外）与 `storage.broadcast_file`
+  （默认 `data/broadcast.json`，临时文件 + `os.replace` 原子写入）；启动时加载一次，
+  文件损坏回落默认关闭。
+- 新增 `#广播` / `#broadcast` 命令节点（`type="broadcast"`，带 `#` 前缀避免吞掉聊天）；
+  `python cli.py info` 打印管理员名单、广播状态文件与当前状态。
+
+### 🧠 Agent 上下文
+
+- 新增摘要式上下文自动压缩（`agent.compaction`，默认开启）：载入历史超出 prompt 预算时，
+  用 `pydantic-ai-harness` 的 `compact_now` 把最旧的整轮折叠成一条摘要、保留最近
+  `max_history_turns` 轮原文，替代原来「直接丢弃旧轮次」的确定性裁剪。未超预算时零额外
+  LLM 调用，行为与旧版一致。摘要失败 / 超时 / 返回空时降级为确定性裁剪，本轮照常运行，
+  不会变成 `LLM_ERROR` / `TIMEOUT`；`#stop` 或断线取消会中断压缩，不写摘要行、不改历史。
+- 摘要以 `{"kind":"summary",...}` 行追加到同一 JSONL，**不改写、不删除**已有 `turn` 行；
+  `load()` 以绝对边界 `covered_messages` 重建历史（摘要前缀 + 未被覆盖的尾部原文），
+  追加轮次后不会静默丢尾。`AI 对话 list` 轮次计数不变。`resume <数字>` 与重启复用已落盘
+  摘要做增量摘要。
+- 新增依赖 `pydantic-ai-harness==0.77.0`（与 `pydantic-ai==2.77.0` 严格同版本配对）。
+- `agent.max_history_turns` 语义改为「压缩时保留原文的尾部轮数」，不再作为未超预算时的硬截断。
+- `agent.compaction.notify_in_game=true` 时，压缩开始与失败降级各发一条灰色 tellraw
+  （不进入答案流）。审计新增 `step.compaction_started` / `step.compaction_finished` /
+  `step.compaction_failed` 事件与轨迹 `compact` 步骤。
+- `python cli.py info` 增加压缩开关与生效 provider 输出。
+
+### 📦 依赖
+
+- 升级 `mcbe-ws-sdk` 到 `0.4.1`。SDK 修掉了观察事件 lane 的溢出：没有订阅者的事件不再
+  提交，`event_queue_maxsize` 默认从 256 提到 1024。宿主的命令配对不受影响（tracked
+  response 在事件发出前就已 resolve）。本次是纯 Python 修复，SDK Addon 与 pack 版本
+  `1.1.2` 未变，已安装的部署不需要重新导入包。
+
+### 🎮 游戏内命令
+
+- 新增 `#stop` / `#停止`：取消本玩家正在运行或排队的请求。走 `AgentApplication.request_stop`，
+  不递增 generation、不清 active 会话、不等待任务结束，被取消的轮次仍向自己的 sink 发终态；
+  审计记为 `error_code=CANCELLED`。别名带 `#` 前缀，避免裸 `stop` 吞掉正常聊天。
+  已有 `config.json` 不会自动合并默认命令树：升级后需要在 `minecraft.command_tree`
+  手动补 `stop` 节点，或重新运行 `python cli.py init`，然后重启 `serve`。
+
+### 🤖 Agent 工具
+
+- 新增 `run_command`（`executor="server"` 走原生命令通道，`"addon"` 走
+  `run_world_command`）、`get_look_block`、`get_inventory_snapshot`、`find_entities`。
+- 新增 Wiki 工具 `wiki_search` / `wiki_get_page`，页面内容按 `offset` 分页读取。
+- 命令策略移到宿主：`agent.command_denylist` 由 `command_policy.py` 检查，SDK 与 Addon
+  不再内置命令过滤。
+- 升级 `mcbe-ws-sdk` 到 `0.4.0`（破坏性变更：`run_world_command` 移除 allowlist/denylist）。
+- 工具定义集中到 `services/agent/tools/` 包，新增 `ToolManager` / `TOOL_REGISTRY` 作为工具
+  注册与启用/禁用的唯一入口；`build_agent` 从管理器取得工具列表，不再维护硬编码列表。
+  不保留指向旧顶层工具模块的转发层。
+- 新增配置期工具开关 `agent.enabled_tools` / `agent.disabled_tools`：默认全部启用，
+  `enabled_tools` 存在时以它为准，未知工具名在启动阶段失败并指出字段与工具名；被禁用的
+  工具会向系统提示词追加一行"本次未启用"说明，该字符串仍同时用于 Agent 构造与上下文预算。
+- `python cli.py info` 增加启用 / 未启用工具输出。
+
+### 🔭 可观测性
+
+- 接入 Pydantic Logfire：Agent 运行、工具调用与 LLM 请求自动形成 trace，并关联
+  `response_id` / `conversation_id` / 玩家名。
+- 新增 `config/observability.py` 与 `config.json` 的 `logfire` 配置段；`LOGFIRE_TOKEN`
+  从 `.env` 读取，没有 token 时服务正常启动且不上传遥测。
+- 默认不采集对话内容、工具参数与 HTTP 正文；`websocket.raw` / `llm.raw` 原始日志
+  被过滤，不会进入 Logfire。
+
+### 🛠 审计平台
+
+- 新增 `tools/audit/trajectory.py`：纯函数把「一条请求 + 它的 span + 它的消息」拼成有序轨迹
+  步骤（`user` / `model` / `think` / `tool` / `sub` / `answer` / `error`），步骤 id 为
+  `${request_id}:${kind}:${key}`；超长字段按值截断为 `{__truncated__, ...}`，不丢步骤。
+- 新增步骤级审计事件（`step.tool_started` / `step.tool_finished` / `step.text` / `step.error`，
+  由 `config/observability.py` 的 `record_step_event` 写入），工具调用与正文增量在 span 结束前
+  即可出现在前端；SSE 轮询间隔从 350ms 降到 150ms。
+- 新增 `GET /api/requests/{id}/trajectory`；`/api/sessions` 增加 `q` 筛选与 `running_count`；
+  会话详情与轨迹响应带 `server_time`，运行中步骤的右端不再用浏览器时钟推算。
+- 审计前端重做为轨迹界面：三区布局（会话列表 / 账本 / 详情抽屉），时间概览条支持
+  等宽、按时长、真实三种投影，详情为可拖拽宽度的抽屉，支持键盘 ↑↓ 选择、Esc 关闭与
+  deep link 恢复；颜色 token、动效曲线与 `prefers-reduced-motion` 统一收敛到 `tokens.css`。
+- Store 修正：非终态轮次不再用权威快照覆盖本地运行中步骤，SSE 增量按步骤 id 与
+  `call_id` 合并，轮次状态以 `ok` / `error` / `incomplete` 为终态。
+
+### 🧪 CI
+
+- 新增 `.github/workflows/ci-python.yml`：Python 3.11 下安装依赖、`ruff check
+  config services tools tests cli.py` 与 `pytest -q`。
+- 新增 `.github/workflows/ci-audit-web.yml`：pnpm 冻结安装、`pnpm typecheck`、`pnpm build`，
+  并校验提交的 `tools/audit/static/index.html` 与源码构建结果一致、产物不含外链
+  `<script src>` / `<link rel="stylesheet">`。
+
+### 🧭 规划
+
+- 以下三项已拆成 Trellis 任务（`.trellis/tasks/12-06-system-remind-channel`、
+  `12-06-agent-error-feedback`、`12-06-baseline-feature-diff`），本轮只完成规划与归档，
+  **尚未实现**：统一的 `<system_remind>` 上下文注入通道；让 Agent 看见错误反馈；
+  与重构前基线比对功能差异。
+
+### 📚 文档
+
+- 开发文档迁到 `docs/dev/`（开发指南、工具迁移、评审记录、冒烟提示词）；
+  `docs/` 保留面向使用者的部署与使用指南。
+- README / `CLAUDE.md` / 开发指南改为描述当前工具集与 `services/agent/tools/` 包，新增工具
+  的指引指向包内模块与 `TOOL_REGISTRY`；修正指向已移动文件的路径。
+- 新增 [`docs/dev/migration-from-pre-refactor.md`](docs/dev/migration-from-pre-refactor.md)：
+  对照重构前基线（`c8a4300`）逐项记录命令 / 会话 / 工具 / 认证 / 审计 / 配置六维的
+  保留 / 行为变化 / 删除与升级须知。
+
+## [2.6.0] - 2026-12-02
+
+### 🔌 MCBEWS/2 单一协议
+
+- Host 与产品 Addon 切换到 `mcbe-ws-sdk==0.3.1` 的 MCBEWS/2（`mcbews:negotiate_v2` /
+  `mcbews:packet_v2` / `stream/1`），移除 MCBEWS/1 双栈、V1 fallback 与旧 Addon 兼容。
+- 新增 `HostGatewayServer` / `HostConnectionHook` / `HostBusiness` / `TextDelivery`，业务通过
+  `server.v2` 与 SDK delivery 完成；出站分片继续使用 SDK `McbeOutboundDelivery`。
+
+### 🤖 最小 Agent 重构
+
+- Agent 重写为 Pydantic AI 2.77：`run_stream_events`、每玩家串行队列、取消与超时、
+  整轮上下文裁剪、一个只读工具 `get_player_snapshot`。
+- Provider 改为 `config.json` 中的命名实例，显式四协议：
+  `openai-chat-completions` / `openai-responses` / `anthropic-messages` /
+  `google-generate-content`；第三方通过 `base_url` 接入。
+- 删除 Runtime Harness、工具审批、写世界工具、模板/变量、MCP、Wiki、Trace、AI 广播、
+  `运行命令` 与原生 Ollama，以及相关配置和文档。
+- 删除旧对话历史读取/迁移逻辑；升级用户需重写 `config.json`，旧 `data/` 历史不再读取。
+
+### 🧩 Addon
+
+- 产品 Addon 直接引用同 tag SDK TS 源（`registerCapability` / `getV2Endpoint` /
+  `registerV2Stream` / `startAddon`），删除 V1 bridge、方块能力与协议资产。
+- 仅保留宿主业务方法与 `get_player_snapshot`；写世界/背包能力显式拒绝。
+
 ## [2.5.0] - 2026-08-04
 
 ### 🎯 版本体系统一

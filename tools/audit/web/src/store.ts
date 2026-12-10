@@ -1,0 +1,786 @@
+/**
+ * 审计状态：会话列表 / 当前会话轨迹 / SSE 增量合并 / 请求视图。
+ *
+ * 约定：
+ *  - reducer 只做纯状态变换，并保持结构共享：没变的 turn / step 必须是同一个对象引用，
+ *    这样 LedgerRow 靠 React.memo 只重渲染真正变化的那一行。
+ *  - 网络副作用都在 useAuditStore 里，通过 ref 读最新 state，避免闭包陈旧。
+ *  - SSE 增量按 step id 合并（见 types.ts 的 StepId 方案）；只在「终态」「span 无法映射
+ *    到已有 step」「断线重连」「手动刷新」时重取**那一轮**的 trajectory，不重取整份 detail。
+ */
+import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
+import { api } from "./api";
+import type {
+  AuditEventFrame,
+  RequestRecord,
+  SessionSummary,
+  SessionTurnRecord,
+  SpanDelta,
+  StepEventPayload,
+  StepKind,
+  StepTextDelta,
+  StripMode,
+  TrajectoryStep,
+  TrajectoryTurn,
+  TurnStatus,
+} from "./types";
+import { readUrl, writeUrl, type View } from "./url";
+
+/** 与 components/strip/TimelineStrip.tsx 的 StripRange 结构一致（不 import，避免循环依赖）。 */
+export interface StripRange {
+  a: number;
+  b: number;
+  stepIds: string[];
+}
+
+export type LiveStatus = "connecting" | "live" | "retry" | "off";
+export type LoadStatus = "idle" | "loading" | "ready" | "error";
+
+const PAGE = 50;
+const REFETCH_DEBOUNCE_MS = 250;
+const LIST_DEBOUNCE_MS = 300;
+
+export interface AuditState {
+  view: View;
+  sessions: SessionSummary[];
+  sessionsTotal: number;
+  sessionsStatus: LoadStatus;
+  /** 选中的会话（来自 URL 或点击）；session 载入后才有完整摘要。 */
+  target: { player: string; conversation: string } | null;
+  session: SessionSummary | null;
+  turns: TrajectoryTurn[];
+  turnsStatus: LoadStatus;
+  turnsError: string | null;
+  selectedStepId: string | null;
+  collapsed: ReadonlySet<string>;
+  query: string;
+  range: StripRange | null;
+  mode: StripMode;
+  requests: RequestRecord[];
+  requestsTotal: number;
+  requestsStatus: LoadStatus;
+  live: LiveStatus;
+  /** 全库运行中的请求数（`/api/stats`）。不是当前页会话之和——搜索/分页会让它少算。 */
+  runningTotal: number;
+  /** 服务端当前时间（epoch 秒）。运行中步骤的右端由它算，不用浏览器时钟。 */
+  serverTime: number | null;
+  error: string | null;
+}
+
+type Action =
+  | { type: "view"; view: View }
+  | { type: "query"; query: string }
+  | { type: "mode"; mode: StripMode }
+  | { type: "range"; range: StripRange | null }
+  | { type: "selectStep"; stepId: string | null }
+  | { type: "selectSession"; player: string; conversation: string }
+  | { type: "toggleTurn"; requestId: string }
+  | { type: "setCollapsed"; requestIds: string[] }
+  | { type: "sessions/loading" }
+  | { type: "sessions/loaded"; items: SessionSummary[]; total: number; append: boolean }
+  | { type: "requests/loading" }
+  | { type: "requests/loaded"; items: RequestRecord[]; total: number }
+  | { type: "turns/loading" }
+  | { type: "turns/loaded"; session: SessionSummary; turns: TrajectoryTurn[]; serverTime: number }
+  | { type: "turns/error"; message: string }
+  | { type: "turn/steps"; requestId: string; steps: TrajectoryStep[]; serverTime: number }
+  | { type: "serverTime"; serverTime: number }
+  | { type: "stats"; running: number }
+  | { type: "frame"; frame: AuditEventFrame }
+  | { type: "live"; status: LiveStatus }
+  | { type: "error"; message: string | null };
+
+/* ── 纯函数 ─────────────────────────────────────────────────────────── */
+
+const KIND_ORDER: Record<StepKind, number> = {
+  user: 0,
+  think: 1,
+  model: 2,
+  tool: 3,
+  sub: 4,
+  answer: 5,
+  error: 6,
+  compact: 7,
+};
+
+/** 后端把 NULL / '' / '(default)' 归一成 '(default)'。 */
+const normConv = (value: string | null | undefined) => (!value ? "(default)" : value);
+
+function sortSteps(steps: TrajectoryStep[]): TrajectoryStep[] {
+  return [...steps].sort(
+    (a, b) =>
+      a.t0 - b.t0 ||
+      KIND_ORDER[a.kind] - KIND_ORDER[b.kind] ||
+      // 同 t0 同 kind 时按后端给的产生顺序（n），不用 id：id 里的 call_10 会排到
+      // call_9 前面，和后端的顺序不一致。本地新建的行 n 仍是 0，再退回 id 兜底。
+      (a.n || 0) - (b.n || 0) ||
+      a.id.localeCompare(b.id),
+  );
+}
+
+function sortTurns(turns: TrajectoryTurn[]): TrajectoryTurn[] {
+  return [...turns].sort((a, b) => a.started_at - b.started_at || a.request_id.localeCompare(b.request_id));
+}
+
+/** 只覆盖有定义的字段；`null` 是有意的值（运行中的 t1），`undefined` 是「没给」。 */
+function mergeDefined<T extends object>(base: T, patch: Partial<T>): T {
+  const out = { ...base } as Record<string, unknown>;
+  for (const [key, value] of Object.entries(patch)) {
+    if (value !== undefined) out[key] = value;
+  }
+  return out as T;
+}
+
+function upsertStep(turn: TrajectoryTurn, step: TrajectoryStep): TrajectoryTurn {
+  const index = turn.steps.findIndex((s) => s.id === step.id);
+  if (index < 0) return { ...turn, steps: sortSteps([...turn.steps, step]) };
+  const merged = mergeDefined(turn.steps[index], step);
+  const steps = turn.steps.slice();
+  steps[index] = merged;
+  return { ...turn, steps };
+}
+
+/** 轮次号（1..N）与步骤序号（会话内连续）重编；没变的对象保持引用。 */
+function renumber(turns: TrajectoryTurn[]): TrajectoryTurn[] {
+  let n = 0;
+  let changed = false;
+  const out = turns.map((turn, index) => {
+    const turnNo = index + 1;
+    let stepChanged = false;
+    const steps = turn.steps.map((step) => {
+      n += 1;
+      if (step.n === n && step.turn === turnNo) return step;
+      stepChanged = true;
+      return { ...step, n, turn: turnNo };
+    });
+    if (!stepChanged) return turn;
+    changed = true;
+    return { ...turn, steps };
+  });
+  return changed ? out : turns;
+}
+
+function turnFromRecord(record: SessionTurnRecord, steps: TrajectoryStep[]): TrajectoryTurn {
+  return {
+    request_id: record.id,
+    trace_id: record.trace_id,
+    status: record.status,
+    started_at: record.started_at ?? record.created_at,
+    ended_at: record.ended_at,
+    duration_ms: record.duration_ms,
+    error_code: record.error_code,
+    error_message: record.error_message,
+    input_tokens: record.input_tokens,
+    output_tokens: record.output_tokens,
+    steps: sortSteps(steps),
+  };
+}
+
+function patchTurn(turn: TrajectoryTurn, row: RequestRecord): TrajectoryTurn {
+  const next: TrajectoryTurn = {
+    ...turn,
+    trace_id: row.trace_id ?? turn.trace_id,
+    status: row.status,
+    started_at: row.started_at ?? turn.started_at,
+    ended_at: row.ended_at,
+    duration_ms: row.duration_ms,
+    error_code: row.error_code,
+    error_message: row.error_message,
+    input_tokens: row.input_tokens,
+    output_tokens: row.output_tokens,
+  };
+  const same =
+    next.trace_id === turn.trace_id &&
+    next.status === turn.status &&
+    next.started_at === turn.started_at &&
+    next.ended_at === turn.ended_at &&
+    next.duration_ms === turn.duration_ms &&
+    next.error_code === turn.error_code &&
+    next.error_message === turn.error_message &&
+    next.input_tokens === turn.input_tokens &&
+    next.output_tokens === turn.output_tokens;
+  return same ? turn : next;
+}
+
+function applyStepEvent(turn: TrajectoryTurn, payload: StepEventPayload, createdAt: number): TrajectoryTurn {
+  if (payload.code || payload.message) {
+    const t0 = payload.t0 ?? createdAt;
+    const step: TrajectoryStep = {
+      id: `${turn.request_id}:error:0`,
+      n: 0,
+      kind: "error",
+      status: "error",
+      t0,
+      t1: t0,
+      turn: 1,
+      code: payload.code ?? null,
+      message: payload.message ?? null,
+    };
+    return {
+      ...upsertStep(turn, step),
+      status: "error",
+      error_code: payload.code ?? turn.error_code,
+      error_message: payload.message ?? turn.error_message,
+    };
+  }
+  if (!payload.call_id) return turn;
+  const id = `${turn.request_id}:tool:${payload.call_id}`;
+  const existing = turn.steps.find((s) => s.id === id);
+  const finished = payload.t1 !== undefined;
+  const step: TrajectoryStep = {
+    id,
+    n: 0,
+    kind: "tool",
+    turn: 1,
+    status: finished ? (payload.outcome === "failed" ? "error" : "ok") : "running",
+    t0: payload.t0 ?? existing?.t0 ?? createdAt,
+    t1: finished ? (payload.t1 as number) : null,
+    tool: payload.tool ?? existing?.tool ?? null,
+    channel: payload.channel ?? existing?.channel ?? null,
+    call_id: payload.call_id,
+    args: payload.args ?? existing?.args,
+    result: payload.result ?? existing?.result,
+  };
+  return upsertStep(turn, step);
+}
+
+function applyTextDelta(turn: TrajectoryTurn, delta: StepTextDelta, createdAt: number): TrajectoryTurn {
+  const kind: StepKind = delta.kind === "thinking" ? "think" : "answer";
+  const id = `${turn.request_id}:${kind}:${delta.index ?? 0}`;
+  const existing = turn.steps.find((s) => s.id === id);
+  // 已定稿的步骤不再追加增量，避免终态重取后文本重复。
+  if (existing && existing.t1 !== null) return turn;
+  const base: TrajectoryStep = existing ?? {
+    id,
+    n: 0,
+    kind,
+    status: "running",
+    t0: createdAt,
+    t1: null,
+    turn: 1,
+    text: "",
+  };
+  return upsertStep(turn, { ...base, text: (base.text ?? "") + delta.delta });
+}
+
+function applySpan(turn: TrajectoryTurn, span: SpanDelta): TrajectoryTurn {
+  if (span.end_ns == null) return turn;
+  let index = -1;
+  if (span.call_id) {
+    // `step.tool_started` 产生的运行中行还没有 span_id，只能靠 call_id 并回去。
+    index = turn.steps.findIndex((s) => s.call_id != null && s.call_id === span.call_id);
+  }
+  if (index < 0) {
+    // think 行与它的 model 行共用同一个 chat span_id（think 没有自己的时钟）。
+    // 按 span_id 找会先命中 think，把 span 终点写到 think 上，model 行永远收不到。
+    const bySpan = turn.steps.filter((s) => s.span_id === span.span_id);
+    index = bySpan.findIndex((s) => s.kind === "model");
+    if (index < 0 && bySpan.length) index = turn.steps.indexOf(bySpan[0]);
+  }
+  if (index < 0) return turn;
+  const step = turn.steps[index];
+  const next: TrajectoryStep = {
+    ...step,
+    span_id: step.span_id ?? span.span_id,
+    t1: span.end_ns / 1e9,
+    status: span.status === "ERROR" ? "error" : "ok",
+  };
+  const steps = turn.steps.slice();
+  steps[index] = next;
+  return { ...turn, steps };
+}
+
+function applyFrame(state: AuditState, frame: AuditEventFrame): AuditState {
+  const row = frame.request;
+  const requestId = row?.id ?? frame.step?.request_id ?? frame.delta?.request_id;
+  if (!requestId || !state.target) return state;
+
+  const index = state.turns.findIndex((t) => t.request_id === requestId);
+  const inSession =
+    index >= 0 ||
+    (!!row &&
+      row.player === state.target.player &&
+      normConv(row.conversation) === normConv(state.target.conversation));
+  if (!inSession) return state;
+
+  let turn = index >= 0 ? state.turns[index] : null;
+  if (!turn && row && frame.event === "request.started") {
+    const t0 = row.started_at ?? frame.created_at;
+    turn = {
+      request_id: requestId,
+      trace_id: row.trace_id,
+      status: "running",
+      started_at: t0,
+      ended_at: null,
+      duration_ms: null,
+      error_code: null,
+      error_message: null,
+      input_tokens: 0,
+      output_tokens: 0,
+      steps: row.input_preview
+        ? [
+            {
+              id: `${requestId}:user:0`,
+              n: 0,
+              kind: "user",
+              status: "ok",
+              t0,
+              t1: t0,
+              turn: 1,
+              text: row.input_preview,
+            },
+          ]
+        : [],
+    };
+  }
+  if (!turn) return state;
+
+  if (row) turn = patchTurn(turn, row);
+  // 压缩事件不是工具步骤：`step.compaction_failed` 也带 code / message，若走
+  // applyStepEvent 会被当成 `step.error` 把整轮标成失败。compact 行由终态重取的
+  // trajectory 提供（见 tools/audit/trajectory.py）。
+  if (frame.step && !frame.event.startsWith("step.compaction_")) {
+    turn = applyStepEvent(turn, frame.step, frame.created_at);
+  }
+  if (frame.delta) turn = applyTextDelta(turn, frame.delta, frame.created_at);
+  if (frame.span) turn = applySpan(turn, frame.span);
+
+  const turns =
+    index >= 0 ? state.turns.map((t, i) => (i === index ? (turn as TrajectoryTurn) : t)) : sortTurns([...state.turns, turn]);
+  return { ...state, turns: renumber(turns) };
+}
+
+const TERMINAL_TURN: ReadonlySet<TurnStatus> = new Set<TurnStatus>(["ok", "error", "incomplete"]);
+
+/**
+ * 后端 trajectory 是权威，但**轮次还在跑**时它看不到尚未导出的 span：本地已经收到的
+ * `step.tool_finished` / `step.text` 行不在 incoming 里。这时丢掉它们会让行先消失再出现
+ * （闪烁），或者让一个后端永远不会有的行永远停在「运行中」。所以非终态轮次保留所有
+ * 本地行；只有终态轮次才按后端裁剪。
+ */
+function mergeAuthoritativeSteps(
+  turn: TrajectoryTurn,
+  incoming: TrajectoryStep[],
+  terminal: boolean,
+): TrajectoryTurn {
+  const byId = new Map(incoming.map((s) => [s.id, s]));
+  const kept = terminal
+    ? turn.steps.filter((s) => !byId.has(s.id) && s.status === "running")
+    : turn.steps.filter((s) => !byId.has(s.id));
+  if (!kept.length) return { ...turn, steps: sortSteps(incoming) };
+  return { ...turn, steps: sortSteps([...incoming, ...kept]) };
+}
+
+function createInitial(): AuditState {
+  const url = readUrl();
+  return {
+    view: url.view,
+    sessions: [],
+    sessionsTotal: 0,
+    sessionsStatus: "idle",
+    target: url.player ? { player: url.player, conversation: url.conversation ?? "(default)" } : null,
+    session: null,
+    turns: [],
+    turnsStatus: "idle",
+    turnsError: null,
+    selectedStepId: url.stepId,
+    collapsed: new Set<string>(),
+    query: url.query,
+    range: null,
+    mode: url.mode,
+    requests: [],
+    requestsTotal: 0,
+    requestsStatus: "idle",
+    live: "connecting",
+    runningTotal: 0,
+    serverTime: null,
+    error: null,
+  };
+}
+
+/** 服务端时间只前进：重取与 SSE 帧都可能带来更旧的时间戳。 */
+const laterServerTime = (current: number | null, incoming: number) =>
+  current == null || incoming > current ? incoming : current;
+
+function reducer(state: AuditState, action: Action): AuditState {
+  switch (action.type) {
+    case "view":
+      // 「全部请求」里没有账本，选中行也没有意义：清掉它，Esc / 深链 / 抽屉状态才一致。
+      return action.view === "requests"
+        ? { ...state, view: action.view, selectedStepId: null }
+        : { ...state, view: action.view };
+    case "query":
+      return { ...state, query: action.query };
+    case "mode":
+      return { ...state, mode: action.mode, range: null };
+    case "range":
+      return { ...state, range: action.range };
+    case "selectStep":
+      return { ...state, selectedStepId: action.stepId };
+    case "selectSession":
+      return {
+        ...state,
+        view: "sessions",
+        target: { player: action.player, conversation: action.conversation },
+        session: null,
+        turns: [],
+        turnsStatus: "loading",
+        turnsError: null,
+        selectedStepId: null,
+        collapsed: new Set<string>(),
+        range: null,
+      };
+    case "toggleTurn": {
+      const next = new Set(state.collapsed);
+      if (next.has(action.requestId)) next.delete(action.requestId);
+      else next.add(action.requestId);
+      return { ...state, collapsed: next };
+    }
+    case "setCollapsed":
+      return { ...state, collapsed: new Set(action.requestIds) };
+    case "sessions/loading":
+      return { ...state, sessionsStatus: "loading" };
+    case "sessions/loaded":
+      return {
+        ...state,
+        sessions: action.append ? [...state.sessions, ...action.items] : action.items,
+        sessionsTotal: action.total,
+        sessionsStatus: "ready",
+        error: null,
+      };
+    case "requests/loading":
+      return { ...state, requestsStatus: "loading" };
+    case "requests/loaded":
+      return { ...state, requests: action.items, requestsTotal: action.total, requestsStatus: "ready", error: null };
+    case "turns/loading":
+      return { ...state, turnsStatus: "loading", turnsError: null };
+    case "turns/loaded": {
+      // 刷新 / 断线重连时不能整份替换：已经消费掉的 step.* 事件不会重放，
+      // 整份替换会把运行中轮次的本地行全丢掉。按轮次合并。
+      const existing = new Map(state.turns.map((t) => [t.request_id, t]));
+      const turns = action.turns.map((turn) => {
+        const previous = existing.get(turn.request_id);
+        if (!previous) return turn;
+        const terminal = TERMINAL_TURN.has(turn.status);
+        return {
+          ...turn,
+          steps: mergeAuthoritativeSteps(previous, turn.steps, terminal).steps,
+        };
+      });
+      return {
+        ...state,
+        session: action.session,
+        turns: renumber(sortTurns(turns)),
+        turnsStatus: "ready",
+        serverTime: laterServerTime(state.serverTime, action.serverTime),
+      };
+    }
+    case "turns/error":
+      return { ...state, turnsStatus: "error", turnsError: action.message };
+    case "stats":
+      return action.running === state.runningTotal
+        ? state
+        : { ...state, runningTotal: action.running };
+    case "serverTime": {
+      const serverTime = laterServerTime(state.serverTime, action.serverTime);
+      return serverTime === state.serverTime ? state : { ...state, serverTime };
+    }
+    case "turn/steps": {
+      const index = state.turns.findIndex((t) => t.request_id === action.requestId);
+      if (index < 0) return state;
+      const turns = state.turns.slice();
+      const turn = turns[index];
+      turns[index] = mergeAuthoritativeSteps(
+        turn,
+        action.steps,
+        TERMINAL_TURN.has(turn.status),
+      );
+      return {
+        ...state,
+        turns: renumber(turns),
+        serverTime: laterServerTime(state.serverTime, action.serverTime),
+      };
+    }
+    case "frame":
+      return applyFrame(state, action.frame);
+    case "live":
+      return { ...state, live: action.status };
+    case "error":
+      return { ...state, error: action.message };
+    default:
+      return state;
+  }
+}
+
+/* ── 副作用 ─────────────────────────────────────────────────────────── */
+
+async function mapPool<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      out[index] = await fn(items[index]);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+function hasStepForSpan(state: AuditState, span: SpanDelta): boolean {
+  return state.turns.some((t) =>
+    t.steps.some(
+      (s) => s.span_id === span.span_id || (span.call_id != null && s.call_id === span.call_id),
+    ),
+  );
+}
+
+export interface AuditActions {
+  setView: (view: View) => void;
+  setQuery: (query: string) => void;
+  setMode: (mode: StripMode) => void;
+  setRange: (range: StripRange | null) => void;
+  selectStep: (stepId: string | null) => void;
+  selectSession: (player: string, conversation: string) => void;
+  toggleTurn: (requestId: string) => void;
+  setCollapsed: (requestIds: string[]) => void;
+  loadMoreSessions: () => void;
+  refresh: () => void;
+  dismissError: () => void;
+}
+
+export function useAuditStore(): { state: AuditState; actions: AuditActions } {
+  const [state, dispatch] = useReducer(reducer, undefined, createInitial);
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  const pendingRefetch = useRef(new Set<string>());
+  const refetchTimer = useRef<number | undefined>(undefined);
+  const listTimer = useRef<number | undefined>(undefined);
+  const firstOpen = useRef(true);
+
+  const loadStats = useCallback(async () => {
+    try {
+      const stats = await api.stats();
+      dispatch({ type: "stats", running: stats.running });
+    } catch {
+      /* 顶栏计数失败不影响主流程 */
+    }
+  }, []);
+
+  const loadSessions = useCallback(async (append = false) => {
+    const { query, sessions } = stateRef.current;
+    if (!append) dispatch({ type: "sessions/loading" });
+    try {
+      const res = await api.sessions({
+        limit: append ? PAGE : Math.max(PAGE, sessions.length),
+        offset: append ? sessions.length : 0,
+        q: query || undefined,
+      });
+      dispatch({ type: "sessions/loaded", items: res.items, total: res.total, append });
+    } catch (error) {
+      dispatch({ type: "error", message: `会话列表加载失败：${String(error)}` });
+    }
+  }, []);
+
+  const loadRequests = useCallback(async () => {
+    const { query } = stateRef.current;
+    dispatch({ type: "requests/loading" });
+    try {
+      const res = await api.requests({ limit: PAGE, q: query || undefined });
+      dispatch({ type: "requests/loaded", items: res.items, total: res.total });
+    } catch (error) {
+      dispatch({ type: "error", message: `请求列表加载失败：${String(error)}` });
+    }
+  }, []);
+
+  const loadSession = useCallback(async (player: string, conversation: string, signal?: AbortSignal) => {
+    dispatch({ type: "turns/loading" });
+    try {
+      const detail = await api.session(player, conversation, signal);
+      const turns = await mapPool(detail.turns, 6, async (record) => {
+        try {
+          const traj = await api.trajectory(record.id, signal);
+          return turnFromRecord(record, traj.steps);
+        } catch {
+          // 单轮 trajectory 失败不拖垮整个会话；这一轮先只显示摘要。
+          return turnFromRecord(record, []);
+        }
+      });
+      if (signal?.aborted) return;
+      dispatch({ type: "turns/loaded", session: detail.session, turns, serverTime: detail.server_time });
+    } catch (error) {
+      if ((error as Error).name === "AbortError") return;
+      dispatch({ type: "turns/error", message: String(error) });
+    }
+  }, []);
+
+  const refetchTurn = useCallback(async (requestId: string) => {
+    const current = stateRef.current;
+    if (!current.turns.some((t) => t.request_id === requestId)) return;
+    try {
+      const traj = await api.trajectory(requestId);
+      dispatch({ type: "turn/steps", requestId, steps: traj.steps, serverTime: traj.server_time });
+    } catch {
+      /* 静默：后续事件还会再触发 */
+    }
+  }, []);
+
+  const scheduleRefetch = useCallback(
+    (requestId: string, immediate = false) => {
+      if (immediate) {
+        pendingRefetch.current.delete(requestId);
+        void refetchTurn(requestId);
+        return;
+      }
+      pendingRefetch.current.add(requestId);
+      window.clearTimeout(refetchTimer.current);
+      refetchTimer.current = window.setTimeout(() => {
+        const ids = [...pendingRefetch.current];
+        pendingRefetch.current.clear();
+        ids.forEach((id) => void refetchTurn(id));
+      }, REFETCH_DEBOUNCE_MS);
+    },
+    [refetchTurn],
+  );
+
+  const scheduleListRefresh = useCallback(() => {
+    window.clearTimeout(listTimer.current);
+    listTimer.current = window.setTimeout(() => {
+      void loadSessions();
+      if (stateRef.current.view === "requests") void loadRequests();
+    }, LIST_DEBOUNCE_MS);
+  }, [loadRequests, loadSessions]);
+
+  const handleFrame = useCallback(
+    (frame: AuditEventFrame) => {
+      const before = stateRef.current;
+      dispatch({ type: "frame", frame });
+      // 帧的 created_at 就是服务端「此刻」：运行中步骤的右端跟着它走，不需要前端时钟。
+      dispatch({ type: "serverTime", serverTime: frame.created_at });
+
+      const requestId = frame.request?.id ?? frame.step?.request_id ?? frame.delta?.request_id;
+      const terminal = frame.event === "request.finished" || frame.event === "request.failed";
+      const started = frame.event === "request.started";
+      if (started || terminal) scheduleListRefresh();
+      if (!requestId || !before.target) return;
+
+      const inSession =
+        before.turns.some((t) => t.request_id === requestId) ||
+        (!!frame.request &&
+          frame.request.player === before.target.player &&
+          normConv(frame.request.conversation) === normConv(before.target.conversation));
+      if (!inSession) return;
+
+      if (terminal) {
+        scheduleRefetch(requestId, true);
+      } else if (frame.event === "request.updated" && frame.span && !hasStepForSpan(before, frame.span)) {
+        scheduleRefetch(requestId);
+      }
+    },
+    [scheduleListRefresh, scheduleRefetch],
+  );
+
+  // 首次加载
+  useEffect(() => {
+    void loadSessions();
+    void loadRequests();
+    void loadStats();
+  }, [loadRequests, loadSessions, loadStats]);
+
+  // 搜索词变化：走后端搜索（会话与请求都重取）
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadSessions();
+      void loadRequests();
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [state.query, loadRequests, loadSessions]);
+
+  // 选中会话变化：载入轮次 + 每轮 trajectory。
+  // target 只在 selectSession 时换新对象，直接依赖它——不拼复合键（玩家名 / 会话 id 里
+  // 可能有空格，拼键再 split 会切错）。
+  const target = state.target;
+  useEffect(() => {
+    if (!target) return;
+    const controller = new AbortController();
+    void loadSession(target.player, target.conversation, controller.signal);
+    return () => controller.abort();
+  }, [target, loadSession]);
+
+  // SSE
+  useEffect(() => {
+    if (typeof EventSource === "undefined") {
+      dispatch({ type: "live", status: "off" });
+      return;
+    }
+    const source = new EventSource("/api/events");
+    source.onopen = () => {
+      const first = firstOpen.current;
+      firstOpen.current = false;
+      dispatch({ type: "live", status: "live" });
+      if (!first) {
+        // 断线重连：Last-Event-ID 只覆盖本浏览器收过的事件，整取一次对齐。
+        void loadSessions();
+        void loadRequests();
+        const { target } = stateRef.current;
+        if (target) void loadSession(target.player, target.conversation);
+      }
+    };
+    source.onerror = () => dispatch({ type: "live", status: "retry" });
+    source.onmessage = (event) => {
+      let frame: AuditEventFrame;
+      try {
+        frame = JSON.parse(event.data) as AuditEventFrame;
+      } catch {
+        return;
+      }
+      handleFrame(frame);
+    };
+    return () => source.close();
+  }, [handleFrame, loadRequests, loadSession, loadSessions]);
+
+  // URL 深链
+  useEffect(() => {
+    writeUrl({
+      view: state.view,
+      player: state.target?.player ?? null,
+      conversation: state.target?.conversation ?? null,
+      stepId: state.selectedStepId,
+      query: state.query,
+      mode: state.mode,
+    });
+  }, [state.view, state.target, state.selectedStepId, state.query, state.mode]);
+
+  useEffect(
+    () => () => {
+      window.clearTimeout(refetchTimer.current);
+      window.clearTimeout(listTimer.current);
+    },
+    [],
+  );
+
+  const actions = useMemo<AuditActions>(
+    () => ({
+      setView: (view) => dispatch({ type: "view", view }),
+      setQuery: (query) => dispatch({ type: "query", query }),
+      setMode: (mode) => dispatch({ type: "mode", mode }),
+      setRange: (range) => dispatch({ type: "range", range }),
+      selectStep: (stepId) => dispatch({ type: "selectStep", stepId }),
+      selectSession: (player, conversation) => dispatch({ type: "selectSession", player, conversation }),
+      toggleTurn: (requestId) => dispatch({ type: "toggleTurn", requestId }),
+      setCollapsed: (requestIds) => dispatch({ type: "setCollapsed", requestIds }),
+      loadMoreSessions: () => void loadSessions(true),
+      refresh: () => {
+        void loadSessions();
+        void loadRequests();
+        const { target } = stateRef.current;
+        if (target) void loadSession(target.player, target.conversation);
+      },
+      dismissError: () => dispatch({ type: "error", message: null }),
+    }),
+    [loadRequests, loadSession, loadSessions],
+  );
+
+  return { state, actions };
+}

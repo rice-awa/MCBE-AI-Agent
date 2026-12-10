@@ -1,0 +1,3 @@
+{"file": "spec/backend/runtime-architecture.md", "reason": "server 走 NativeCommandClient、addon 走 run_world_command 两条命令通道的执行语义"}
+{"file": "spec/backend/directory-structure.md", "reason": "command_policy.py 与 tools_command.py 的模块职责边界"}
+{"file": "spec/addon/index.md", "reason": "产品 Addon 注册 run_world_command 并复用 SDK handler 的约束"}

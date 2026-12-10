@@ -2,50 +2,83 @@
 
 ## 身份模型
 
-Minecraft 世界通常只有一条 `/wsserver` WebSocket 连接，因此 `connection_id` 不是玩家身份。业务状态至少按以下维度理解：
+Minecraft 世界通常只有一条 `/wsserver` WebSocket 连接，因此 `connection_id` 不是玩家身份。
+业务状态至少按以下维度理解：
 
-- `connection_id`：SDK/WebSocket 连接。
+- `connection_id`：SDK/WebSocket 连接（UUID）。
 - `player_name` / 入站事件的 `sender`：当前真正发起消息的玩家。
 - `conversation_id`：该玩家在当前连接下的对话桶。
-- `trace_id` / `run_id` / `attempt_id`：一次玩家意图、一次执行和一次重试/审批恢复的执行身份。
+- `response_id`：一次提交/运行的关联 id。
 
-MCBEWS/1 的 transport `sender` 只证明消息来自可信 ToolPlayer（`MCBEWS_BRIDGE`）；它不是业务
-玩家。Session/approval 的业务 `player_name`、`conversation_id` 必须来自已验证 payload 或
-pending approval owner，不能把 ToolPlayer 名称回填为业务身份。
-
-`models/messages.py` 中的 `ChatRequest`、`StreamChunk` 和 `SystemNotification` 已显式携带这些跨层需要的字段。新增玩家相关消息或内部 request 时，沿用同一字段，而不是在下游重新猜测玩家。
+MCBEWS/2 的可信桥接玩家 `MCBEWS_BRIDGE` 只证明消息来自可信 Addon，**不是**业务玩家。
+Session 与工具调用的业务 `player_name`、`conversation_id` 必须来自已验证 payload 或当前
+事件 `sender`，不能把 ToolPlayer 名称回填为业务身份。
 
 ## 分桶与锁
 
 统一使用 [`core/session.py`](../../../core/session.py) 中的构造函数：
 
-- 对话历史键为 `(connection_id, player_name, conversation_id)`，空玩家名回落到 `DEFAULT_PLAYER_KEY`，空对话 ID 回落到 `default`。
-- `default` 是可被显式选择的真实 conversation ID，不是“字段缺失”哨兵。要求调用方显式提供
-  `cid` 的边界必须在默认值归一化前检查字段存在性；Host 收到 typed target 后只拒绝
-  `None` / 空白。完整输入矩阵见 [`../addon/bridge-protocol.md`](../addon/bridge-protocol.md#scenario-显式切换到-default-会话)。
-- 同一玩家的处理锁为 `(connection_id, player_name)`，所以同一玩家跨对话串行，不同玩家可以并行。
-- `ConversationSessionStore` 同时维护活动对话、短 ID、元数据、历史 generation 和管理操作 invalidation epoch；清除/切换/恢复等管理操作必须使用它的 API，不能直接改内部字典。
-- `HostSessionStore` 管理连接级的玩家 session，包括上下文开关、当前 provider、模板、变量和 AI 广播策略。通过 `get_player_session(player_name)` 获取，不要把这些值挂在连接本身。
+- 对话历史键为 `(connection_id, player_name, conversation_id)`；空玩家名回落到
+  `DEFAULT_PLAYER_KEY`。`active_conversation_id` 初始为 `None`，不再回落到 `"default"`。
+- 新连接不继承旧会话：玩家在本次连接第一次交互时由
+  `AgentApplication.ensure_session(...)` 创建新会话；旧会话保留，可通过 `list` /
+  `resume <数字>` 找回。
+- 同一玩家的处理锁为 `(connection_id, player_name)`，所以同一玩家跨对话串行，
+  不同玩家可以并行。
+- `HostSessionStore` / `ConnectionRuntime` 管理每玩家运行时：`authenticated`、
+  `current_provider`、`active_conversation_id`。认证是**玩家级**而不是连接级；同一连接
+  下 Alice 登录不影响 Bob。不要把这些值挂在连接本身。
+- `#登录 <密码>` 成功后为该玩家签发绑定 `player_name` 的 JWT，并写入
+  `storage.tokens_file`（格式 `{"version": 2, "players": {...}}`）。每条入站消息先经
+  `ensure_authenticated` 恢复：`dev_mode` 直接通过；有效 token 自动认证并滑动续期；
+  旧 `uuid → token` 列表格式视为不存在，不迁移。已登录时 `#登录` 只提示无需重复登录；
+  在线期间连接钩子的后台任务在 token 临期时换发，保证重连仍可自动恢复。
+- 每个玩家的对话数字 ID 从 1 开始、单调递增、不复用，持久化在会话 JSONL 头。
 
-`MessageBroker`、`ConversationSessionStore` 和 `HostSessionStore` 的实现分别见 [`core/queue.py`](../../../core/queue.py)、[`core/session.py`](../../../core/session.py) 和 [`services/gateway/session_store.py`](../../../services/gateway/session_store.py)。
+禁止使用 SDK `ConnectionState.player_name` 做业务分支；该属性不保证代表多人世界中的真实
+玩家身份。
 
 ## 必须显式传递的路径
 
 修改以下路径时，从事件入口一直传到最终消费者：
 
-1. 游戏内命令 / Addon UI → `sender` → `CommandRequest` / `ChatRequest.player_name`。
-2. ChatRequest → Worker → Agent dependencies、工具上下文、TraceContext 和 StreamChunk。
-3. Broker 响应 → `BrokerResponseBridge` / `McbewsV1Delivery` → Addon `mcbews:text_resp` 的玩家字段。
-4. 对话、模板、变量、模型切换、广播设置和审批恢复。
+1. 游戏内命令 / Addon 业务请求 → `sender` / `player_name`。
+2. `AgentApplication.submit(...)` → Agent dependencies → 工具上下文 → `EventSink`。
+3. `TextDelivery` → tellraw / `host.events` 的玩家字段。
+4. 对话管理、provider 切换。
 
-UI Chat 的 `cid` 必须沿 SDK reassembly → Host adapter → `ChatRequest.conversation_id` 传递；
-text response 的 `cid`/title 在相关帧保持一致，usage 只出现在完成帧。Session response 使用
-request id correlation 并且原子单帧发送，超限时返回结构化错误。
+UI 请求携带的 `conversation_id` 只是建议值：`host.chat.submit` 必须使用本连接的
+`active_conversation_id`（为空则 `ensure_session`），不能信任客户端传入的 ID。只有显式
+`resume` 才改变 active 会话。文本流的 `response_id` / `conversation_id` 在相关帧保持一致，
+usage 只出现在完成帧。
 
-禁止使用 SDK `ConnectionState.player_name` 做业务分支；该属性既不是多人世界中的真实玩家身份，也不应替代事件中的 `sender`。禁止使用全局“当前玩家”、单一连接历史或未带玩家参数的缓存。
+连接级可变状态不得作为业务身份的回退来源：一名玩家的任务写入后等待、另一名玩家覆盖连接
+状态，前者若在回退分支读取连接状态，就会得到后者的身份。缺少显式 `player_name` 时，
+应拒绝请求或使用非业务性默认值，而不是连接级状态。
 
-连接级可变状态（如曾经的 `state._player_name`）不得作为业务身份的回退来源：一名玩家的任务写入后等待、另一名玩家覆盖连接状态，前者若在回退分支读取连接状态，就会得到后者的身份。回退分支在缺少显式 `player_name` 时应使用非业务性默认值（如广播到全体的 `@a` 或 `DEFAULT_PLAYER_DISPLAY_NAME`），而不是连接级状态。相关改动应先补同一连接下双玩家交错的确定性安全门测试（见 [`tests/test_gateway_hook_auth_chat.py`](../../../tests/test_gateway_hook_auth_chat.py) 的方案二测试组）。
+## 会话生命周期与 JSONL
+
+- 路径：`<storage.conversations_dir>/<safe_player>/<safe_conversation_id>.jsonl`。
+- 第一行是会话头：
+
+  ```json
+  {"kind":"meta","version":1,"player_name":"Alice","conversation_id":"c-1a2b3c4d","numeric_id":1,"title":"你好","created_at":"...","updated_at":"..."}
+  ```
+
+- 每个**成功**轮次追加一行：
+
+  ```json
+  {"kind":"turn","version":1,"run_id":"...","timestamp":"...","user":"...","assistant":"...","usage":{"i":0,"o":0},"messages":[<ModelMessagesTypeAdapter JSON>]}
+  ```
+
+- 只有 `outcome.success` 追加；失败、超时、取消不写，内存上下文保持上次成功状态。
+- 加载时跳过损坏/半截行，按顺序拼接所有 `turn.messages`；上下文裁剪只在内存按
+  `max_history_turns` 与 token 预算执行，磁盘保留完整记录。
+- 旧 `data/conversations_v2/**/*.json` 不读取、不迁移；`list` 只返回 `.jsonl` 会话。
 
 ## 验证方式
 
-涉及此规则的改动至少覆盖一名连接下两名玩家的隔离测试。现有参考包括 [`tests/test_queue_context.py`](../../../tests/test_queue_context.py)、[`tests/test_gateway_session_store.py`](../../../tests/test_gateway_session_store.py)、[`tests/test_gateway_hook_auth_chat.py`](../../../tests/test_gateway_hook_auth_chat.py) 和 [`tests/test_agent_context.py`](../../../tests/test_agent_context.py)。检查历史、锁、provider、模板、变量、广播和 UI 响应是否都落在正确的玩家桶中。
+涉及此规则的改动至少覆盖同一连接下两名玩家的隔离测试。现有参考包括
+[`tests/test_gateway_v2.py`](../../../tests/test_gateway_v2.py)、
+[`tests/test_agent_minimal.py`](../../../tests/test_agent_minimal.py)。检查历史、锁、
+provider、上下文和 UI 响应是否都落在正确的玩家桶中。

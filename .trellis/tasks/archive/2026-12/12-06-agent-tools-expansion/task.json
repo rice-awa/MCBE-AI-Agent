@@ -1,0 +1,30 @@
+{
+  "id": "agent-tools-expansion",
+  "name": "agent-tools-expansion",
+  "title": "Agent 工具增强：命令、Wiki 与只读世界能力",
+  "description": "",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P2",
+  "creator": "rice-awa",
+  "assignee": "rice-awa",
+  "createdAt": "2026-12-06",
+  "completedAt": "2026-12-06",
+  "branch": null,
+  "base_branch": "dev",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-06-run-command-tool",
+    "12-06-wiki-tools",
+    "12-06-world-read-tools"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

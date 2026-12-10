@@ -1,0 +1,1096 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MCBE Agent Audit · 轨迹原型</title>
+<style>
+/* ── tokens ─────────────────────────────────────────────────────────── */
+:root{
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono","Noto Sans Mono CJK SC",monospace;
+  --row-h:38px;
+  --bg:#f4f5f7; --surface:#fff; --surface-2:#f6f7f9; --surface-3:#eceef2;
+  --border:#e2e5ea; --border-soft:#edf0f3; --border-strong:#cdd2da;
+  --text:#1a1d23; --text-2:#525b68; --text-3:#8a93a0;
+  --brand:#4f46e5; --brand-soft:rgba(79,70,229,.08);
+  --user:#1a8a52; --user-soft:rgba(26,138,82,.10);
+  --tool:#a86a12; --tool-soft:rgba(168,106,18,.10);
+  --think:#6b7385; --think-soft:rgba(107,115,133,.10);
+  --error:#cf3a41; --error-soft:rgba(207,58,65,.10);
+  --shadow:0 8px 28px rgba(15,18,24,.14);
+}
+html[data-theme="dark"]{
+  --bg:#0e1014; --surface:#14171d; --surface-2:#1a1e26; --surface-3:#222732;
+  --border:#252a34; --border-soft:#1e222b; --border-strong:#363c49;
+  --text:#e7eaf0; --text-2:#a3acba; --text-3:#6c7686;
+  --brand:#8f8bff; --brand-soft:rgba(143,139,255,.14);
+  --user:#4cc38a; --user-soft:rgba(76,195,138,.14);
+  --tool:#e3a84b; --tool-soft:rgba(227,168,75,.14);
+  --think:#9aa3b5; --think-soft:rgba(154,163,181,.14);
+  --error:#f2666b; --error-soft:rgba(242,102,107,.14);
+  --shadow:0 8px 28px rgba(0,0,0,.5);
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{font:13px/1.5 var(--sans);background:var(--bg);color:var(--text);overflow:hidden;-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+button:focus-visible,[tabindex]:focus-visible,input:focus-visible{outline:2px solid var(--brand);outline-offset:-2px}
+code,pre,.mono{font-family:var(--mono)}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:6px;border:2px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-track{background:transparent}
+
+/* ── top bar ────────────────────────────────────────────────────────── */
+.top{height:48px;display:flex;align-items:center;gap:12px;padding:0 14px;background:var(--surface);border-bottom:1px solid var(--border)}
+.brand{display:flex;align-items:center;gap:8px;white-space:nowrap}
+.logo{width:18px;height:18px;border-radius:5px;background:linear-gradient(135deg,var(--brand),var(--user));display:inline-block}
+.brand b{font-size:14px;font-weight:650;letter-spacing:.01em}
+.proto{font:600 10px/16px var(--mono);padding:0 6px;border-radius:4px;color:var(--tool);background:var(--tool-soft);letter-spacing:.04em}
+.live{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2);white-space:nowrap}
+.live i{width:7px;height:7px;border-radius:50%;background:var(--user);box-shadow:0 0 0 0 var(--user);animation:pulse 1.8s infinite}
+.live.busy i{background:var(--brand)}
+@keyframes pulse{0%{box-shadow:0 0 0 0 currentColor;opacity:1}70%{box-shadow:0 0 0 6px transparent;opacity:.7}100%{opacity:1}}
+.seg{display:inline-flex;padding:2px;border-radius:7px;background:var(--surface-3);flex:none}
+.seg button{padding:3px 10px;border-radius:5px;font-size:12px;color:var(--text-2);white-space:nowrap}
+.seg button.on{background:var(--surface);color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.search{position:relative;flex:0 1 320px;min-width:120px}
+.search svg{position:absolute;left:9px;top:50%;transform:translateY(-50%);color:var(--text-3)}
+.search input{width:100%;height:30px;padding:0 10px 0 28px;border-radius:7px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font:12.5px var(--sans)}
+.search input::placeholder{color:var(--text-3)}
+.spacer{flex:1}
+.icon-btn{width:30px;height:30px;border-radius:7px;display:inline-flex;align-items:center;justify-content:center;color:var(--text-2)}
+.icon-btn:hover{background:var(--surface-3);color:var(--text)}
+.only-narrow{display:none}
+
+/* ── app shell ──────────────────────────────────────────────────────── */
+.app{height:calc(100% - 48px);display:grid;grid-template-columns:300px minmax(0,1fr) 400px;grid-template-rows:minmax(0,1fr)}
+.app.no-insp{grid-template-columns:300px minmax(0,1fr) 0}
+.side{background:var(--surface);border-right:1px solid var(--border);overflow:auto;min-width:0;min-height:0}
+.side-head{position:sticky;top:0;z-index:2;background:var(--surface);padding:8px 12px;border-bottom:1px solid var(--border);font-size:11px;color:var(--text-3);display:flex;justify-content:space-between}
+.main{position:relative;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg)}
+.insp{background:var(--surface);border-left:1px solid var(--border);display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
+.app.no-insp .insp{display:none}
+
+/* ── session cards ──────────────────────────────────────────────────── */
+.card{display:block;width:100%;text-align:left;padding:10px 12px 10px 10px;border-bottom:1px solid var(--border-soft);border-left:2px solid transparent}
+.card:hover{background:var(--surface-2)}
+.card.on{background:var(--brand-soft);border-left-color:var(--brand)}
+.card .t1{display:flex;align-items:center;gap:7px}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--user);flex:none}
+.dot.err{background:var(--error)} .dot.run{background:var(--brand);animation:pulse 1.6s infinite}
+.card .player{font-weight:650}
+.card .conv{color:var(--text-3);font:11px var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card .ago{margin-left:auto;color:var(--text-3);font-size:11px;white-space:nowrap}
+.card .title{margin-top:4px;color:var(--text-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.card .meta{margin-top:6px;color:var(--text-3);font:11px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card .meta .bad{color:var(--error)}
+.empty{padding:28px 16px;color:var(--text-3);text-align:center;font-size:12px}
+
+/* ── session header ─────────────────────────────────────────────────── */
+.sess-head{padding:12px 16px;background:var(--surface);border-bottom:1px solid var(--border);display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap}
+.sess-head h2{margin:0;font-size:15px;font-weight:650;display:flex;align-items:center;gap:8px}
+.sess-head h2 .conv{font:12px var(--mono);color:var(--text-3);font-weight:400}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.chip{padding:1px 8px;border-radius:999px;border:1px solid var(--border);color:var(--text-2);font-size:11px;white-space:nowrap}
+.chip.mono{font-family:var(--mono)}
+.chip.bad{color:var(--error);border-color:var(--error-soft);background:var(--error-soft)}
+.chip.run{color:var(--brand);border-color:var(--brand-soft);background:var(--brand-soft)}
+.head-actions{margin-left:auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.btn{height:26px;padding:0 10px;border-radius:6px;border:1px solid var(--border);font-size:12px;color:var(--text-2);display:inline-flex;align-items:center;gap:6px;background:var(--surface)}
+.btn:hover{background:var(--surface-2);color:var(--text)}
+.btn.on{color:var(--brand);border-color:var(--brand-soft);background:var(--brand-soft)}
+
+/* ── timeline strip ─────────────────────────────────────────────────── */
+.strip-wrap{padding:8px 16px 8px;background:var(--surface);border-bottom:1px solid var(--border)}
+.strip-bar{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:11px;color:var(--text-3)}
+.strip-bar .grow{flex:1}
+.strip{display:grid;grid-template-columns:44px minmax(0,1fr);column-gap:8px;align-items:center}
+.lane-label{font:10px var(--mono);color:var(--text-3);text-transform:uppercase;letter-spacing:.06em;height:14px;line-height:14px}
+.canvas{position:relative;height:50px;border-radius:4px;background:var(--surface-2);cursor:crosshair;user-select:none;overflow:hidden}
+.lane{position:absolute;left:0;right:0;height:12px}
+.lane[data-lane="user"]{top:4px} .lane[data-lane="model"]{top:19px} .lane[data-lane="tool"]{top:34px}
+.bar{position:absolute;top:1px;height:10px;border-radius:2px;min-width:2px}
+.bar.user{background:var(--user);border-radius:50%;width:6px!important;height:6px;top:3px}
+.bar.model{background:var(--brand)}
+.bar.model .ttft{position:absolute;inset:0 auto 0 0;background:var(--brand);opacity:.38;border-radius:2px 0 0 2px}
+.bar.tool{background:var(--tool)}
+.bar.sub{background:var(--tool);opacity:.55}
+.bar.err{background:var(--error)}
+.bar.open{background:linear-gradient(90deg,currentColor 0,currentColor 3px,transparent 3px,transparent 100%);color:var(--brand);min-width:44px;opacity:.9}
+.bar.open.tool{color:var(--tool)} .bar.open.model{color:var(--brand)}
+.bar.open::after{content:"";position:absolute;left:3px;right:0;top:4px;height:2px;background:repeating-linear-gradient(90deg,currentColor 0 3px,transparent 3px 6px);opacity:.5}
+.tsep{position:absolute;top:0;bottom:0;width:1px;background:var(--border-strong);opacity:.7}
+.wait{position:absolute;top:0;bottom:0;background:repeating-linear-gradient(135deg,var(--border-strong) 0 1px,transparent 1px 4px);opacity:.75}
+.sel{position:absolute;top:0;bottom:0;background:var(--brand-soft);border-left:1px solid var(--brand);border-right:1px solid var(--brand);display:none}
+.hoverline{position:absolute;top:0;bottom:0;width:1px;background:var(--text-3);display:none;pointer-events:none}
+.legend{display:flex;gap:10px;align-items:center}
+.legend span{display:inline-flex;align-items:center;gap:4px}
+.legend i{width:8px;height:8px;border-radius:2px;display:inline-block}
+.filter-chip{display:none;align-items:center;gap:6px;padding:1px 8px;border-radius:999px;background:var(--brand-soft);color:var(--brand);font-size:11px}
+
+/* ── ledger ─────────────────────────────────────────────────────────── */
+.ledger{flex:1;overflow:auto;min-height:0;padding-bottom:56px}
+.turn{scroll-margin-top:30px}
+.turn-head{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:10px;height:30px;padding:0 16px;background:var(--surface-3);border-top:1px solid var(--border-strong);border-bottom:1px solid var(--border);font-size:11px;color:var(--text-2);cursor:pointer}
+.turn-head .tid{font:600 11px var(--mono);color:var(--text);letter-spacing:.02em}
+.turn-head .tmeta{font-family:var(--mono);color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.turn-head .st{margin-left:auto;display:inline-flex;align-items:center;gap:5px;font:600 10px var(--mono);letter-spacing:.05em}
+.turn-head .st.ok{color:var(--user)} .turn-head .st.error{color:var(--error)} .turn-head .st.running{color:var(--brand)}
+.turn-head svg{transition:transform .12s}
+.turn.folded .turn-head svg{transform:rotate(-90deg)}
+.turn.folded .turn-body{display:none}
+.turn-body{margin-left:17px;border-left:2px solid var(--border-strong)}
+.row{display:grid;grid-template-columns:24px 76px minmax(0,1fr) 320px;align-items:center;column-gap:10px;height:var(--row-h);padding-right:16px;border-bottom:1px solid var(--border-soft);cursor:pointer}
+.row:hover{background:var(--surface-2)}
+.row.on{background:var(--brand-soft)}
+.row .idx{text-align:right;color:var(--text-3);font:11px var(--mono)}
+.kind{font:600 10px/18px var(--mono);letter-spacing:.06em;text-align:center;border-radius:4px;width:76px}
+.k-user{color:var(--user);background:var(--user-soft)}
+.k-model,.k-answer{color:var(--brand);background:var(--brand-soft)}
+.k-tool,.k-sub{color:var(--tool);background:var(--tool-soft)}
+.k-think{color:var(--think);background:var(--think-soft)}
+.k-error{color:var(--error);background:var(--error-soft)}
+.row .content{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.row .content .tname{font-family:var(--mono);font-weight:600}
+.row .content .args,.row .content .res{font-family:var(--mono);color:var(--text-2)}
+.row .content .arrow{color:var(--text-3);margin:0 6px}
+.row .content .dim{color:var(--text-3)}
+.row .content .err{color:var(--error)}
+.row.sub .content{padding-left:28px}
+.row .metrics{text-align:right;font:11px var(--mono);color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .metrics .sep{color:var(--text-3);margin:0 7px}
+.row.running .kind{animation:breathe 1.4s ease-in-out infinite}
+@keyframes breathe{50%{opacity:.45}}
+.row.running .metrics{color:var(--text-3)}
+.pulse-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:currentColor;margin-right:7px;vertical-align:1px;animation:pulse 1.4s infinite}
+.think-body{display:none;margin:0;padding:10px 16px 12px 128px;background:var(--surface-2);border-bottom:1px solid var(--border-soft);color:var(--text-2);font-size:12.5px;line-height:1.65;white-space:pre-wrap}
+.think-body.open{display:block}
+.ledger-hint{padding:10px 16px;color:var(--text-3);font-size:11.5px}
+.follow-pill{position:absolute;right:28px;bottom:16px;display:none;align-items:center;gap:6px;height:30px;padding:0 14px;border-radius:999px;background:var(--brand);color:#fff;font-size:12px;box-shadow:var(--shadow);z-index:5}
+.follow-pill.show{display:inline-flex}
+
+/* ── inspector ──────────────────────────────────────────────────────── */
+.insp-head{padding:9px 12px 9px 14px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px;min-height:40px}
+.insp-head .kind{flex:none}
+.insp-head .ttl{font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.insp-tabs{display:flex;gap:2px;padding:0 8px;border-bottom:1px solid var(--border);flex:none}
+.insp-tabs button{padding:7px 9px;font-size:12px;color:var(--text-2);border-bottom:2px solid transparent;margin-bottom:-1px}
+.insp-tabs button:hover{color:var(--text)}
+.insp-tabs button.on{color:var(--text);border-bottom-color:var(--brand)}
+.insp-body{flex:1;overflow:auto;padding:12px 14px 24px;min-height:0}
+.insp-body h4{margin:14px 0 6px;font-size:11px;font-weight:600;color:var(--text-3);text-transform:uppercase;letter-spacing:.06em}
+.insp-body h4:first-child{margin-top:0}
+.kv{display:grid;grid-template-columns:92px minmax(0,1fr);gap:5px 10px;font-size:12px;margin:0}
+.kv dt{color:var(--text-3)}
+.kv dd{margin:0;font-family:var(--mono);word-break:break-all}
+.kv dd.err{color:var(--error)}
+pre.json{margin:6px 0 0;padding:10px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);overflow:auto;font-size:11.5px;line-height:1.6;max-height:440px;white-space:pre-wrap;word-break:break-word}
+.jk{color:var(--brand)} .js{color:var(--user)} .jn{color:var(--tool)} .jb{color:var(--think)}
+.prose{font-size:13px;line-height:1.7;white-space:pre-wrap;word-break:break-word}
+.copy{position:absolute;right:12px;top:8px}
+.insp-empty{flex:1;display:flex;align-items:center;justify-content:center;color:var(--text-3);font-size:12px;padding:24px;text-align:center}
+
+/* ── requests table ─────────────────────────────────────────────────── */
+.tbl{width:100%;border-collapse:collapse;font-size:12px}
+.tbl th{position:sticky;top:0;background:var(--surface-3);border-bottom:1px solid var(--border-strong);text-align:left;font-weight:600;color:var(--text-2);padding:6px 10px;white-space:nowrap;font-size:11px}
+.tbl td{padding:0 10px;height:34px;border-bottom:1px solid var(--border-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:380px}
+.tbl tr{cursor:pointer}
+.tbl tbody tr:hover{background:var(--surface-2)}
+.tbl .num{text-align:right;font-family:var(--mono)}
+.st-tag{font:600 10px/16px var(--mono);letter-spacing:.05em;padding:0 6px;border-radius:4px}
+.st-tag.ok{color:var(--user);background:var(--user-soft)} .st-tag.error{color:var(--error);background:var(--error-soft)} .st-tag.running{color:var(--brand);background:var(--brand-soft)}
+
+/* ── overlays ───────────────────────────────────────────────────────── */
+.tip{position:fixed;z-index:60;display:none;pointer-events:none;max-width:300px;padding:8px 10px;border-radius:6px;background:var(--surface);border:1px solid var(--border-strong);box-shadow:var(--shadow);font-size:11.5px;line-height:1.55}
+.tip .h{font-weight:600;margin-bottom:4px;display:flex;gap:6px;align-items:center}
+.tip .r{display:grid;grid-template-columns:44px 1fr;gap:0 8px;font-family:var(--mono);color:var(--text-2)}
+.tip .r span:nth-child(odd){color:var(--text-3)}
+.scrim{position:fixed;inset:48px 0 0 0;background:rgba(0,0,0,.32);z-index:20;display:none}
+
+/* ── responsive ─────────────────────────────────────────────────────── */
+@media (max-width:1180px){
+  .app,.app.no-insp{grid-template-columns:260px minmax(0,1fr) 0}
+  .insp{position:absolute;right:0;top:48px;bottom:0;width:min(400px,92vw);z-index:30;box-shadow:var(--shadow);display:none}
+  .insp.overlay{display:flex}
+  .row{grid-template-columns:24px 76px minmax(0,1fr) 200px}
+}
+@media (max-width:860px){
+  .only-narrow{display:inline-flex}
+  .app,.app.no-insp{grid-template-columns:minmax(0,1fr) 0}
+  .side{position:absolute;left:0;top:48px;bottom:0;width:min(320px,88vw);z-index:30;box-shadow:var(--shadow);display:none}
+  .side.overlay{display:block}
+  .brand b{display:none}
+  .live span,.strip-bar .hint{display:none}
+  .search{flex:1 1 0;min-width:0}
+  .top{gap:8px;padding:0 10px}
+  .legend{gap:7px}
+  .row{grid-template-columns:76px minmax(0,1fr) 120px}
+  .row .idx{display:none}
+  .think-body{padding-left:16px}
+  .head-actions{margin-left:0}
+}
+@media (max-width:520px){ .proto,#viewSeg{display:none} }
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<header class="top">
+  <button class="icon-btn only-narrow" id="btnSide" title="会话列表"></button>
+  <div class="brand"><span class="logo"></span><b>MCBE Agent Audit</b><span class="proto">原型</span></div>
+  <span class="live" id="live"><i></i><span id="liveText">实时</span></span>
+  <div class="seg" id="viewSeg"><button data-view="sessions" class="on">会话</button><button data-view="requests">全部请求</button></div>
+  <div class="search"><span id="searchIcon"></span><input id="q" placeholder="搜索会话、消息、工具…  按 /" autocomplete="off"></div>
+  <span class="spacer"></span>
+  <button class="icon-btn" id="btnTheme" title="切换深浅主题"></button>
+</header>
+
+<div class="app" id="app">
+  <aside class="side" id="side"></aside>
+  <main class="main" id="main">
+    <div class="sess-head" id="sessHead"></div>
+    <div class="strip-wrap" id="stripWrap"></div>
+    <div class="ledger" id="ledger" tabindex="0"></div>
+    <button class="follow-pill" id="followPill"></button>
+  </main>
+  <aside class="insp" id="insp"></aside>
+</div>
+<div class="tip" id="tip"></div>
+<div class="scrim" id="scrim"></div>
+
+<script>
+"use strict";
+/* ════════════════════════════════════════════════════════════════════
+   原型说明：纯前端假数据，不连后端。用来确认信息架构与视觉方向。
+   真实实现见 tools/audit/web/src/**（本次任务尚未动它）。
+   ════════════════════════════════════════════════════════════════════ */
+
+const ICON = {
+  sun:'<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="3"/><path d="M8 1.5V3M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/></svg>',
+  moon:'<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M13.5 9.5A5.5 5.5 0 0 1 6.5 2.5a5.5 5.5 0 1 0 7 7z"/></svg>',
+  search:'<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg>',
+  chev:'<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 6l4 4 4-4"/></svg>',
+  copy:'<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5v-2A1.5 1.5 0 0 0 9 2H4a1.5 1.5 0 0 0-1.5 1.5V9A1.5 1.5 0 0 0 4 10.5h2"/></svg>',
+  menu:'<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/></svg>',
+  x:'<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4l8 8M12 4l-8 8"/></svg>',
+  down:'<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M8 3v10M4 9l4 4 4-4"/></svg>',
+};
+const KIND_LABEL = {user:'USER',model:'MODEL',think:'THINK',tool:'TOOL',sub:'SUB',answer:'ANSWER',error:'ERROR'};
+const KIND_CLASS = {user:'k-user',model:'k-model',think:'k-think',tool:'k-tool',sub:'k-sub',answer:'k-answer',error:'k-error'};
+
+/* ── 假数据 ─────────────────────────────────────────────────────────── */
+const NOW = (() => { const d = new Date(); d.setHours(9,48,0,0); return d.getTime()/1000; })();
+const BASE = (() => { const d = new Date(); d.setHours(9,42,0,0); return d.getTime()/1000; })();
+
+function step(kind, t0, dur, props){
+  return Object.assign({kind, t0, t1: dur == null ? null : t0 + dur, status:'ok'}, props);
+}
+
+const SESSIONS = [
+  {
+    id:'s1', player:'Steve', conversation:'default', base:BASE,
+    turns:[
+      { id:'t1', status:'ok', steps:[
+        step('user', 0, 0, {text:'你好，你能做什么？'}),
+        step('model', 0.05, 1.31, {summary:'直接回答', model:'deepseek-v4-flash', provider:'main', ttft:0.42, tin:128, tout:64, reasoning:0, cost:0.00021, finish:'stop', responseId:'chat-9f1c2a', tools:[]}),
+        step('answer', 1.36, 0, {text:'我是服里的 AI 助手。我可以查你的位置和状态、看准星指着的方块、翻你的背包、找附近的生物，也能查 Minecraft Wiki，或者帮你执行服务器命令。想知道什么直接说。', tokens:64}),
+      ]},
+      { id:'t2', status:'ok', steps:[
+        step('user', 27, 0, {text:'帮我看看我在哪，然后告诉我附近有什么'}),
+        step('model', 27.05, 0.71, {summary:'决定调用 2 个工具', model:'deepseek-v4-flash', provider:'main', ttft:0.38, tin:512, tout:48, reasoning:0, cost:0.00034, finish:'tool_calls', responseId:'chat-9f1c2b', tools:['get_player_snapshot','get_look_block']}),
+        step('tool', 27.77, 0.018, {tool:'get_player_snapshot', channel:'server', callId:'call_00_rMndbTDNJ1SYkREroB1x9404', args:{}, result:{status:'ok', data:{pos:[12.5,64,-3.2], dimension:'minecraft:overworld', health:18, gamemode:'survival'}}}),
+        step('tool', 27.79, 0.012, {tool:'get_look_block', channel:'server', callId:'call_00_8kPz1sQvYb3nLmTf2dR7wXa', args:{max_distance:8}, result:{status:'ok', data:{block:'minecraft:oak_planks', pos:[12,64,-5]}}}),
+        step('model', 27.81, 0.62, {summary:'决定调用 1 个工具', model:'deepseek-v4-flash', provider:'main', ttft:0.44, tin:640, tout:36, reasoning:0, cost:0.00029, finish:'tool_calls', responseId:'chat-9f1c2c', tools:['find_entities']}),
+        step('tool', 28.44, 0.031, {tool:'find_entities', channel:'server', callId:'call_00_Vc7Hm2eQ8sLp4Tz1nYb6rKd', args:{radius:16, type:'minecraft:cow'}, result:{status:'ok', data:{count:3, entities:[{type:'minecraft:cow', pos:[15.2,64,-1.8]},{type:'minecraft:cow', pos:[9.4,64,-6.1]},{type:'minecraft:cow', pos:[18.0,64,2.7]}]}}}),
+        step('model', 28.48, 1.94, {summary:'汇总工具结果并回答', model:'deepseek-v4-flash', provider:'main', ttft:0.52, tin:812, tout:212, reasoning:0, cost:0.00061, finish:'stop', responseId:'chat-9f1c2d', tools:[]}),
+        step('answer', 30.42, 0, {text:'你在主世界，坐标大约 (12, 64, -3)，生存模式，生命值 18/20。准星对着的是橡木木板。半径 16 格内有 3 头牛，最近的一头在 (15, 64, -2)。', tokens:212}),
+      ]},
+      { id:'t3', status:'running', live:true, steps:[
+        step('user', 95, 0, {text:'把附近的牛都赶到我这儿来'}),
+      ]},
+      { id:'t4', status:'error', steps:[
+        step('user', 177, 0, {text:'帮我把整个地图的方块清单列出来'}),
+        step('model', 177.05, 0.58, {summary:'决定调用 1 个工具', model:'deepseek-v4-flash', provider:'main', ttft:0.35, tin:402, tout:31, reasoning:0, cost:0.00018, finish:'tool_calls', responseId:'chat-9f1c31', tools:['find_entities']}),
+        step('tool', 177.64, 0.052, {tool:'find_entities', channel:'server', callId:'call_00_Qw3Er5Ty7Ui9Op1As2Df4Gh', args:{radius:64}, result:{status:'ok', data:{count:41, entities:[{type:'minecraft:zombie', pos:[31.0,64,12.4]},{type:'minecraft:cow', pos:[-20.5,64,8.1]}]}}}),
+        step('model', 177.70, 0.49, {summary:'决定调用 1 个工具', model:'deepseek-v4-flash', provider:'main', ttft:0.33, tin:1104, tout:29, reasoning:0, cost:0.00022, finish:'tool_calls', responseId:'chat-9f1c32', tools:['find_entities']}),
+        step('tool', 178.20, 0.061, {tool:'find_entities', channel:'server', callId:'call_00_Zx8Cv6Bn4Mk2Jh1Gf3Ds5Aq', args:{radius:128}, result:{status:'ok', data:{count:97, entities:[{type:'minecraft:skeleton', pos:[64.0,64,-40.2]}]}}}),
+        step('model', 178.27, 0.44, {summary:'决定调用 1 个工具', model:'deepseek-v4-flash', provider:'main', ttft:0.31, tin:1820, tout:26, reasoning:0, cost:0.00027, finish:'tool_calls', responseId:'chat-9f1c33', tools:['find_entities']}),
+        step('answer', 178.71, 0, {text:'范围太大，一次只能查 128 格。我先分块查，从你所在区块开始：', tokens:26}),
+        step('error', 297.0, 0, {code:'TIMEOUT', message:'本次运行超时（120s）', stack:'TimeoutError: 本次运行超时\n  at run_agent (services/agent/agent_core.py:281)\n  at AgentApplication._run (services/agent/application.py:239)'}),
+      ]},
+    ],
+  },
+  {
+    id:'s2', player:'Alex', conversation:'default', base:BASE + 600,
+    turns:[
+      { id:'a1', status:'ok', steps:[
+        step('user', 0, 0, {text:'橡木木板怎么合成？'}),
+        step('model', 0.05, 0.64, {summary:'决定调用 1 个工具', model:'deepseek-v4-flash', provider:'main', ttft:0.37, tin:96, tout:24, reasoning:0, cost:0.00009, finish:'tool_calls', responseId:'chat-7a01', tools:['wiki_search']}),
+        step('tool', 0.70, 0.142, {tool:'wiki_search', channel:'addon', callId:'call_00_1a2B3c4D5e6F7g8H9i0J', args:{query:'橡木木板 合成'}, result:{status:'ok', data:{hits:[{title:'木板', snippet:'木板（Planks）是基础建筑方块…'},{title:'橡木', snippet:'橡木原木可分解为 4 个橡木木板。'}]}}}),
+        step('sub', 0.71, 0.118, {tool:'GET', channel:'http', callId:'httpx-01', args:{url:'https://wiki.example/api/search?q=橡木木板+合成'}, result:{status:200, bytes:1842}}),
+        step('model', 0.85, 0.55, {summary:'决定调用 1 个工具', model:'deepseek-v4-flash', provider:'main', ttft:0.39, tin:388, tout:22, reasoning:0, cost:0.00016, finish:'tool_calls', responseId:'chat-7a02', tools:['wiki_get_page']}),
+        step('tool', 1.41, 0.096, {tool:'wiki_get_page', channel:'addon', callId:'call_00_2b3C4d5E6f7G8h9I0j1K', args:{title:'木板'}, result:{status:'ok', data:{title:'木板', extract:'任意原木在合成格中横排 1 个，可得到 4 个对应木板。'}}}),
+        step('model', 1.52, 1.18, {summary:'汇总工具结果并回答', model:'deepseek-v4-flash', provider:'main', ttft:0.46, tin:702, tout:141, reasoning:0, cost:0.00038, finish:'stop', responseId:'chat-7a03', tools:[]}),
+        step('answer', 2.70, 0, {text:'把 1 个橡木原木放进合成格（横着放一行也行），就能得到 4 个橡木木板。原木不需要先切成木块。', tokens:141}),
+      ]},
+      { id:'a2', status:'ok', steps:[
+        step('user', 40, 0, {text:'我背包里有什么？'}),
+        step('model', 40.05, 0.52, {summary:'决定调用 1 个工具', model:'deepseek-v4-flash', provider:'main', ttft:0.34, tin:214, tout:19, reasoning:0, cost:0.00011, finish:'tool_calls', responseId:'chat-7a11', tools:['get_inventory_snapshot']}),
+        step('tool', 40.58, 0.014, {tool:'get_inventory_snapshot', channel:'server', callId:'call_00_3c4D5e6F7g8H9i0J1k2L', args:{}, result:{status:'ok', data:{selected:3, items:[{slot:0, id:'minecraft:iron_pickaxe', count:1},{slot:3, id:'minecraft:oak_planks', count:48},{slot:7, id:'minecraft:bread', count:5}]}}}),
+        step('model', 40.60, 1.05, {summary:'汇总工具结果并回答', model:'deepseek-v4-flash', provider:'main', ttft:0.41, tin:520, tout:96, reasoning:0, cost:0.00026, finish:'stop', responseId:'chat-7a12', tools:[]}),
+        step('answer', 41.65, 0, {text:'你手上拿着铁镐，背包里还有 48 个橡木木板和 5 个面包。', tokens:96}),
+      ]},
+      { id:'a3', status:'ok', steps:[
+        step('user', 88, 0, {text:'谢谢'}),
+        step('model', 88.05, 0.74, {summary:'直接回答', model:'deepseek-v4-flash', provider:'main', ttft:0.36, tin:640, tout:31, reasoning:0, cost:0.00014, finish:'stop', responseId:'chat-7a21', tools:[]}),
+        step('answer', 88.79, 0, {text:'不客气，有需要随时叫我。', tokens:31}),
+      ]},
+    ],
+  },
+  {
+    id:'s3', player:'Steve', conversation:'c-8f21a3', base:BASE + 1500,
+    turns:[
+      { id:'b1', status:'ok', steps:[
+        step('user', 0, 0, {text:'红石比较器怎么用？'}),
+        step('think', 0.02, 0, {text:'用户问的是红石比较器的用法。先查 Wiki 确认合成与功能，再决定要不要提延迟和比较模式。Wiki 检索可能有多个命中，优先取「红石比较器」页面，不要把「红石中继器」的内容混进来。'}),
+        step('model', 0.05, 0.61, {summary:'决定调用 1 个工具', model:'deepseek-v4-flash', provider:'main', ttft:0.40, tin:96, tout:26, reasoning:61, cost:0.00010, finish:'tool_calls', responseId:'chat-5b01', tools:['wiki_search']}),
+        step('tool', 0.67, 0.131, {tool:'wiki_search', channel:'addon', callId:'call_00_4d5E6f7G8h9I0j1K2l3M', args:{query:'红石比较器'}, result:{status:'ok', data:{hits:[{title:'红石比较器', snippet:'比较器可比较信号强度、读取容器满度…'},{title:'红石中继器', snippet:'中继器用于延长信号…'}]}}}),
+        step('sub', 0.68, 0.109, {tool:'GET', channel:'http', callId:'httpx-02', args:{url:'https://wiki.example/api/search?q=红石比较器'}, result:{status:200, bytes:1620}}),
+        step('model', 0.81, 0.57, {summary:'决定调用 1 个工具', model:'deepseek-v4-flash', provider:'main', ttft:0.38, tin:412, tout:23, reasoning:0, cost:0.00017, finish:'tool_calls', responseId:'chat-5b02', tools:['wiki_get_page']}),
+        step('tool', 1.39, 0.088, {tool:'wiki_get_page', channel:'addon', callId:'call_00_5e6F7g8H9i0J1k2L3m4N', args:{title:'红石比较器'}, result:{status:'ok', data:{title:'红石比较器', extract:'比较模式：比较后方信号与前方的输入；减法模式：按前端红石粉强度衰减。容器满度：输出与容器填充比例成正比。'}}}),
+        step('model', 1.49, 1.62, {summary:'汇总工具结果并回答', model:'deepseek-v4-flash', provider:'main', ttft:0.49, tin:768, tout:238, reasoning:0, cost:0.00047, finish:'stop', responseId:'chat-5b03', tools:[]}),
+        step('answer', 3.11, 0, {text:'红石比较器有两种模式：比较模式（前端火把熄灭）会输出后方信号与前方输入中较强的一个；减法模式（前端火把亮起）会从后方信号里减去前方输入。它还能读取容器——箱子、漏斗、熔炉越满，输出越强。右键可以切换模式。', tokens:238}),
+      ]},
+      { id:'b2', status:'ok', steps:[
+        step('user', 60, 0, {text:'给我 OP 权限'}),
+        step('model', 60.05, 0.48, {summary:'决定调用 1 个工具', model:'deepseek-v4-flash', provider:'main', ttft:0.33, tin:118, tout:17, reasoning:0, cost:0.00007, finish:'tool_calls', responseId:'chat-5b11', tools:['run_command']}),
+        step('tool', 60.54, 0.003, {status:'error', tool:'run_command', channel:'server', callId:'call_00_6f7G8h9I0j1K2l3M4n5O', args:{command:'op Steve'}, result:{status:'error', message:'命令被宿主策略拦截：op 命中 agent.command_denylist，未发送请求'}}),
+        step('model', 60.55, 0.92, {summary:'解释工具失败并回答', model:'deepseek-v4-flash', provider:'main', ttft:0.40, tin:346, tout:71, reasoning:0, cost:0.00019, finish:'stop', responseId:'chat-5b12', tools:[]}),
+        step('answer', 61.47, 0, {text:'这个我做不到：op 属于服务器权限管理命令，被服主的命令策略拦掉了。需要权限的话找服主在控制台给你。', tokens:71}),
+      ]},
+      { id:'b3', status:'ok', steps:[
+        step('user', 120, 0, {text:'现在几点了？'}),
+        step('model', 120.05, 0.44, {summary:'决定调用 1 个工具', model:'deepseek-v4-flash', provider:'main', ttft:0.31, tin:126, tout:18, reasoning:0, cost:0.00007, finish:'tool_calls', responseId:'chat-5b21', tools:['run_command']}),
+        step('tool', 120.50, 0.021, {tool:'run_command', channel:'server', callId:'call_00_7g8H9i0J1k2L3m4N5o6P', args:{command:'time query daytime'}, result:{status:'ok', data:{command:'time query daytime', result:'The time is 4321'}}}),
+        step('model', 120.53, 0.81, {summary:'汇总工具结果并回答', model:'deepseek-v4-flash', provider:'main', ttft:0.37, tin:402, tout:44, reasoning:0, cost:0.00015, finish:'stop', responseId:'chat-5b22', tools:[]}),
+        step('answer', 121.34, 0, {text:'现在是游戏内 4321 tick，大约是上午 8 点多（mc 一天 24000 tick）。', tokens:44}),
+      ]},
+      { id:'b4', status:'error', steps:[
+        step('user', 200, 0, {text:'写一首关于红石的长诗'}),
+        step('model', 200.05, 2.31, {summary:'生成最终回答（被取消）', model:'deepseek-v4-flash', provider:'main', ttft:0.45, tin:98, tout:173, reasoning:0, cost:0.00021, finish:'stop', responseId:'chat-5b31', tools:[]}),
+        step('answer', 202.36, 0, {text:'在红石的脉搏里，信号像潮水一样漫过石岸，\n比较器沉默地比较着两种强弱，\n中继器把远方的声音一遍遍带回。', tokens:173}),
+        step('error', 203.10, 0, {code:'CANCELLED', message:'玩家取消了本次运行（切换会话）', stack:'asyncio.CancelledError\n  at AgentApplication._run (services/agent/application.py:402)'}),
+      ]},
+    ],
+  },
+];
+// 轮次级派生字段 + 全局编号
+for (const s of SESSIONS){
+  let n = 0;
+  s.turns.forEach((t, i) => {
+    t.no = i + 1; t.session = s;
+    t.steps.forEach(st => { st.id = `${s.id}:${t.id}:${st.kind}${n}`; st.n = ++n; st.turn = t; });
+  });
+}
+const STEP_BY_ID = new Map();
+for (const s of SESSIONS) for (const t of s.turns) for (const st of t.steps) STEP_BY_ID.set(st.id, st);
+
+/* ── 工具函数 ───────────────────────────────────────────────────────── */
+const $ = (sel, root = document) => root.querySelector(sel);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtDur = ms => ms == null ? '—' : ms < 1 ? '<1ms' : ms < 1000 ? Math.round(ms) + 'ms' : (ms/1000).toFixed(2) + 's';
+const fmtTok = n => n >= 1000 ? (n/1000).toFixed(1) + 'k' : String(n);
+const clock = (base, sec, withMs) => {
+  const d = new Date((base + sec) * 1000);
+  const t = d.toTimeString().slice(0, 8);
+  return withMs ? t + '.' + String(d.getMilliseconds()).padStart(3, '0') : t;
+};
+const ago = sec => { const m = Math.max(0, Math.round((NOW - sec) / 60)); return m < 1 ? '刚刚' : m < 60 ? `${m} 分钟前` : `${Math.round(m/60)} 小时前`; };
+const turnT0 = t => Math.min(...t.steps.map(s => s.t0));
+const turnT1 = t => Math.max(...t.steps.map(s => s.t1 ?? s.t0));
+const turnDur = t => Math.max(0, turnT1(t) - turnT0(t));
+const turnTok = t => t.steps.reduce((a, s) => a + (s.kind === 'model' ? (s.tin || 0) + (s.tout || 0) : 0), 0);
+const compact = o => { const s = JSON.stringify(o); return s === '{}' ? '{}' : s; };
+function hl(json){
+  const re = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+  let out = '', last = 0, m;
+  while ((m = re.exec(json))){
+    out += esc(json.slice(last, m.index));
+    if (m[1]) out += m[2] ? `<span class="jk">${esc(m[1])}</span>${esc(m[2])}` : `<span class="js">${esc(m[1])}</span>`;
+    else if (m[3]) out += `<span class="jb">${m[3]}</span>`;
+    else out += `<span class="jn">${esc(m[4])}</span>`;
+    last = re.lastIndex;
+  }
+  return out + esc(json.slice(last));
+}
+const pretty = o => hl(JSON.stringify(o, null, 2));
+
+/* ── 状态 ───────────────────────────────────────────────────────────── */
+const state = {
+  view:'sessions', sessionId:'s1', stepId:null, tab:'sum',
+  follow:true, query:'', collapsed:new Set(), mode:'equal', range:null,
+  theme: localStorage.getItem('proto-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'),
+};
+const session = () => SESSIONS.find(s => s.id === state.sessionId) || SESSIONS[0];
+
+/* ── 过滤：搜索穿透折叠；时间区间来自概览条拖选 ───────────────────── */
+function stepText(s){
+  if (s.kind === 'user' || s.kind === 'answer' || s.kind === 'think') return s.text || '';
+  if (s.kind === 'model') return [s.summary, s.model, ...(s.tools || [])].join(' ');
+  if (s.kind === 'tool' || s.kind === 'sub') return [s.tool, compact(s.args || {}), compact(s.result || {})].join(' ');
+  if (s.kind === 'error') return [s.code, s.message].join(' ');
+  return '';
+}
+function stepVisible(s){
+  if (state.query && !stepText(s).toLowerCase().includes(state.query.toLowerCase())) return false;
+  if (state.range && !state.range.ids.has(s.id)) return false;
+  return true;
+}
+const filtering = () => Boolean(state.query || state.range);
+
+/* ── 概览条布局：等宽 / 按耗时 / 实际时间 ──────────────────────────── */
+/* 轮内投影：把超过 GAP_MAX 的空闲等待压成固定宽度，并在条上标出来，
+   否则一个 120s 超时轮会把轮内 1.7s 的真实活动压成几个像素。 */
+const GAP_MAX = 1.0, GAP_VIS = 0.12;
+function turnVis(t){
+  const steps = [...t.steps].sort((a, b) => a.t0 - b.t0);
+  const out = new Map(), waits = [];
+  let prevEnd = turnT0(t), vis = 0;
+  for (const st of steps){
+    const gap = st.t0 - prevEnd;
+    if (gap > GAP_MAX){ waits.push({a:vis, b:vis + GAP_VIS, sec:gap}); vis += GAP_VIS; }
+    else vis += Math.max(0, gap);
+    const d = Math.max(0, (st.t1 ?? st.t0) - st.t0);
+    out.set(st, {a:vis, b:vis + d});
+    vis += d;
+    prevEnd = Math.max(prevEnd, st.t1 ?? st.t0);
+  }
+  return {out, total:Math.max(0.05, vis), waits};
+}
+function layout(sess, mode){
+  const items = [], seps = [], waits = [];
+  if (mode === 'actual'){
+    const t0 = turnT0(sess.turns[0]), t1 = Math.max(...sess.turns.map(turnT1));
+    const total = Math.max(1, t1 - t0);
+    sess.turns.forEach(t => {
+      seps.push((turnT0(t) - t0) / total);
+      t.steps.forEach(st => items.push({s:st, a:(st.t0 - t0)/total, b:((st.t1 ?? st.t0) - t0)/total, lane:laneOf(st)}));
+    });
+    return {items, seps, waits};
+  }
+  const vis = sess.turns.map(turnVis), boxes = [];
+  if (mode === 'equal'){
+    const N = sess.turns.length, GAP = 0.02, w = (1 - GAP * (N - 1)) / N;
+    sess.turns.forEach((_, i) => boxes.push({o:i * (w + GAP), w}));
+  } else {
+    const GAP = 0.4; let acc = 0; const raw = [];
+    vis.forEach(v => { raw.push({o:acc, w:v.total}); acc += v.total + GAP; });
+    const total = acc - GAP;
+    raw.forEach(b => boxes.push({o:b.o / total, w:b.w / total}));
+  }
+  sess.turns.forEach((t, i) => {
+    const v = vis[i], b = boxes[i];
+    seps.push(b.o);
+    t.steps.forEach(st => {
+      const p = v.out.get(st);
+      items.push({s:st, a:b.o + p.a / v.total * b.w, b:b.o + p.b / v.total * b.w, lane:laneOf(st)});
+    });
+    v.waits.forEach(wt => waits.push({a:b.o + wt.a / v.total * b.w, b:b.o + wt.b / v.total * b.w, sec:wt.sec, turn:t}));
+  });
+  return {items, seps, waits};
+}
+const laneOf = s => s.kind === 'user' ? 'user' : s.kind === 'model' ? 'model' : (s.kind === 'tool' || s.kind === 'sub') ? 'tool' : s.kind === 'error' ? 'error' : null;
+
+/* ── 渲染：会话列表 ─────────────────────────────────────────────────── */
+function renderSide(){
+  const q = state.query.toLowerCase();
+  const list = SESSIONS.filter(s => {
+    if (!q) return true;
+    if ((s.player + ' ' + s.conversation).toLowerCase().includes(q)) return true;
+    return s.turns.some(t => t.steps.some(st => stepText(st).toLowerCase().includes(q)));
+  });
+  const html = `<div class="side-head"><span>会话</span><span class="mono">${list.length} / ${SESSIONS.length}</span></div>` + (
+    list.length ? list.map(s => {
+      const ok = s.turns.filter(t => t.status === 'ok').length;
+      const err = s.turns.filter(t => t.status === 'error').length;
+      const run = s.turns.filter(t => t.status === 'running').length;
+      const tok = s.turns.reduce((a, t) => a + turnTok(t), 0);
+      const last = s.base + Math.max(...s.turns.map(turnT1));
+      return `<button class="card${s.id === state.sessionId ? ' on' : ''}" data-session="${s.id}">
+        <div class="t1"><span class="dot ${run ? 'run' : err ? 'err' : ''}"></span><span class="player">${esc(s.player)}</span>
+          <span class="conv">${esc(s.conversation)}</span><span class="ago">${ago(last)}</span></div>
+        <div class="title">${esc(s.turns[0].steps[0].text)}</div>
+        <div class="meta">${s.turns.length} 轮 · ${ok} 成功${err ? ` · <span class="bad">${err} 失败</span>` : ''}${run ? ` · <span style="color:var(--brand)">${run} 运行中</span>` : ''} · ${fmtTok(tok)} tok</div>
+      </button>`;
+    }).join('') : '<div class="empty">没有匹配的会话</div>'
+  );
+  $('#side').innerHTML = html;
+}
+
+/* ── 渲染：会话头 ───────────────────────────────────────────────────── */
+function renderHead(){
+  const s = session();
+  const ok = s.turns.filter(t => t.status === 'ok').length;
+  const err = s.turns.filter(t => t.status === 'error').length;
+  const run = s.turns.filter(t => t.status === 'running').length;
+  const tok = s.turns.reduce((a, t) => a + turnTok(t), 0);
+  const allFolded = s.turns.every(t => state.collapsed.has(t.id));
+  $('#sessHead').innerHTML = `
+    <div>
+      <h2>${esc(s.player)} <span class="conv">${esc(s.conversation)}</span></h2>
+      <div class="chips">
+        <span class="chip mono">${s.turns.length} 轮</span>
+        <span class="chip mono">${ok} 成功</span>
+        ${err ? `<span class="chip mono bad">${err} 失败</span>` : ''}
+        ${run ? `<span class="chip mono run">${run} 运行中</span>` : ''}
+        <span class="chip mono">${fmtTok(tok)} tok</span>
+        <span class="chip mono">${clock(s.base, turnT0(s.turns[0]))} → ${clock(s.base, Math.max(...s.turns.map(turnT1)))}</span>
+      </div>
+    </div>
+    <div class="head-actions">
+      <button class="btn${state.follow ? ' on' : ''}" id="btnFollow" title="新内容出现时自动滚到底部；向上滚动即暂停">${state.follow ? '● 跟随尾部' : '○ 跟随尾部'}</button>
+      <button class="btn" id="btnFold">${allFolded ? '展开全部' : '折叠全部'}</button>
+      <button class="btn" id="btnReplay">重播流式</button>
+    </div>`;
+}
+
+/* ── 渲染：时间概览条 ───────────────────────────────────────────────── */
+function renderStrip(){
+  const s = session();
+  const L = layout(s, state.mode);
+  state.layout = L;
+  const lanes = {user:'', model:'', tool:''};
+  for (const it of L.items){
+    if (!it.lane) continue;
+    const st = it.s;
+    const laneKey = it.lane === 'error' ? (st.tool ? 'tool' : 'model') : it.lane;
+    if (!(laneKey in lanes)) continue;
+    const left = (it.a * 100).toFixed(3), width = Math.max(0.004, it.b - it.a) * 100;
+    const open = st.t1 == null || st.status === 'running';
+    const cls = ['bar', laneKey, st.kind === 'sub' ? 'sub' : '', st.status === 'error' ? 'err' : '', open ? 'open' : ''].join(' ').trim();
+    const ttft = st.kind === 'model' && st.ttft && !open ? `<i class="ttft" style="width:${Math.min(100, st.ttft / (st.t1 - st.t0) * 100).toFixed(1)}%"></i>` : '';
+    lanes[laneKey] += `<i class="${cls}" data-id="${st.id}" style="left:${left}%;width:${width.toFixed(3)}%${open ? ';width:44px' : ''}">${ttft}</i>`;
+  }
+  const seps = L.seps.map(p => `<i class="tsep" style="left:${(p*100).toFixed(3)}%"></i>`).join('')
+    + L.waits.map(w => `<i class="wait" data-sec="${w.sec.toFixed(1)}" style="left:${(w.a*100).toFixed(3)}%;width:${((w.b-w.a)*100).toFixed(3)}%"></i>`).join('');
+  const sel = state.range ? `<i class="sel" style="display:block;left:${state.range.a*100}%;width:${(state.range.b-state.range.a)*100}%"></i>` : '<i class="sel"></i>';
+  $('#stripWrap').innerHTML = `
+    <div class="strip-bar">
+      <div class="seg" id="modeSeg">
+        <button data-mode="equal" class="${state.mode === 'equal' ? 'on' : ''}" title="每轮等宽，轮内按真实比例">等宽</button>
+        <button data-mode="duration" class="${state.mode === 'duration' ? 'on' : ''}" title="每轮宽度与其耗时成正比">按耗时</button>
+        <button data-mode="actual" class="${state.mode === 'actual' ? 'on' : ''}" title="真实时间轴，轮间空闲会留白">实际时间</button>
+      </div>
+      <span class="legend"><span><i style="background:var(--user)"></i>玩家</span><span><i style="background:var(--brand)"></i>模型</span><span><i style="background:var(--tool)"></i>工具</span><span><i style="background:var(--error)"></i>失败</span></span>
+      <span class="filter-chip" id="filterChip" style="${state.range ? 'display:inline-flex' : ''}">已按时间过滤 <button id="clearRange" title="清除">${ICON.x}</button></span>
+      <span class="grow"></span>
+      <span class="hint">拖选区间过滤账本 · 右键清除</span>
+    </div>
+    <div class="strip">
+      <div><div class="lane-label">user</div><div class="lane-label">model</div><div class="lane-label">tool</div></div>
+      <div class="canvas" id="canvas">
+        <div class="lane" data-lane="user">${lanes.user}</div>
+        <div class="lane" data-lane="model">${lanes.model}</div>
+        <div class="lane" data-lane="tool">${lanes.tool}</div>
+        ${seps}${sel}<i class="hoverline" id="hoverline"></i>
+      </div>
+    </div>`;
+  bindStrip();
+}
+
+/* ── 渲染：账本 ─────────────────────────────────────────────────────── */
+function rowContent(s){
+  if (s.kind === 'user') return esc(s.text);
+  if (s.kind === 'answer') return `<span class="ans">${esc(s.text)}</span>`;
+  if (s.kind === 'think'){
+    const lines = s.text.split('\n').length;
+    return `<span class="dim">▸ 思考过程 · ${lines} 行 · ${s.text.length} 字（点击展开）</span>`;
+  }
+  if (s.kind === 'model'){
+    const tools = s.tools && s.tools.length ? ` → <span class="args">${esc(s.tools.join(', '))}</span>` : '';
+    return `<span class="tname">${esc(s.model)}</span> <span class="dim">${esc(s.summary)}</span>${tools}`;
+  }
+  if (s.kind === 'tool' || s.kind === 'sub'){
+    const res = s.result == null ? '<span class="dim">运行中…</span>'
+      : typeof s.result === 'string' ? esc(s.result)
+      : s.status === 'error' ? `<span class="err">${esc(s.result.message || compact(s.result))}</span>`
+      : esc(compact(s.result));
+    return `<span class="tname">${esc(s.tool)}</span> <span class="args">${esc(compact(s.args || {}))}</span><span class="arrow">→</span><span class="res">${res}</span>`;
+  }
+  if (s.kind === 'error') return `<span class="err">${esc(s.code)}</span> <span class="dim">${esc(s.message)}</span>`;
+  return '';
+}
+function rowMetrics(s, sess){
+  const sep = '<span class="sep">·</span>';
+  if (s.kind === 'user') return clock(sess.base, s.t0);
+  if (s.kind === 'model'){
+    if (s.status === 'running') return '—';
+    const ttft = s.ttft != null ? `TTFT ${s.ttft.toFixed(2)}s` : '';
+    return [ttft, `${s.tin}→${s.tout} tok`, fmtDur((s.t1 - s.t0) * 1000)].filter(Boolean).join(sep);
+  }
+  if (s.kind === 'tool' || s.kind === 'sub') return s.t1 == null ? '—' : fmtDur((s.t1 - s.t0) * 1000);
+  if (s.kind === 'answer') return s.tokens ? `${s.tokens} tok` : '';
+  if (s.kind === 'error') return clock(sess.base, s.t0);
+  return '';
+}
+function renderLedger(){
+  const s = session();
+  const filt = filtering();
+  let html = '';
+  let shown = 0;
+  for (const t of s.turns){
+    const rows = t.steps.filter(stepVisible);
+    if (!rows.length) continue;
+    shown += rows.length;
+    const folded = !filt && state.collapsed.has(t.id);
+    const tok = turnTok(t);
+    html += `<section class="turn${folded ? ' folded' : ''}" data-turn="${t.id}" id="turn-${t.id}">
+      <div class="turn-head" data-fold="${t.id}">
+        ${ICON.chev}<span class="tid">Turn ${t.no}</span>
+        <span class="tmeta">${clock(s.base, turnT0(t))}${sep2}${fmtDur(turnDur(t) * 1000)}${tok ? sep2 + fmtTok(tok) + ' tok' : ''}${sep2}${rows.length} 步</span>
+        <span class="st ${t.status}">${t.status === 'ok' ? 'OK' : t.status === 'error' ? 'ERROR' : 'RUNNING'}</span>
+      </div>
+      <div class="turn-body">${rows.map(st => rowHtml(st, s)).join('')}</div>
+    </section>`;
+  }
+  if (!shown) html = `<div class="empty">没有匹配的步骤${state.query ? `（搜索：${esc(state.query)}）` : ''}</div>`;
+  if (filt) html = `<div class="ledger-hint">已过滤：显示 ${shown} 步${state.query ? ` · 搜索「${esc(state.query)}」` : ''}${state.range ? ' · 时间区间' : ''}</div>` + html;
+  const led = $('#ledger');
+  const keep = led.scrollTop;
+  led.innerHTML = html;
+  led.scrollTop = keep;
+}
+const sep2 = ' · ';
+function rowHtml(st, sess){
+  const running = st.status === 'running';
+  const open = st.kind === 'think' && st.id === state.stepId;
+  return `<div class="row${st.kind === 'sub' ? ' sub' : ''}${running ? ' running' : ''}${st.id === state.stepId ? ' on' : ''}" data-id="${st.id}" tabindex="0" role="button">
+      <span class="idx">${st.n}</span>
+      <span class="kind ${KIND_CLASS[st.kind]}">${running ? '<i class="pulse-dot"></i>' : ''}${KIND_LABEL[st.kind]}</span>
+      <span class="content">${rowContent(st)}</span>
+      <span class="metrics">${rowMetrics(st, sess)}</span>
+    </div>${st.kind === 'think' ? `<div class="think-body${open ? ' open' : ''}" data-think="${st.id}">${esc(st.text)}</div>` : ''}`;
+}
+
+/* ── 渲染：inspector ────────────────────────────────────────────────── */
+function tabsFor(s){
+  const t = [{id:'sum', label:'概览'}];
+  if (s.kind === 'tool' || s.kind === 'sub') t.push({id:'args', label:'参数'}, {id:'res', label:'结果'});
+  if (s.kind === 'model') t.push({id:'req', label:'请求'}, {id:'resp', label:'响应'});
+  if (s.kind === 'answer' || s.kind === 'think' || s.kind === 'user') t.push({id:'text', label:'正文'});
+  if (s.kind === 'error') t.push({id:'stack', label:'堆栈'});
+  t.push({id:'raw', label:'Raw JSON'});
+  return t;
+}
+function overview(s, sess){
+  const t = s.turn;
+  const R = [];
+  const add = (k, v, cls) => R.push([k, v, cls]);
+  if (s.kind === 'user'){
+    add('玩家', sess.player); add('会话', sess.conversation);
+    add('时间', clock(sess.base, s.t0, true)); add('轮次', `Turn ${t.no} / ${sess.turns.length}`);
+    add('请求 ID', 'req-' + s.id.slice(1) + t.id); add('Trace ID', '01a24a83f568a13cd0a7e6f69e0fee0a');
+  } else if (s.kind === 'model'){
+    add('模型', s.model); add('Provider', s.provider + ' (openai)');
+    add('TTFT', s.ttft != null ? s.ttft.toFixed(2) + 's' : '—');
+    add('输入 token', s.tin ?? '—'); add('输出 token', s.tout ?? '—');
+    add('思考 token', s.reasoning ?? 0); add('费用', s.cost != null ? '$' + s.cost.toFixed(5) : '—');
+    add('finish', s.finish ?? '—'); add('响应 ID', s.responseId ?? '—');
+    add('开始', clock(sess.base, s.t0, true)); add('结束', s.t1 != null ? clock(sess.base, s.t1, true) : '运行中');
+    add('耗时', fmtDur(s.t1 != null ? (s.t1 - s.t0) * 1000 : null));
+  } else if (s.kind === 'tool' || s.kind === 'sub'){
+    add('工具', s.tool); add('通道', s.channel === 'server' ? 'server（宿主）' : s.channel === 'addon' ? 'addon（脚本）' : 'http');
+    add('调用 ID', s.callId); add('状态', s.status === 'error' ? '失败' : s.t1 == null ? '运行中' : '成功', s.status === 'error' ? 'err' : '');
+    add('开始', clock(sess.base, s.t0, true)); add('结束', s.t1 != null ? clock(sess.base, s.t1, true) : '—');
+    add('耗时', fmtDur(s.t1 != null ? (s.t1 - s.t0) * 1000 : null));
+  } else if (s.kind === 'answer'){
+    add('输出 token', s.tokens ?? '—'); add('字符数', s.text.length);
+    add('时间', clock(sess.base, s.t0, true)); add('轮次', `Turn ${t.no}`);
+  } else if (s.kind === 'think'){
+    add('字符数', s.text.length); add('说明', '没有 block 级时钟，不显示耗时');
+  } else if (s.kind === 'error'){
+    add('错误码', s.code, 'err'); add('消息', s.message, 'err'); add('时间', clock(sess.base, s.t0, true));
+    add('轮次状态', t.status);
+  }
+  return R;
+}
+function renderInspector(){
+  const box = $('#insp');
+  const s = state.stepId ? STEP_BY_ID.get(state.stepId) : null;
+  if (!s || s.turn.session.id !== state.sessionId){
+    box.innerHTML = '<div class="insp-empty">点账本里的任意一行，这里显示它的详情。<br><br>↑ ↓ 切换行 · Esc 关闭</div>';
+    $('#app').classList.add('no-insp'); box.classList.remove('overlay');
+    return;
+  }
+  $('#app').classList.remove('no-insp');
+  const sess = s.turn.session;
+  const tabs = tabsFor(s);
+  if (!tabs.some(t => t.id === state.tab)) state.tab = 'sum';
+  const title = s.kind === 'tool' || s.kind === 'sub' ? s.tool : s.kind === 'model' ? s.model : s.kind === 'error' ? s.code : s.kind === 'user' ? '玩家消息' : s.kind === 'think' ? '思考' : '最终回答';
+  let body = '';
+  if (state.tab === 'sum'){
+    body = '<dl class="kv">' + overview(s, sess).map(([k, v, c]) => `<dt>${esc(k)}</dt><dd${c ? ` class="${c}"` : ''}>${esc(v)}</dd>`).join('') + '</dl>';
+    if (s.kind === 'tool' || s.kind === 'sub'){
+      body += '<h4>参数</h4><pre class="json">' + pretty(s.args || {}) + '</pre><h4>结果</h4><pre class="json">' + (s.result == null ? '运行中…' : pretty(s.result)) + '</pre>';
+    }
+    if (s.kind === 'model'){
+      body += '<h4>工具定义</h4><pre class="json">' + pretty((s.tools || []).length ? s.tools.map(n => ({name:n, kind:'function'})) : []) + '</pre>';
+    }
+  } else if (state.tab === 'args'){
+    body = '<h4>gen_ai.tool.call.arguments</h4><pre class="json">' + pretty(s.args || {}) + '</pre>';
+  } else if (state.tab === 'res'){
+    body = '<h4>gen_ai.tool.call.result</h4><pre class="json">' + (s.result == null ? '运行中…' : pretty(s.result)) + '</pre>';
+  } else if (state.tab === 'req'){
+    body = '<h4>gen_ai.request.model</h4><pre class="json">' + pretty({model:s.model, provider:s.provider, tool_choice:'auto', stream:true}) + '</pre>'
+         + '<h4>gen_ai.input.messages（节选）</h4><pre class="json">' + pretty([{role:'user', parts:[{type:'text', content:s.turn.steps[0].text}]}]) + '</pre>';
+  } else if (state.tab === 'resp'){
+    body = '<h4>gen_ai.output.messages</h4><pre class="json">' + pretty((s.tools || []).length
+      ? [{role:'assistant', parts:(s.tools || []).map(n => ({type:'tool_call', name:n, arguments:'{}'}))}]
+      : [{role:'assistant', parts:[{type:'text', content:s.turn.steps.filter(x => x.kind === 'answer').map(x => x.text).join('')}]}]) + '</pre>'
+         + '<h4>gen_ai.response</h4><pre class="json">' + pretty({id:s.responseId, finish_reasons:[s.finish], usage:{input_tokens:s.tin, output_tokens:s.tout, reasoning_tokens:s.reasoning ?? 0}}) + '</pre>';
+  } else if (state.tab === 'text'){
+    body = '<div class="prose">' + esc(s.text) + '</div>';
+  } else if (state.tab === 'stack'){
+    body = '<pre class="json">' + esc(s.stack) + '</pre>';
+  } else if (state.tab === 'raw'){
+    const {turn, n, id, ...rest} = s;
+    body = '<button class="btn copy" id="btnCopy">' + ICON.copy + '复制</button><pre class="json">' + pretty(rest) + '</pre>';
+  }
+  box.innerHTML = `
+    <div class="insp-head"><span class="kind ${KIND_CLASS[s.kind]}">${KIND_LABEL[s.kind]}</span><span class="ttl">${esc(title)}</span>
+      <span class="spacer" style="flex:1"></span><button class="icon-btn" id="btnClose" title="关闭 (Esc)">${ICON.x}</button></div>
+    <div class="insp-tabs">${tabs.map(t => `<button data-tab="${t.id}" class="${t.id === state.tab ? 'on' : ''}">${t.label}</button>`).join('')}</div>
+    <div class="insp-body">${body}</div>`;
+  if (window.innerWidth <= 1180) box.classList.add('overlay');
+}
+
+/* ── 渲染：全部请求 ─────────────────────────────────────────────────── */
+function renderRequests(){
+  const q = state.query.toLowerCase();
+  const rows = [];
+  for (const s of SESSIONS) for (const t of s.turns){
+    const input = t.steps.find(x => x.kind === 'user');
+    const out = t.steps.filter(x => x.kind === 'answer').map(x => x.text).join('');
+    const hay = [s.player, s.conversation, input ? input.text : '', out].join(' ').toLowerCase();
+    if (q && !hay.includes(q)) continue;
+    rows.push({s, t, input: input ? input.text : '', out, tok: turnTok(t)});
+  }
+  rows.sort((a, b) => (b.s.base + turnT0(b.t)) - (a.s.base + turnT0(a.t)));
+  $('#sessHead').innerHTML = `<div><h2>全部请求</h2><div class="chips"><span class="chip mono">${rows.length} 条</span><span class="chip">按开始时间倒序 · 点击进入该会话的轨迹</span></div></div>`;
+  $('#stripWrap').innerHTML = '';
+  $('#ledger').innerHTML = `<table class="tbl"><thead><tr><th>状态</th><th>玩家</th><th>会话</th><th>输入</th><th>输出</th><th>时间</th><th class="num">耗时</th><th class="num">Tokens</th></tr></thead><tbody>${
+    rows.map(({s, t, input, out, tok}) => `<tr data-req="${s.id}|${t.id}">
+      <td><span class="st-tag ${t.status}">${t.status.toUpperCase()}</span></td>
+      <td>${esc(s.player)}</td><td class="mono">${esc(s.conversation)}</td>
+      <td>${esc(input)}</td><td style="color:var(--text-2)">${esc(out)}</td>
+      <td class="mono">${clock(s.base, turnT0(t))}</td><td class="num">${fmtDur(turnDur(t) * 1000)}</td><td class="num">${fmtTok(tok)}</td>
+    </tr>`).join('')
+  }</tbody></table>`;
+}
+
+/* ── 统一渲染（每帧最多一次） ───────────────────────────────────────── */
+let dirty = new Set(), raf = 0;
+function schedule(...parts){
+  parts.forEach(p => dirty.add(p));
+  if (raf) return;
+  raf = requestAnimationFrame(() => {
+    raf = 0;
+    const d = dirty; dirty = new Set();
+    if (state.view === 'requests'){ renderRequests(); return; }
+    if (d.has('side')) renderSide();
+    if (d.has('head')) renderHead();
+    if (d.has('strip')) renderStrip();
+    if (d.has('ledger')) renderLedger();
+    if (d.has('insp')) renderInspector();
+    if (d.has('live')) renderLive();
+  });
+}
+function renderLive(){
+  const run = SESSIONS.reduce((a, s) => a + s.turns.filter(t => t.status === 'running').length, 0);
+  $('#live').classList.toggle('busy', run > 0);
+  $('#liveText').textContent = run ? `实时 · ${run} 个运行中` : '实时';
+  $('#followPill').classList.toggle('show', !state.follow);
+}
+
+/* ── 事件：会话 / 账本 / inspector ─────────────────────────────────── */
+$('#side').addEventListener('click', e => {
+  const card = e.target.closest('[data-session]'); if (!card) return;
+  state.sessionId = card.dataset.session; state.stepId = null; state.range = null; state.collapsed.clear();
+  $('#ledger').scrollTop = 0;
+  closeOverlays();
+  schedule('side', 'head', 'strip', 'ledger', 'insp');
+});
+$('#ledger').addEventListener('click', e => {
+  const fold = e.target.closest('[data-fold]');
+  if (fold){ toggleFold(fold.dataset.fold); return; }
+  const row = e.target.closest('.row'); if (!row) return;
+  select(row.dataset.id);
+});
+$('#ledger').addEventListener('keydown', e => {
+  const row = e.target.closest('.row');
+  if (row && (e.key === 'Enter' || e.key === ' ')){ e.preventDefault(); select(row.dataset.id); }
+});
+function toggleFold(id){
+  if (state.collapsed.has(id)) state.collapsed.delete(id); else state.collapsed.add(id);
+  schedule('ledger', 'head');
+}
+function select(id, opts = {}){
+  const prev = state.stepId;
+  state.stepId = id;
+  const st = STEP_BY_ID.get(id);
+  if (st && st.turn.session.id !== state.sessionId) state.sessionId = st.turn.session.id;
+  if (st && st.kind === 'think' && prev === id) { /* 再次点击切换思考展开 */ }
+  const keepTab = prev && STEP_BY_ID.get(prev) && STEP_BY_ID.get(prev).kind === st.kind;
+  if (!keepTab) state.tab = 'sum';
+  schedule('ledger', 'insp', 'side');
+  if (!opts.noScroll){
+    const el = $(`.row[data-id="${CSS.escape(id)}"]`);
+    if (el) el.scrollIntoView({block:'nearest'});
+  }
+}
+$('#insp').addEventListener('click', e => {
+  const tab = e.target.closest('[data-tab]');
+  if (tab){ state.tab = tab.dataset.tab; schedule('insp'); return; }
+  if (e.target.closest('#btnClose')){ state.stepId = null; closeOverlays(); schedule('ledger', 'insp'); return; }
+  if (e.target.closest('#btnCopy')){
+    const s = STEP_BY_ID.get(state.stepId); const {turn, n, id, ...rest} = s;
+    const text = JSON.stringify(rest, null, 2);
+    (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).catch(() => {
+      const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); } catch (_) {} ta.remove();
+    });
+    const b = $('#btnCopy'); if (b) b.textContent = '已复制';
+  }
+});
+$('#sessHead').addEventListener('click', e => {
+  if (e.target.closest('#btnFollow')){ setFollow(!state.follow); return; }
+  if (e.target.closest('#btnFold')){
+    const s = session();
+    if (s.turns.every(t => state.collapsed.has(t.id))) state.collapsed.clear(); else s.turns.forEach(t => state.collapsed.add(t.id));
+    schedule('ledger', 'head'); return;
+  }
+  if (e.target.closest('#btnReplay')) replay();
+});
+$('#ledger').addEventListener('click', e => {
+  const req = e.target.closest('[data-req]'); if (!req) return;
+  const [sid, tid] = req.dataset.req.split('|');
+  state.view = 'sessions'; state.sessionId = sid; state.range = null; state.collapsed.clear();
+  $('#viewSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.view === 'sessions'));
+  const t = session().turns.find(x => x.id === tid);
+  state.stepId = t.steps[0].id;
+  schedule('side', 'head', 'strip', 'ledger', 'insp');
+  requestAnimationFrame(() => { const el = $('#turn-' + tid); if (el) el.scrollIntoView({block:'start'}); });
+});
+
+/* ── 事件：跟随尾部 ─────────────────────────────────────────────────── */
+function setFollow(on){
+  state.follow = on;
+  if (on){ const led = $('#ledger'); led.scrollTop = led.scrollHeight; }
+  schedule('head', 'live');
+}
+$('#ledger').addEventListener('scroll', () => {
+  const led = $('#ledger');
+  const atBottom = led.scrollTop + led.clientHeight >= led.scrollHeight - 24;
+  if (state.follow && !atBottom && led.scrollHeight > led.clientHeight + 40){
+    state.follow = false; schedule('head', 'live');
+  } else if (!state.follow && atBottom){
+    state.follow = true; schedule('head', 'live');
+  }
+}, {passive:true});
+$('#followPill').addEventListener('click', () => setFollow(true));
+$('#followPill').innerHTML = ICON.down + '跟随尾部';
+
+/* ── 事件：概览条（hover / 拖选 / 右键清除） ───────────────────────── */
+function bindStrip(){
+  const cv = $('#canvas'); if (!cv) return;
+  const tip = $('#tip'), line = $('#hoverline');
+  const frac = e => { const r = cv.getBoundingClientRect(); return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)); };
+  const hit = (x, y) => {
+    const laneEl = e.target.closest('.lane');
+    const lane = laneEl ? laneEl.dataset.lane : null;
+    let best = null;
+    for (const it of state.layout.items){
+      if (!it.lane) continue;
+      const lk = it.lane === 'error' ? (it.s.tool ? 'tool' : 'model') : it.lane;
+      if (lane && lk !== lane) continue;
+      const pad = 0.004;
+      if (x >= it.a - pad && x <= Math.max(it.b, it.a + 0.004) + pad) best = it;
+    }
+    return best;
+  };
+  cv.addEventListener('mousemove', e => {
+    const x = frac(e);
+    if (stripDrag){
+      const a = Math.min(stripDrag.a, x), b = Math.max(stripDrag.a, x);
+      const sel = $('.sel', cv);
+      sel.style.display = 'block'; sel.style.left = a * 100 + '%'; sel.style.width = (b - a) * 100 + '%';
+      return;
+    }
+    line.style.display = 'block'; line.style.left = x * 100 + '%';
+    const waitEl = e.target.closest('.wait');
+    if (waitEl){
+      tip.innerHTML = `<div class="h">空闲等待</div><div class="r"><span>时长</span><span>${waitEl.dataset.sec}s（已压缩显示）</span></div>`;
+      tip.style.display = 'block';
+      const r2 = cv.getBoundingClientRect();
+      tip.style.left = Math.min(window.innerWidth - tip.offsetWidth - 8, e.clientX + 12) + 'px';
+      tip.style.top = (r2.bottom + 6) + 'px';
+      return;
+    }
+    const it = hit(x, e.clientY);
+    if (!it){ tip.style.display = 'none'; return; }
+    const s = it.s, sess = s.turn.session;
+    const rows = [
+      ['开始', clock(sess.base, s.t0, true)],
+      ['结束', s.t1 != null ? clock(sess.base, s.t1, true) : '运行中'],
+      ['耗时', s.t1 != null ? fmtDur((s.t1 - s.t0) * 1000) : '—'],
+    ];
+    if (s.kind === 'model' && s.ttft != null) rows.push(['TTFT', s.ttft.toFixed(2) + 's']);
+    if (s.kind === 'model') rows.push(['token', `${s.tin} → ${s.tout}`]);
+    tip.innerHTML = `<div class="h"><span class="kind ${KIND_CLASS[s.kind]}" style="width:auto;padding:0 6px">${KIND_LABEL[s.kind]}</span>${esc(s.tool || s.model || s.code || (s.kind === 'user' ? '玩家消息' : ''))}</div>`
+      + '<div class="r">' + rows.map(([k, v]) => `<span>${k}</span><span>${esc(v)}</span>`).join('') + '</div>';
+    tip.style.display = 'block';
+    const r = cv.getBoundingClientRect();
+    const tw = tip.offsetWidth, th = tip.offsetHeight;
+    tip.style.left = Math.min(window.innerWidth - tw - 8, Math.max(8, e.clientX + 12)) + 'px';
+    tip.style.top = (r.bottom + 6 + th > window.innerHeight ? e.clientY - th - 10 : r.bottom + 6) + 'px';
+  });
+  cv.addEventListener('mouseleave', () => { tip.style.display = 'none'; line.style.display = 'none'; });
+  cv.addEventListener('mousedown', e => { if (e.button !== 0) return; stripDrag = {a:frac(e), cv}; e.preventDefault(); });
+  cv.addEventListener('contextmenu', e => { e.preventDefault(); state.range = null; schedule('strip', 'ledger'); });
+}
+// 拖选收尾：只注册一次（bindStrip 会随重渲染反复调用，不能在这里叠监听器）
+let stripDrag = null;
+window.addEventListener('mouseup', e => {
+  if (!stripDrag) return;
+  const r = stripDrag.cv.getBoundingClientRect();
+  const x = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+  const a = Math.min(stripDrag.a, x), b = Math.max(stripDrag.a, x);
+  stripDrag = null;
+  if (b - a < 0.006){ state.range = null; }
+  else {
+    const ids = new Set(state.layout.items.filter(it => it.lane && it.b >= a - 1e-6 && it.a <= b + 1e-6).map(it => it.s.id));
+    state.range = {a, b, ids};
+  }
+  schedule('strip', 'ledger');
+});
+$('#stripWrap').addEventListener('click', e => {
+  const m = e.target.closest('[data-mode]');
+  if (m){ state.mode = m.dataset.mode; state.range = null; schedule('strip', 'ledger'); return; }
+  if (e.target.closest('#clearRange')){ state.range = null; schedule('strip', 'ledger'); }
+});
+
+/* ── 事件：搜索 / 视图 / 主题 / 键盘 ───────────────────────────────── */
+let qTimer = 0;
+$('#q').addEventListener('input', e => {
+  clearTimeout(qTimer);
+  qTimer = setTimeout(() => { state.query = e.target.value.trim(); if (state.query) state.collapsed.clear(); schedule('side', 'ledger', 'head'); }, 160);
+});
+$('#viewSeg').addEventListener('click', e => {
+  const b = e.target.closest('[data-view]'); if (!b) return;
+  state.view = b.dataset.view;
+  $('#viewSeg').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
+  if (state.view === 'requests'){ $('#app').classList.add('no-insp'); $('#insp').classList.remove('overlay'); }
+  else schedule('head', 'strip', 'ledger', 'insp');
+  schedule('side', 'live');
+  if (state.view === 'requests') renderRequests();
+});
+function applyTheme(){
+  document.documentElement.dataset.theme = state.theme;
+  $('#btnTheme').innerHTML = state.theme === 'dark' ? ICON.sun : ICON.moon;
+  localStorage.setItem('proto-theme', state.theme);
+}
+$('#btnTheme').addEventListener('click', () => { state.theme = state.theme === 'dark' ? 'light' : 'dark'; applyTheme(); });
+document.addEventListener('keydown', e => {
+  const inInput = e.target.tagName === 'INPUT';
+  if (e.key === '/' && !inInput){ e.preventDefault(); $('#q').focus(); return; }
+  if (e.key === 'Escape'){
+    if (inInput){ e.target.blur(); return; }
+    if (state.stepId){ state.stepId = null; closeOverlays(); schedule('ledger', 'insp'); }
+    return;
+  }
+  if (inInput || state.view !== 'sessions') return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp'){
+    e.preventDefault();
+    const rows = [...document.querySelectorAll('#ledger .row')];
+    if (!rows.length) return;
+    const i = rows.findIndex(r => r.dataset.id === state.stepId);
+    const next = e.key === 'ArrowDown' ? rows[Math.min(rows.length - 1, i + 1)] : rows[Math.max(0, i - 1)];
+    if (next) select(next.dataset.id);
+  }
+});
+function closeOverlays(){ $('#side').classList.remove('overlay'); $('#insp').classList.remove('overlay'); $('#scrim').style.display = 'none'; }
+$('#btnSide').addEventListener('click', () => {
+  const open = !$('#side').classList.contains('overlay');
+  closeOverlays();
+  if (open){ $('#side').classList.add('overlay'); $('#scrim').style.display = 'block'; }
+});
+$('#scrim').addEventListener('click', () => {
+  const overlay = $('#insp').classList.contains('overlay');
+  closeOverlays();
+  if (overlay){ state.stepId = null; schedule('ledger', 'insp'); }
+});
+$('#btnSide').innerHTML = ICON.menu;
+$('#searchIcon').innerHTML = ICON.search;
+
+/* ── 流式模拟：只重绘变化的那一行，每帧最多一次 ─────────────────────── */
+const LIVE = {
+  t0: 95,
+  answer: '好，我把半径 16 格内的 3 头牛都传送到你身边了。它们现在在你脚边，注意别被顶到。',
+  timers: [],
+};
+function clearLive(){ LIVE.timers.forEach(clearTimeout); LIVE.timers = []; }
+function after(ms, fn){ LIVE.timers.push(setTimeout(fn, ms)); }
+function liveTurn(){ return SESSIONS[0].turns.find(t => t.live); }
+function renumber(sess){ let n = 0; for (const tt of sess.turns) for (const s of tt.steps) s.n = ++n; }
+function addStep(t, st){
+  st.id = `${t.session.id}:${t.id}:${st.kind}${t.steps.length}`; st.turn = t;
+  t.steps.push(st); STEP_BY_ID.set(st.id, st);
+  renumber(t.session);
+  if (state.follow){ const led = $('#ledger'); requestAnimationFrame(() => { led.scrollTop = led.scrollHeight; }); }
+  schedule('ledger', 'strip', 'head', 'live', 'side');
+  return st;
+}
+function replay(){
+  clearLive();
+  const t = liveTurn();
+  t.status = 'running';
+  t.steps = t.steps.filter(s => s.kind === 'user');
+  renumber(t.session);
+  state.stepId = null; state.collapsed.clear(); state.range = null;
+  if (state.view !== 'sessions'){ $('#viewSeg').querySelector('[data-view="sessions"]').click(); }
+  setFollow(true);
+  schedule('side', 'head', 'strip', 'ledger', 'insp', 'live');
+
+  const T = LIVE.t0;
+  after(700, () => addStep(t, step('model', T + 0.05, null, {status:'running', summary:'决定调用 1 个工具', model:'deepseek-v4-flash', provider:'main', tools:['run_command']})));
+  after(1400, () => { const m = t.steps.find(s => s.kind === 'model'); m.status = 'ok'; m.t1 = m.t0 + 0.66; m.ttft = 0.40; m.tin = 498; m.tout = 41; m.cost = 0.00019; m.finish = 'tool_calls'; m.responseId = 'chat-live-01'; schedule('ledger', 'strip', 'live'); });
+  after(1500, () => addStep(t, step('tool', T + 0.72, null, {status:'running', tool:'run_command', channel:'server', callId:'call_00_live0000000000000001', args:{command:'execute at @e[type=minecraft:cow] run tp @s ~ ~ ~'}, result:null})));
+  after(2900, () => { const s = t.steps.find(x => x.kind === 'tool'); s.status = 'ok'; s.t1 = s.t0 + 1.42; s.result = {status:'ok', data:{command:'execute at @e[type=minecraft:cow] run tp @s ~ ~ ~', result:'Teleported 3 entities'}}; schedule('ledger', 'strip', 'insp'); });
+  after(3000, () => addStep(t, step('model', T + 2.15, null, {status:'running', summary:'汇总工具结果并回答', model:'deepseek-v4-flash', provider:'main', tools:[]})));
+  after(3600, () => { const m = t.steps[t.steps.length - 1]; m.status = 'ok'; m.t1 = m.t0 + 1.62; m.ttft = 0.48; m.tin = 730; m.tout = 96; m.cost = 0.00031; m.finish = 'stop'; m.responseId = 'chat-live-02'; schedule('ledger', 'strip', 'live'); });
+  after(3700, () => {
+    const a = addStep(t, step('answer', T + 3.77, 0, {text:'', tokens:96}));
+    const el = () => $(`.row[data-id="${CSS.escape(a.id)}"] .content`);
+    let i = 0; const total = LIVE.answer.length; const start = performance.now();
+    const tick = now => {
+      const want = Math.min(total, Math.floor((now - start) / 1000 * 46));
+      if (want !== i){ i = want; a.text = LIVE.answer.slice(0, i); const node = el(); if (node) node.textContent = a.text; }
+      if (i < total) requestAnimationFrame(tick);
+      else {
+        t.status = 'ok';
+        schedule('ledger', 'strip', 'head', 'live', 'side');
+        if (state.follow){ const led = $('#ledger'); led.scrollTop = led.scrollHeight; }
+      }
+    };
+    requestAnimationFrame(tick);
+  });
+}
+
+/* ── 启动 ───────────────────────────────────────────────────────────── */
+applyTheme();
+renderSide(); renderHead(); renderStrip(); renderLedger(); renderInspector(); renderLive();
+setTimeout(replay, 500);
+</script>
+</body>
+</html>

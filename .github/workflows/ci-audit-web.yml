@@ -1,0 +1,65 @@
+name: CI Audit Web
+
+on:
+  push:
+    branches: [master, dev, beta]
+    paths:
+      - 'tools/audit/web/**'
+      - 'tools/audit/static/**'
+      - '.github/workflows/ci-audit-web.yml'
+  pull_request:
+    branches: [master, dev, beta]
+    paths:
+      - 'tools/audit/web/**'
+      - 'tools/audit/static/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Typecheck & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./tools/audit/web
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: ./tools/audit/web/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build single-file frontend
+        run: pnpm build
+
+      # 产物是提交进仓库的单文件；源码改了却忘了重新 build，CI 必须发现。
+      - name: Verify committed artifact matches source
+        run: git diff --exit-code -- ../static/index.html
+
+      # tools/audit/server.py 只服务 / 与 /index.html，没有静态资源路由：
+      # 产物一旦出现外链资源，页面就会 404。
+      - name: Verify artifact is self-contained
+        run: |
+          if grep -qE '<script[^>]+src=|<link[^>]+rel="stylesheet"' ../static/index.html; then
+            echo "static/index.html 含外链资源，违反单文件约束" >&2
+            exit 1
+          fi

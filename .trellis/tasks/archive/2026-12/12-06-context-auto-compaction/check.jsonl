@@ -1,0 +1,9 @@
+{"file": ".trellis/tasks/12-06-context-auto-compaction/prd.md", "reason": "逐条核对 AC1-AC10 与 D1-D9"}
+{"file": ".trellis/tasks/12-06-context-auto-compaction/design.md", "reason": "§4-§10 的数据流、存储契约、审计事件是检查依据"}
+{"file": "services/agent/context.py", "reason": "未超预算时 trim_history 结果必须与旧路径逐字节一致（AC2）"}
+{"file": "services/agent/history.py", "reason": "AC4：turn 行逐字节不变、轮次计数不变、load 正确跳读"}
+{"file": "services/agent/application.py", "reason": "AC3/AC5：失败降级、取消、增量摘要复用"}
+{"file": "tools/audit/web/src/format.ts", "reason": "STEP_LABEL: Record<StepKind,string>，新增 compact 必须补标签否则 typecheck 失败"}
+{"file": ".trellis/spec/backend/index.md", "reason": "后端编码规范入口：新模块 services/agent/compaction.py 的结构、异常与测试约定"}
+{"file": "tests/test_agent_minimal.py", "reason": "两个旧语义用例必须显式关闭 compaction，且裁剪断言仍通过"}
+{"file": "CLAUDE.md", "reason": "AC8：'不做自动摘要'表述同步更新"}

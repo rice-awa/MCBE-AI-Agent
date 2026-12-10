@@ -1,10 +1,38 @@
+"""CLI 配置校验：缺失/非法 config.json 时必须快速失败并给出可操作提示。"""
+
 import json
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
+from pydantic import ValidationError
 
 from cli import cli
-from config.settings import get_settings
+from config.settings import Settings, get_settings
+
+
+def _example(tmp_path: Path) -> dict:
+    data = json.loads(
+        Path(__file__).resolve().parents[1]
+        .joinpath("config.example.json")
+        .read_text(encoding="utf-8")
+    )
+    # 只保留一个不需要密钥的实例，避免依赖外部 Key。
+    data["providers"] = {
+        "default": "main",
+        "main": {
+            "protocol": "openai-chat-completions",
+            "model": "test-model",
+            "api_key": None,
+            "base_url": None,
+            "timeout": 30,
+            "context_window": 128000,
+        },
+    }
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+    return data
 
 
 def test_serve_fails_fast_when_config_json_missing(tmp_path, monkeypatch) -> None:
@@ -16,20 +44,226 @@ def test_serve_fails_fast_when_config_json_missing(tmp_path, monkeypatch) -> Non
     assert result.exit_code != 0
     assert "config.json" in result.output
     assert "python cli.py init" in result.output
-    assert "受限模式" not in result.output
 
 
-def test_info_command_shows_context_window_for_providers(tmp_path, monkeypatch) -> None:
+def test_info_command_lists_provider_instances(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("SECRET_KEY", "test-secret")
     monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-deepseek")
     get_settings.cache_clear()
-    data = json.loads(
-        Path(__file__).resolve().parents[1].joinpath("config.example.json").read_text(
-            encoding="utf-8"
-        )
+    _example(tmp_path)
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code == 0
+    assert "main" in result.output
+    assert "openai-chat-completions" in result.output
+    assert "test-model" in result.output
+
+
+def test_info_command_shows_mid_turn_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    get_settings.cache_clear()
+    _example(tmp_path)
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code == 0
+    assert "回合中途消息" in result.output
+    assert "steer" in result.output
+
+
+def test_old_flat_provider_config_is_rejected(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["providers"] = {"default": "deepseek", "deepseek": {"model": "x", "api_key": "y"}}
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
     )
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code != 0
+    assert "protocol" in result.output
+
+
+def test_old_flat_minecraft_commands_are_rejected(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["minecraft"] = {"commands": {"#登录": "login"}}
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code != 0
+    assert "commands" in result.output
+
+
+def test_example_config_uses_command_tree(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+
+    assert "command_tree" in data["minecraft"]
+    assert "commands" not in data["minecraft"]
+    assert data["minecraft"]["chat_mentions"] == ["@ai", "＠ai"]
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code == 0
+
+
+def test_settings_repr_does_not_leak_secrets() -> None:
+    settings = Settings.model_validate(
+        {
+            "auth": {
+                "jwt_secret": "jwt-super-secret",
+                "default_password": "login-super-secret",
+            },
+            "providers": {
+                "default": "main",
+                "main": {
+                    "protocol": "openai-chat-completions",
+                    "model": "test-model",
+                    "api_key": "sk-super-secret",
+                },
+            },
+        }
+    )
+
+    rendered = repr(settings)
+    assert "jwt-super-secret" not in rendered
+    assert "login-super-secret" not in rendered
+    assert "sk-super-secret" not in rendered
+    assert "test-model" in rendered
+
+
+def test_old_agent_instructions_are_rejected() -> None:
+    with pytest.raises(ValidationError, match="instructions"):
+        Settings.model_validate({"agent": {"instructions": "旧提示词"}})
+
+
+def test_agent_prompt_and_thinking_defaults() -> None:
+    settings = Settings()
+
+    assert settings.agent.system_prompt_file == Path("prompts/system.md")
+    assert settings.agent.thinking is True
+    assert settings.agent.thinking_summary is None
+    assert settings.agent.show_thinking is False
+
+
+def test_mid_turn_defaults_to_steer() -> None:
+    settings = Settings()
+
+    assert settings.agent.mid_turn.mode == "steer"
+    assert settings.agent.mid_turn.notify_in_game is True
+
+
+@pytest.mark.parametrize("mode", ["steer", "queue"])
+def test_mid_turn_accepts_known_modes(mode: str) -> None:
+    settings = Settings.model_validate({"agent": {"mid_turn": {"mode": mode}}})
+
+    assert settings.agent.mid_turn.mode == mode
+
+
+def test_invalid_mid_turn_mode_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="mid_turn"):
+        Settings.model_validate({"agent": {"mid_turn": {"mode": "later"}}})
+
+
+def test_example_config_declares_mid_turn(tmp_path: Path) -> None:
+    data = _example(tmp_path)
+
+    assert data["agent"]["mid_turn"] == {"mode": "steer", "notify_in_game": True}
+
+
+def test_agent_world_tool_defaults() -> None:
+    settings = Settings()
+
+    assert settings.agent.wiki_base_url == "https://mcwiki.rice-awa.top"
+    assert settings.agent.wiki_timeout_seconds == 10.0
+    assert settings.agent.wiki_max_chars == 8000
+    assert "stop" in settings.agent.command_denylist
+    assert "allowlist" in settings.agent.command_denylist
+    assert "setblock" not in settings.agent.command_denylist
+
+
+@pytest.mark.parametrize("value", ["", "ftp://example.com", "mcwiki.rice-awa.top"])
+def test_invalid_wiki_base_url_is_rejected(value: str) -> None:
+    with pytest.raises(ValidationError, match="wiki_base_url"):
+        Settings.model_validate({"agent": {"wiki_base_url": value}})
+
+
+def test_command_denylist_is_normalized() -> None:
+    settings = Settings.model_validate(
+        {"agent": {"command_denylist": ["/OP", " SetBlock "]}}
+    )
+
+    assert settings.agent.command_denylist == ["op", "setblock"]
+
+
+def test_blank_command_denylist_entry_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="command_denylist"):
+        Settings.model_validate({"agent": {"command_denylist": ["stop", "   "]}})
+
+
+def test_tool_switch_defaults_enable_every_tool() -> None:
+    settings = Settings()
+
+    assert settings.agent.enabled_tools is None
+    assert settings.agent.disabled_tools == []
+
+
+def test_tool_switch_entries_are_trimmed() -> None:
+    settings = Settings.model_validate(
+        {
+            "agent": {
+                "enabled_tools": [" wiki_search "],
+                "disabled_tools": [" run_command "],
+            }
+        }
+    )
+
+    assert settings.agent.enabled_tools == ["wiki_search"]
+    assert settings.agent.disabled_tools == ["run_command"]
+
+
+@pytest.mark.parametrize("field", ["enabled_tools", "disabled_tools"])
+def test_blank_tool_switch_entry_is_rejected(field: str) -> None:
+    with pytest.raises(ValidationError, match=field):
+        Settings.model_validate({"agent": {field: ["wiki_search", "   "]}})
+
+
+def test_example_config_declares_tool_switches(tmp_path: Path) -> None:
+    data = _example(tmp_path)
+
+    assert data["agent"]["enabled_tools"] is None
+    assert data["agent"]["disabled_tools"] == []
+
+
+def test_info_command_lists_enabled_and_disabled_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["agent"]["disabled_tools"] = ["run_command"]
     (tmp_path / "config.json").write_text(
         json.dumps(data, ensure_ascii=False), encoding="utf-8"
     )
@@ -37,29 +271,124 @@ def test_info_command_shows_context_window_for_providers(tmp_path, monkeypatch) 
     result = CliRunner().invoke(cli, ["info"])
 
     assert result.exit_code == 0
-    assert "context:" in result.output
-    assert "context: 128000" in result.output
+    assert "启用工具: get_player_snapshot" in result.output
+    assert "未启用工具: run_command" in result.output
 
 
-def test_info_command_shows_unknown_context_for_unrecognized_model(
+def test_serve_fails_before_listening_on_unknown_tool_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    monkeypatch.setattr("cli.setup_logging", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "config.observability.setup_logfire", lambda settings: None
+    )
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["agent"]["disabled_tools"] = ["run_commands"]
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(cli, ["serve"])
+
+    assert result.exit_code == 1
+    assert "工具配置错误" in result.output
+    assert "agent.disabled_tools" in result.output
+    assert "run_commands" in result.output
+
+
+@pytest.mark.parametrize("value", ["", "foo", 3])
+def test_invalid_thinking_value_fails(value: object) -> None:
+    with pytest.raises(ValidationError, match="thinking"):
+        Settings.model_validate({"agent": {"thinking": value}})
+
+
+def test_blank_system_prompt_file_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="system_prompt_file"):
+        Settings.model_validate({"agent": {"system_prompt_file": "   "}})
+
+
+def test_non_boolean_show_thinking_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="show_thinking"):
+        Settings.model_validate({"agent": {"show_thinking": "yes"}})
+
+
+def test_non_boolean_thinking_summary_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="thinking_summary"):
+        Settings.model_validate({"agent": {"thinking_summary": "yes"}})
+
+
+def test_vendor_requires_openai_compatible_protocol() -> None:
+    with pytest.raises(ValidationError, match="vendor"):
+        Settings.model_validate(
+            {
+                "providers": {
+                    "default": "main",
+                    "main": {
+                        "protocol": "anthropic-messages",
+                        "model": "claude-test",
+                        "vendor": "deepseek",
+                    },
+                }
+            }
+        )
+
+
+def test_deepseek_chat_model_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="deepseek-chat"):
+        Settings.model_validate(
+            {
+                "providers": {
+                    "default": "main",
+                    "main": {
+                        "protocol": "openai-chat-completions",
+                        "model": "deepseek-chat",
+                        "vendor": "deepseek",
+                    },
+                }
+            }
+        )
+
+
+def test_serve_fails_before_listening_when_prompt_file_is_missing(
     tmp_path, monkeypatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("SECRET_KEY", "test-secret")
     monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-deepseek")
-    get_settings.cache_clear()
-    data = json.loads(
-        Path(__file__).resolve().parents[1].joinpath("config.example.json").read_text(
-            encoding="utf-8"
-        )
+    monkeypatch.setattr("cli.setup_logging", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "config.observability.setup_logfire", lambda settings: None
     )
-    data["providers"]["ollama"]["model"] = "unrecognized-future-model"
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["agent"]["system_prompt_file"] = str(tmp_path / "missing-prompts.md")
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(cli, ["serve"])
+
+    assert result.exit_code == 1
+    assert "提示词加载失败" in result.output
+
+
+def test_missing_env_reference_names_the_path(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["providers"]["main"]["api_key"] = "${DEFINITELY_MISSING_KEY}"
     (tmp_path / "config.json").write_text(
         json.dumps(data, ensure_ascii=False), encoding="utf-8"
     )
 
     result = CliRunner().invoke(cli, ["info"])
 
-    assert result.exit_code == 0
-    assert "context: 128000" in result.output  # models.dev 不可用则 fallback 到 128k
+    assert result.exit_code != 0
+    assert "DEFINITELY_MISSING_KEY" in result.output
+    assert "providers.main.api_key" in result.output

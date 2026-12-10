@@ -308,3 +308,65 @@ review近期6项任务完成状态，确认方案四和方案五已完成；合�
 ### Status
 
 [OK] **Completed**
+
+
+## Session 9: Agent 工具增强：命令、Wiki 与世界查询
+
+**Date**: 2026-12-06
+**Task**: Agent 工具增强：命令、Wiki 与世界查询
+**Branch**: `refactor/agent-core`
+
+### Summary
+
+完成 run_command（server/addon 双通道）与宿主命令策略、只读世界工具、Wiki 搜索与分页、Addon 能力注册；SDK 升级 0.4.0；开发文档迁到 docs/dev。pytest 239 passed、Addon 111 passed、build/lint 通过；未做实机 MCBE smoke。思考块标记与 close_timeout 调整作为独立提交。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `719e83d` | (see git log) |
+| `61fa8af` | (see git log) |
+| `ee870c6` | (see git log) |
+| `80059fb` | (see git log) |
+| `bdd5c59` | (see git log) |
+| `cd5c7b5` | (see git log) |
+| `2d12119` | (see git log) |
+| `043123d` | (see git log) |
+| `7680769` | (see git log) |
+
+### Status
+
+[OK] **Completed**
+
+
+## Session 10: Agent 工具集中到 tools 包并引入工具管理器
+
+**Date**: 2026-12-06
+**Task**: Agent 工具集中到 tools 包并引入工具管理器
+**Branch**: `refactor/agent-core`
+
+### Summary
+
+工具定义收进 services/agent/tools/ 包（deps / world / command / wiki），由 TOOL_REGISTRY + ToolManager 统一注册，build_agent 不再硬编码工具列表；新增配置期开关 agent.enabled_tools / agent.disabled_tools，未知工具名在监听前失败，被禁用工具向系统提示词追加未启用说明；文档与 Trellis spec 改为描述当前工具集并记录工具链陷阱。
+
+### Main Changes
+
+- 按用户要求把 snapshot.py 合并进 world.py（工具按能力域分模块，不按注入的网关分），并去掉模块 docstring 里"把旧工具收敛为一个入口"一类过渡表述。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `ba2a8ac` | (see git log) |
+
+### Testing
+
+- [OK] pytest 262 passed；改动文件 ruff check 通过；mypy --explicit-package-bases 对改动文件无新增错误（mypy . 因目录名含连字符无法运行）。未做实机 MCBE smoke。
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 按需运行 /finish-work 归档任务；后续可考虑 inspect_block 等只读方块工具，写世界能力需先设计审批。

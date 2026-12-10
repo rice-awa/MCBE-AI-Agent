@@ -7,218 +7,190 @@
     "jwt_secret": "${SECRET_KEY}",
     "jwt_expiration": 1800,
     "jwt_algorithm": "HS256",
-    "default_password": "${WEBSOCKET_PASSWORD}"
+    "default_password": "${WEBSOCKET_PASSWORD}",
+    "admins": []
   },
   "providers": {
-    "default": "deepseek",
-    "deepseek": {
+    "default": "main",
+    "main": {
+      "protocol": "openai-chat-completions",
+      "model": "deepseek-v4-flash",
       "api_key": "${DEEPSEEK_API_KEY}",
       "base_url": "https://api.deepseek.com",
-      "model": "deepseek-v4-flash"
+      "timeout": 60,
+      "context_window": 128000,
+      "vendor": "deepseek"
     },
-    "openai": {
-      "api_key": null,
+    "openai-responses": {
+      "protocol": "openai-responses",
+      "model": "gpt-5.6",
+      "api_key": "${OPENAI_API_KEY}",
       "base_url": null,
-      "model": "gpt-5.6"
+      "timeout": 60,
+      "context_window": 128000
     },
     "anthropic": {
-      "api_key": null,
+      "protocol": "anthropic-messages",
+      "model": "claude-sonnet-5",
+      "api_key": "${ANTHROPIC_API_KEY}",
       "base_url": null,
-      "model": "claude-sonnet-5"
+      "timeout": 60,
+      "context_window": 200000
     },
-    "ollama": {
-      "base_url": "http://localhost:11434",
-      "model": "llama3.1"
+    "gemini": {
+      "protocol": "google-generate-content",
+      "model": "gemini-3.8-flash",
+      "api_key": "${GOOGLE_API_KEY}",
+      "base_url": null,
+      "timeout": 60,
+      "context_window": 1000000
     }
   },
   "agent": {
-    "system_prompt": "你是一个MCBE助手，请始终保持积极友好的态度。回答尽量保持一段话不要太长，适当添加换行符，尽量不要使用markdown，不要生成任何emoji",
-    "enable_reasoning_output": true,
-    "max_history_turns": 50,
-    "agent_retries": 3,
-    "worker_http_timeout": 60,
-    "worker_poll_timeout": 1.0,
-    "run_command_timeout": 10.0,
-    "compression_enabled": true,
-    "compression_trigger_ratio": 0.8,
-    "compression_keep_recent_turns": 8,
-    "compression_summary_max_chars": 2000,
-    "compression_timeout": 30,
-    "stream_sentence_mode": true,
-    "llm_warmup_enabled": true,
-    "mcwiki_base_url": "https://mcwiki.rice-awa.top",
-    "dedup_external_messages": true,
-    "tool_response_verbose": false,
-    "request_limit": 30,
-    "tool_calls_limit": 50,
-    "input_tokens_limit": null,
-    "output_tokens_limit": null,
-    "total_tokens_limit": null,
+    "system_prompt_file": "prompts/system.md",
+    "thinking": true,
+    "thinking_summary": null,
+    "show_thinking": false,
+    "max_history_turns": 20,
+    "context_output_reserve_tokens": 1024,
+    "reminder_max_tokens": 400,
+    "compaction": {
+      "enabled": true,
+      "notify_in_game": true,
+      "summary_max_tokens": 1200,
+      "timeout_seconds": 30.0,
+      "provider": null
+    },
+    "mid_turn": {
+      "mode": "steer",
+      "notify_in_game": true
+    },
+    "request_limit": 10,
+    "tool_calls_limit": 40,
     "run_timeout": 180.0,
     "request_timeout": 90.0,
-    "max_tool_concurrency": 6,
-    "context_output_reserve_tokens": 1024,
-    "count_tokens_before_request": true,
-    "runtime_harness": {
-      "enabled": true,
-      "prompt_enabled": true,
-      "schema_enabled": true,
-      "audit_enabled": true,
-      "audit_path": "logs/runtime_harness_tools.jsonl",
-      "audit_max_records": 5000,
-      "approval_ttl": 120.0,
-      "max_batch_commands": 20,
-      "hard_deny_tools": [],
-      "hard_deny_command_roots": ["op", "deop", "stop", "whitelist", "permission", "wsserver"],
-      "approval_command_roots": ["clear", "clone", "damage", "fill", "kill", "replaceitem", "setblock", "structure", "summon"],
-      "mcp_tool_allowlist": [],
-      "tool_policy_version": "2026-07-21.1"
-    },
-    "pydantic_ai_instrumentation": false,
-    "agent_trace_enabled": false,
-    "agent_trace_include_content": false,
-    "agent_trace_path": "logs/agent_traces.jsonl",
-    "agent_trace_max_records": 10000,
-    "agent_trace_api_host": "127.0.0.1",
-    "agent_trace_api_port": 8787
+    "agent_retries": 3,
+    "max_pending_per_player": 4,
+    "wiki_base_url": "https://mcwiki.rice-awa.top",
+    "wiki_timeout_seconds": 10.0,
+    "wiki_max_chars": 8000,
+    "command_denylist": [
+      "stop",
+      "reload",
+      "kick",
+      "op",
+      "deop",
+      "permission",
+      "whitelist",
+      "allowlist"
+    ],
+    "enabled_tools": null,
+    "disabled_tools": []
   },
-  "queue": {
-    "max_size": 100,
-    "llm_worker_count": 2
+  "flow_control": {
+    "command_line_byte_budget": 461,
+    "max_chunk_content_length": 400,
+    "chunk_sentence_mode": true,
+    "chunk_delays": {
+      "tellraw": 0.05,
+      "scriptevent": 0.05
+    }
   },
   "websocket": {
     "ping_interval": 30,
     "ping_timeout": 15,
-    "close_timeout": 15,
+    "close_timeout": 5,
     "max_size": 10485760,
     "max_queue": 32
   },
   "minecraft": {
-    "commands": {
-      "#登录": "login",
-      "AGENT 聊天": {
+    "command_tree": {
+      "login": {
+        "aliases": ["#登录"],
+        "type": "login",
+        "description": "登录服务器",
+        "usage": "<密码>"
+      },
+      "ai": {
+        "aliases": ["AI", "Assistant"],
         "type": "chat",
-        "aliases": ["AGENT chat", "AI 聊天", "AI chat"],
         "description": "与 AI 对话",
-        "usage": "<内容>"
+        "usage": "<内容>",
+        "children": {
+          "chat": {
+            "aliases": ["聊天", "chat", "聊"],
+            "type": "chat",
+            "description": "与 AI 对话",
+            "usage": "<内容>"
+          },
+          "conversation": {
+            "aliases": ["对话", "会话", "conversation", "conv"],
+            "type": "conversation",
+            "description": "管理对话",
+            "usage": "<new|clear|resume|list>",
+            "children": {
+              "new": {
+                "aliases": ["new", "新建", "新"],
+                "type": "conversation.new",
+                "description": "新建对话"
+              },
+              "clear": {
+                "aliases": ["clear", "清空", "清除"],
+                "type": "conversation.clear",
+                "description": "清空当前对话"
+              },
+              "resume": {
+                "aliases": ["resume", "恢复", "切换", "switch"],
+                "type": "conversation.resume",
+                "description": "恢复指定对话",
+                "usage": "<编号>"
+              },
+              "list": {
+                "aliases": ["list", "列表"],
+                "type": "conversation.list",
+                "description": "列出对话"
+              }
+            }
+          }
+        }
       },
-      "AGENT 脚本": {
-        "type": "chat_script",
-        "aliases": ["AGENT script", "AI 脚本", "AI script"],
-        "description": "使用脚本事件发送",
-        "usage": "<内容>"
-      },
-      "AGENT 保存": {
-        "type": "save",
-        "aliases": ["AGENT save", "AI save"],
-        "description": "保存当前对话历史",
-        "usage": null
-      },
-      "AGENT 对话": {
-        "type": "conversation",
-        "aliases": ["AGENT conv", "AGENT conversation", "AI 对话", "AI conv"],
-        "description": "管理对话",
-        "usage": "<new/switch/clear/status/list/save/restore>"
-      },
-      "AGENT 连续模式": {
-        "type": "continuous_mode",
-        "aliases": ["AGENT 连续", "AGENT continuous", "AGENT auto"],
-        "description": "开启/关闭连续AI聊天模式（无需前缀自动触发AI）",
-        "usage": "<开启|关闭|状态>"
-      },
-      "AGENT 上下文": {
-        "type": "context",
-        "aliases": ["AGENT context", "AI 上下文", "AI context"],
-        "description": "管理上下文开关",
-        "usage": "<启用/关闭/状态>"
-      },
-      "AGENT 模板": {
-        "type": "template",
-        "aliases": ["AGENT template", "AI 模板", "AI template"],
-        "description": "切换提示词模板",
-        "usage": "<模板名/list>"
-      },
-      "AGENT 设置": {
-        "type": "setting",
-        "aliases": ["AGENT setting", "AI 设置", "AI setting"],
-        "description": "设置管理",
-        "usage": "<变量/别名> <子命令>"
-      },
-      "AGENT MCP": {
-        "type": "mcp",
-        "aliases": ["AGENT mcp", "AI MCP", "AI mcp"],
-        "description": "MCP 服务器管理",
-        "usage": "<list/status/reload>"
-      },
-      "AGENT 广播": {
-        "type": "ai_broadcast",
-        "aliases": ["AGENT broadcast", "AI 广播", "AI broadcast"],
-        "description": "AI 聊天广播策略管理",
-        "usage": "<状态|关闭|全服 开启|关闭|玩家 <玩家名> 开启|关闭>"
-      },
-      "AGENT 同意": {
-        "type": "tool_approve",
-        "aliases": ["AGENT approve", "AGENT allow", "AI 同意", "AI approve", "AI allow"],
-        "description": "同意待审批的高风险工具调用（可省略 id；对话/永远开启自动同意）",
-        "usage": "[approval_id|对话|永远]"
-      },
-      "AGENT 拒绝": {
-        "type": "tool_deny",
-        "aliases": ["AGENT deny", "AGENT reject", "AI 拒绝", "AI deny", "AI reject"],
-        "description": "拒绝待审批的高风险工具调用（可省略 id；对话/永远关闭自动同意）",
-        "usage": "[approval_id|对话|永远]"
-      },
-      "运行命令": {
-        "type": "run_command",
-        "aliases": ["runcmd", "cmd"],
-        "description": "执行游戏命令",
-        "usage": "<命令>"
-      },
-      "切换模型": {
+      "model": {
+        "aliases": ["切换模型"],
         "type": "switch_model",
-        "aliases": ["switch", "模型"],
-        "description": "切换 LLM",
-        "usage": "<provider>"
+        "description": "切换 provider 实例",
+        "usage": "<实例名|list>"
       },
-      "帮助": {
+      "stop": {
+        "aliases": ["#stop", "#停止"],
+        "type": "stop",
+        "description": "停止当前正在运行的请求"
+      },
+      "broadcast": {
+        "aliases": ["#广播", "#broadcast"],
+        "type": "broadcast",
+        "description": "（管理员）管理 AI 消息广播",
+        "usage": "<状态|全服 on|off|玩家 <名字> on|off|列表|重置>"
+      },
+      "help": {
+        "aliases": ["帮助"],
         "type": "help",
-        "aliases": ["help", "?"],
-        "description": "显示此帮助",
-        "usage": null
+        "description": "显示帮助"
       }
     },
-    "welcome_message_template": "-----------\n成功连接 MCBE AI Agent v{version}\n连接 ID: {connection_id}...\n当前模型: {provider}/{model}\n上下文: {context_status}\n-----------\n使用 \"{help_command}\" 查看可用命令",
-    "ai_broadcast_default": true,
-    "context_enabled_text": "启用",
-    "context_disabled_text": "关闭",
+    "chat_mentions": ["@ai", "＠ai"],
+    "welcome_message_template": "-----------\n成功连接 MCBE AI Agent v{version}\n连接 ID: {connection_id}...\n当前模型: {provider}/{model}\n-----------\n使用 \"{help_command}\" 查看可用命令",
     "error_prefix": "❌ 错误: ",
     "info_prefix": "ℹ ",
     "success_prefix": "✅ ",
     "error_color": "§c",
     "info_color": "§b",
-    "success_color": "§a"
+    "success_color": "§a",
+    "agent_color": "§a"
   },
-  "mcp": {
-    "enabled": false,
-    "servers": {}
-  },
-  "addon": {
-    "protocol": {
-      "_comment": "Deprecated/ignored documentation mirror; runtime wire values always come from the mcbe-ws-sdk MCBEWS/1 manifest.",
-      "bridge_message_id": "mcbews:bridge_req",
-      "bridge_prefix": "MCBEWS|BRIDGE",
-      "ui_chat_prefix": "MCBEWS|UI_CHAT",
-      "bridge_tool_player_name": "MCBEWS_BRIDGE",
-      "ai_resp_message_id": "mcbews:text_resp"
-    },
-    "block_tools": {
-      "max_discrete_positions": 256,
-      "max_fill_volume": 4096,
-      "cells_per_tick": 128,
-      "max_locked_targets_on_wire": 0,
-      "inspect_summary_threshold": 8,
-      "inspect_sample_limit": 8
-    }
+  "storage": {
+    "conversations_dir": "data/conversations_v2",
+    "tokens_file": "data/tokens.json",
+    "broadcast_file": "data/broadcast.json"
   },
   "logging": {
     "level": "INFO",
@@ -235,29 +207,17 @@
     "rotation_interval": 1,
     "rotation_backup_count": 30
   },
-  "storage": {
-    "conversations_dir": "data/conversations",
-    "tokens_file": "data/tokens.json"
-  },
-  "dev_mode": false,
-  "flow_control": {
-    "max_chunk_content_length": 400,
-    "chunk_sentence_mode": true,
-    "command_line_byte_budget": 461,
-    "chunk_delays": {
-      "tellraw": 0.05,
-      "scriptevent": 0.05,
-      "text_resp": 0.15,
-      "text_resp_prelude": 0.5
-    },
-    "non_stream_batch_max_chars": 150,
-    "non_stream_send_delay": 0.1
-  },
-  "model_metadata": {
+  "logfire": {
     "enabled": true,
-    "source_url": "https://models.dev/api.json",
-    "refresh_on_startup": true,
-    "timeout": 10,
-    "cache_path": "data/model_metadata_cache.json"
-  }
+    "service_name": "mcbe-ai-agent",
+    "environment": null,
+    "send_to_logfire": "if-token-present",
+    "console": false,
+    "send_logs": true,
+    "capture_content": false,
+    "capture_http_bodies": false,
+    "base_url": null,
+    "audit_db": "data/audit.sqlite3"
+  },
+  "dev_mode": false
 }

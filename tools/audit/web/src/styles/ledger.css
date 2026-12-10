@@ -1,0 +1,337 @@
+/*
+ * 账本（Ledger）：轮次头 + 行。
+ *
+ * - Ledger **不建滚动容器**：滚动容器与跟随尾部归 App，轮次头 `position: sticky` 相对它。
+ * - 颜色 / 圆角 / 阴影 / 动效曲线与时长一律取 tokens.css；这里只声明组件自己的列宽几何。
+ * - 动效只有三处：新行进入（keyframes）、折叠手风琴（grid-template-rows）、
+ *   行底色（background-color，--dur-fast）。↑↓ 键盘选中的那一次提交瞬时；轮次头的
+ *   hover / 折叠箭头不做动画。
+ * - 列宽用容器查询收窄：账本所在的那一列变窄（而不是视口变窄）时同样生效。
+ */
+
+.audit-ledger {
+  --ledger-idx-w: 24px;
+  --ledger-kind-w: 76px;
+  --ledger-gap: 10px;
+  --ledger-metrics-w: 320px;
+  --ledger-pad-r: 16px;
+
+  container-type: inline-size;
+  min-width: 0;
+}
+
+/* ── 轮次头 ─────────────────────────────────────────────────────────── */
+.audit-turn {
+  scroll-margin-top: var(--turn-head-h);
+}
+
+.audit-turn-head {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-sticky);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: var(--turn-head-h);
+  padding: 0 var(--ledger-pad-r);
+  background: var(--surface-3);
+  border-top: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: 11px;
+  text-align: left;
+}
+
+.audit-turn-head__chev {
+  flex: none;
+  color: var(--text-3);
+}
+
+/* 折叠箭头瞬时旋转，不做 transition */
+.audit-turn-head__chev--folded {
+  transform: rotate(-90deg);
+}
+
+.audit-turn-head__id {
+  flex: none;
+  font: 600 11px var(--mono);
+  letter-spacing: 0.02em;
+  color: var(--text);
+}
+
+.audit-turn-head__meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  color: var(--text-3);
+}
+
+.audit-turn-head__sep {
+  margin: 0 6px;
+  color: var(--text-3);
+}
+
+.audit-turn-head__status {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  font: 600 10px var(--mono);
+  letter-spacing: 0.05em;
+}
+
+.audit-turn-head__status--ok {
+  color: var(--user);
+}
+
+.audit-turn-head__status--error {
+  color: var(--error);
+}
+
+.audit-turn-head__status--running {
+  color: var(--brand);
+}
+
+.audit-turn-head__status--incomplete {
+  color: var(--text-3);
+}
+
+/* StatusDot 只区分 ok / error / running；incomplete 用语义色文字，状态点跟着走 */
+.audit-turn-head__status--incomplete .audit-dot {
+  background: var(--text-3);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .audit-turn-head:hover {
+    background: var(--surface-2);
+  }
+}
+
+/* ── 行 ─────────────────────────────────────────────────────────────── */
+
+/* 折叠手风琴：grid-template-rows 1fr → 0fr（height 之外唯一允许的布局属性过渡）。
+   内容始终挂载，所以收起时给内部加 inert（见 Ledger.tsx）。 */
+.audit-turn__wrap {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows var(--dur-base) var(--ease-in-out);
+}
+
+.audit-turn--folded .audit-turn__wrap {
+  grid-template-rows: 0fr;
+}
+
+.audit-turn__body {
+  min-height: 0;
+  overflow: hidden;
+  margin-left: 17px;
+  border-left: 2px solid var(--border-strong);
+}
+
+.audit-row {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns:
+    var(--ledger-idx-w)
+    var(--ledger-kind-w)
+    minmax(0, 1fr)
+    var(--ledger-metrics-w);
+  align-items: center;
+  column-gap: var(--ledger-gap);
+  height: var(--row-h);
+  padding-right: var(--ledger-pad-r);
+  border-bottom: 1px solid var(--border-soft);
+  cursor: pointer;
+  /* hover / 选中的底色过渡：只动颜色、--dur-fast，属于「几乎看不见」那一档。 */
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+/* ↑↓ 键盘选中的那一次提交必须瞬时（App 传 selectBy="keyboard"）。 */
+.audit-ledger[data-select-by="keyboard"] .audit-row {
+  transition: none;
+}
+
+.audit-row__idx {
+  text-align: right;
+  font: 11px var(--mono);
+  color: var(--text-3);
+}
+
+.audit-row__kind {
+  min-width: 0;
+}
+
+/* 标签撑满 kind 列（宽度跟容器查询走，所以不用 KindTag 的 width 内联样式） */
+.audit-row__kind .audit-kind {
+  width: 100%;
+}
+
+.audit-row__content {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.audit-row__name {
+  font-family: var(--mono);
+  font-weight: 600;
+}
+
+.audit-row__args,
+.audit-row__res {
+  font-family: var(--mono);
+  color: var(--text-2);
+}
+
+.audit-row__arrow {
+  margin: 0 6px;
+  color: var(--text-3);
+}
+
+.audit-row__dim {
+  color: var(--text-3);
+}
+
+/* 名字与摘要之间用真实间距：窄列下只省略摘要，名字与展开提示不参与省略。 */
+.audit-row__gap {
+  margin-left: 8px;
+}
+
+.audit-row__err {
+  color: var(--error);
+}
+
+.audit-row__metrics {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  font: 11px var(--mono);
+  color: var(--text-2);
+}
+
+.audit-row__sep {
+  margin: 0 7px;
+  color: var(--text-3);
+}
+
+/* 子调用：内容额外缩进 */
+.audit-row--sub .audit-row__content {
+  padding-left: 28px;
+}
+
+.audit-row--running .audit-row__metrics {
+  color: var(--text-3);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .audit-row:hover {
+    background: var(--surface-2);
+  }
+}
+
+/* 选中态放在 hover 之后：同优先级下选中要赢 */
+.audit-row--on {
+  background: var(--brand-soft);
+}
+
+/* ── 新行进入：底色淡出（::after 承载）+ 透明度 / 4px 上移 ────────────── */
+.audit-row--fresh {
+  animation: audit-enter var(--dur-base) var(--ease-out) both;
+}
+
+.audit-row--fresh::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--brand-soft);
+  pointer-events: none;
+  /* ease-out 在 1.6s 上太前倾：50ms 内就掉到三成，肉眼几乎看不到高亮。
+     换成 in-out，让底色先站住再退场。 */
+  animation: audit-fade-out 1.6s var(--ease-in-out) forwards;
+}
+
+/* ── 思考正文 ───────────────────────────────────────────────────────── */
+.audit-think {
+  margin: 0;
+  padding: 10px var(--ledger-pad-r) 12px
+    calc(var(--ledger-idx-w) + var(--ledger-kind-w) + var(--ledger-gap) * 2 + 8px);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border-soft);
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ── 过滤提示 / 空态 ────────────────────────────────────────────────── */
+.audit-ledger__hint {
+  padding: 10px var(--ledger-pad-r);
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.audit-ledger__empty {
+  padding: 18px var(--ledger-pad-r);
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+/* ── 窄列收窄 ───────────────────────────────────────────────────────── */
+/* 容器查询匹配的是容器的后代，所以覆盖写在 `.audit-ledger > *` 上 */
+@container (max-width: 860px) {
+  .audit-ledger > * {
+    --ledger-metrics-w: 200px;
+  }
+}
+
+@container (max-width: 620px) {
+  .audit-ledger > * {
+    --ledger-metrics-w: 120px;
+    --ledger-kind-w: 64px;
+    --ledger-gap: 8px;
+  }
+
+  .audit-row {
+    grid-template-columns: var(--ledger-kind-w) minmax(0, 1fr) var(--ledger-metrics-w);
+  }
+
+  .audit-row__idx {
+    display: none;
+  }
+
+  /* 只留最右边的耗时，TTFT / token 段让位给内容列 */
+  .audit-row__metrics > *:not(:last-child) {
+    display: none;
+  }
+
+  /* 思考行只留「▸ 思考过程（点击展开）」，行数 / 字数让位 */
+  .audit-row__stats {
+    display: none;
+  }
+
+  .audit-think {
+    padding-left: var(--ledger-pad-r);
+  }
+}
+
+/* ── 减少动效：保留透明度，去掉位移与手风琴的高度动画 ───────────────── */
+@media (prefers-reduced-motion: reduce) {
+  /* audit-enter 在 atoms.css 的 reduced-motion 块里已去掉 transform；这里再兜一次 */
+  .audit-row--fresh {
+    transform: none;
+  }
+
+  .audit-turn__wrap {
+    transition: none;
+  }
+}

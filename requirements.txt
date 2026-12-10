@@ -1,22 +1,24 @@
 # Core dependencies
 click>=8.0
-mcbe-ws-sdk>=0.2.1,<0.3.0
+# MCBEWS/2 transport; consume the released wheel, not a nested editable checkout.
+mcbe-ws-sdk==0.4.1
 pydantic>=2.0
-pydantic-settings>=2.0
-pydantic-ai~=1.94.0
-websockets>=12.0
+# Pydantic AI 2.x。只使用 harness 的 compaction 子模块（上下文自动压缩）；
+# harness 与 pydantic-ai 严格同版本配对：0.77.x ↔ 2.77.x，升级必须同步。
+pydantic-ai==2.77.0
+pydantic-ai-harness==0.77.0
 httpx>=0.27
+# Pydantic AI 2.x providers use httpx2; providers.py passes an explicit client.
+httpx2>=2.17.0
+websockets>=12.0
 PyJWT>=2.8
 structlog>=24.0
-aiofiles>=23.0
-mcp>=1.0.0
-
-# Optional dependencies (Providers)
-# anthropic>=0.25
-# ollama>=0.2
+# 可观测性：trace / 日志上传；没有 LOGFIRE_TOKEN 时自动跳过上传。
+logfire>=6.0
+# 本地审计平台直接使用 SpanExporter / BatchSpanProcessor / ReadableSpan；
+# logfire 已传递依赖它，这里显式声明为直接依赖。
+opentelemetry-sdk>=1.20
 
 # Development dependencies
 pytest>=8.0
 pytest-asyncio>=0.23
-# ruff>=0.3
-# mypy>=1.9

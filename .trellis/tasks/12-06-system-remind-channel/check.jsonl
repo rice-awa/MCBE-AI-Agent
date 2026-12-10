@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "检查测试覆盖与代码质量"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "检查失败/取消/超时终态不被新路径破坏"}

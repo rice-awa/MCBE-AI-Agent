@@ -1,0 +1,3 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "检查测试覆盖与代码质量"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "广播 best-effort 不得破坏运行终态与 JSONL"}
+{"file": ".trellis/spec/backend/configuration-and-secrets.md", "reason": "核对新增配置项的默认值、校验与文档同步"}

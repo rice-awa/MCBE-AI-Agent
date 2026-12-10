@@ -1,0 +1,9 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "pytest、离线 FunctionModel、Unicode 下行与相邻测试验收"}
+{"file": ".trellis/spec/backend/session-and-identity.md", "reason": "按玩家认证、重连新会话、数字 ID 与历史隔离验收"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "失败/超时/取消不写 JSONL、部分输出只进审计的验收"}
+{"file": ".trellis/spec/backend/logging-and-observability.md", "reason": "审计 error 状态、部分输出与脱敏验收"}
+{"file": ".trellis/spec/backend/configuration-and-secrets.md", "reason": "command_tree 默认值、旧 commands 配置拒绝、token 文件格式验收"}
+{"file": ".trellis/spec/addon/bridge-protocol.md", "reason": "history/list/resume 契约、session.changed 与错误码验收"}
+{"file": ".trellis/spec/addon/state-testing-and-build.md", "reason": "DDUI 同步、数字 ID 展示、sessionFiles 删除与 pnpm 检查"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "命令树、认证、会话、审计、DDUI 的跨层一致性验收"}
+{"file": "docs/audit-platform.md", "reason": "会话聚合 API 与前端信息架构的验收基线"}

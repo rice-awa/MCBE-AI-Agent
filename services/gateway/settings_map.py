@@ -1,59 +1,52 @@
-"""Map host ``Settings`` onto mcbe-ws-sdk gateway configuration types."""
+"""Map host ``Settings`` onto mcbe-ws-sdk gateway configuration types.
+
+MCBEWS/2 owns the wire protocol, negotiation, chunking and delivery.  This
+module only translates the host's plain configuration values into the SDK's
+frozen value objects; it never imports V1 profiles or addon bridge types.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
 from mcbe_ws_sdk import (
-    AddonBridgeSettings,
     CommandRegistry,
+    DispatchSettings,
     FlowControlSettings,
     GatewaySettings,
-    McbewsV1Profile,
     MessageSurfaceConfig,
-    MinecraftProtocolHandler,
+    SendSchedulerSettings,
     WebsocketTransportConfig,
 )
 
-from config.settings import Settings
+from config.logging import get_logger
+from config.settings import SUPPORTED_COMMAND_TYPES, CommandNode, Settings
+
+logger = get_logger(__name__)
+
+_DELAY_KINDS = frozenset({"tellraw", "scriptevent"})
 
 
-def _text_resp_delay(settings: Settings) -> float:
+def _chunk_delays(settings: Settings) -> dict[str, float]:
+    """Keep only the delay kinds MCBEWS/2 delivery understands."""
     delays = settings.flow_control.chunk_delays
-    value = getattr(delays, "text_resp", None)
-    if value is None:
-        value = getattr(delays, "ai_resp", 0.15)
-    return float(value)
-
-
-def _text_resp_prelude_delay(settings: Settings) -> float:
-    delays = settings.flow_control.chunk_delays
-    value = getattr(delays, "text_resp_prelude", None)
-    if value is None:
-        value = getattr(delays, "ai_resp_prelude", 0.5)
-    return float(value)
+    return {
+        kind: float(delay)
+        for kind, delay in delays.items()
+        if kind in _DELAY_KINDS
+    }
 
 
 def build_gateway_settings(settings: Settings) -> GatewaySettings:
-    """Build SDK ``GatewaySettings`` from host application settings.
-
-    Protocol names always come from ``McbewsV1Profile`` defaults (mcbews v1).
-    Host ``addon.protocol`` is documentation/compat only and is not copied into
-    the profile, so old mcbeai namespaces cannot override runtime wire IDs.
-    """
-    text_resp = _text_resp_delay(settings)
-    delays = {
-        "tellraw": float(settings.flow_control.chunk_delays.tellraw),
-        "scriptevent": float(settings.flow_control.chunk_delays.scriptevent),
-        "text_resp": text_resp,
-    }
+    """Build SDK ``GatewaySettings`` from host application settings."""
+    flow_control = settings.flow_control
     flow = FlowControlSettings(
-        command_line_byte_budget=settings.flow_control.command_line_byte_budget,
-        max_chunk_content_length=settings.max_chunk_content_length,
-        chunk_sentence_mode=settings.chunk_sentence_mode,
-        chunk_delays=delays,
-    )
-    profile = McbewsV1Profile(
-        response_chunk_delay=text_resp,
-        response_prelude_delay=_text_resp_prelude_delay(settings),
+        command_line_byte_budget=flow_control.command_line_byte_budget,
+        max_chunk_content_length=flow_control.max_chunk_content_length,
+        chunk_sentence_mode=flow_control.chunk_sentence_mode,
+        chunk_delays=_chunk_delays(settings),
     )
     websocket = WebsocketTransportConfig(
         host=settings.host,
@@ -64,16 +57,113 @@ def build_gateway_settings(settings: Settings) -> GatewaySettings:
         max_size=settings.websocket.max_size,
         max_queue=settings.websocket.max_queue,
     )
-    addon = AddonBridgeSettings(profile=profile)
-    return GatewaySettings(flow=flow, addon=addon, websocket=websocket)
+    return GatewaySettings(
+        flow=flow,
+        websocket=websocket,
+        dispatch=DispatchSettings(),
+        send=SendSchedulerSettings(),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _CompiledCommand:
+    """One command node expanded into every alias combination along its path."""
+
+    prefixes: tuple[str, ...]
+    type: str
+    description: str
+    usage: str | None
+    depth: int
+
+
+def _walk_command_node(
+    node: CommandNode,
+    parent_prefixes: tuple[str, ...],
+    path: tuple[str, ...],
+    depth: int,
+    collected: list[_CompiledCommand],
+) -> None:
+    if parent_prefixes:
+        prefixes = tuple(
+            f"{parent} {alias}" for parent in parent_prefixes for alias in node.aliases
+        )
+    else:
+        prefixes = tuple(node.aliases)
+
+    label = " ".join((*path, node.aliases[0]))
+    if node.type is not None:
+        if node.type in SUPPORTED_COMMAND_TYPES:
+            collected.append(
+                _CompiledCommand(
+                    prefixes=prefixes,
+                    type=node.type,
+                    description=node.description,
+                    usage=node.usage,
+                    depth=depth,
+                )
+            )
+        else:
+            # Old local configs may still carry removed command types; never
+            # register them, but keep their supported children if any.
+            logger.warning(
+                "command_node_type_unsupported",
+                command_type=node.type,
+                command=label,
+            )
+
+    for child in node.children.values():
+        _walk_command_node(
+            child,
+            prefixes,
+            (*path, node.aliases[0]),
+            depth + 1,
+            collected,
+        )
+
+
+def compile_command_tree(
+    tree: Mapping[str, CommandNode],
+) -> dict[str, dict[str, Any]]:
+    """Expand a hierarchical command tree into the SDK's flat prefix table.
+
+    Every ``root alias × child alias × …`` combination becomes its own primary
+    prefix.  Entries are ordered deepest-first and, within the same depth,
+    longest-first so the SDK's insertion-order matcher resolves
+    ``AI 对话 new`` before ``AI 对话`` and ``AI 对话`` before ``AI``.
+    Duplicate prefixes are a configuration error.
+    """
+
+    collected: list[_CompiledCommand] = []
+    for node in tree.values():
+        _walk_command_node(node, (), (), 1, collected)
+
+    collected.sort(
+        key=lambda item: (-item.depth, -max(len(prefix) for prefix in item.prefixes))
+    )
+
+    compiled: dict[str, dict[str, Any]] = {}
+    for item in collected:
+        for prefix in item.prefixes:
+            if prefix in compiled:
+                raise ValueError(f"duplicate command prefix: {prefix}")
+            compiled[prefix] = {
+                "type": item.type,
+                "aliases": [],
+                "description": item.description,
+                "usage": item.usage,
+            }
+    return compiled
 
 
 def build_command_registry(settings: Settings) -> CommandRegistry:
-    """Construct SDK ``CommandRegistry`` from ``settings.minecraft.commands``."""
-    return CommandRegistry(commands_config=settings.minecraft.commands)
+    """Construct the SDK ``CommandRegistry`` from the compiled command tree."""
+    return CommandRegistry(
+        commands_config=compile_command_tree(settings.minecraft.command_tree)
+    )
+
 
 def build_message_surface(settings: Settings) -> MessageSurfaceConfig:
-    """Map host ``settings.minecraft`` presentation strings onto SDK surface."""
+    """Map host presentation strings onto the SDK message surface."""
     mc = settings.minecraft
     return MessageSurfaceConfig(
         welcome_message_template=mc.welcome_message_template,
@@ -86,14 +176,9 @@ def build_message_surface(settings: Settings) -> MessageSurfaceConfig:
     )
 
 
-def build_protocol_handler(
-    settings: Settings,
-    *,
-    registry: CommandRegistry | None = None,
-) -> MinecraftProtocolHandler:
-    """Build SDK ``MinecraftProtocolHandler`` for welcome/status tellraw rendering."""
-    return MinecraftProtocolHandler(
-        registry if registry is not None else build_command_registry(settings),
-        build_message_surface(settings),
-    )
-
+__all__ = [
+    "build_command_registry",
+    "build_gateway_settings",
+    "build_message_surface",
+    "compile_command_tree",
+]

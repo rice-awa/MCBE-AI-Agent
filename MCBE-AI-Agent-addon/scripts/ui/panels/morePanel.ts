@@ -20,10 +20,6 @@ export async function showMorePanel(player: Player, uiState: AgentUiStateV2): Pr
         nextRoute = { panel: "stats" };
         form.close();
       })
-      .button("会话文件管理", () => {
-        nextRoute = { panel: "sessionFiles" };
-        form.close();
-      })
       .button("关闭", () => {
         saveAgentUiState(player, uiState);
         form.close();

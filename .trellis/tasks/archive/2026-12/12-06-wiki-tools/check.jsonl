@@ -1,0 +1,2 @@
+{"file": "spec/backend/error-handling.md", "reason": "核对 Wiki 不可用时降级为 unavailable 且不影响聊天"}
+{"file": "spec/backend/quality-guidelines.md", "reason": "核对使用 httpx.MockTransport 的离线测试与分页边界覆盖"}

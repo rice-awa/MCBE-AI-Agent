@@ -1,0 +1,14 @@
+{"file": ".trellis/tasks/12-06-context-auto-compaction/prd.md", "reason": "需求 R1-R7、决策 D1-D9、验收 AC1-AC10"}
+{"file": ".trellis/tasks/12-06-context-auto-compaction/design.md", "reason": "数据流、策略构造、summary 行契约、审计/提示接入点、失败与回滚语义"}
+{"file": ".trellis/tasks/12-06-context-auto-compaction/implement.md", "reason": "批次顺序、每批验证命令、风险文件与评审门"}
+{"file": "services/agent/application.py", "reason": "压缩接入点：_run 的 load → bound_turns → trim → run_agent 顺序（258-282）"}
+{"file": "services/agent/context.py", "reason": "复用 split_turns / estimate_tokens / token_budget / trim_history_with_model 与整轮裁剪三条保证"}
+{"file": "services/agent/history.py", "reason": "JSONL 存储：append_turn / load / list 的现有契约，summary 行必须加法式扩展"}
+{"file": "services/agent/events.py", "reason": "AgentEvent 封闭 union，Notice 事件加在这里"}
+{"file": "services/gateway/delivery.py", "reason": "TextDelivery.handle 分发事件；游戏内提示走灰色 tellraw，不能混入答案流"}
+{"file": "config/observability.py", "reason": "record_step_event / step_event_recorder：审计事件通道与 payload 限长"}
+{"file": "config/settings.py", "reason": "AgentConfig 与 extra=forbid 配置模型，新增 CompactionConfig"}
+{"file": "tools/audit/trajectory.py", "reason": "Step 契约与 KIND_PRIORITY；新增 compact step"}
+{"file": "tools/audit/server.py", "reason": "build_trajectory(store, request_id) 取 events 的位置"}
+{"file": "tools/audit/web/src/types.ts", "reason": "StepKind / AuditEventType 封闭 union，必须同步补成员"}
+{"file": "requirements.txt", "reason": "依赖策略：新增 pydantic-ai-harness==0.77.0 并改写 Core-only 注释"}

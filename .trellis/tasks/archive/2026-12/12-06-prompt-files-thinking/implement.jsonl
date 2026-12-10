@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/configuration-and-secrets.md", "reason": "新增 agent.prompt_dir / thinking / show_thinking 与 providers.<name>.profile 时必须同步 Settings、config.example.json、README 和配置测试。"}
+{"file": ".trellis/spec/backend/runtime-architecture.md", "reason": "提示词加载、Agent 事件扩展与 TextDelivery 必须保持 Gateway/Agent 边界，不在 Agent 内导入 SDK 或分片逻辑。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "实现与测试要求：离线、类型、pytest、无真实 LLM 依赖。"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "思考内容只扩展游戏内 tellraw，不新增 DDUI 事件，避免跨层契约漂移。"}
+{"file": ".trellis/tasks/12-06-prompt-files-thinking/research/pydantic-ai-2.77-thinking.md", "reason": "统一的 thinking / thinking_summary、ThinkingPart、FunctionModel 测试方式与 DeepSeek profile 结论。"}

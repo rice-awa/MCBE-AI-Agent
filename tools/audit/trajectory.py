@@ -1,0 +1,886 @@
+"""轨迹拼装：把一次请求的 ``request`` 行 + spans + messages 拼成有序步骤。
+
+纯函数，不碰数据库、不导入 OTel / store，调用方（``tools/audit/server.py``）负责
+取数。字段名与 ``tools/audit/web/src/types.ts`` 的 ``TrajectoryStep`` 一一对应。
+
+拼装规则（顺序敏感，见 ``design.md`` §3）：
+
+1. 从根 span attributes 读 ``pydantic_ai.new_message_index``；缺失时把 ``messages``
+   全部视为本轮（``has_new_message_index = False``）。
+2. 本轮 messages 展开成 part 序列：user ``text`` → ``user`` 行，``thinking`` →
+   ``think`` 行，``tool_call`` → ``tool`` 行，``tool_call_response`` 并入对应
+   ``tool`` 行（按 ``tool_call.id``），assistant ``text`` 拼成**一条** ``answer`` 行。
+3. ``chat`` span → ``model`` 行；``execute_tool`` span → ``tool`` 行；
+   ``opentelemetry.instrumentation.httpx`` 子 span → ``sub`` 行。
+4. 关联键：message part 的 ``tool_call.id`` ↔ ``execute_tool`` span 的
+   ``gen_ai.tool.call.id``。有 span 用 span 的 ``start_ns`` / ``end_ns``；没有 span
+   的 part 用请求 ``started_at`` 兜底，``t1 = t0``（请求仍在运行时 ``t1`` 为 ``None``）。
+5. ``error`` 行：请求终态 ``status == "error"`` 时追加一条。
+6. ``compact`` 行：``events`` 里的 ``step.compaction_started`` /
+   ``step.compaction_finished`` / ``step.compaction_failed`` 配对成压缩周期，每个周期
+   一条（没有压缩事件时完全不产生）。
+7. 排序：``t0`` 升序，同 ``t0`` 按 kind 优先级
+   ``user < think < model < tool < sub < answer < error < compact``，再按产生顺序稳定排序。
+
+步骤 id 方案（前端按 id 合并 SSE 增量，必须稳定可预测）::
+
+    ${request_id}:user:0 · ${request_id}:answer:0 · ${request_id}:think:${index}
+    ${request_id}:tool:${call_id} · ${request_id}:sub:${span_id}
+    ${request_id}:model:${span_id} · ${request_id}:error:0
+    ${request_id}:compact:${index}
+
+单请求 trajectory 的 ``turn`` 恒为 1，``n`` 是请求内 1..k 的连续序号；前端按会话
+聚合时自行重新编号。
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+#: 排序用的 kind 优先级（``t0`` 相同时的次级键）。
+KIND_PRIORITY: dict[str, int] = {
+    "user": 0,
+    "think": 1,
+    "model": 2,
+    "tool": 3,
+    "sub": 4,
+    "answer": 5,
+    "error": 6,
+    "compact": 7,
+}
+
+_HTTP_SCOPE = "opentelemetry.instrumentation.httpx"
+#: 走 HTTP 的工具（Wiki 检索）；其余只读世界工具经附加包能力执行。
+_HTTP_TOOLS = frozenset({"wiki_search", "wiki_get_page"})
+_ADDON_TOOLS = frozenset(
+    {
+        "get_player_snapshot",
+        "get_look_block",
+        "get_inventory_snapshot",
+        "find_entities",
+    }
+)
+#: 轮次（turn）在单请求 trajectory 里恒为 1。
+TURN = 1
+
+#: 上下文压缩的审计事件（见 ``design.md`` §8）：started 开一个周期，finished / failed 收尾。
+_COMPACTION_STARTED = "step.compaction_started"
+_COMPACTION_FINISHED = "step.compaction_finished"
+_COMPACTION_FAILED = "step.compaction_failed"
+_COMPACTION_EVENTS = frozenset(
+    {_COMPACTION_STARTED, _COMPACTION_FINISHED, _COMPACTION_FAILED}
+)
+
+#: model 步骤附带的真实请求 / 响应属性（inspector 用，避免界面造假数据）。
+_MODEL_PAYLOAD_FIELDS: tuple[tuple[str, str], ...] = (
+    ("tools", "gen_ai.tool.definitions"),
+    ("request_params", "model_request_parameters"),
+    ("input_messages", "gen_ai.input.messages"),
+    ("output_messages", "gen_ai.output.messages"),
+    ("system_instructions", "gen_ai.system_instructions"),
+)
+#: 单字段限长：字符串超过 4000 字符 / 数组超过 50 项就截断（不切序列化后的 JSON）。
+MODEL_FIELD_STRING_LIMIT = 4_000
+MODEL_FIELD_ARRAY_LIMIT = 50
+
+
+def _float(value: Any, default: float | None = None) -> float | None:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _int(value: Any, default: int | None = None) -> int | None:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _string(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def parse_json_value(value: Any) -> Any:
+    """把 span attribute 里的 JSON 文本还原成对象；不是 JSON 就原样返回。"""
+
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if not text or text[0] not in "[{":
+        return value
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return value
+
+
+def parse_messages(value: Any) -> list[Any] | None:
+    """接受已解析的 list 或原始 JSON 文本。
+
+    截断（``MAX_ATTRIBUTES_CHARS``）会破坏 JSON 合法性；此时返回 ``None``，
+    调用方据此回落到 spans-only，而不是静默返回空轨迹。
+    """
+
+    if value is None:
+        return None
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, list) else None
+    return None
+
+
+def tool_status(span_status: Any, result: Any) -> Any:
+    """结构化失败优先于 span 状态。
+
+    Agent 工具刻意不抛异常：世界能力失败时返回 ``ok: false`` / 非 ``ok`` 的
+    ``status``，因此 pydantic-ai 的 ``execute_tool`` span 仍是 ``OK``。轨迹按工具
+    实际返回的结果展示成败，而不是按是否抛异常。
+    """
+
+    if isinstance(result, dict):
+        if result.get("ok") is False:
+            return "ERROR"
+        status = result.get("status")
+        if isinstance(status, str) and status and status != "ok":
+            return "ERROR"
+    return span_status
+
+
+def tool_channel(name: Any, args: Any, result: Any) -> str | None:
+    """推断工具执行通道：``server`` / ``addon`` / ``http``。
+
+    ``run_command`` 的 ``executor`` 参数（或结果里的 ``executor``）是权威来源；
+    其余工具按已注册的工具名归类，未知工具返回 ``None``（界面不猜）。
+    """
+
+    for source in (args, result):
+        if not isinstance(source, dict):
+            continue
+        executor = source.get("executor")
+        if isinstance(executor, str) and executor in ("server", "addon"):
+            return executor
+    tool = name if isinstance(name, str) else ""
+    if tool in _HTTP_TOOLS:
+        return "http"
+    if tool in _ADDON_TOOLS:
+        return "addon"
+    return None
+
+
+def _attributes(span: Any) -> dict[str, Any]:
+    if not isinstance(span, dict):
+        return {}
+    attributes = span.get("attributes")
+    return attributes if isinstance(attributes, dict) else {}
+
+
+def _span_time(span: dict[str, Any]) -> tuple[float, float | None]:
+    start_ns = _int(span.get("start_ns"), 0) or 0
+    end_ns = _int(span.get("end_ns"))
+    t0 = start_ns / 1_000_000_000
+    if end_ns is None or end_ns <= 0:
+        return t0, None
+    return t0, end_ns / 1_000_000_000
+
+
+def _span_status(span: dict[str, Any], *, result: Any = None) -> str:
+    """span 行状态：未结束 → ``running``；失败 → ``error``；其余 ``ok``。"""
+
+    if _int(span.get("end_ns")) in (None, 0):
+        return "running"
+    raw = tool_status(span.get("status"), result)
+    return "error" if str(raw).upper() == "ERROR" else "ok"
+
+
+def _root_span(spans: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for span in spans:
+        if not isinstance(span, dict):
+            continue
+        name = span.get("name")
+        if span.get("operation") == "invoke_agent" or (
+            isinstance(name, str) and name.startswith("invoke_agent")
+        ):
+            return span
+    return None
+
+
+def new_message_index(spans: list[dict[str, Any]]) -> int | None:
+    """根 span 的 ``pydantic_ai.new_message_index``；缺失返回 ``None``。"""
+
+    root = _root_span(spans)
+    if root is None:
+        return None
+    return _int(_attributes(root).get("pydantic_ai.new_message_index"))
+
+
+def _exception_stack(spans: list[dict[str, Any]]) -> str | None:
+    root = _root_span(spans)
+    if root is None:
+        return None
+    events = root.get("events")
+    if not isinstance(events, list):
+        return None
+    for event in events:
+        if not isinstance(event, dict) or event.get("name") != "exception":
+            continue
+        attributes = event.get("attributes")
+        if not isinstance(attributes, dict):
+            continue
+        stack = attributes.get("exception.stacktrace")
+        if isinstance(stack, str) and stack:
+            return stack
+    return None
+
+
+def _turn_messages(
+    messages: list[Any] | None, index: int | None
+) -> list[Any]:
+    if not messages:
+        return []
+    if index is None:
+        return list(messages)
+    if index < 0 or index > len(messages):
+        return list(messages)
+    return list(messages[index:])
+
+
+def _part_text(part: Any) -> str:
+    if not isinstance(part, dict):
+        return ""
+    if part.get("type") != "text":
+        return ""
+    content = part.get("content")
+    return content if isinstance(content, str) else ""
+
+
+def _step(
+    *,
+    request_id: str,
+    kind: str,
+    key: str,
+    t0: float,
+    t1: float | None,
+    status: str,
+    **fields: Any,
+) -> dict[str, Any]:
+    step: dict[str, Any] = {
+        "id": f"{request_id}:{kind}:{key}",
+        "n": 0,
+        "kind": kind,
+        "status": status,
+        "t0": t0,
+        "t1": t1,
+        "turn": TURN,
+        # SSE 增量按 span_id 合并；没有 span 的行显式给 null，避免 undefined。
+        "span_id": None,
+        "parent_span_id": None,
+    }
+    step.update(fields)
+    return step
+
+
+def _finish_reason(attributes: dict[str, Any]) -> str | None:
+    reasons = attributes.get("gen_ai.response.finish_reasons")
+    if isinstance(reasons, str):
+        return reasons or None
+    if isinstance(reasons, (list, tuple)):
+        items = [str(item) for item in reasons if item]
+        return ",".join(items) or None
+    return None
+
+
+def _usage(attributes: dict[str, Any]) -> dict[str, int] | None:
+    input_tokens = _int(attributes.get("gen_ai.usage.input_tokens"))
+    output_tokens = _int(attributes.get("gen_ai.usage.output_tokens"))
+    if input_tokens is None and output_tokens is None:
+        return None
+    return {
+        "in": input_tokens or 0,
+        "out": output_tokens or 0,
+        "reasoning": _int(attributes.get("gen_ai.usage.details.reasoning_tokens"), 0)
+        or 0,
+    }
+
+
+def _event_payload(event: Any) -> dict[str, Any]:
+    if not isinstance(event, dict):
+        return {}
+    payload = event.get("payload")
+    return payload if isinstance(payload, dict) else {}
+
+
+def _compaction_cycles(
+    events: list[Any] | None,
+) -> list[tuple[dict[str, Any], str | None, dict[str, Any] | None]]:
+    """把 ``step.compaction_*`` 按 seq 顺序配成 ``(started, terminal_type, terminal)``。
+
+    没有 ``started`` 的收尾事件也单独成周期（``started`` 为空 dict），否则审计里
+    就看不到这次失败。上一个周期缺少收尾事件时，它保留为 ``running``。
+    """
+
+    cycles: list[tuple[dict[str, Any], str | None, dict[str, Any] | None]] = []
+    current: int | None = None
+    for event in events if isinstance(events, list) else []:
+        if not isinstance(event, dict):
+            continue
+        event_type = event.get("type")
+        if event_type not in _COMPACTION_EVENTS:
+            continue
+        payload = _event_payload(event)
+        if event_type == _COMPACTION_STARTED:
+            cycles.append((payload, None, None))
+            current = len(cycles) - 1
+            continue
+        if current is None:
+            cycles.append(({}, event_type, payload))
+            continue
+        started_payload = cycles[current][0]
+        cycles[current] = (started_payload, event_type, payload)
+        current = None
+    return cycles
+
+
+def _compaction_text(payload: dict[str, Any], status: str) -> str | None:
+    """摘要正文优先；事件没带正文时退化成可读统计，不编造内容。"""
+
+    for key in ("summary", "text"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return value
+    if status == "error":
+        return None
+    parts: list[str] = []
+    summary_chars = _int(payload.get("summary_chars"))
+    if summary_chars is not None:
+        parts.append(f"摘要 {summary_chars} 字符")
+    kept_messages = _int(payload.get("kept_messages"))
+    if kept_messages is not None:
+        parts.append(f"保留 {kept_messages} 条消息")
+    covered_turns = _int(payload.get("covered_turns"))
+    if covered_turns is not None:
+        parts.append(f"覆盖 {covered_turns} 轮")
+    return "，".join(parts) or None
+
+
+def _compaction_step(
+    request_id: str,
+    started: dict[str, Any],
+    terminal_type: str | None,
+    terminal: dict[str, Any] | None,
+    key: str,
+    fallback_t0: float,
+) -> dict[str, Any]:
+    """一个压缩周期 → 一条 ``compact`` 行；时间全部取事件，缺失才用轮次起点兜底。"""
+
+    t0 = _float(started.get("t0"))
+    if t0 is None and terminal is not None:
+        t0 = _float(terminal.get("t0"))
+    if t0 is None:
+        t0 = fallback_t0
+    if terminal_type is None or terminal is None:
+        status = "running"
+        t1: float | None = None
+    else:
+        status = "ok" if terminal_type == _COMPACTION_FINISHED else "error"
+        t1 = _float(terminal.get("t1"))
+        if t1 is None:
+            # 终态缺 t1 时按零时长收尾，避免前端把它一直画成运行中。
+            t1 = t0
+
+    merged = dict(started)
+    merged.update(terminal or {})
+    usage = merged.get("usage")
+    return _step(
+        request_id=request_id,
+        kind="compact",
+        key=key,
+        t0=t0,
+        t1=t1,
+        status=status,
+        text=_compaction_text(merged, status),
+        provider=_string(started.get("provider")),
+        model=_string(started.get("model")),
+        kept_turns=_int(started.get("kept_turns")),
+        from_turns=_int(started.get("from_turns")),
+        summary_chars=_int(merged.get("summary_chars")),
+        kept_messages=_int(merged.get("kept_messages")),
+        covered_turns=_int(merged.get("covered_turns")),
+        usage=usage if isinstance(usage, dict) else None,
+        duration_ms=_float(merged.get("duration_ms")),
+        code=_string(merged.get("code")),
+        message=_string(merged.get("message")),
+        fallback=_string(merged.get("fallback")),
+    )
+
+
+def limit_field(
+    value: Any,
+    *,
+    string_limit: int = MODEL_FIELD_STRING_LIMIT,
+    array_limit: int = MODEL_FIELD_ARRAY_LIMIT,
+) -> Any:
+    """按字段限长，保证结果仍然可解析（不切序列化后的 JSON）。
+
+    - 字符串超过 ``string_limit`` → ``{"__truncated__", "size", "preview"}``
+    - 数组超过 ``array_limit`` → 保留前 ``array_limit`` 项 + ``{"__truncated__", "omitted"}``
+    - dict 递归处理值；其余类型原样返回。
+    """
+
+    if isinstance(value, str):
+        if len(value) <= string_limit:
+            return value
+        return {
+            "__truncated__": True,
+            "size": len(value),
+            "preview": value[:string_limit],
+        }
+    if isinstance(value, list):
+        limited = [
+            limit_field(item, string_limit=string_limit, array_limit=array_limit)
+            for item in value[:array_limit]
+        ]
+        if len(value) > array_limit:
+            limited.append({"__truncated__": True, "omitted": len(value) - array_limit})
+        return limited
+    if isinstance(value, dict):
+        return {
+            key: limit_field(
+                item, string_limit=string_limit, array_limit=array_limit
+            )
+            for key, item in value.items()
+        }
+    return value
+
+
+def _model_payload(attributes: dict[str, Any]) -> dict[str, Any]:
+    """model 行的真实请求 / 响应属性；属性缺失的字段直接省略。"""
+
+    payload: dict[str, Any] = {}
+    for field, attribute in _MODEL_PAYLOAD_FIELDS:
+        if attribute not in attributes:
+            continue
+        value = attributes[attribute]
+        if isinstance(value, str):
+            # 属性里是 JSON 文本；解析失败就按原始字符串给。
+            parsed = parse_json_value(value)
+            value = parsed
+        payload[field] = limit_field(value)
+    return payload
+
+
+def build_trajectory(
+    request: dict[str, Any],
+    spans: list[dict[str, Any]],
+    messages: Any,
+    events: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """拼装一次请求的有序步骤；纯函数，不访问数据库。
+
+    Args:
+        request: ``requests`` 行（``store.get_request`` 的结果）。
+        spans: 该 trace 的 span 行（``store.get_spans`` 的结果，已解析 attributes）。
+        messages: ``input_messages_json``（list 或原始 JSON 文本）；非法 / 缺失时
+            回落到 spans-only，仍会产出 model / tool / sub / error 行。
+        events: ``store.get_events`` 的结果；只读取 ``step.compaction_*``，用来生成
+            ``compact`` 行。缺省 / 没有压缩事件时不产生该行（与旧行为完全一致）。
+    """
+
+    request = request if isinstance(request, dict) else {}
+    span_rows = [span for span in (spans or []) if isinstance(span, dict)]
+    request_id = str(request.get("id") or "")
+    started_at = _float(request.get("started_at"), 0.0) or 0.0
+    request_status = str(request.get("status") or "")
+
+    parsed = parse_messages(messages)
+    index = new_message_index(span_rows)
+    turn_messages = _turn_messages(parsed, index)
+
+    chat_spans = [s for s in span_rows if s.get("operation") == "chat"]
+    chat_spans.sort(key=lambda span: _int(span.get("start_ns"), 0) or 0)
+    tool_spans = [s for s in span_rows if s.get("operation") == "execute_tool"]
+    tool_spans.sort(key=lambda span: _int(span.get("start_ns"), 0) or 0)
+    sub_spans = [s for s in span_rows if s.get("scope") == _HTTP_SCOPE]
+    sub_spans.sort(key=lambda span: _int(span.get("start_ns"), 0) or 0)
+
+    spans_by_id = {str(span.get("span_id") or ""): span for span in span_rows}
+
+    # 展开本轮 part；assistant 消息与 chat span 按顺序一一对应（数量不等时不对齐）。
+    assistant_messages = [
+        message
+        for message in turn_messages
+        if isinstance(message, dict) and message.get("role") == "assistant"
+    ]
+    aligned = len(assistant_messages) == len(chat_spans)
+    round_spans: dict[int, dict[str, Any]] = {}
+    if aligned:
+        round_spans = dict(enumerate(chat_spans))
+
+    steps: list[dict[str, Any]] = []
+    tool_steps: dict[str, dict[str, Any]] = {}
+    answer_parts: list[str] = []
+    user_parts: list[str] = []
+    think_index = 0
+    round_tool_names: dict[int, list[str]] = {}
+    pending_tool_calls: dict[str, dict[str, Any]] = {}
+
+    def _fallback_time() -> tuple[float, float | None, str]:
+        """没有 span 的 part：轮次 ``started_at`` 兜底，运行中 ``t1`` 为 ``None``。"""
+
+        if request_status == "running":
+            return started_at, None, "running"
+        return started_at, started_at, "ok"
+
+    def _round_span(message_index: int | None) -> dict[str, Any] | None:
+        if message_index is None or not aligned:
+            return None
+        return round_spans.get(message_index)
+
+    assistant_order = {
+        id(message): position for position, message in enumerate(assistant_messages)
+    }
+
+    for message in turn_messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        parts = message.get("parts")
+        if not isinstance(parts, list):
+            continue
+        round_index = assistant_order.get(id(message)) if role == "assistant" else None
+        round_span = _round_span(round_index)
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            part_type = part.get("type")
+            if part_type == "text":
+                text = _part_text(part)
+                if not text:
+                    continue
+                if role == "assistant":
+                    answer_parts.append(text)
+                else:
+                    user_parts.append(text)
+            elif part_type == "thinking":
+                content = part.get("content")
+                text = content if isinstance(content, str) else ""
+                if round_span is not None:
+                    t0, _ = _span_time(round_span)
+                    t1: float | None = t0
+                    status = _span_status(round_span)
+                    if status == "running":
+                        t1 = None
+                else:
+                    t0, t1, status = _fallback_time()
+                steps.append(
+                    _step(
+                        request_id=request_id,
+                        kind="think",
+                        key=str(think_index),
+                        t0=t0,
+                        t1=t1,
+                        status=status,
+                        text=text,
+                        span_id=round_span.get("span_id") if round_span else None,
+                        parent_span_id=(
+                            round_span.get("parent_id") if round_span else None
+                        ),
+                    )
+                )
+                think_index += 1
+            elif part_type == "tool_call":
+                call_id = part.get("id")
+                key = str(call_id) if call_id else ""
+                name = part.get("name")
+                if round_index is not None:
+                    round_tool_names.setdefault(round_index, []).append(
+                        str(name) if name else ""
+                    )
+                pending_tool_calls[key] = {
+                    "name": name,
+                    "args": parse_json_value(part.get("arguments")),
+                    "result": None,
+                }
+            elif part_type == "tool_call_response":
+                call_id = part.get("id")
+                key = str(call_id) if call_id else ""
+                entry = pending_tool_calls.setdefault(
+                    key,
+                    {"name": part.get("name"), "args": None, "result": None},
+                )
+                entry["result"] = part.get("result")
+
+    # ── tool 行：message part ↔ execute_tool span ────────────────────────
+    tool_spans_by_call: dict[str, dict[str, Any]] = {}
+    unmatched_tool_spans: list[dict[str, Any]] = []
+    for span in tool_spans:
+        attributes = _attributes(span)
+        call_id = attributes.get("gen_ai.tool.call.id")
+        if isinstance(call_id, str) and call_id:
+            tool_spans_by_call.setdefault(call_id, span)
+        else:
+            # 没有 call id 的 span 仍然要成行（spans-only 回落时全部如此）。
+            unmatched_tool_spans.append(span)
+
+    tool_keys: list[str] = list(pending_tool_calls)
+    for call_id in tool_spans_by_call:
+        if call_id not in pending_tool_calls:
+            tool_keys.append(call_id)
+
+    def _tool_step(
+        key: str,
+        entry: dict[str, Any],
+        span: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        name = entry.get("name")
+        args = entry.get("args")
+        result = entry.get("result")
+        span_id: str | None = None
+        parent_span_id: str | None = None
+        if span is not None:
+            attributes = _attributes(span)
+            span_id = span.get("span_id")
+            parent_span_id = span.get("parent_id")
+            name = attributes.get("gen_ai.tool.name") or name
+            span_args = parse_json_value(attributes.get("gen_ai.tool.call.arguments"))
+            if span_args is not None:
+                args = span_args
+            span_result = parse_json_value(attributes.get("gen_ai.tool.call.result"))
+            if span_result is not None:
+                result = span_result
+            t0, t1 = _span_time(span)
+            status = _span_status(span, result=result)
+        else:
+            t0, t1, status = _fallback_time()
+        return _step(
+            request_id=request_id,
+            kind="tool",
+            key=key or str(span_id or "unknown"),
+            t0=t0,
+            t1=t1,
+            status=status,
+            tool=name if isinstance(name, str) else None,
+            channel=tool_channel(name, args, result),
+            call_id=key or None,
+            args=args,
+            result=result,
+            span_id=span_id,
+            parent_span_id=parent_span_id,
+        )
+
+    for key in tool_keys:
+        step = _tool_step(key, pending_tool_calls.get(key) or {}, tool_spans_by_call.get(key))
+        steps.append(step)
+        if key:
+            tool_steps[key] = step
+    for span in unmatched_tool_spans:
+        steps.append(_tool_step("", {}, span))
+
+    # ── model 行：chat span ──────────────────────────────────────────────
+    for position, span in enumerate(chat_spans):
+        attributes = _attributes(span)
+        t0, t1 = _span_time(span)
+        names = round_tool_names.get(position, []) if aligned else []
+        steps.append(
+            _step(
+                request_id=request_id,
+                kind="model",
+                key=str(span.get("span_id") or position),
+                t0=t0,
+                t1=t1,
+                status=_span_status(span),
+                model=attributes.get("gen_ai.request.model")
+                or attributes.get("gen_ai.response.model"),
+                provider=attributes.get("gen_ai.provider.name")
+                or attributes.get("gen_ai.system"),
+                ttft=_float(attributes.get("gen_ai.client.operation.time_to_first_chunk")),
+                tokens=_usage(attributes),
+                cost=_float(attributes.get("operation.cost")),
+                finish=_finish_reason(attributes),
+                response_id=attributes.get("gen_ai.response.id"),
+                tool_names=[name for name in names if name],
+                span_id=span.get("span_id"),
+                parent_span_id=span.get("parent_id"),
+                **_model_payload(attributes),
+            )
+        )
+
+    # ── sub 行：httpx 子 span，挂在最近的 tool / model 祖先上 ────────────
+    for span in sub_spans:
+        parent_id = span.get("parent_id")
+        resolved = parent_id
+        seen: set[str] = set()
+        while isinstance(resolved, str) and resolved and resolved not in seen:
+            seen.add(resolved)
+            parent = spans_by_id.get(resolved)
+            if parent is None:
+                break
+            if parent.get("operation") in ("execute_tool", "chat"):
+                break
+            resolved = parent.get("parent_id")
+        attributes = _attributes(span)
+        t0, t1 = _span_time(span)
+        steps.append(
+            _step(
+                request_id=request_id,
+                kind="sub",
+                key=str(span.get("span_id") or ""),
+                t0=t0,
+                t1=t1,
+                status=_span_status(span),
+                tool=span.get("name"),
+                channel="http",
+                args={
+                    key: attributes[key]
+                    for key in ("http.method", "http.url", "http.target")
+                    if key in attributes
+                }
+                or None,
+                result=(
+                    {"status_code": attributes["http.status_code"]}
+                    if "http.status_code" in attributes
+                    else None
+                ),
+                span_id=span.get("span_id"),
+                parent_span_id=resolved if isinstance(resolved, str) else None,
+            )
+        )
+
+    # ── user / answer 行 ─────────────────────────────────────────────────
+    user_text = "\n".join(part for part in user_parts if part)
+    if not user_text:
+        preview = request.get("input_preview")
+        user_text = preview if isinstance(preview, str) else ""
+    if user_text:
+        t0, t1, status = _fallback_time()
+        steps.append(
+            _step(
+                request_id=request_id,
+                kind="user",
+                key="0",
+                t0=t0,
+                t1=t1,
+                status="ok",
+                text=user_text,
+            )
+        )
+
+    answer_text = "".join(answer_parts)
+    if not answer_text:
+        output_text = request.get("output_text")
+        answer_text = output_text if isinstance(output_text, str) else ""
+    if answer_text:
+        last_span = chat_spans[-1] if chat_spans else None
+        if last_span is not None:
+            _, span_end = _span_time(last_span)
+            t0 = span_end if span_end is not None else _span_time(last_span)[0]
+            t1: float | None = t0
+            status = _span_status(last_span)
+            if status == "running":
+                t1 = None
+        else:
+            t0, t1, status = _fallback_time()
+        steps.append(
+            _step(
+                request_id=request_id,
+                kind="answer",
+                key="0",
+                t0=t0,
+                t1=t1,
+                status=status,
+                text=answer_text,
+            )
+        )
+
+    # ── error 行 ─────────────────────────────────────────────────────────
+    if request_status == "error":
+        ended_at = _float(request.get("ended_at"))
+        t0 = ended_at if ended_at is not None else started_at
+        code = request.get("error_code")
+        message = request.get("error_message")
+        steps.append(
+            _step(
+                request_id=request_id,
+                kind="error",
+                key="0",
+                t0=t0,
+                t1=t0,
+                status="error",
+                code=code if isinstance(code, str) else None,
+                message=message if isinstance(message, str) else None,
+                stack=_exception_stack(span_rows),
+            )
+        )
+
+    # ── compact 行：step.compaction_* 事件 ──────────────────────────────
+    for position, (started_payload, terminal_type, terminal_payload) in enumerate(
+        _compaction_cycles(events)
+    ):
+        steps.append(
+            _compaction_step(
+                request_id,
+                started_payload,
+                terminal_type,
+                terminal_payload,
+                str(position),
+                started_at,
+            )
+        )
+
+    order = {id(step): position for position, step in enumerate(steps)}
+    steps.sort(
+        key=lambda step: (
+            step["t0"] if isinstance(step["t0"], float) else 0.0,
+            KIND_PRIORITY.get(step["kind"], 99),
+            order[id(step)],
+        )
+    )
+    for position, step in enumerate(steps, start=1):
+        step["n"] = position
+    return steps
+
+
+def build_trajectory_response(
+    request: dict[str, Any],
+    spans: list[dict[str, Any]],
+    messages: Any,
+    events: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """``GET /api/requests/{id}/trajectory`` 的响应体。"""
+
+    span_rows = [span for span in (spans or []) if isinstance(span, dict)]
+    return {
+        "steps": build_trajectory(request, span_rows, messages, events),
+        "turn_count": TURN,
+        "has_new_message_index": new_message_index(span_rows) is not None,
+    }
+
+
+__all__ = [
+    "KIND_PRIORITY",
+    "MODEL_FIELD_ARRAY_LIMIT",
+    "MODEL_FIELD_STRING_LIMIT",
+    "TURN",
+    "build_trajectory",
+    "build_trajectory_response",
+    "limit_field",
+    "new_message_index",
+    "parse_json_value",
+    "parse_messages",
+    "tool_channel",
+    "tool_status",
+]

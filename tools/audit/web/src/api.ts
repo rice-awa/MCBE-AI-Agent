@@ -1,0 +1,100 @@
+/**
+ * 审计 API 客户端。全部是 GET；SSE 走 `/api/events`（见 store.ts）。
+ * 轨迹相关类型来自 src/types.ts（前后端唯一契约），这里只放响应信封。
+ */
+import type {
+  RequestRecord,
+  SessionDetailResponse,
+  SessionSummary,
+  TrajectoryResponse,
+} from "./types";
+
+export interface StatsResponse {
+  total: number;
+  ok: number;
+  error: number;
+  running: number;
+  incomplete: number;
+  avg_duration_ms: number | null;
+  p95_duration_ms: number | null;
+  latest_started_at: number | null;
+  input_tokens: number;
+  output_tokens: number;
+}
+
+export interface MetaResponse {
+  db: string;
+  facets: { players: string[]; providers: string[]; models: string[] };
+  stats: StatsResponse;
+}
+
+export interface SessionsResponse {
+  items: SessionSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface RequestsResponse {
+  items: RequestRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface SessionParams {
+  limit?: number;
+  offset?: number;
+  player?: string;
+  q?: string;
+}
+
+export interface RequestParams {
+  limit?: number;
+  offset?: number;
+  player?: string;
+  status?: string;
+  provider?: string;
+  q?: string;
+  conversation?: string;
+  min_duration_ms?: number;
+  max_duration_ms?: number;
+  since?: number;
+  until?: number;
+}
+
+type Query = Record<string, string | number | undefined | null>;
+
+async function getJson<T>(path: string, query?: Query, signal?: AbortSignal): Promise<T> {
+  const params = new URLSearchParams();
+  if (query) {
+    for (const [key, value] of Object.entries(query)) {
+      if (value !== undefined && value !== null && value !== "") params.set(key, String(value));
+    }
+  }
+  const qs = params.toString();
+  const res = await fetch(qs ? `${path}?${qs}` : path, {
+    signal,
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`${res.status} ${res.statusText}${body ? `：${body.slice(0, 200)}` : ""}`);
+  }
+  return (await res.json()) as T;
+}
+
+const seg = (value: string) => encodeURIComponent(value);
+
+export const api = {
+  meta: (signal?: AbortSignal) => getJson<MetaResponse>("/api/meta", undefined, signal),
+  stats: (signal?: AbortSignal) => getJson<StatsResponse>("/api/stats", undefined, signal),
+  sessions: (params: SessionParams = {}, signal?: AbortSignal) =>
+    getJson<SessionsResponse>("/api/sessions", { ...params }, signal),
+  session: (player: string, conversation: string, signal?: AbortSignal) =>
+    getJson<SessionDetailResponse>(`/api/sessions/${seg(player)}/${seg(conversation)}`, undefined, signal),
+  requests: (params: RequestParams = {}, signal?: AbortSignal) =>
+    getJson<RequestsResponse>("/api/requests", { ...params }, signal),
+  trajectory: (requestId: string, signal?: AbortSignal) =>
+    getJson<TrajectoryResponse>(`/api/requests/${seg(requestId)}/trajectory`, undefined, signal),
+};

@@ -12,50 +12,24 @@ export type EntitySnapshot = {
   dimension?: string;
 };
 
-type QueryAnchor = {
-  dimension: { getEntities(options?: object): Entity[] };
-  location: { x: number; y: number; z: number };
+export type FindEntitiesRequest = {
+  target?: string;
+  entity_type?: string;
+  radius?: number;
 };
 
-function isPlayerNameTarget(target: string | undefined): target is string {
-  if (!target) {
-    return false;
-  }
+export type CapabilityResult<T> =
+  | { ok: true; payload: T }
+  | { ok: false; error: { code: string; message: string } };
 
-  return !target.trim().startsWith("@");
-}
-
-function resolveQueryAnchor(
-  event: {
-    sourceEntity?: QueryAnchor;
-    sourceBlock?: QueryAnchor;
+export function normalizeEntitySnapshot(
+  entity: Pick<Entity, "id" | "typeId" | "location"> & {
+    nameTag?: string;
+    dimension?: { id: string };
   },
-  targetPlayerName?: string,
-): QueryAnchor | undefined {
-  // 如果指定了目标玩家名，尝试找到该玩家并以其位置为查询中心
-  if (targetPlayerName) {
-    const players = world.getPlayers({ name: targetPlayerName });
-    if (players.length > 0) {
-      const player = players[0];
-      return {
-        dimension: player.dimension,
-        location: player.location,
-      };
-    }
-  }
-
-  // 否则使用事件源作为查询中心
-  if (event.sourceEntity) {
-    return event.sourceEntity;
-  }
-
-  return event.sourceBlock;
-}
-
-export function normalizeEntitySnapshot(entity: Pick<Entity, "id" | "typeId" | "location"> & {
-  nameTag?: string;
-  dimension?: { id: string };
-}): EntitySnapshot {
+): EntitySnapshot {
+  // MCBEWS/2 only accepts finite safe integers; coordinates are rounded, and
+  // absent optional fields are omitted because `undefined` is not a wire value.
   return {
     id: entity.id,
     typeId: entity.typeId,
@@ -64,42 +38,52 @@ export function normalizeEntitySnapshot(entity: Pick<Entity, "id" | "typeId" | "
       y: Math.round(entity.location.y),
       z: Math.round(entity.location.z),
     },
-    nameTag: entity.nameTag,
-    dimension: entity.dimension?.id,
+    ...(entity.nameTag === undefined ? {} : { nameTag: entity.nameTag }),
+    ...(entity.dimension === undefined ? {} : { dimension: entity.dimension.id }),
   };
 }
 
+/** Find entities around the exact target player. */
 export function handleFindEntities(
-  event: {
-    sourceEntity?: QueryAnchor;
-    sourceBlock?: QueryAnchor;
-  },
-  payload: { entity_type: string; radius?: number; target?: string },
-): { ok: true; payload: { entities: EntitySnapshot[] } } {
-  // target 参数用于指定查询中心玩家（如果提供且不是 @ 开头）
-  const targetPlayerName = isPlayerNameTarget(payload.target) ? payload.target.trim() : undefined;
-  const queryAnchor = resolveQueryAnchor(event, targetPlayerName);
-
-  if (!queryAnchor) {
-    return { ok: true, payload: { entities: [] } };
+  payload: FindEntitiesRequest,
+): CapabilityResult<{ entities: EntitySnapshot[] }> {
+  const target = typeof payload.target === "string" ? payload.target.trim() : "";
+  if (!target) {
+    return {
+      ok: false,
+      error: { code: "INVALID_PARAMS", message: "必须指定玩家" },
+    };
   }
 
-  const options: {
-    type: string;
-    location: { x: number; y: number; z: number };
-    maxDistance: number;
-  } = {
-    type: payload.entity_type,
-    location: queryAnchor.location,
-    maxDistance: payload.radius ?? 32,
-  };
+  const entityType = typeof payload.entity_type === "string" ? payload.entity_type.trim() : "";
+  if (!entityType) {
+    return {
+      ok: false,
+      error: { code: "INVALID_PARAMS", message: "entity_type 不能为空" },
+    };
+  }
 
-  const entities = queryAnchor.dimension.getEntities(options);
+  const player = world.getPlayers({ name: target })[0];
+  if (!player) {
+    return {
+      ok: false,
+      error: { code: "PLAYER_NOT_FOUND", message: `玩家未找到: ${target}` },
+    };
+  }
+
+  const radius =
+    typeof payload.radius === "number" && Number.isFinite(payload.radius)
+      ? Math.max(1, Math.min(payload.radius, 128))
+      : 32;
+
+  const entities = player.dimension.getEntities({
+    type: entityType,
+    location: player.location,
+    maxDistance: radius,
+  });
 
   return {
     ok: true,
-    payload: {
-      entities: entities.map(normalizeEntitySnapshot),
-    },
+    payload: { entities: entities.map(normalizeEntitySnapshot) },
   };
 }
