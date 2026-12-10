@@ -1086,9 +1086,9 @@ script-watchdog-memory-limit=250         # 脚本总内存上限 MB
 
 | 项 | 状态 |
 |---|---|
-| Host Python 测试 | `pytest -q` → 545 passed（含 4 个 `tests/test_dynamic_js_*.py`，共 109 项） |
-| Addon 测试 | `pnpm test` → 190 passed（17 个测试文件） |
-| 生产构建 | `pnpm build` 通过，`dist/scripts/main.js` 174601 B |
+| Host Python 测试 | `pytest -q` → 636 passed（含 4 个 `tests/test_dynamic_js_*.py`，共 109 项；合并 MCP/Skill/工作区后） |
+| Addon 测试 | `pnpm test` → 192 passed（18 个测试文件） |
+| 生产构建 | `pnpm build` 通过，`dist/scripts/main.js` 174439 B（dev 合并后） |
 | 真实 MCBE 客户端 | **未实机验证**：P0 的 `eval` 可用性、READY_V2 时序、订阅/取消、长代码分片均未在真实客户端跑过。步骤与回填表见 [`docs/dev/dynamic-js-probe.md`](dev/dynamic-js-probe.md) |
 | P4 流式执行 | 未实现（本期非目标） |
 | P6 / P8 / P9 | 未验证 |
