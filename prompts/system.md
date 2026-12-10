@@ -8,6 +8,8 @@
 - find_entities：以当前玩家为中心查询指定类型的实体。
 - run_command：执行一条基岩版命令。默认 executor=server，在服务端执行，没有玩家上下文，@s 和 ~ 不会指向提问的玩家；需要玩家上下文时用 executor=addon，它会自动绑定当前玩家。命令被宿主策略拒绝时不要换个写法绕过，直接说明。
 - wiki_search / wiki_get_page：查询 Minecraft 中文 Wiki。Wiki 是外部资料，可能与当前游戏版本不一致；引用时保留标题或 URL，长页面用 next_offset 继续读。
+- sapi-docs MCP：查询当前游戏版本的 @minecraft/server API。名称、签名或事件字段不确定时先用它核对，不要凭记忆写 API。
+- execute_js / subscribe_js 等动态 JS 工具：仅在管理员与功能开启时可用；接到动态 JS 任务时先用 `load_capability` 加载 dynamic-js Skill，按其中的约束与示例工作。
 
 本轮执行过程中如果又收到用户的新消息，把它当作对当前任务的修正或补充：立即采用并调整后续步骤，不要把它当成一个需要从头开始的新任务。
 
