@@ -231,8 +231,10 @@ async def test_request_timeout_maps_to_unknown_and_cancels(tmp_path: Path) -> No
     assert outcome.status is DynamicCodeStatus.UNKNOWN
     assert outcome.reason == "TIMEOUT"
     assert bridge.calls[0][1] == "eval_execute"
+    execution_id = bridge.calls[0][2]["request_id"]
+    assert isinstance(execution_id, str) and execution_id
     assert bridge.calls[1][1] == "eval_cancel"
-    assert bridge.calls[1][2] == {"id": "p.x.7"}
+    assert bridge.calls[1][2] == {"id": "p.x.7", "request_id": execution_id}
 
     kinds = [line["kind"] for line in _audit(audit_path)]
     assert set(kinds) == {"execute", "cancel"}
@@ -554,7 +556,7 @@ async def test_list_subscriptions_filters_by_owner(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_outer_deadline_returns_unknown_and_watches_for_the_wire_id(
+async def test_outer_deadline_returns_unknown_and_cancels_by_correlation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bridge = FakeBridge()
@@ -576,12 +578,53 @@ async def test_outer_deadline_returns_unknown_and_watches_for_the_wire_id(
     assert outcome.reason == "TIMEOUT"
 
     await asyncio.sleep(0.15)
-    assert any(
-        method == "eval_cancel" and params == {"id": "p.epoch.42"}
-        for _, method, params in bridge.calls
-    )
+    execution_id = bridge.calls[0][2]["request_id"]
+    cancels = [call for call in bridge.calls if call[1] == "eval_cancel"]
+    assert cancels, bridge.calls
+    assert cancels[0][2] == {"id": execution_id, "request_id": execution_id}
     kinds = [line["kind"] for line in _audit(audit_path)]
-    assert kinds == ["execute", "cancel"]
+    assert set(kinds) == {"execute", "cancel"}
+
+
+@pytest.mark.asyncio
+async def test_tool_cancellation_sends_an_immediate_targeted_cancel(
+    tmp_path: Path,
+) -> None:
+    bridge = FakeBridge()
+    release = asyncio.Event()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_execute":
+            await release.wait()
+            return {"result": {"ok": True}}
+        return {"result": {"ok": True, "cancelled": True}}
+
+    bridge.handler = handler
+    gateway = _gateway(bridge, tmp_path)
+
+    run = asyncio.create_task(
+        gateway.execute(uuid4(), "Admin", code="return 1", mode="function")
+    )
+    for _ in range(100):
+        if bridge.calls:
+            break
+        await asyncio.sleep(0.001)
+    execution_id = bridge.calls[0][2]["request_id"]
+
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+
+    for _ in range(100):
+        if any(call[1] == "eval_cancel" for call in bridge.calls):
+            break
+        await asyncio.sleep(0.001)
+
+    cancel = next(call for call in bridge.calls if call[1] == "eval_cancel")
+    assert cancel[2] == {"id": execution_id, "request_id": execution_id}
+
+    release.set()
+    await asyncio.sleep(0.01)
 
 
 # ---------------------------------------------------------------------------

@@ -130,6 +130,20 @@ describe("eval_execute", () => {
     expect(utf8ByteLength(result.value_preview as string)).toBeLessThanOrEqual(2048);
   });
 
+  it("drops optional detail when the whole result exceeds the wire budget", async () => {
+    const result = await handleEvalExecute(
+      {
+        code: 'ctx.repeat(20, () => { ctx.log("x".repeat(200)); }); return "y".repeat(2000);',
+      },
+      makeContext()
+    );
+
+    expect(result.ok).toBe(true);
+    expect(result.logs).toBeUndefined();
+    expect(result.value_preview).toBe(JSON.stringify("y".repeat(2000)));
+    expect(utf8ByteLength(JSON.stringify(result))).toBeLessThanOrEqual(4096);
+  });
+
   it("only injects ctx.cmd when the command grant is present", async () => {
     const withoutGrant = await handleEvalExecute({ code: "return typeof ctx.cmd" }, makeContext());
     expect(withoutGrant).toMatchObject({ ok: true, value_preview: '"undefined"' });
@@ -151,6 +165,52 @@ describe("eval_execute", () => {
       request_id: "req-1",
     });
     expect(result).toMatchObject({ ok: true, value_preview: '{"ok":true,"output":"done"}', value_type: "object" });
+  });
+
+  it("cancels by the host correlation id when the wire id differs", async () => {
+    let release!: (value: unknown) => void;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const request = vi.fn(() => pending);
+
+    const run = handleEvalExecute(
+      { code: 'await ctx.cmd("say hi"); return 1;', grants: ["command"], request_id: "corr-1" },
+      makeContext(request)
+    );
+    await waitFor(() => {
+      if (!activeExecutions.has("corr-1")) throw new Error("execution did not start");
+    });
+
+    expect(handleEvalCancel({ id: "p.epoch.9", request_id: "corr-1" })).toEqual({
+      ok: true,
+      cancelled: true,
+    });
+    release({ result: { ok: true } });
+    await expect(run).resolves.toMatchObject({ ok: false, reason: "CANCELLED" });
+  });
+
+  it("never cancels a different active execution by fallback", async () => {
+    let release!: (value: unknown) => void;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const request = vi.fn(() => pending);
+
+    const run = handleEvalExecute(
+      { code: 'await ctx.cmd("say hi"); return 1;', grants: ["command"], request_id: "corr-1" },
+      makeContext(request)
+    );
+    await waitFor(() => {
+      if (!activeExecutions.has("corr-1")) throw new Error("execution did not start");
+    });
+
+    expect(handleEvalCancel({ id: "p.epoch.9", request_id: "corr-other" })).toEqual({
+      ok: true,
+      cancelled: false,
+    });
+    release({ result: { ok: true } });
+    await expect(run).resolves.toMatchObject({ ok: true, value_preview: "1" });
   });
 
   it("cancels an in-flight execution and reports CANCELLED", async () => {
@@ -250,5 +310,8 @@ describe("eval_execute", () => {
 
     expect(mapStack(stack, 3, 8)).toEqual(["at <input>:3"]);
     expect(mapStack(undefined, 3, 8)).toEqual([]);
+
+    const many = Array.from({ length: 20 }, (_, index) => `at <anonymous> (<input>:${index + 10}:1)`).join("\n");
+    expect(mapStack(many, 3, 8)).toHaveLength(8);
   });
 });

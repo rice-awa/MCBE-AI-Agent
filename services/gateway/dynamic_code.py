@@ -4,9 +4,10 @@ Every call passes the host-side gate first: feature flag, administrator
 identity, UTF-8 code size and the shared admission guards.  Rejected calls
 never reach ``V2Bridge.request``.  Requests are bounded by
 ``agent.dynamic_js.timeout_ms`` plus one second; when the deadline expires the
-tool returns ``UNKNOWN`` immediately and a background watcher issues a
-best-effort ``eval_cancel`` as soon as the SDK timeout reveals the wire request
-id (the SDK does not expose it up front).
+tool returns ``UNKNOWN`` immediately.  Execution requests carry a host-generated
+``request_id`` that the addon uses as its active-execution key, so a cancelled
+tool run (``#stop`` / disconnect) can send ``eval_cancel`` right away and a
+background watcher can retry it when the SDK reports its own timeout.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from mcbe_ws_sdk import (
     FrameTooLargeError,
@@ -53,6 +54,10 @@ _OWNER_PREFIX = "player:"
 _CANCEL_METHOD = "eval_cancel"
 _REGISTRY_METHOD = "eval_registry"
 _CANCEL_TIMEOUT_SECONDS = 2.0
+
+
+class DynamicJsConfigurationError(ValueError):
+    """A dynamic-JS deployment asset (guards file or audit directory) is unusable."""
 
 # Envelope reasons that mean "the addon could not run this now", not "your code
 # was refused".
@@ -126,11 +131,14 @@ class V2DynamicCodeGateway:
         self._rules: GuardRules = load_guard_rules(self._config.guards_file)
         audit_parent = Path(self._config.audit_file).parent
         if not audit_parent.is_dir():
-            raise ValueError(
+            raise DynamicJsConfigurationError(
                 "agent.dynamic_js.audit_file parent directory does not exist: "
                 f"{audit_parent}"
             )
         self._cancel_watchers: set[asyncio.Task[None]] = set()
+        # Execution ids whose cancel the addon acknowledged; a timeout watcher
+        # must not send a second cancel and audit it twice.
+        self._cancelled_executions: set[str] = set()
 
     # -- public capabilities --------------------------------------------------
 
@@ -153,6 +161,10 @@ class V2DynamicCodeGateway:
         if rejection is not None:
             return rejection
 
+        # The Addon keys active executions by this id, so a cancel does not have
+        # to wait for the SDK's wire id (which only the timeout exception
+        # exposes) and cannot hit a later execution by mistake.
+        execution_id = uuid4().hex
         params: dict[str, object] = {
             "code": code,
             "mode": mode,
@@ -160,6 +172,7 @@ class V2DynamicCodeGateway:
             "player": player_name,
             "timeout_ms": self._config.timeout_ms,
             "notify_risk": self._config.notify_risk,
+            "request_id": execution_id,
         }
         result, outcome = await self._call(
             connection_id,
@@ -170,6 +183,7 @@ class V2DynamicCodeGateway:
             code=code,
             mode=mode,
             grants=grants,
+            execution_id=execution_id,
         )
         if result is None:
             return outcome
@@ -483,6 +497,7 @@ class V2DynamicCodeGateway:
         mode: str,
         grants: object,
         audit: bool = True,
+        execution_id: str = "",
     ) -> tuple[dict[str, Any] | None, DynamicCodeOutcome]:
         task = asyncio.create_task(
             self._bridge.request(connection_id, method, params)
@@ -494,14 +509,51 @@ class V2DynamicCodeGateway:
         except asyncio.CancelledError:
             if not task.done():
                 self._watch_for_cancel(
-                    task, connection_id, player_name, code=code, mode=mode, grants=grants
+                    task,
+                    connection_id,
+                    player_name,
+                    code=code,
+                    mode=mode,
+                    grants=grants,
+                    execution_id=execution_id,
                 )
+                if execution_id:
+                    # The tool run was cancelled (#stop / disconnect): ask the
+                    # addon to stop at its next checkpoint without waiting for
+                    # the SDK timeout.
+                    self._spawn_cancel(
+                        connection_id,
+                        player_name,
+                        execution_id=execution_id,
+                        code=code,
+                        mode=mode,
+                        grants=grants,
+                    )
             raise
 
         if not done:
             self._watch_for_cancel(
-                task, connection_id, player_name, code=code, mode=mode, grants=grants
+                task,
+                connection_id,
+                player_name,
+                code=code,
+                mode=mode,
+                grants=grants,
+                execution_id=execution_id,
             )
+            if execution_id:
+                # The deadline fired while the addon may still be running the
+                # code; ask it to stop at a checkpoint now instead of waiting
+                # for the SDK timeout.  The watcher retries if the request had
+                # not reached the addon yet.
+                self._spawn_cancel(
+                    connection_id,
+                    player_name,
+                    execution_id=execution_id,
+                    code=code,
+                    mode=mode,
+                    grants=grants,
+                )
             return await self._transport_failure(
                 DynamicCodeStatus.UNKNOWN,
                 "TIMEOUT",
@@ -519,14 +571,16 @@ class V2DynamicCodeGateway:
             response = task.result()
         except RequestTimeoutError as exc:
             request_id = exc.request_id if isinstance(exc.request_id, str) else ""
-            await self._cancel(
-                connection_id,
-                request_id,
-                player_name=player_name,
-                code=code,
-                mode=mode,
-                grants=grants,
-            )
+            if execution_id:
+                await self._cancel(
+                    connection_id,
+                    request_id,
+                    player_name=player_name,
+                    code=code,
+                    mode=mode,
+                    grants=grants,
+                    execution_id=execution_id,
+                )
             return await self._transport_failure(
                 DynamicCodeStatus.UNKNOWN,
                 "TIMEOUT",
@@ -730,13 +784,14 @@ class V2DynamicCodeGateway:
         code: str,
         mode: str,
         grants: object,
+        execution_id: str = "",
     ) -> None:
-        """Wait for the SDK timeout so the wire id can be cancelled.
+        """Keep the request alive and cancel it when the SDK finally times out.
 
-        ``V2Bridge.request`` allocates the wire id internally; only its
-        ``RequestTimeoutError`` exposes it.  This watcher keeps the request
-        alive briefly, then sends ``eval_cancel`` for that id.  A request that
-        finishes normally needs no cancellation.
+        A request that finishes normally needs no cancellation.  The inner
+        ``eval_cancel`` carries both the SDK wire id (when known) and the
+        host-generated ``execution_id`` the addon registered, so it cannot hit
+        a different execution.
         """
 
         watcher = asyncio.create_task(
@@ -747,10 +802,39 @@ class V2DynamicCodeGateway:
                 code=code,
                 mode=mode,
                 grants=grants,
+                execution_id=execution_id,
             )
         )
         self._cancel_watchers.add(watcher)
         watcher.add_done_callback(self._cancel_watchers.discard)
+
+    def _spawn_cancel(
+        self,
+        connection_id: UUID,
+        player_name: str,
+        *,
+        execution_id: str,
+        code: str,
+        mode: str,
+        grants: object,
+    ) -> None:
+        """Best-effort immediate cancel; used when the tool run is cancelled."""
+
+        if not execution_id:
+            return
+        task = asyncio.create_task(
+            self._cancel(
+                connection_id,
+                "",
+                player_name=player_name,
+                code=code,
+                mode=mode,
+                grants=grants,
+                execution_id=execution_id,
+            )
+        )
+        self._cancel_watchers.add(task)
+        task.add_done_callback(self._cancel_watchers.discard)
 
     async def _await_cancellable(
         self,
@@ -761,19 +845,22 @@ class V2DynamicCodeGateway:
         code: str,
         mode: str,
         grants: object,
+        execution_id: str = "",
     ) -> None:
         try:
             await task
         except RequestTimeoutError as exc:
             request_id = exc.request_id if isinstance(exc.request_id, str) else ""
-            await self._cancel(
-                connection_id,
-                request_id,
-                player_name=player_name,
-                code=code,
-                mode=mode,
-                grants=grants,
-            )
+            if execution_id:
+                await self._cancel(
+                    connection_id,
+                    request_id,
+                    player_name=player_name,
+                    code=code,
+                    mode=mode,
+                    grants=grants,
+                    execution_id=execution_id,
+                )
         except Exception:  # noqa: BLE001 - the result is already UNKNOWN
             return
 
@@ -786,21 +873,34 @@ class V2DynamicCodeGateway:
         code: str,
         mode: str,
         grants: object,
+        execution_id: str = "",
     ) -> None:
-        if not request_id:
+        if execution_id and execution_id in self._cancelled_executions:
+            return
+        if not request_id and not execution_id:
             logger.warning(
                 "dynamic_js_cancel_unavailable",
                 connection_id=str(connection_id),
                 player_name=player_name,
             )
             return
+        params: dict[str, object] = {"id": request_id or execution_id}
+        if execution_id:
+            params["request_id"] = execution_id
         try:
-            await asyncio.wait_for(
-                self._bridge.request(
-                    connection_id, _CANCEL_METHOD, {"id": request_id}
-                ),
+            response = await asyncio.wait_for(
+                self._bridge.request(connection_id, _CANCEL_METHOD, params),
                 timeout=_CANCEL_TIMEOUT_SECONDS,
             )
+            result = response.get("result") if isinstance(response, dict) else None
+            if (
+                execution_id
+                and isinstance(result, dict)
+                and result.get("cancelled") is True
+            ):
+                if len(self._cancelled_executions) >= 256:
+                    self._cancelled_executions.clear()
+                self._cancelled_executions.add(execution_id)
         except Exception as exc:  # noqa: BLE001 - cancellation is best effort
             logger.debug(
                 "dynamic_js_cancel_failed",
@@ -902,4 +1002,4 @@ class V2DynamicCodeGateway:
             handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
 
-__all__ = ["V2DynamicCodeGateway"]
+__all__ = ["DynamicJsConfigurationError", "V2DynamicCodeGateway"]

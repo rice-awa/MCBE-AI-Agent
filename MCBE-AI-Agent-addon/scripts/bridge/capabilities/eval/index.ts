@@ -46,6 +46,10 @@ export function registerEvalCapabilities(register: RegisterFn): void {
 
   register("eval_cancel", (_capability, payload) => handleEvalCancel(payload), {
     replace: true,
-    validate: (payload) => (typeof payload.id === "string" && payload.id.trim() ? null : "id is required"),
+    validate: (payload) => {
+      if (typeof payload.id === "string" && payload.id.trim()) return null;
+      if (typeof payload.request_id === "string" && payload.request_id.trim()) return null;
+      return "id is required";
+    },
   });
 }

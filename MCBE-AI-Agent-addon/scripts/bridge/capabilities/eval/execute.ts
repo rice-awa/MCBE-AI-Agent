@@ -256,14 +256,16 @@ export async function handleEvalExecute(
 
 /**
  * Cancellation is cooperative: this flips the flag and clears pending timers;
- * user code exits at the next `ctx.repeat` / `ctx.after` checkpoint.
+ * user code exits at the next `ctx.repeat` / `ctx.after` checkpoint.  The Host
+ * sends its own `request_id` alongside the SDK wire id, so a stale wire id can
+ * never cancel a later execution.
  */
 export function handleEvalCancel(payload: Record<string, unknown>): Record<string, unknown> {
   const id = typeof payload.id === "string" ? payload.id.trim() : "";
-  let target = activeExecutions.get(id);
-  if (!target && activeExecutions.size === 1) {
-    target = activeExecutions.values().next().value as Execution | undefined;
-  }
+  const correlation = typeof payload.request_id === "string" ? payload.request_id.trim() : "";
+  const target =
+    (id ? activeExecutions.get(id) : undefined) ??
+    (correlation ? activeExecutions.get(correlation) : undefined);
   if (!target) return { ok: true, cancelled: false };
 
   target.timerOwner.cancelled = true;
