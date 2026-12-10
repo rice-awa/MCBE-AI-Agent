@@ -110,6 +110,19 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   开始与失败降级各发一条灰色 tellraw（不进入答案流）。审计产生
   `step.compaction_started` / `step.compaction_finished` / `step.compaction_failed` 与轨迹
   `compact` 步骤；审计关闭时 no-op。
+- 上下文注入：`services/agent/reminders.py` 是唯一入口，把若干 `Reminder` 条目合并成一段
+  `<system_remind>` 文本，经 `AgentDeps.reminder_text` 交给 `build_agent` 挂载的
+  `SystemReminders`，以 request-scoped part 注入本次请求。条目按 key 去重、按 priority
+  截断，预算由 `agent.reminder_max_tokens`（默认 400）控制。volatile 只本轮可见；durable
+  以结构化条目写入 `turn` 行的 `reminders` 字段并在下一轮重新组装，渲染文本与提醒 part
+  不进入 JSONL 的 `messages`（`run_agent` 用 `strip_reminder_parts()` 兜底）。审计记录
+  `step.reminder`。
+- 错误反馈：`services/agent/error_feedback.py` 把每玩家上一轮的终态
+  （`ok` / `failed` / `cancelled` / `timeout`）缓存为 `LastOutcome`；下一轮组装时若上轮非
+  `ok`，追加一条 `volatile` 的 `prev_error` 提醒（一次性，取出即消费），渲染文案为
+  「上一轮对话被中断/超时/失败…」。成功轮次清空错误标记、不注入。缓存键沿用
+  `(connection_id, player_name)`，只同连接内有效；断线重连或切换对话会重置运行时、提醒
+  丢失。提醒不写 JSONL、不计轮次；审计记录 `step.error_feedback`。
 - 思考强度由全局 `agent.thinking` 映射到 pydantic-ai `ModelSettings.thinking`；思考内容默认
   不输出到游戏内。`agent.show_thinking=true` 时只追加灰色 tellraw，不发布 `host.events`
   思考事件，也不改变 JSONL 中的思考消息。`agent.thinking_summary` 默认 `null`，只有显式
@@ -148,7 +161,8 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `services/gateway/auth.py` | `ensure_authenticated`：命令与 host.* 共用的按玩家认证/恢复 |
 | `services/gateway/settings_map.py` | `compile_command_tree`：层级命令树 → SDK 扁平命令表 |
 | `services/gateway/delivery.py` | 文本流增量合并与 tellraw 发送 |
-| `services/gateway/command_handlers.py` | 游戏内命令业务（登录 / 聊天 / 会话 / 模型 / 帮助） |
+| `services/gateway/broadcast.py` | 广播策略持久化（`BroadcastPolicy` / `BroadcastStore`）与 `BroadcastSink` 包装器 |
+| `services/gateway/command_handlers.py` | 游戏内命令业务（登录 / 聊天 / 会话 / 模型 / 广播 / 帮助） |
 | `services/gateway/session_store.py` | 宿主连接与每玩家运行时（认证 / active 会话 / provider） |
 | `services/gateway/agent_gateway.py` | `V2SnapshotGateway`：get_player_snapshot 适配 |
 | `services/agent/application.py` | `AgentApplication`：队列、锁、取消、`ensure_session`、会话管理 |
@@ -157,6 +171,8 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `services/agent/prompts.py` | `load_system_prompt`：加载 `agent.system_prompt_file` 指定的单个文件 |
 | `services/agent/context.py` | 整轮上下文裁剪与 token 预算 |
 | `services/agent/compaction.py` | 摘要式上下文压缩：惰性触发、尾部轮次保留、摘要落盘与失败降级 |
+| `services/agent/reminders.py` | `<system_remind>` 注入通道：去重 / 优先级 / 预算、渲染与持久化前剔除 |
+| `services/agent/error_feedback.py` | 上一轮失败/取消/超时的终态缓存与 `volatile` 提醒渲染 |
 | `services/agent/tools/` | 工具包：`deps.py`（`AgentDeps`）、`world.py`（四个只读世界工具）/ `command.py` / `wiki.py`（工具实现）、`manager.py`（`ToolSpec` / `TOOL_REGISTRY` / `ToolManager`） |
 | `services/agent/command_policy.py` | 宿主命令 denylist 解析与检查 |
 | `services/agent/wiki.py` | Wiki HTTP 客户端与不可用占位实现 |
@@ -189,6 +205,7 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
 | `AI 对话 <子命令>` | 管理对话：`new` / `clear` / `resume <数字>` / `list` |
 | `切换模型 <实例名\|list>` | 切换当前玩家的 provider 实例 |
 | `#stop` / `#停止` | 取消本玩家正在运行/排队的请求；保留当前会话，已流出的文本保留，审计落 `error_code=CANCELLED` |
+| `#广播 <子命令>` | 管理员管理 AI 广播：`状态` / `全服 on\|off` / `玩家 <名字> on\|off` / `列表` / `重置` |
 | `帮助` | 显示帮助信息 |
 
 会话动作别名：`new`（新建/新）、`clear`（清空/清除）、`resume`（恢复/切换/switch）、
@@ -200,8 +217,14 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
 `cancel_player` 不同——不递增 generation、不清 active 会话、不等待任务结束，所以被取消的
 轮次仍会向自己的 sink 发终态、文本流能正常收尾。
 
+`#广播` 同样带 `#` 前缀，是单个命令节点（`type="broadcast"`），子命令在
+`HostCommandHandlers.handle_broadcast` 内解析。管理员 = `dev_mode` 或玩家名在
+`auth.admins` 中（大小写不敏感）。广播只在成功轮次（`RunCompleted`，JSONL 已提交）后以
+`@a` 额外发送提问与回答，best-effort，不影响请求者的回答、历史与终态；判定在 submit 时
+做一次，轮次中途改策略下一轮生效。
+
 `AGENT 聊天`、`AGENT 对话`、`AGENT 保存`、`AGENT 连续模式`、`AGENT 上下文` 以及
-`save/restore/delete/status/saved` 均已删除；模板、变量、MCP、广播、审批和 `运行命令`
+`save/restore/delete/status/saved` 均已删除；模板、变量、MCP、旧的广播动作、审批和 `运行命令`
 也不再注册。旧配置中的这些条目会在编译期告警并忽略，不会静默执行。
 
 ## Configuration
@@ -221,6 +244,8 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
   文件或为空白时 `serve` 在监听前退出。旧 `agent.instructions` / `agent.prompt_dir` 不再接受。
 - `agent.max_history_turns`：默认 `20`；语义为**压缩时保留原文的尾部轮数**，不再作为未超
   预算时的硬截断。
+- `agent.reminder_max_tokens`：每轮 `<system_remind>` 注入文本的 token 预算，默认 `400`，
+  必须 ≥ 1；与上下文裁剪共用 `estimate_text_tokens` 估算口径。
 - `agent.compaction`：摘要式上下文压缩，默认
   `{"enabled": true, "notify_in_game": true, "summary_max_tokens": 1200,
   "timeout_seconds": 30.0, "provider": null}`。触发是**惰性**的：仅当载入历史（含已有摘要）
@@ -230,6 +255,12 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
   历史。`enabled=false` 时完全走旧路径（`bound_turns` + 裁剪），但 `load()` 仍应用已有
   summary 行。摘要以新行类型 `{"kind":"summary",...}` 追加到同一 JSONL，不改写 `turn` 行；
   `python cli.py info` 会打印压缩开关与生效的 provider。
+- `agent.mid_turn`：回合中途消息语义，默认 `{"mode": "steer", "notify_in_game": true}`。
+  `steer` 时玩家在活跃 run 期间再发一条消息会注入当前 run 的下一次 model request（不创建
+  新 task、不改变 `response_id`、不递增 generation）；`queue` 时作为独立的一轮排在当前轮
+  之后。容量复用 `agent.max_pending_per_player`，超限返回 `BUSY`；`#stop` / 断线丢弃
+  未送达消息，正常结束或失败则重排为下一轮。审计写 `step.steered`，`python cli.py info`
+  打印当前模式。
 - `agent.thinking`：`true` / `false` / `minimal` / `low` / `medium` / `high` / `xhigh` /
   `max`，默认 `true`；`agent.show_thinking` 只控制游戏内灰色思考输出，默认 `false`，不参与
   模型请求；`agent.thinking_summary` 默认 `null`，显式 `true` 才请求可读思考摘要。
@@ -251,7 +282,10 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
 - `minecraft.chat_mentions`：聊天提及标记，默认 `["@ai", "＠ai"]`，大小写不敏感。
 - `storage.conversations_dir`：JSONL 会话根目录（默认 `data/conversations_v2`）；
   `storage.tokens_file`：按玩家索引的 JWT 文件（默认 `data/tokens.json`，格式
-  `{"version": 2, "players": {...}}`）。
+  `{"version": 2, "players": {...}}`）；`storage.broadcast_file`：广播策略文件（默认
+  `data/broadcast.json`，形状 `{"all": bool, "players": [...]}`，临时文件 + `os.replace`）。
+- `auth.admins`：管理员玩家名列表，默认 `[]`；启动时去空白、拒绝空项、按 `casefold`
+  去重，匹配同样大小写不敏感，存储保留配置中的原文。`dev_mode` 下所有玩家都是管理员。
 - 旧的扁平 `minecraft.commands` 形态不再接受；启动错误会提示改用 `command_tree`。
 
 JSON 字符串可用 `${VAR}` 引用 `.env` 或进程环境变量；缺失或空值会导致启动失败并显示

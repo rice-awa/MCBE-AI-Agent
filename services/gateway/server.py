@@ -19,6 +19,7 @@ from config.settings import Settings
 from services.agent.contracts import SnapshotBinding, WorldBinding
 from services.auth.jwt_handler import JWTHandler
 from services.gateway.agent_gateway import V2SnapshotGateway, V2WorldGateway
+from services.gateway.broadcast import BroadcastPolicy
 from services.gateway.business import HostBusiness
 from services.gateway.command_handlers import HostCommandHandlers
 from services.gateway.events import EventBusRegistry
@@ -63,6 +64,8 @@ class HostGatewayServer:
 
         self._registry = build_command_registry(settings)
         self._surface = build_message_surface(settings)
+        # 广播策略启动时加载一次；文件缺失/损坏回落默认关闭，不阻止 serve。
+        self._broadcast = BroadcastPolicy.load(settings.storage.broadcast_file)
 
         self._handlers = HostCommandHandlers(
             settings=settings,
@@ -71,6 +74,7 @@ class HostGatewayServer:
             buses=self._buses,
             agent_app=agent_app,
             flow=self._flow,
+            broadcast_policy=self._broadcast,
             log_raw=self._log_raw,
         )
         self._hook = HostConnectionHook(
@@ -107,6 +111,7 @@ class HostGatewayServer:
             settings=settings,
             jwt_handler=jwt_handler,
             flow=self._flow,
+            broadcast_policy=self._broadcast,
             log_raw=self._log_raw,
         )
         self._business.register()
@@ -134,6 +139,10 @@ class HostGatewayServer:
     @property
     def business(self) -> HostBusiness:
         return self._business
+
+    @property
+    def broadcast(self) -> BroadcastPolicy:
+        return self._broadcast
 
     @property
     def snapshots(self) -> V2SnapshotGateway:

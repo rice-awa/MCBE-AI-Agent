@@ -3,7 +3,7 @@
   "name": "agent-error-feedback",
   "title": "让 Agent 看见错误反馈",
   "description": "对话取消/中断/失败轮次不写 JSONL，Agent 下一轮看不到。基于 system_remind 注入通道，把上一轮错误摘要注入给 Agent，让它知道发生了什么。",
-  "status": "planning",
+  "status": "completed",
   "dev_type": null,
   "scope": null,
   "package": null,

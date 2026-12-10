@@ -23,6 +23,7 @@ from services.agent.prompts import PromptConfigurationError
 from services.agent.tools import ToolConfigurationError, ToolManager
 from services.agent.wiki import HttpWikiGateway
 from services.auth.jwt_handler import JWTHandler
+from services.gateway.broadcast import BroadcastPolicy
 from services.gateway.server import HostGatewayServer
 
 logger = get_logger(__name__)
@@ -268,6 +269,16 @@ def info() -> None:
             f" / base_url={provider.base_url or '<default>'}"
         )
     click.echo(f"对话目录: {settings.storage.conversations_dir}")
+    admins = ", ".join(settings.auth.admins)
+    if not admins:
+        admins = "全部（开发模式）" if settings.dev_mode else "无"
+    click.echo(f"管理员: {admins}")
+    state = BroadcastPolicy.load(settings.storage.broadcast_file).state
+    click.echo(f"广播状态文件: {settings.storage.broadcast_file}")
+    click.echo(
+        f"广播状态: 全服={'开启' if state.all else '关闭'}"
+        f" / 指定玩家={', '.join(state.players) or '无'}"
+    )
     try:
         tools = ToolManager.from_settings(settings.agent)
     except ToolConfigurationError as exc:
@@ -283,6 +294,12 @@ def info() -> None:
         f" / provider={compaction.provider or '本轮实例'}"
         f" / 保留尾部轮数={settings.agent.max_history_turns}"
         f" / 摘要上限={compaction.summary_max_tokens} tokens"
+    )
+    click.echo(f"提醒注入预算: {settings.agent.reminder_max_tokens} tokens")
+    mid_turn = settings.agent.mid_turn
+    click.echo(
+        f"回合中途消息: {mid_turn.mode}"
+        f" / 游戏内提示={'开启' if mid_turn.notify_in_game else '关闭'}"
     )
     click.echo(f"开发模式: {'已启用 ⚠️' if settings.dev_mode else '未启用'}")
 

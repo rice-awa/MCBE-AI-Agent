@@ -7,7 +7,8 @@
     "jwt_secret": "${SECRET_KEY}",
     "jwt_expiration": 1800,
     "jwt_algorithm": "HS256",
-    "default_password": "${WEBSOCKET_PASSWORD}"
+    "default_password": "${WEBSOCKET_PASSWORD}",
+    "admins": []
   },
   "providers": {
     "default": "main",
@@ -52,12 +53,17 @@
     "show_thinking": false,
     "max_history_turns": 20,
     "context_output_reserve_tokens": 1024,
+    "reminder_max_tokens": 400,
     "compaction": {
       "enabled": true,
       "notify_in_game": true,
       "summary_max_tokens": 1200,
       "timeout_seconds": 30.0,
       "provider": null
+    },
+    "mid_turn": {
+      "mode": "steer",
+      "notify_in_game": true
     },
     "request_limit": 10,
     "tool_calls_limit": 40,
@@ -159,6 +165,12 @@
         "type": "stop",
         "description": "停止当前正在运行的请求"
       },
+      "broadcast": {
+        "aliases": ["#广播", "#broadcast"],
+        "type": "broadcast",
+        "description": "（管理员）管理 AI 消息广播",
+        "usage": "<状态|全服 on|off|玩家 <名字> on|off|列表|重置>"
+      },
       "help": {
         "aliases": ["帮助"],
         "type": "help",
@@ -177,7 +189,8 @@
   },
   "storage": {
     "conversations_dir": "data/conversations_v2",
-    "tokens_file": "data/tokens.json"
+    "tokens_file": "data/tokens.json",
+    "broadcast_file": "data/broadcast.json"
   },
   "logging": {
     "level": "INFO",

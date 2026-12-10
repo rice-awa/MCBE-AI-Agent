@@ -11,6 +11,34 @@
 - 玩家在线期间，连接钩子的后台任务会按 `jwt_expiration` 自适应周期检查持久化 token，
   剩余寿命不足一半（至少 30 秒）时自动换发，避免长时间在线后断线重连被要求重新登录。
 
+### 💬 回合中途消息
+
+- 新增 `agent.mid_turn`（默认 `{"mode": "steer", "notify_in_game": true}`）：玩家在
+  Agent 执行途中再发一条消息时，`steer` 把它注入当前 run 的下一次 model request
+  （通常是下一次工具调用之后；最后一条回复流式期间到达会再发起一次请求），`queue`
+  保留原行为，作为独立的一轮排在当前轮之后。
+- steer 不创建新 task、不改变 `response_id`、不递增 generation；消息随本轮
+  `new_messages()` 写入 JSONL `turn`，不额外落盘。容量复用
+  `agent.max_pending_per_player`，超限返回 `BUSY`，受理时返回
+  `accepted=True, reason="STEERED"`。`#stop` / 断线丢弃未送达消息；正常完成或失败后
+  残留消息在 `TextDelivery.reset()` 后重排为下一轮。
+- 审计新增 `step.steered`；`python cli.py info` 打印 `mid_turn` 模式；系统提示词说明
+  执行途中的用户消息是修正 / 补充。
+
+### 📢 AI 消息广播
+
+- 新增服务器级 AI 消息广播：`#广播 全服 on|off` 让所有已认证玩家的问答以 `@a` 广播，
+  `#广播 玩家 <名字> on|off` 只广播名单内玩家；`#广播 状态` / `列表` / `重置` 查看与管理。
+  默认两者都关闭，玩家与 AI 的对话仍只有请求者可见。
+- 广播只在成功轮次（JSONL 已提交）后发送，内容为提问与回答两条 tellraw，并标注提问者；
+  失败、超时、取消、思考与工具状态不广播。发送 best-effort，失败只记日志，不影响请求者的
+  回答、历史与终态。
+- 新增 `auth.admins`（管理员名单，`dev_mode` 除外）与 `storage.broadcast_file`
+  （默认 `data/broadcast.json`，临时文件 + `os.replace` 原子写入）；启动时加载一次，
+  文件损坏回落默认关闭。
+- 新增 `#广播` / `#broadcast` 命令节点（`type="broadcast"`，带 `#` 前缀避免吞掉聊天）；
+  `python cli.py info` 打印管理员名单、广播状态文件与当前状态。
+
 ### 🧠 Agent 上下文
 
 - 新增摘要式上下文自动压缩（`agent.compaction`，默认开启）：载入历史超出 prompt 预算时，
@@ -106,6 +134,9 @@
   `docs/` 保留面向使用者的部署与使用指南。
 - README / `CLAUDE.md` / 开发指南改为描述当前工具集与 `services/agent/tools/` 包，新增工具
   的指引指向包内模块与 `TOOL_REGISTRY`；修正指向已移动文件的路径。
+- 新增 [`docs/dev/migration-from-pre-refactor.md`](docs/dev/migration-from-pre-refactor.md)：
+  对照重构前基线（`c8a4300`）逐项记录命令 / 会话 / 工具 / 认证 / 审计 / 配置六维的
+  保留 / 行为变化 / 删除与升级须知。
 
 ## [2.6.0] - 2026-12-02
 

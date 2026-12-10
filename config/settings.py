@@ -312,6 +312,26 @@ class CompactionConfig(BaseModel):
         return value.strip()
 
 
+class MidTurnConfig(BaseModel):
+    """回合中途消息的受理语义。
+
+    ``steer``：玩家在活跃 run 期间再发一条消息时，把它注入当前 run 的下一次
+    model request；``queue``：作为独立的一轮排在当前轮之后（原有行为）。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["steer", "queue"] = "steer"
+    notify_in_game: bool = True
+
+    @field_validator("notify_in_game", mode="before")
+    @classmethod
+    def _strict_bool(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("must be a boolean")
+        return value
+
+
 class AgentConfig(BaseModel):
     """Agent 的运行配置。"""
 
@@ -325,7 +345,10 @@ class AgentConfig(BaseModel):
     thinking_summary: bool | None = None
     max_history_turns: int = Field(default=20, ge=1)
     context_output_reserve_tokens: int = Field(default=1024, ge=0)
+    # 每轮注入的 <system_remind> 文本预算（token，与裁剪同一估算口径）。
+    reminder_max_tokens: int = Field(default=400, ge=1)
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
+    mid_turn: MidTurnConfig = Field(default_factory=MidTurnConfig)
     request_limit: int = Field(default=8, ge=1)
     tool_calls_limit: int = Field(default=4, ge=1)
     run_timeout: float = Field(default=180.0, gt=0)
@@ -440,6 +463,8 @@ class StorageConfig(BaseModel):
 
     conversations_dir: Path = Path("data/conversations_v2")
     tokens_file: Path = Path("data/tokens.json")
+    # 广播策略的落盘位置（``{"all": bool, "players": [...]}``）。
+    broadcast_file: Path = Path("data/broadcast.json")
 
 
 SUPPORTED_COMMAND_TYPES = frozenset(
@@ -453,6 +478,7 @@ SUPPORTED_COMMAND_TYPES = frozenset(
         "conversation.list",
         "switch_model",
         "stop",
+        "broadcast",
         "help",
     }
 )
@@ -558,6 +584,13 @@ def _default_command_tree() -> dict[str, CommandNode]:
             aliases=["#stop", "#停止"],
             type="stop",
             description="停止当前正在运行的请求",
+        ),
+        "broadcast": CommandNode(
+            # 与 ``#stop`` 同理带 ``#`` 前缀：裸 ``广播`` 会吞掉正常聊天。
+            aliases=["#广播", "#broadcast"],
+            type="broadcast",
+            description="（管理员）管理 AI 消息广播",
+            usage="<状态|全服 on|off|玩家 <名字> on|off|列表|重置>",
         ),
         "help": CommandNode(
             aliases=["帮助"],
@@ -680,6 +713,26 @@ class AuthConfig(BaseModel):
     jwt_expiration: int = 1800
     jwt_algorithm: str = "HS256"
     default_password: str = Field(default="123456", repr=False)
+    # 管理员玩家名（大小写不敏感）。``dev_mode`` 下所有玩家都是管理员。
+    admins: list[str] = Field(default_factory=list)
+
+    @field_validator("admins")
+    @classmethod
+    def _valid_admins(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for entry in value:
+            if not isinstance(entry, str):
+                raise ValueError("auth.admins entries must be strings")
+            name = entry.strip()
+            if not name:
+                raise ValueError("auth.admins entries must not be blank")
+            folded = name.casefold()
+            if folded in seen:
+                continue
+            seen.add(folded)
+            cleaned.append(name)
+        return cleaned
 
 
 class ServerConfig(BaseModel):

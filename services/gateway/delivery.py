@@ -126,6 +126,19 @@ class TextDelivery:
         self._thinking_pending = ""
         self._thinking_open = False
 
+    def reset(self) -> None:
+        """Drop buffered text so the next run can reuse this delivery.
+
+        ``AgentApplication`` reuses the sink when it requeues messages that
+        arrived after a run finished; clearing the buffers keeps the previous
+        answer out of the new ``text.done``.
+        """
+
+        self._pending = ""
+        self._full = ""
+        self._thinking_pending = ""
+        self._thinking_open = False
+
     async def __call__(self, event: AgentEvent) -> None:
         await self.handle(event)
 

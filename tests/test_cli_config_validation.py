@@ -61,6 +61,22 @@ def test_info_command_lists_provider_instances(tmp_path, monkeypatch) -> None:
     assert "test-model" in result.output
 
 
+def test_info_command_shows_mid_turn_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    get_settings.cache_clear()
+    _example(tmp_path)
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code == 0
+    assert "回合中途消息" in result.output
+    assert "steer" in result.output
+
+
 def test_old_flat_provider_config_is_rejected(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("SECRET_KEY", "test-secret")
@@ -148,6 +164,31 @@ def test_agent_prompt_and_thinking_defaults() -> None:
     assert settings.agent.thinking is True
     assert settings.agent.thinking_summary is None
     assert settings.agent.show_thinking is False
+
+
+def test_mid_turn_defaults_to_steer() -> None:
+    settings = Settings()
+
+    assert settings.agent.mid_turn.mode == "steer"
+    assert settings.agent.mid_turn.notify_in_game is True
+
+
+@pytest.mark.parametrize("mode", ["steer", "queue"])
+def test_mid_turn_accepts_known_modes(mode: str) -> None:
+    settings = Settings.model_validate({"agent": {"mid_turn": {"mode": mode}}})
+
+    assert settings.agent.mid_turn.mode == mode
+
+
+def test_invalid_mid_turn_mode_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="mid_turn"):
+        Settings.model_validate({"agent": {"mid_turn": {"mode": "later"}}})
+
+
+def test_example_config_declares_mid_turn(tmp_path: Path) -> None:
+    data = _example(tmp_path)
+
+    assert data["agent"]["mid_turn"] == {"mode": "steer", "notify_in_game": True}
 
 
 def test_agent_world_tool_defaults() -> None:

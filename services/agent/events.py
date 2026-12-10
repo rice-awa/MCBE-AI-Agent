@@ -84,6 +84,12 @@ class SubmitResult:
         return cls(accepted=True, reason="ACCEPTED", response_id=response_id)
 
     @classmethod
+    def steered(cls) -> SubmitResult:
+        """已注入活跃 run；不创建新 task / response_id。"""
+
+        return cls(accepted=True, reason="STEERED")
+
+    @classmethod
     def busy(cls) -> SubmitResult:
         return cls(accepted=False, reason="BUSY")
 

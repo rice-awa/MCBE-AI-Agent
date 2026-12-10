@@ -6,14 +6,14 @@ those actions onto per-player runtime state and the ``AgentApplication``.
 
 Supported actions: ``login``, ``chat``, ``conversation`` (plus the
 ``conversation.new`` / ``conversation.clear`` / ``conversation.resume`` /
-``conversation.list`` leaves), ``switch_model``, ``stop`` and ``help``.  Old
-command types (templates, variables, MCP, broadcast, approvals, direct command
-execution, save/context/continuous mode) are no longer registered.
+``conversation.list`` leaves), ``switch_model``, ``stop``, ``broadcast`` and
+``help``.  Old command types (templates, variables, MCP, approvals, direct
+command execution, save/context/continuous mode) are no longer registered.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 from uuid import UUID
 
@@ -24,8 +24,19 @@ from mcbe_ws_sdk.gateway.connection import ConnectionState
 from config.logging import get_logger
 from config.settings import CommandNode, Settings
 from core.session import PlayerRuntime
+from services.agent.events import EventSink
 from services.auth.jwt_handler import JWTHandler
 from services.gateway.auth import ensure_authenticated, token_renewal_window
+from services.gateway.broadcast import (
+    BroadcastPolicy,
+    BroadcastSink,
+    BroadcastState,
+    BroadcastStateWriteError,
+    format_broadcast_state,
+    is_admin,
+    make_broadcast_sender,
+    normalize_player,
+)
 from services.gateway.delivery import TextDelivery, make_tellraw_sender
 from services.gateway.events import EventBusRegistry
 from services.gateway.session_store import HostSessionStore
@@ -49,6 +60,17 @@ _CONVERSATION_ALIASES = {
 
 _CONVERSATION_USAGE = "用法: AI 对话 <new|clear|resume|list>"
 _CHAT_USAGE = "用法: AI <内容> 或 @ai <内容>"
+_BROADCAST_USAGE = (
+    "用法: #广播 [状态|全服 on|off|玩家 <名字> on|off|列表|重置]"
+)
+_BROADCAST_TOGGLE_ALIASES = {
+    "on": True,
+    "开": True,
+    "true": True,
+    "off": False,
+    "关": False,
+    "false": False,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +127,7 @@ class HostCommandHandlers:
         buses: EventBusRegistry,
         agent_app: Any,
         flow: FlowControlSettings,
+        broadcast_policy: BroadcastPolicy | None = None,
         log_raw: bool = False,
     ) -> None:
         self._settings = settings
@@ -113,6 +136,7 @@ class HostCommandHandlers:
         self._buses = buses
         self._agent_app = agent_app
         self._flow = flow
+        self._broadcast = broadcast_policy
         self._log_raw = log_raw
 
     # -- dispatching -----------------------------------------------------------
@@ -146,6 +170,8 @@ class HostCommandHandlers:
             await self.handle_switch_model(state, content, player_name=player_name)
         elif cmd_type == "stop":
             await self.handle_stop(state, content, player_name=player_name)
+        elif cmd_type == "broadcast":
+            await self.handle_broadcast(state, content, player_name=player_name)
         elif cmd_type == "help":
             await self.handle_help(state, player_name=player_name)
         else:
@@ -266,7 +292,7 @@ class HostCommandHandlers:
             )
             return
         runtime.active_conversation_id = conversation_id
-        sink = self._build_sink(state, player_name, conversation_id)
+        sink = self._build_sink(state, player_name, conversation_id, message)
         result = self._agent_app.submit(
             connection_id=state.id,
             player_name=player_name,
@@ -487,6 +513,142 @@ class HostCommandHandlers:
             return
         await self._reply(state, player_name, "当前没有正在运行的请求")
 
+    async def handle_broadcast(
+        self, state: ConnectionState, content: str, *, player_name: str
+    ) -> None:
+        """管理 AI 广播策略；非管理员只收到「无权限」，不改变任何状态。
+
+        子命令在这里解析（``broadcast`` 是单个命令节点），未知子命令与非法
+        开关值只回复用法。
+        """
+
+        if not is_admin(self._settings, player_name):
+            await self._reply(state, player_name, "无权限", level="error")
+            return
+        policy = self._broadcast
+        if policy is None:
+            await self._reply(
+                state, player_name, "广播策略不可用", level="error"
+            )
+            return
+
+        command, _, remainder = content.strip().partition(" ")
+        command = command.lower()
+        argument = remainder.strip()
+
+        if not command or command in {"状态", "status"}:
+            if argument:
+                await self._reply(
+                    state, player_name, _BROADCAST_USAGE, level="error"
+                )
+                return
+            await self._reply(
+                state, player_name, format_broadcast_state(policy.state)
+            )
+            return
+
+        if command in {"全服", "all"}:
+            toggle = _BROADCAST_TOGGLE_ALIASES.get(argument.lower())
+            if toggle is None:
+                await self._reply(
+                    state, player_name, _BROADCAST_USAGE, level="error"
+                )
+                return
+            enabled = toggle
+            updated = await self._update_broadcast(
+                state,
+                player_name,
+                lambda current: BroadcastState(
+                    all=enabled, players=list(current.players)
+                ),
+            )
+            if updated is not None:
+                await self._reply(
+                    state,
+                    player_name,
+                    f"全服广播已{'开启' if toggle else '关闭'}\n"
+                    + format_broadcast_state(updated),
+                    level="success",
+                )
+            return
+
+        if command in {"玩家", "player"}:
+            parts = argument.split(None, 1)
+            if len(parts) != 2:
+                await self._reply(
+                    state, player_name, _BROADCAST_USAGE, level="error"
+                )
+                return
+            name = parts[0].strip()
+            toggle = _BROADCAST_TOGGLE_ALIASES.get(parts[1].strip().lower())
+            if not name or toggle is None:
+                await self._reply(
+                    state, player_name, _BROADCAST_USAGE, level="error"
+                )
+                return
+            updated = await self._update_broadcast(
+                state,
+                player_name,
+                lambda current: _with_player(current, name, toggle),
+            )
+            if updated is not None:
+                action = "加入" if toggle else "移出"
+                await self._reply(
+                    state,
+                    player_name,
+                    f"已{action}广播名单: {name}\n"
+                    + format_broadcast_state(updated),
+                    level="success",
+                )
+            return
+
+        if command in {"列表", "list"}:
+            if argument:
+                await self._reply(
+                    state, player_name, _BROADCAST_USAGE, level="error"
+                )
+                return
+            players = policy.state.players
+            body = "、".join(players) if players else "无"
+            await self._reply(state, player_name, f"广播玩家名单: {body}")
+            return
+
+        if command in {"重置", "reset"}:
+            if argument:
+                await self._reply(
+                    state, player_name, _BROADCAST_USAGE, level="error"
+                )
+                return
+            updated = await self._update_broadcast(
+                state, player_name, lambda _current: BroadcastState()
+            )
+            if updated is not None:
+                await self._reply(
+                    state, player_name, "已重置广播策略（全服关闭、名单清空）",
+                    level="success",
+                )
+            return
+
+        await self._reply(state, player_name, _BROADCAST_USAGE, level="error")
+
+    async def _update_broadcast(
+        self,
+        state: ConnectionState,
+        player_name: str,
+        mutate: Callable[[BroadcastState], BroadcastState],
+    ) -> BroadcastState | None:
+        """Apply one policy mutation; a persistence failure leaves state as-is."""
+        policy = self._broadcast
+        if policy is None:  # pragma: no cover - guarded by the caller
+            return None
+        try:
+            return await policy.update(mutate)
+        except BroadcastStateWriteError:
+            await self._reply(
+                state, player_name, "广播状态保存失败，策略未改变", level="error"
+            )
+            return None
+
     async def handle_help(
         self, state: ConnectionState, *, player_name: str
     ) -> None:
@@ -499,8 +661,12 @@ class HostCommandHandlers:
         return self._sessions.player(state.id, player_name)
 
     def _build_sink(
-        self, state: ConnectionState, player_name: str, conversation_id: str
-    ) -> TextDelivery:
+        self,
+        state: ConnectionState,
+        player_name: str,
+        conversation_id: str,
+        question: str,
+    ) -> EventSink:
         tellraw = make_tellraw_sender(
             state,
             self._flow,
@@ -508,13 +674,45 @@ class HostCommandHandlers:
             log_raw=self._log_raw,
         )
         bus = self._buses.get_or_create(state.id)
-        return TextDelivery(
+        delivery = TextDelivery(
             player_name=player_name,
             conversation_id=conversation_id,
             bus=bus,
             tellraw=tellraw,
             agent_color=self._settings.minecraft.agent_color,
             error_color=self._settings.minecraft.error_color,
+        )
+        return self._wrap_broadcast(state, player_name, question, delivery)
+
+    def _wrap_broadcast(
+        self,
+        state: ConnectionState,
+        player_name: str,
+        question: str,
+        delivery: TextDelivery,
+    ) -> EventSink:
+        """Wrap ``delivery`` when the policy matches the player at submit time.
+
+        The decision is made once here: a policy change mid-run applies to the
+        next turn, and the wrapped sinks stay identical to ``TextDelivery`` for
+        every event except a successful completion.
+        """
+        policy = self._broadcast
+        if policy is None:
+            return delivery
+        mode = policy.mode_for(player_name)
+        if mode is None:
+            return delivery
+        return BroadcastSink(
+            delivery,
+            player_name=player_name,
+            question=question,
+            sender=make_broadcast_sender(
+                state, self._flow, log_raw=self._log_raw
+            ),
+            info_color=self._settings.minecraft.info_color,
+            agent_color=self._settings.minecraft.agent_color,
+            mode=mode,
         )
 
     async def _reply(
@@ -549,3 +747,30 @@ __all__ = [
     "ParsedCommand",
     "render_command_help",
 ]
+
+
+def _with_player(
+    state: BroadcastState, player_name: str, enabled: bool
+) -> BroadcastState:
+    """Add / remove one player by casefold-insensitive name, keeping input casing.
+
+    Already-present players are left byte-for-byte untouched, so a repeated
+    ``on`` stays idempotent instead of rewriting the administrator's casing.
+    """
+    name = player_name.strip()
+    target = normalize_player(name)
+    exists = any(normalize_player(entry) == target for entry in state.players)
+    if enabled:
+        if exists:
+            return state
+        return BroadcastState(all=state.all, players=[*state.players, name])
+    if not exists:
+        return state
+    return BroadcastState(
+        all=state.all,
+        players=[
+            entry
+            for entry in state.players
+            if normalize_player(entry) != target
+        ],
+    )

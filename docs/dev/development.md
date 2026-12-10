@@ -7,7 +7,8 @@
 - Python 3.11+，建议使用虚拟环境
 - 依赖安装：`pip install -r requirements.txt`
 - `pydantic-ai` 与 `pydantic-ai-harness` 严格同版本配对（`2.77.x ↔ 0.77.x`），升级必须
-  同步；代码只使用 `pydantic_ai_harness.compaction` 子模块。
+  同步；代码只使用 `pydantic_ai_harness.compaction` 与
+  `pydantic_ai_harness.system_reminders` 子模块。
 - 配置初始化：`python cli.py init`（生成 `config.json` 与 `.env`，均不入库）
 
 常用命令：
@@ -53,9 +54,14 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | `core/session.py` | 连接 / 玩家运行时标识；认证与 active 会话挂在玩家上 |
 | `services/gateway/` | MCBEWS/2 适配：server / hook / business / delivery / auth / session store |
 | `services/gateway/settings_map.py` | `compile_command_tree`：把层级命令树编译成 SDK `CommandRegistry` 的扁平表 |
-| `services/gateway/command_handlers.py` | 游戏内命令动作、帮助输出、会话与模型切换 |
+| `services/gateway/command_handlers.py` | 游戏内命令动作、帮助输出、会话、模型切换与广播管理 |
+| `services/gateway/broadcast.py` | 广播策略持久化、`BroadcastSink` 包装器与管理员判定 |
 | `services/agent/` | Model registry、摘要式压缩 / 上下文裁剪、Agent 内核、AgentApplication |
 | `services/agent/compaction.py` | 摘要式上下文压缩：惰性触发、尾部轮次保留、摘要落盘与失败降级 |
+| `services/agent/reminders.py` | `<system_remind>` 注入通道：去重 / 优先级 / 预算、渲染与持久化前剔除 |
+| `services/agent/error_feedback.py` | 上一轮失败/取消/超时的终态缓存与 `volatile` 提醒渲染 |
+| `services/agent/steering.py` | 回合中途消息：`SteerInbox` 与注入当前 run 的 `SteeringCapability` |
+| `services/gateway/broadcast.py` | AI 消息广播：策略持久化与 `BroadcastSink` sink 包装 |
 | `services/agent/tools/` | 工具定义（`deps` / `world` / `command` / `wiki`）与 `manager.py` 的 `ToolManager` 注册表 |
 | `services/agent/prompts.py` | 加载 `agent.system_prompt_file` 指定的单个文件；启动时读取一次 |
 | `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表与历史读取 |
@@ -91,7 +97,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 3. 既无提及也无命令的普通聊天不会触发 Agent，只会执行登录恢复。
 
 `@ai` 优先于命令：`@ai AI 对话 list` 是聊天内容 `对话 list`，不会执行会话命令。
-默认命令面是 `#登录`、`AI`（`聊天` / `对话` 子节点）、`切换模型`、`帮助`。
+默认命令面是 `#登录`、`AI`（`聊天` / `对话` 子节点）、`切换模型`、`#stop`、`#广播`、`帮助`。
 
 新增命令时：
 
@@ -99,6 +105,22 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 2. 在 `SUPPORTED_COMMAND_TYPES` 中加入新的 `type`；
 3. 在 `HostCommandHandlers.handle_command` 中分派并实现动作；
 4. 补相邻测试（编译、别名、冲突、权限）。
+
+## 广播
+
+- `services/gateway/broadcast.py` 的 `BroadcastPolicy` 持有全局策略并负责落盘；启动时由
+  `HostGatewayServer` 加载一次，文件缺失或损坏回落默认关闭并记 warning，不阻止 `serve`。
+- 游戏内聊天与 DDUI 两条路径在构建 sink 时按 `policy.mode_for(player)` 决定是否包
+  `BroadcastSink`；判定只做一次，轮次中途改策略下一轮生效。
+- `BroadcastSink` 转发所有事件给内层 `TextDelivery`，只在 `RunCompleted` 时通过请求者连接的
+  SDK delivery 向 `@a` 发两条 tellraw（提问与回答）。异常吞掉并记 `broadcast_failed`；
+  成功记 `broadcast_sent`。
+- `reset()` 转发给内层 `reset`（存在时），并在复用 sink 重排下一轮时停止广播，避免旧提问
+  配新回答。
+- 管理命令 `#广播` 用 `is_admin(settings, player_name)` 鉴权；`#广播 玩家 <名字> on` 对已存在
+  玩家保持幂等，存储保留管理员输入的原始大小写。
+- **未实机验证**：`tellraw @a` 在真实 MCBE 服务器上的覆盖范围、请求者副本行为与长回答分片
+  尚未实机验证。
 
 ## 登录与认证
 
@@ -172,7 +194,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 "compaction": {
   "enabled": true,                 // 默认开启；关闭时走旧路径(bound_turns + 裁剪)
   "notify_in_game": true,          // 开始 / 失败降级时游戏内灰色 tellraw
-  "summary_max_tokens": 1200,      // 摘要正文上限（现有 _estimate_text 口径）
+  "summary_max_tokens": 1200,      // 摘要正文上限（estimate_text_tokens 口径）
   "timeout_seconds": 30.0,         // 摘要调用超时
   "provider": null                 // null = 本轮 provider 实例；可填任意已配置实例名
 }
@@ -200,6 +222,81 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   「压缩」）。审计关闭（`logfire.audit_db: null`）时一律 no-op。
 - **未实机验证**：真实 MCBE 客户端下的压缩时长、`#stop` 打断与断线取消行为尚未实机验证；
   离线测试使用 `FunctionModel`，不请求真实付费 API。
+
+## 上下文注入（system_remind）
+
+每轮组装请求时，可以按需向模型追加一段短文本，包在 `<system_remind>` 里。入口唯一：
+`services/agent/reminders.py` 的 `build_reminder_text(items, max_tokens=...)`。
+
+- **条目**：`Reminder(key, text, priority, durability)`。按 `key` 去重（priority 高者胜，
+  同 priority 取后出现者）；按 priority 降序累加，超出 `agent.reminder_max_tokens`
+  （默认 400）时丢弃低优先级条目，但始终保留最高优先级的一条。
+- **注入位置**：`AgentApplication` 在最终裁剪前组装文本，写入 `AgentDeps.reminder_text`；
+  `build_agent` 挂 `SystemReminders(dynamic_reminders=[...])`，文本以 request-scoped part
+  出现在本次 model request 尾部，不修改 instructions，也不进入下一轮请求。
+- **volatile / durable**：`volatile` 只本轮可见；`durable` 以结构化条目
+  （`key` / `text` / `priority`）写入 `turn` 行的可选 `reminders` 字段，下一轮重新组装。
+  渲染后的 `<system_remind>` 文本、`ReminderPart` / `GeneratedReminderPart` 都不进入
+  JSONL 的 `messages`；`run_agent` 在返回 `RunOutcome.messages` 前调用
+  `strip_reminder_parts()` 兜底。
+- **预算**：提醒文本通过 `trim_history_with_model(reserve_text=...)` 计入裁剪预算，
+  使用与 `token_budget()` 相同的 `estimate_text_tokens` 口径，不引入 tokenizer 依赖。
+- **审计**：每次组装记录 `step.reminder`（`keys` / `chars` / `injected` / `preview`）；
+  审计关闭时 no-op。
+- **未实机验证**：`<system_remind>` 在四个真实 provider 协议上的渲染与接受度、真实 MCBE
+  客户端下的端到端注入与多轮压缩组合尚未实机验证；离线测试使用 `FunctionModel`。
+
+## 上一轮错误反馈
+
+失败 / 超时 / 取消的轮次不写 JSONL，模型在下一轮上下文里看不到这些结果。
+`services/agent/error_feedback.py` 把每轮终态转成一条 `volatile` 提醒，由上面的注入通道
+在本轮组装时带上，让模型知道上一轮发生了什么。
+
+- **状态缓存**：`AgentApplication` 以 `(connection_id, player_name)` 为键保存
+  `LastOutcome(kind, code, message)`，`kind` 为 `ok` / `failed` / `cancelled` / `timeout`。
+  成功轮次记 `ok`；失败（含 `SESSION_ERROR`）、超时、`#stop` 取消分别记对应 kind。
+- **一次性**：下一轮组装时若上轮非 `ok`，插入 `Reminder(key="prev_error",
+  durability="volatile")` 并在取出时消费；随后再下一轮不再注入。成功轮次不注入。
+- **渲染**：`上一轮对话被中断(#stop/CANCELLED)，未完成。` /
+  `上一轮对话因超时(TIMEOUT)中断。` / `上一轮对话失败(<code>)：<message>。`。文案由通道
+  统一包进 `<system_remind>`。
+- **不落盘**：提醒是 `volatile`，不写 `turn` 行、不进入 `messages`，也不计入
+  `AI 对话 list` 的轮次；失败轮次仍不补写成成功历史。
+- **保留范围**：只在同连接的玩家运行时内有效。断线重连会重置运行时，提醒随之丢失；
+  跨重连或跨重启不做持久化（需要时另存独立文件，本实现未做）。`AI 对话 new/clear/resume`
+  会先 `cancel_player` 并清理运行时，因此切换对话也会丢弃待注入的错误反馈——提醒不跨对话
+  继续。
+- **审计**：由通道产生 `step.reminder`，另记 `step.error_feedback`
+  （`kind` / `code` / `message` / `injected`）说明来源终态；审计关闭时 no-op。
+- **未实机验证**：真实客户端下 `#stop` / 断线后重连的错误提醒表现尚未实机验证，离线测试
+  使用 `FunctionModel`。
+## 回合中途消息（steering / queue）
+
+玩家在 Agent 执行途中再发一条消息时，默认以 `steer` 注入当前 run：实现位于
+`services/agent/steering.py` 的 `SteerInbox` + `SteeringCapability`，在
+`before_model_request` / `after_model_request` 两个钩子里取走消息并
+`ctx.enqueue(..., priority="asap")`。消息出现在下一次 model request（通常是下一次工具调用
+之后）；若在最后一条回复流式期间到达，会 redirect 出一次额外请求。steer 不创建新 task、
+不改变 `response_id`、不递增 generation，消息随本轮 `new_messages()` 写入 JSONL `turn`。
+
+配置（`config.json` → `agent`）：
+
+```jsonc
+"mid_turn": {
+  "mode": "steer",        // steer | queue；queue 是旧行为：独立的一轮排在当前轮之后
+  "notify_in_game": true  // steer 受理时发一条灰色 tellraw
+}
+```
+
+- 只有该玩家存在活跃 run（已注册 inbox）时才走 steer；compaction / trim 等 run 开始前的
+  窗口与 `mode="queue"` 一样走普通排队。
+- 容量复用 `agent.max_pending_per_player`，超限返回 `BUSY`；`submit` 返回
+  `accepted=True, reason="STEERED"`。
+- `#stop` / 断线取消时未送达的 steer 消息丢弃，不自动续跑；正常完成或失败结束时，残留
+  消息在 `TextDelivery.reset()` 后作为下一轮重新入队。
+- 审计新增 `step.steered`（`enqueue_id`、`text_chars`），审计关闭时 no-op。
+- **未实机验证**：真实 MCBE 客户端下「工具执行中再发一条」与「流式回复中再发一条」的
+  端到端行为尚未实机验证；离线测试使用 `FunctionModel`。
 
 ## 添加新的 LLM Provider 实例
 

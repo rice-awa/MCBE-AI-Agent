@@ -676,7 +676,8 @@ async def test_stop_audits_queued_turn_that_never_started(
         await asyncio.sleep(30)
         yield "never"
 
-    settings = _settings(tmp_path)
+    # 这条测试覆盖排队（未开始）的独立轮次；steer 模式会把它注入当前 run。
+    settings = _settings(tmp_path, mid_turn={"mode": "queue"})
     app = AgentApplication(
         settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
     )
