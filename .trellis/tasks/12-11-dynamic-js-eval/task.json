@@ -1,0 +1,28 @@
+{
+  "id": "dynamic-js-eval",
+  "name": "dynamic-js-eval",
+  "title": "SAPI 动态 JS 执行：eval 执行器 / TS 工作区 / 导出 / Skill",
+  "description": "实验性能力：模型生成 @minecraft/server 代码，经 MCBEWS/2 下发到 addon，用 eval 在当前世界执行。分四块：一次性 JS 执行与事件订阅；多文件 TS 工作区（世界级只读锁 + 编译为扁平 JS）；工作区导出为独立 addon（纯使用 / 开发两种模式）；Skill 示例与 SAPI 查询。实现参考 JaylyDev/interpreter（GPL-3.0，timers.ts 为 MIT），保留版权声明。",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P2",
+  "creator": "rice-awa",
+  "assignee": "rice-awa",
+  "createdAt": "2026-12-11",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "dev",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-11-dynamic-js-executor"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

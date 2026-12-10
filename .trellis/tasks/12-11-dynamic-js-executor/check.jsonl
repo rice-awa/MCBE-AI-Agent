@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "离线测试、类型与交付检查"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "核对超时/断线/取消的终态映射"}
+{"file": ".trellis/spec/backend/configuration-and-secrets.md", "reason": "核对配置默认值、路径校验与文档同步"}
+{"file": ".trellis/spec/backend/session-and-identity.md", "reason": "管理员与玩家身份只能显式传递，不能依赖连接状态"}
+{"file": ".trellis/spec/addon/bridge-protocol.md", "reason": "核对能力信封、reason 字段与通知限流"}
+{"file": ".trellis/spec/addon/state-testing-and-build.md", "reason": "核对生命周期状态、generation 与 Vitest 覆盖"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "检查共享 guards 与双端行为一致性"}
