@@ -26,7 +26,6 @@ from mcbe_ws_sdk.gateway.connection import ConnectionState
 from pydantic import BaseModel, ConfigDict, Field
 
 from config.logging import get_logger
-from config.settings import Settings
 from services.agent.events import AgentEvent, EventSink, RunCompleted
 from services.gateway.delivery import TellrawSender, make_tellraw_sender
 
@@ -165,16 +164,6 @@ def format_broadcast_state(state: BroadcastState) -> str:
     return f"AI广播状态: 全服={scope} / 指定玩家={players}"
 
 
-def is_admin(settings: Settings, player_name: str) -> bool:
-    """``dev_mode`` makes everyone an admin; otherwise ``auth.admins`` decides."""
-    if settings.dev_mode:
-        return True
-    name = normalize_player(player_name)
-    if not name:
-        return False
-    return any(name == normalize_player(admin) for admin in settings.auth.admins)
-
-
 def make_broadcast_sender(
     state: ConnectionState | None,
     flow: FlowControlSettings,
@@ -259,7 +248,6 @@ __all__ = [
     "BroadcastStateWriteError",
     "BroadcastStore",
     "format_broadcast_state",
-    "is_admin",
     "make_broadcast_sender",
     "normalize_player",
 ]

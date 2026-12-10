@@ -159,7 +159,9 @@ async def test_application_runs_with_markdown_instructions(tmp_path: Path) -> No
         tmp_path, prompt_file=prompt_file, stream=stream
     )
 
-    assert seen == ["身份与风格"]
+    assert len(seen) == 1
+    assert seen[0].startswith("身份与风格")
+    assert "本次未启用以下工具" in seen[0]
     completed = collector.events[-1]
     assert isinstance(completed, RunCompleted)
     assert completed.text == "收到。"

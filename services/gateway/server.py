@@ -16,12 +16,17 @@ from mcbe_ws_sdk import McbeServer, V2Bridge
 
 from config.logging import get_logger
 from config.settings import Settings
-from services.agent.contracts import SnapshotBinding, WorldBinding
+from services.agent.contracts import (
+    DynamicCodeBinding,
+    SnapshotBinding,
+    WorldBinding,
+)
 from services.auth.jwt_handler import JWTHandler
 from services.gateway.agent_gateway import V2SnapshotGateway, V2WorldGateway
 from services.gateway.broadcast import BroadcastPolicy
 from services.gateway.business import HostBusiness
 from services.gateway.command_handlers import HostCommandHandlers
+from services.gateway.dynamic_code import V2DynamicCodeGateway
 from services.gateway.events import EventBusRegistry
 from services.gateway.hook import HostConnectionHook
 from services.gateway.session_store import HostSessionStore
@@ -45,6 +50,7 @@ class HostGatewayServer:
         agent_app: Any,
         snapshot_binding: SnapshotBinding,
         world_binding: WorldBinding,
+        dynamic_code_binding: DynamicCodeBinding | None = None,
     ) -> None:
         self._settings = settings
         self._jwt = jwt_handler
@@ -58,6 +64,13 @@ class HostGatewayServer:
         self._buses = EventBusRegistry()
         self._v2 = V2Bridge()
         self._snapshots = V2SnapshotGateway(self._v2)
+        self._dynamic_code = V2DynamicCodeGateway(self._v2, settings)
+        self._dynamic_code_binding = (
+            dynamic_code_binding
+            if dynamic_code_binding is not None
+            else DynamicCodeBinding()
+        )
+        self._dynamic_code_binding.bind(self._dynamic_code)
         # AgentApplication is constructed before the SDK server exists, so it
         # receives a lazy SnapshotBinding that we resolve here.
         snapshot_binding.bind(self._snapshots)
@@ -114,6 +127,7 @@ class HostGatewayServer:
             broadcast_policy=self._broadcast,
             log_raw=self._log_raw,
         )
+        self._business.bind_world(self._world)
         self._business.register()
 
         self._task: asyncio.Task[None] | None = None
@@ -157,6 +171,11 @@ class HostGatewayServer:
     def world_gateway(self) -> V2WorldGateway:
         """The gateway bound into the Agent application's ``WorldBinding``."""
         return self._world
+
+    @property
+    def dynamic_code(self) -> V2DynamicCodeGateway:
+        """The gateway bound into the Agent application's ``DynamicCodeBinding``."""
+        return self._dynamic_code
 
     # -- lifetime -------------------------------------------------------------
 

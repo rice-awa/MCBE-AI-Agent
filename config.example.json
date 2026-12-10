@@ -74,6 +74,16 @@
     "wiki_base_url": "https://mcwiki.rice-awa.top",
     "wiki_timeout_seconds": 10.0,
     "wiki_max_chars": 8000,
+    "dynamic_js": {
+      "enabled": false,
+      "max_code_bytes": 16384,
+      "timeout_ms": 3000,
+      "max_subscriptions": 32,
+      "guards_file": "MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/guards.rules.json",
+      "audit_file": "data/dynamic_js_audit.jsonl",
+      "notify_risk": true,
+      "allow_commands": true
+    },
     "command_denylist": [
       "stop",
       "reload",

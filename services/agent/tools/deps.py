@@ -6,12 +6,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 from config.settings import DEFAULT_COMMAND_DENYLIST
 from services.agent.contracts import (
+    DynamicCodeBinding,
+    DynamicCodeGateway,
     SnapshotGateway,
     WikiGateway,
     WorldGateway,
@@ -30,6 +32,8 @@ class AgentDeps:
     snapshots: SnapshotGateway
     world: WorldGateway
     wiki: WikiGateway
+    # Fail closed: an unbound binding reports UNAVAILABLE instead of executing.
+    dynamic_js: DynamicCodeGateway = field(default_factory=DynamicCodeBinding)
     # Fail closed: a run path that forgets to inject settings still gets the
     # default denylist instead of an unrestricted command channel.
     command_denylist: tuple[str, ...] = DEFAULT_COMMAND_DENYLIST

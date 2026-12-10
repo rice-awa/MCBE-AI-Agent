@@ -419,7 +419,15 @@ TOOL_ORDER = [
     "run_command",
     "wiki_search",
     "wiki_get_page",
+    "execute_js",
+    "subscribe_js",
+    "unsubscribe_js",
+    "list_js_subscriptions",
 ]
+# ``agent.dynamic_js.enabled`` defaults to false, so the four dynamic tools are
+# registered but never offered to the model.
+DEFAULT_TOOL_ORDER = TOOL_ORDER[:7]
+DYNAMIC_JS_TOOLS = TOOL_ORDER[7:]
 
 
 async def _run_once(
@@ -459,9 +467,11 @@ async def _run_once(
 async def test_default_config_offers_every_tool_in_order(tmp_path: Path) -> None:
     offered, instructions = await _run_once(tmp_path)
 
-    assert offered == TOOL_ORDER
+    assert offered == DEFAULT_TOOL_ORDER
     assert instructions is not None
-    assert "本次未启用以下工具" not in instructions
+    assert "本次未启用以下工具" in instructions
+    for name in DYNAMIC_JS_TOOLS:
+        assert name in instructions
 
 
 @pytest.mark.asyncio
@@ -470,9 +480,9 @@ async def test_disabled_tool_is_not_offered_to_the_model(tmp_path: Path) -> None
         tmp_path, disabled_tools=["run_command"]
     )
 
-    assert offered == [name for name in TOOL_ORDER if name != "run_command"]
+    assert offered == [name for name in DEFAULT_TOOL_ORDER if name != "run_command"]
     assert instructions is not None
-    assert "本次未启用以下工具：run_command。" in instructions
+    assert "本次未启用以下工具：run_command、execute_js、subscribe_js、" in instructions
 
 
 @pytest.mark.asyncio
@@ -1235,8 +1245,8 @@ async def test_application_compacts_and_persists_summary(tmp_path: Path) -> None
                 "main": {
                     "protocol": "openai-chat-completions",
                     "model": "test-model",
-                    # 预算必须小于历史、大于 instructions（默认提示词）才会触发压缩。
-                    "context_window": 460,
+                    # 预算必须小于历史、大于 instructions（默认提示词 + 未启用工具说明）。
+                    "context_window": 640,
                 },
             },
             "agent": {

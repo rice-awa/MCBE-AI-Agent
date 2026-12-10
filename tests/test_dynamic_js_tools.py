@@ -1,0 +1,315 @@
+"""动态 JS 工具的 schema、身份绑定与结果形状。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+import pytest
+from pydantic_ai import Tool
+
+from config.settings import AgentConfig
+from services.agent.contracts import (
+    DynamicCodeBinding,
+    DynamicCodeOutcome,
+    DynamicCodeStatus,
+)
+from services.agent.tools import (
+    AgentDeps,
+    ToolManager,
+    execute_js,
+    list_js_subscriptions,
+    subscribe_js,
+    unsubscribe_js,
+)
+from services.agent.wiki import UnavailableWikiGateway
+
+ROOT = Path(__file__).resolve().parents[1]
+GUARDS_FILE = (
+    ROOT
+    / "MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/guards.rules.json"
+)
+
+
+class FakeDynamicCode:
+    def __init__(self, outcome: DynamicCodeOutcome | None = None) -> None:
+        self.calls: list[tuple[str, dict[str, object]]] = []
+        self.outcome = outcome or DynamicCodeOutcome(
+            status=DynamicCodeStatus.EXECUTED,
+            value_preview="3",
+            value_type="number",
+        )
+
+    async def execute(
+        self, connection_id: UUID, player_name: str, *, code: str, mode: str
+    ) -> DynamicCodeOutcome:
+        self.calls.append(
+            (
+                "execute",
+                {
+                    "connection_id": connection_id,
+                    "player_name": player_name,
+                    "code": code,
+                    "mode": mode,
+                },
+            )
+        )
+        return self.outcome
+
+    async def subscribe(
+        self,
+        connection_id: UUID,
+        player_name: str,
+        *,
+        key: str,
+        signal: str,
+        code: str,
+    ) -> DynamicCodeOutcome:
+        self.calls.append(
+            (
+                "subscribe",
+                {
+                    "connection_id": connection_id,
+                    "player_name": player_name,
+                    "key": key,
+                    "signal": signal,
+                    "code": code,
+                },
+            )
+        )
+        return self.outcome
+
+    async def unsubscribe(
+        self, connection_id: UUID, player_name: str, *, key: str
+    ) -> DynamicCodeOutcome:
+        self.calls.append(
+            (
+                "unsubscribe",
+                {
+                    "connection_id": connection_id,
+                    "player_name": player_name,
+                    "key": key,
+                },
+            )
+        )
+        return self.outcome
+
+    async def list_subscriptions(
+        self, connection_id: UUID, player_name: str
+    ) -> DynamicCodeOutcome:
+        self.calls.append(
+            (
+                "list_subscriptions",
+                {
+                    "connection_id": connection_id,
+                    "player_name": player_name,
+                },
+            )
+        )
+        return self.outcome
+
+
+class _UnusedWorld:
+    async def fetch_look_block(self, *args, **kwargs):  # pragma: no cover
+        raise AssertionError("not used")
+
+    async def fetch_inventory(self, *args, **kwargs):  # pragma: no cover
+        raise AssertionError("not used")
+
+    async def find_entities(self, *args, **kwargs):  # pragma: no cover
+        raise AssertionError("not used")
+
+    async def run_command(self, *args, **kwargs):  # pragma: no cover
+        raise AssertionError("not used")
+
+
+def make_ctx(gateway: FakeDynamicCode) -> SimpleNamespace:
+    deps = AgentDeps(
+        connection_id=uuid4(),
+        player_name="Alex",
+        snapshots=DynamicCodeBinding(),  # not reached by these tools
+        world=_UnusedWorld(),
+        wiki=UnavailableWikiGateway(),
+        dynamic_js=gateway,
+    )
+    return SimpleNamespace(deps=deps)
+
+
+def test_tool_names_match_functions() -> None:
+    assert execute_js.__name__ == "execute_js"
+    assert subscribe_js.__name__ == "subscribe_js"
+    assert unsubscribe_js.__name__ == "unsubscribe_js"
+    assert list_js_subscriptions.__name__ == "list_js_subscriptions"
+
+
+def test_execute_schema_has_no_identity_or_grant_parameters() -> None:
+    schema = Tool(execute_js).function_schema.json_schema
+
+    assert set(schema["properties"]) == {"code", "mode"}
+    assert schema["required"] == ["code"]
+    assert schema["properties"]["mode"]["default"] == "function"
+
+
+def test_subscription_schemas_have_no_owner_parameter() -> None:
+    subscribe_schema = Tool(subscribe_js).function_schema.json_schema
+    assert set(subscribe_schema["properties"]) == {"key", "signal", "code"}
+    assert subscribe_schema["required"] == ["key", "signal", "code"]
+
+    unsubscribe_schema = Tool(unsubscribe_js).function_schema.json_schema
+    assert set(unsubscribe_schema["properties"]) == {"key"}
+
+    list_schema = Tool(list_js_subscriptions).function_schema.json_schema
+    assert list_schema["properties"] == {}
+
+
+@pytest.mark.asyncio
+async def test_execute_binds_deps_identity_and_normalizes_mode() -> None:
+    gateway = FakeDynamicCode()
+    ctx = make_ctx(gateway)
+
+    result = await execute_js(ctx, "return 1 + 2;\n", mode="Function")
+
+    assert result == {
+        "ok": True,
+        "status": "executed",
+        "message": "",
+        "value_preview": "3",
+        "value_type": "number",
+    }
+    call = gateway.calls[0][1]
+    assert call["player_name"] == "Alex"
+    assert call["connection_id"] == ctx.deps.connection_id
+    assert call["code"] == "return 1 + 2;\n"
+    assert call["mode"] == "function"
+
+
+@pytest.mark.asyncio
+async def test_execute_rejects_empty_code_and_bad_mode_without_calling_gateway() -> None:
+    gateway = FakeDynamicCode()
+    ctx = make_ctx(gateway)
+
+    empty = await execute_js(ctx, "   ")
+    bad_mode = await execute_js(ctx, "return 1", mode="statement")
+
+    assert empty["ok"] is False
+    assert empty["status"] == "rejected"
+    assert bad_mode["ok"] is False
+    assert gateway.calls == []
+
+
+@pytest.mark.asyncio
+async def test_execute_passes_through_failure_shape() -> None:
+    gateway = FakeDynamicCode(
+        DynamicCodeOutcome(
+            status=DynamicCodeStatus.REJECTED,
+            reason="GUARD_REJECTED",
+            message="禁止的关键字：while",
+            frames=("at <input>:2",),
+            logs=("hello",),
+        )
+    )
+
+    result = await execute_js(make_ctx(gateway), "while (true) {}")
+
+    assert result["ok"] is False
+    assert result["status"] == "rejected"
+    assert result["reason"] == "GUARD_REJECTED"
+    assert result["frames"] == ["at <input>:2"]
+    assert result["logs"] == ["hello"]
+
+
+@pytest.mark.asyncio
+async def test_subscribe_unsubscribe_and_list_bind_the_player() -> None:
+    gateway = FakeDynamicCode(
+        DynamicCodeOutcome(
+            status=DynamicCodeStatus.EXECUTED,
+            data={"key": "demo", "signal": "world.afterEvents.itemUse", "active": True},
+        )
+    )
+    ctx = make_ctx(gateway)
+
+    subscribed = await subscribe_js(
+        ctx, " demo ", "world.afterEvents.itemUse", "ctx.log(__ev)"
+    )
+    unsubscribed = await unsubscribe_js(ctx, " demo ")
+    listed = await list_js_subscriptions(ctx)
+
+    assert subscribed["ok"] is True
+    assert unsubscribed["ok"] is True
+    assert listed["ok"] is True
+    assert [name for name, _ in gateway.calls] == [
+        "subscribe",
+        "unsubscribe",
+        "list_subscriptions",
+    ]
+    subscribe_call = gateway.calls[0][1]
+    assert subscribe_call["player_name"] == "Alex"
+    assert subscribe_call["key"] == "demo"
+    assert subscribe_call["signal"] == "world.afterEvents.itemUse"
+    assert "owner" not in subscribe_call
+    assert gateway.calls[1][1]["key"] == "demo"
+    assert gateway.calls[2][1]["player_name"] == "Alex"
+
+
+@pytest.mark.asyncio
+async def test_empty_subscription_key_is_rejected_without_calling_gateway() -> None:
+    gateway = FakeDynamicCode()
+    ctx = make_ctx(gateway)
+
+    assert (await subscribe_js(ctx, " ", "world.afterEvents.itemUse", "x"))["ok"] is False
+    assert (await unsubscribe_js(ctx, "  "))["ok"] is False
+    assert gateway.calls == []
+
+
+@pytest.mark.asyncio
+async def test_unbound_binding_reports_unavailable() -> None:
+    deps = AgentDeps(
+        connection_id=uuid4(),
+        player_name="Alex",
+        snapshots=DynamicCodeBinding(),
+        world=_UnusedWorld(),
+        wiki=UnavailableWikiGateway(),
+    )
+    ctx = SimpleNamespace(deps=deps)
+
+    result = await execute_js(ctx, "return 1")
+
+    assert result["ok"] is False
+    assert result["status"] == "unavailable"
+
+
+def _manager(**overrides: object) -> ToolManager:
+    return ToolManager.from_settings(AgentConfig.model_validate(overrides))
+
+
+def test_tool_manager_hides_dynamic_tools_when_disabled() -> None:
+    manager = _manager()
+
+    enabled = [spec.name for spec in manager.enabled]
+    disabled = manager.disabled_names()
+    assert "execute_js" not in enabled
+    assert "execute_js" in disabled
+    assert "list_js_subscriptions" in disabled
+
+
+def test_enabled_tools_cannot_override_the_dynamic_js_safety_switch() -> None:
+    manager = _manager(enabled_tools=["execute_js", "wiki_search"])
+
+    assert [spec.name for spec in manager.enabled] == ["wiki_search"]
+
+
+def test_tool_manager_offers_dynamic_tools_when_enabled(tmp_path: Path) -> None:
+    manager = _manager(
+        dynamic_js={
+            "enabled": True,
+            "guards_file": str(GUARDS_FILE),
+            "audit_file": str(tmp_path / "dynamic_js_audit.jsonl"),
+        }
+    )
+
+    enabled = [spec.name for spec in manager.enabled]
+    assert "execute_js" in enabled
+    assert "subscribe_js" in enabled
+    assert "unsubscribe_js" in enabled
+    assert "list_js_subscriptions" in enabled
