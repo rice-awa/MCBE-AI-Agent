@@ -31,10 +31,12 @@ from pydantic_ai import (
     ThinkingPartDelta,
     UsageLimits,
 )
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import AgentRunError, ModelHTTPError, UsageLimitExceeded
 from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.tools import RunContext
+from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai_harness.system_reminders import SystemReminders
 
 from config.settings import Settings
@@ -94,12 +96,18 @@ def _deps_reminder(ctx: RunContext[AgentDeps]) -> str | None:
 
 
 def build_agent(
-    settings: Settings, *, instructions: str, tools: ToolManager
+    settings: Settings,
+    *,
+    instructions: str,
+    tools: ToolManager,
+    toolsets: Sequence[AbstractToolset[Any]] | None = None,
+    capabilities: Sequence[AbstractCapability[AgentDeps]] | None = None,
 ) -> Agent[AgentDeps, str]:
     """构造无状态 Agent；Model 与运行期设置都在每次运行传入。
 
-    工具集合完全由 ``ToolManager`` 给出；本函数不维护工具清单。动态提醒读取
-    ``AgentDeps.reminder_text``，由宿主在每轮组装时写入。
+    工具集合完全由 ``ToolManager`` 给出；``toolsets`` 接入 MCP（启动探测后只传可用
+    server），``capabilities`` 接入 Skills 等延迟加载能力。本函数不维护工具清单。
+    动态提醒读取 ``AgentDeps.reminder_text``，由宿主在每轮组装时写入。
     """
 
     return Agent(
@@ -108,10 +116,12 @@ def build_agent(
         output_type=str,
         instructions=instructions,
         tools=tools.functions(),
+        toolsets=list(toolsets) if toolsets else None,
         retries=settings.agent.agent_retries,
         capabilities=[
             SystemReminders(dynamic_reminders=[_deps_reminder]),
             SteeringCapability(),
+            *(capabilities or ()),
         ],
     )
 

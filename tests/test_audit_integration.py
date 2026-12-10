@@ -232,7 +232,7 @@ def test_agent_application_records_running_then_finished(
     monkeypatch.setattr(observability, "_audit_store", store)
     try:
         app = AgentApplication(
-            Settings(),
+            Settings.model_validate({"agent": {"mcp": {"enabled": False}}}),
             _Snapshots(),
             model_factory=lambda config: FunctionModel(
                 stream_function=_stream, model_name="app-model"
@@ -276,7 +276,7 @@ def test_agent_application_writes_step_events_during_run(
     monkeypatch.setattr(observability, "_audit_store", store)
     try:
         app = AgentApplication(
-            Settings(),
+            Settings.model_validate({"agent": {"mcp": {"enabled": False}}}),
             _Snapshots(),
             model_factory=lambda config: FunctionModel(
                 stream_function=_stream_with_tool, model_name="app-model"
@@ -322,7 +322,7 @@ def test_agent_application_records_think_block_clock(
     monkeypatch.setattr(observability, "_audit_store", store)
     try:
         app = AgentApplication(
-            Settings(),
+            Settings.model_validate({"agent": {"mcp": {"enabled": False}}}),
             _Snapshots(),
             model_factory=lambda config: FunctionModel(
                 stream_function=_stream_with_thinking, model_name="app-model"
@@ -356,7 +356,7 @@ def test_agent_application_writes_no_step_events_without_audit(
 
     monkeypatch.setattr(observability, "_audit_store", None)
     app = AgentApplication(
-        Settings(),
+        Settings.model_validate({"agent": {"mcp": {"enabled": False}}}),
         _Snapshots(),
         model_factory=lambda config: FunctionModel(
             stream_function=_stream_with_tool, model_name="app-model"
@@ -412,7 +412,7 @@ def test_audit_callback_failures_never_break_the_run(
     monkeypatch.setattr(observability, "_audit_store", store)
     try:
         app = AgentApplication(
-            Settings(),
+            Settings.model_validate({"agent": {"mcp": {"enabled": False}}}),
             _Snapshots(),
             model_factory=lambda config: FunctionModel(
                 stream_function=_stream_with_tool, model_name="app-model"

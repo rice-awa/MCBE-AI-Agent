@@ -55,11 +55,13 @@ from services.agent.events import (
     TextDelta,
 )
 from services.agent.history import ConversationStore
+from services.agent.mcp import McpRuntime, McpServerStatus, start_mcp
 from services.agent.prompts import load_system_prompt
 from services.agent.providers import ModelRegistry
 from services.agent.reminders import Reminder, build_reminder_text
+from services.agent.skills import build_skills, load_skill_catalog
 from services.agent.steering import SteerInbox
-from services.agent.tools import AgentDeps, ToolManager
+from services.agent.tools import TOOL_REGISTRY, AgentDeps, ToolManager
 from services.agent.wiki import UnavailableWikiGateway
 
 logger = get_logger(__name__)
@@ -118,6 +120,10 @@ class AgentApplication:
         self._agent = build_agent(
             settings, instructions=self._instructions, tools=self._tools
         )
+        # MCP 与 Skills 在 start() 中探测/解析后重建 Agent；__init__ 的 Agent 保持
+        # 纯本地工具，离线测试与未 start 的构造路径不会发起任何网络请求。
+        self._mcp = McpRuntime()
+        self._skill_names: tuple[str, ...] = ()
 
         self._locks: dict[PlayerKey, asyncio.Lock] = {}
         self._session_locks: dict[PlayerKey, asyncio.Lock] = {}
@@ -141,6 +147,28 @@ class AgentApplication:
     # -- 生命周期 ---------------------------------------------------------
     async def start(self) -> None:
         await asyncio.to_thread(self._store.ensure_root)
+        # Skill 解析失败（缺 description、YAML 非法、目录缺失）属于部署错误，在监听
+        # 之前直接向上抛；MCP 探测失败只跳过对应 server，不阻塞聊天。
+        skills = build_skills()
+        catalog = await load_skill_catalog(skills)
+        self._skill_names = tuple(skill.name for skill in catalog.skills)
+        self._mcp = await start_mcp(
+            self._settings.agent.mcp,
+            local_tool_names={spec.name for spec in TOOL_REGISTRY},
+        )
+        self._agent = build_agent(
+            self._settings,
+            instructions=self._instructions,
+            tools=self._tools,
+            toolsets=self._mcp.toolsets,
+            capabilities=[skills],
+        )
+
+    def mcp_status(self) -> tuple[McpServerStatus, ...]:
+        return tuple(self._mcp.statuses)
+
+    def skill_names(self) -> tuple[str, ...]:
+        return self._skill_names
 
     async def shutdown(self) -> None:
         self._shutdown = True

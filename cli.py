@@ -24,8 +24,18 @@ from services.agent.contracts import (
     SnapshotBinding,
     WorldBinding,
 )
+from services.agent.mcp import McpRuntime, McpToolNameConflict, start_mcp
 from services.agent.prompts import PromptConfigurationError
-from services.agent.tools import ToolConfigurationError, ToolManager
+from services.agent.skills import (
+    SkillConfigurationError,
+    build_skills,
+    load_skill_catalog,
+)
+from services.agent.tools import (
+    TOOL_REGISTRY,
+    ToolConfigurationError,
+    ToolManager,
+)
 from services.agent.wiki import HttpWikiGateway
 from services.auth.jwt_handler import JWTHandler
 from services.gateway.broadcast import BroadcastPolicy
@@ -79,6 +89,19 @@ class Application:
             dev_mode=self.settings.dev_mode,
         )
         await self.agent_app.start()
+        for status in self.agent_app.mcp_status():
+            logger.info(
+                "mcp_server_status",
+                name=status.name,
+                transport=status.transport,
+                state=status.state,
+                tools=list(status.tool_names),
+                detail=status.detail,
+                address=status.address,
+            )
+        skills = self.agent_app.skill_names()
+        if skills:
+            logger.info("agent_skills_loaded", skills=list(skills))
         await self.ws_server.start()
         if self.settings.agent.dynamic_js.enabled:
             logger.warning(
@@ -236,6 +259,41 @@ def _echo_dynamic_js_warning(settings: Settings) -> None:
     )
 
 
+def _collect_mcp_runtime(settings: Settings) -> McpRuntime:
+    """``info`` 用的一次性探测；关闭时零网络（``start_mcp`` 直接返回 disabled）。"""
+
+    async def _run() -> McpRuntime:
+        return await start_mcp(
+            settings.agent.mcp,
+            local_tool_names={spec.name for spec in TOOL_REGISTRY},
+        )
+
+    return asyncio.run(_run())
+
+
+def _collect_skill_catalog() -> tuple[str, ...]:
+    """解析随仓库发布的 Skill；失败时抛出 :class:`SkillConfigurationError`。"""
+
+    async def _run():
+        return await load_skill_catalog(build_skills())
+
+    catalog = asyncio.run(_run())
+    return tuple(skill.name for skill in catalog.skills)
+
+
+def _echo_mcp_info(runtime: McpRuntime) -> None:
+    states = {"ready": "就绪", "unavailable": "不可用", "disabled": "已禁用"}
+    for status in runtime.statuses:
+        state = states.get(status.state, status.state)
+        tools = "、".join(status.tool_names) if status.tool_names else "无工具"
+        detail = f" / {status.detail}" if status.detail else ""
+        address = f" / {status.address}" if status.address else ""
+        click.echo(
+            f"  - {status.name}: {status.transport} / {state} / {tools}"
+            f"{detail}{address}"
+        )
+
+
 def _start_audit_viewer(settings: Settings, *, port: int = 8765) -> tuple[Any, Any]:
     """随 Host 启动本地审计前端；返回 ``(server, store)`` 供退出时关闭。"""
 
@@ -348,6 +406,12 @@ def serve(
     except ToolConfigurationError as exc:
         click.echo(f"❌ 工具配置错误: {exc}", err=True)
         raise SystemExit(1) from exc
+    except SkillConfigurationError as exc:
+        click.echo(f"❌ Skill 配置错误: {exc}", err=True)
+        raise SystemExit(1) from exc
+    except McpToolNameConflict as exc:
+        click.echo(f"❌ MCP 工具名冲突: {exc}", err=True)
+        raise SystemExit(1) from exc
     except KeyboardInterrupt:
         click.echo("\n已停止。")
     finally:
@@ -408,6 +472,23 @@ def info() -> None:
     disabled = ", ".join(tools.disabled_names())
     click.echo(f"启用工具: {enabled or '无'}")
     click.echo(f"未启用工具: {disabled or '无'}")
+    mcp = settings.agent.mcp
+    if mcp.enabled:
+        click.echo("MCP: 已启用（只读查询）")
+    else:
+        click.echo("MCP: 未启用（零网络请求）")
+    try:
+        mcp_runtime = _collect_mcp_runtime(settings)
+    except McpToolNameConflict as exc:
+        click.echo(f"❌ MCP 工具名冲突: {exc}", err=True)
+        raise SystemExit(1) from exc
+    _echo_mcp_info(mcp_runtime)
+    try:
+        skill_names = _collect_skill_catalog()
+    except SkillConfigurationError as exc:
+        click.echo(f"❌ Skill 配置错误: {exc}", err=True)
+        raise SystemExit(1) from exc
+    click.echo(f"Skills: {'、'.join(skill_names) or '无'}（按需加载，不常驻提示词）")
     dynamic_js = settings.agent.dynamic_js
     dynamic_tool_names = {
         "execute_js",
