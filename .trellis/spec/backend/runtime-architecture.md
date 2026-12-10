@@ -48,6 +48,9 @@ WebSocket 服务。
 - 成功轮次先追加 JSONL，再发 `text.done`；失败/超时/取消不追加。
 - `cancel_connection` / `cancel_player` / `active_conversation` / `shutdown` 管理生命周期，
   并按连接+玩家清理 active 会话。
+- `start()` 在监听前解析 `skills/`（失败即部署错误）并逐个有界探测 `agent.mcp.servers`；
+  探测失败的 server 只记 warning 并跳过。之后用存活的 MCP toolsets 与 `Skills` capability
+  重建 Agent；`__init__` 构造的 Agent 不含 MCP/Skill，离线测试与未 start 路径不联网。
 
 ## Agent 运行契约
 

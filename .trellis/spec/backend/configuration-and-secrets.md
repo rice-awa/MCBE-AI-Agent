@@ -68,6 +68,23 @@
 - 这两个配置由 `services/agent/application.py` 注入 `AgentDeps`；新增字段时同步更新
   `config.example.json`、本文件与 `README.md` 的配置表。
 
+## MCP 与 Agent Skills
+
+- `agent.mcp` 是 `{"enabled": bool, "servers": [...]}`。每个 server 声明唯一的 `name`
+  （作为 `MCPToolset` 的 `id`）、`transport`（`http` / `stdio`）、`enabled` 与
+  `timeout_seconds`（必须 > 0）。`http` 必须有 `url` 且不得带 `command` / `args` /
+  `env` / `cwd`；`stdio` 必须有 `command` 且不得带 `url`。字段缺失或混用在启动边界失败。
+  `url` 接受 `http://` 与 `https://`；生产 server 使用 `https://`，`http://` 只用于本机调试。
+- 默认 `enabled: true`，内置 `sapi_docs` HTTP server 指向
+  `https://sapi.dogelake.cn/mcp`，只读查询 SAPI。关闭 `enabled` 或单个 server 时不构造
+  `MCPToolset`、零网络请求；`serve` 启动时逐个有界探测，失败只跳过该 server 并记
+  warning，不影响聊天。`python cli.py info` 会联网探测并显示每个 server 的状态与工具名。
+- MCP 工具名与 `TOOL_REGISTRY` 或另一个 MCP server 冲突时启动失败并指出名称。
+- Agent Skill 位于 `skills/dynamic-js/SKILL.md`，由
+  `pydantic_ai_harness.skills.Skills`（`services/agent/skills.py`）以 deferred capability
+  接入：系统提示只出现名称与描述，正文按需加载。Skill 目录缺失、frontmatter/YAML 非法或
+  没有任何可解析 Skill 时 `serve` 在监听前退出。
+
 ## Agent 工具开关
 
 - `agent.enabled_tools`（默认 `null`）与 `agent.disabled_tools`（默认 `[]`）是配置期工具
@@ -156,8 +173,8 @@
 
 - 配置错误要在启动边界快速失败，并指出 JSON 路径和环境变量名；不要等到第一次聊天才暴露
   缺失配置。
-- 旧 `data/conversations`、Task Harness、Trace、MCP 等配置已删除；提供明确的未知字段错误
-  即可，不恢复兼容读取。
+- 旧 `data/conversations`、Task Harness、Trace、旧 MCP 运行时等配置已删除；提供明确的未知
+  字段错误即可，不恢复兼容读取。内置只读 `agent.mcp` 与 `skills/` 是本仓库当前契约。
 - `mcbe-ws-sdk==0.4.0` 是当前依赖；发布门禁使用 `tools/check_sdk_wheel.py` 验证 wheel
   metadata、MCBEWS/2 符号和已删除的 MCBEWS/1 符号，不得用 nested editable checkout 掩盖
   缺失 API。
