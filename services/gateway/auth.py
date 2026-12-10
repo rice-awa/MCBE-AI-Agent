@@ -62,8 +62,22 @@ def ensure_authenticated(
     return False
 
 
+def is_admin(settings: Settings, player_name: str) -> bool:
+    """``dev_mode`` makes everyone an admin; otherwise ``auth.admins`` decides."""
+
+    if settings.dev_mode:
+        return True
+    name = player_name.strip().casefold()
+    if not name:
+        return False
+    return any(
+        name == admin.strip().casefold() for admin in settings.auth.admins
+    )
+
+
 __all__ = [
     "ensure_authenticated",
+    "is_admin",
     "token_renewal_interval",
     "token_renewal_window",
 ]

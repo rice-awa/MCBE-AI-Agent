@@ -266,6 +266,41 @@ const players: Array<{
   getComponent?: () => undefined;
 }> = [];
 
+type AfterEventCallback = (event: unknown) => void;
+
+const afterEventSubscribers = new Map<string, Set<AfterEventCallback>>();
+
+function afterEventHub(name: string) {
+  const subscribers = (): Set<AfterEventCallback> => {
+    let set = afterEventSubscribers.get(name);
+    if (!set) {
+      set = new Set();
+      afterEventSubscribers.set(name, set);
+    }
+    return set;
+  };
+  return {
+    subscribe: (callback: AfterEventCallback) => {
+      subscribers().add(callback);
+      return {
+        unsubscribe: () => {
+          subscribers().delete(callback);
+        },
+      };
+    },
+    unsubscribe: (callback: AfterEventCallback) => {
+      subscribers().delete(callback);
+    },
+  };
+}
+
+/** Fire a mocked `world.afterEvents` signal by property name. */
+export function __emitAfterEvent(name: string, event: unknown): void {
+  const set = afterEventSubscribers.get(name);
+  if (!set) return;
+  for (const callback of [...set]) callback(event);
+}
+
 /**
  * Reset player list, block store and scriptevent subscribers between tests
  * (DDUI panel tests and host event sync tests).
@@ -274,6 +309,8 @@ export function __resetMinecraftServerMock(): void {
   players.length = 0;
   blockStore.clear();
   scriptEventSubscribers.clear();
+  afterEventSubscribers.clear();
+  system.currentTick = 0;
   for (const timer of timers.values()) clearTimeout(timer);
   timers.clear();
 }
@@ -306,8 +343,7 @@ export function __setPlayers(
       getTags: () => [],
       getGameMode: () => "Survival",
       getComponent: () => undefined,
-    });
-  }
+    });  }
 }
 
 function createDimension(id: string) {
@@ -348,14 +384,9 @@ function createDimension(id: string) {
 
 export const world = {
   afterEvents: {
-    itemUse: {
-      subscribe: () => {},
-      unsubscribe: () => {},
-    },
-    playerLeave: {
-      subscribe: () => {},
-      unsubscribe: () => {},
-    },
+    itemUse: afterEventHub("itemUse"),
+    playerLeave: afterEventHub("playerLeave"),
+    playerSpawn: afterEventHub("playerSpawn"),
   },
   getAllPlayers: () => players,
   getPlayers: (opts?: { name?: string }) => {

@@ -100,8 +100,8 @@ Host 不感知 addon 的世界就绪状态；能力被调用时若未就绪，Ad
 |---|---|---|
 | `eval_ping` | `{}` | `{ok, eval_available, direct_subscribe, world_ready, mode_supported}` |
 | `eval_execute` | `{code, mode?, grants?, player?, timeout_ms?, notify_risk?}` | `{ok, value_preview?, value_type?, ticks, truncated?, logs?, frames?, error?, reason?}` |
-| `eval_subscribe` | `{key, signal, code, owner}` | `{ok, key, signal, active, evicted?}` |
-| `eval_unsubscribe` | `{key}` | `{ok, key, removed}` |
+| `eval_subscribe` | `{key, signal, code, owner, max_subscriptions?}` | `{ok, key, signal, active, evicted?}` |
+| `eval_unsubscribe` | `{key, owner}` | `{ok, key, removed}` |
 | `eval_registry` | `{}` | `{ok, size, entries}` |
 | `eval_cancel` | `{id}` | `{ok, cancelled}` |
 
@@ -275,7 +275,7 @@ async def _handle_command_request(self, _name, payload, context):
 class DynamicJsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool = False
-    max_code_bytes: int = Field(default=16384, ge=1, le=65536)
+    max_code_bytes: int = Field(default=16384, ge=1, le=16384)  # 与 Addon MAX_CODE_BYTES 一致
     timeout_ms: int = Field(default=3000, ge=100, le=3000)
     max_subscriptions: int = Field(default=32, ge=1, le=256)
     guards_file: Path = Path("MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/guards.rules.json")

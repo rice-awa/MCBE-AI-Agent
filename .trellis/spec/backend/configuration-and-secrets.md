@@ -83,6 +83,19 @@
 - 存在被禁用工具时，管理器给出一行"本次未启用"说明并追加到系统提示词；该字符串仍同时用于
   Agent 构造与上下文预算。`prompts/system.md` 文件本身不改。
 
+## 管理员动态 JS 执行配置
+
+- `agent.dynamic_js.enabled` 默认 `false`。关闭时 `execute_js` / `subscribe_js` /
+  `unsubscribe_js` / `list_js_subscriptions` 由 `ToolManager.from_settings` 强制并入
+  disabled，优先于 `enabled_tools`。
+- 数值范围：`max_code_bytes` 1–16384（默认 16384，与 Addon 的 `MAX_CODE_BYTES` 一致）、
+  `timeout_ms` 100–3000（默认 3000）、`max_subscriptions` 1–256（默认 32）。
+- `guards_file` 与 `audit_file` 是部署资产：网关构造时无条件读取规则文件并检查审计父目录，
+  与 `enabled` 无关；缺失或格式错误会让 `serve` 在监听前退出。
+- `notify_risk` 控制执行器的风险提示；`allow_commands` 控制 `grants` 是否包含 `command`。
+- `grants` 只是审计标签，不是运行时隔离；非管理员在 Host 侧直接返回 `FORBIDDEN`，不产生
+  bridge 请求。
+
 ## 游戏内命令树与聊天触发
 
 `minecraft` 配置使用层级 `command_tree`，不再接受扁平 `commands`：

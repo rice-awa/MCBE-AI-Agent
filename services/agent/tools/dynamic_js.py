@@ -1,0 +1,145 @@
+"""管理员动态 JS 工具。
+
+四个工具只通过 ``AgentDeps.dynamic_js`` 调用宿主能力；玩家身份来自
+``AgentDeps``，模型参数里没有可自由选择的玩家名。执行与订阅的准入、开关、
+管理员校验、guards 和审计都在 ``services/gateway/dynamic_code.py`` 完成。
+"""
+
+from __future__ import annotations
+
+from pydantic_ai import RunContext
+
+from services.agent.contracts import DynamicCodeOutcome, DynamicCodeStatus
+from services.agent.tools.deps import AgentDeps
+
+_MODES = frozenset({"function", "expr"})
+
+
+def _result(outcome: DynamicCodeOutcome) -> dict[str, object]:
+    return outcome.as_tool_result()
+
+
+def _not_executed(message: str, reason: str = "INVALID_PARAMS") -> dict[str, object]:
+    return DynamicCodeOutcome(
+        status=DynamicCodeStatus.REJECTED,
+        reason=reason,
+        message=message,
+    ).as_tool_result()
+
+
+async def execute_js(
+    ctx: RunContext[AgentDeps],
+    code: str,
+    mode: str = "function",
+) -> dict[str, object]:
+    """执行一段 @minecraft/server JavaScript（仅管理员，一次性执行）。
+
+    Args:
+        code: 函数体代码。可用 ``world`` / ``system`` / ``ItemStack`` 等
+            ``@minecraft/server`` 导出、``player``、``dimension`` 与 ``ctx``。
+            用 ``return`` 返回结果，可 ``await``；不支持 ``import`` / ``export``、
+            ``eval`` / ``Function``、``while`` / ``do`` 与 C 风格 ``for``，循环请用
+            ``ctx.repeat(n, fn)``，延时请用 ``ctx.after(ticks, fn)``。
+        mode: ``function``（默认，支持 return / await）或 ``expr``（表达式求值）。
+
+    结果包含 ``status``、``value_preview``、可选 ``logs`` / ``frames`` 与失败
+    ``message``；``status`` 不是 ``executed`` 时不要声称执行成功。
+    """
+
+    if not code.strip():
+        return _not_executed("code 不能为空。")
+    normalized_mode = mode.strip().lower()
+    if normalized_mode not in _MODES:
+        return _not_executed("mode 只接受 function 或 expr。")
+
+    outcome = await ctx.deps.dynamic_js.execute(
+        ctx.deps.connection_id,
+        ctx.deps.player_name,
+        code=code,
+        mode=normalized_mode,
+    )
+    return _result(outcome)
+
+
+async def subscribe_js(
+    ctx: RunContext[AgentDeps],
+    key: str,
+    signal: str,
+    code: str,
+) -> dict[str, object]:
+    """注册（或替换）一个世界事件订阅（仅管理员）。
+
+    Args:
+        key: 幂等键；同一个 key 再次订阅会替换旧订阅。
+        signal: ``world.afterEvents.*`` 或 ``system.afterEvents.*``；不支持
+            ``beforeEvents``。
+        code: 事件处理函数体。可用 ``world`` / ``system`` 等
+            ``@minecraft/server`` 导出、``ctx`` 与事件对象 ``__ev``；不注入
+            ``player`` / ``dimension``，玩家信息从 ``__ev`` 里取。
+            回调异常只会被记录，不会中断事件派发。
+
+    订阅归当前玩家所有，模型不能指定其他 owner。
+    """
+
+    subscription_key = key.strip()
+    subscription_signal = signal.strip()
+    if not subscription_key:
+        return _not_executed("key 不能为空。")
+    if not subscription_signal:
+        return _not_executed("signal 不能为空。")
+    if not code.strip():
+        return _not_executed("code 不能为空。")
+
+    outcome = await ctx.deps.dynamic_js.subscribe(
+        ctx.deps.connection_id,
+        ctx.deps.player_name,
+        key=subscription_key,
+        signal=subscription_signal,
+        code=code,
+    )
+    return _result(outcome)
+
+
+async def unsubscribe_js(
+    ctx: RunContext[AgentDeps],
+    key: str,
+) -> dict[str, object]:
+    """按 key 解除当前玩家的一个事件订阅（仅管理员）。
+
+    Args:
+        key: 订阅时使用的幂等键；只能解除当前玩家自己的订阅。
+    """
+
+    subscription_key = key.strip()
+    if not subscription_key:
+        return _not_executed("key 不能为空。")
+
+    outcome = await ctx.deps.dynamic_js.unsubscribe(
+        ctx.deps.connection_id,
+        ctx.deps.player_name,
+        key=subscription_key,
+    )
+    return _result(outcome)
+
+
+async def list_js_subscriptions(
+    ctx: RunContext[AgentDeps],
+) -> dict[str, object]:
+    """列出当前玩家自己的事件订阅（仅管理员）。
+
+    返回 ``size`` 与 ``entries``（``key`` / ``signal`` / ``owner`` / ``hits``）；
+    不会返回订阅代码，也不包含其他玩家的订阅。
+    """
+
+    outcome = await ctx.deps.dynamic_js.list_subscriptions(
+        ctx.deps.connection_id, ctx.deps.player_name
+    )
+    return _result(outcome)
+
+
+__all__ = [
+    "execute_js",
+    "list_js_subscriptions",
+    "subscribe_js",
+    "unsubscribe_js",
+]

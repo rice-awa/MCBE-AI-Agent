@@ -37,6 +37,8 @@ from services.agent.agent_core import RunOutcome, build_agent, run_agent, saniti
 from services.agent.compaction import compaction_plan, count_user_turns, maybe_compact
 from services.agent.context import bound_turns, trim_history_with_model
 from services.agent.contracts import (
+    DynamicCodeBinding,
+    DynamicCodeGateway,
     SnapshotGateway,
     WikiGateway,
     WorldBinding,
@@ -86,11 +88,15 @@ class AgentApplication:
         model_factory: ModelFactory | None = None,
         world: WorldGateway | None = None,
         wiki: WikiGateway | None = None,
+        dynamic_code: DynamicCodeGateway | None = None,
     ) -> None:
         self._settings = settings
         self._snapshots = snapshots
         self._world = world if world is not None else WorldBinding()
         self._wiki = wiki if wiki is not None else UnavailableWikiGateway()
+        self._dynamic_code = (
+            dynamic_code if dynamic_code is not None else DynamicCodeBinding()
+        )
         self._store = ConversationStore(settings.storage.conversations_dir)
         self._model_factory = model_factory
         self._registry = None if model_factory is not None else ModelRegistry(settings)
@@ -447,6 +453,7 @@ class AgentApplication:
                         snapshots=self._snapshots,
                         world=self._world,
                         wiki=self._wiki,
+                        dynamic_js=self._dynamic_code,
                         command_denylist=tuple(
                             self._settings.agent.command_denylist
                         ),

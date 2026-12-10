@@ -14,6 +14,12 @@ from dataclasses import dataclass
 from config.logging import get_logger
 from config.settings import AgentConfig
 from services.agent.tools.command import run_command
+from services.agent.tools.dynamic_js import (
+    execute_js,
+    list_js_subscriptions,
+    subscribe_js,
+    unsubscribe_js,
+)
 from services.agent.tools.wiki import wiki_get_page, wiki_search
 from services.agent.tools.world import (
     find_entities,
@@ -63,6 +69,16 @@ TOOL_REGISTRY: tuple[ToolSpec, ...] = _build_registry(
     run_command,
     wiki_search,
     wiki_get_page,
+    execute_js,
+    subscribe_js,
+    unsubscribe_js,
+    list_js_subscriptions,
+)
+
+# ``agent.dynamic_js.enabled=false`` 是安全开关：即使 ``enabled_tools`` 显式
+# 列出这些工具，也不注册它们。
+_DYNAMIC_JS_TOOL_NAMES = frozenset(
+    {"execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions"}
 )
 
 
@@ -104,6 +120,11 @@ class ToolManager:
         enabled_names = _validate_names(
             "enabled_tools", config.enabled_tools, available
         )
+        forced_disabled = (
+            set()
+            if config.dynamic_js.enabled
+            else set(_DYNAMIC_JS_TOOL_NAMES)
+        )
         if config.enabled_tools is not None:
             if disabled_names:
                 logger.warning(
@@ -112,8 +133,16 @@ class ToolManager:
                     disabled_tools=sorted(disabled_names),
                 )
             selected = enabled_names
+            forced_requested = forced_disabled & enabled_names
+            if forced_requested:
+                logger.warning(
+                    "dynamic_js_tools_forced_disabled",
+                    reason="agent.dynamic_js.enabled=false",
+                    tools=sorted(forced_requested),
+                )
         else:
             selected = set(available) - disabled_names
+        selected -= forced_disabled
 
         return cls(
             enabled=tuple(

@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "banned_keywords": ["while", "do"],
+  "banned_identifiers": [
+    "eval",
+    "Function",
+    "globalThis",
+    "process",
+    "require",
+    "runCommand",
+    "import",
+    "export"
+  ],
+  "c_style_for": true,
+  "notes": "Applied to a token stream after stripping string literals, template literals, comments and regex literals. 'while'/'do' are rejected only in statement position (not after '.', not as an object-literal key). 'for' is rejected unless its parenthesized header contains a top-level 'of' or 'in'. Every banned_identifier is rejected in any position. Backslash escapes outside literals are rejected so identifiers cannot be spelled as \\u0065val."
+}

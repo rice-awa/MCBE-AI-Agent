@@ -93,6 +93,16 @@ WebSocket 服务。
 命令策略在宿主工具层执行：`services/agent/command_policy.py` 读取
 `agent.command_denylist`，命中时不发送请求。SDK 与 Addon 不做命令过滤。
 
+## 动态 JS 链路
+
+`execute_js` / `subscribe_js` / `unsubscribe_js` / `list_js_subscriptions` 从
+`AgentDeps.dynamic_js` 取 `DynamicCodeGateway`。生产实现
+`services/gateway/dynamic_code.py::V2DynamicCodeGateway` 先做开关、管理员、体积与 guards
+门禁，再由 `server.v2.request` 调用 `eval_execute` / `eval_subscribe` /
+`eval_unsubscribe` / `eval_registry`。拒绝路径不产生请求；超时返回 `UNKNOWN`，连接/协商
+失败返回 `UNAVAILABLE`。Addon 的 `ctx.cmd` 走反向方法 `host.command.request`，在
+`HostBusiness` 内复用认证、管理员判定、denylist 与 `WorldGateway`。
+
 参考实现：[`services/gateway/server.py`](../../../services/gateway/server.py)、
 [`services/gateway/business.py`](../../../services/gateway/business.py)、
 [`services/agent/application.py`](../../../services/agent/application.py)、

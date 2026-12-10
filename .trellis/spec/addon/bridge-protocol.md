@@ -130,11 +130,18 @@ export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
 
 - SDK 默认的 `get_player_snapshot`；
 - `host.ready`（内部就绪握手）；
-- 明确的拒绝桩：`run_world_command`、`get_inventory_snapshot` 返回
-  `UNSUPPORTED_CAPABILITY`，不得执行任何世界副作用。
+- 管理员动态 JS 能力（默认关闭）：`eval_ping` / `eval_execute` / `eval_subscribe` /
+  `eval_unsubscribe` / `eval_registry` / `eval_cancel`。全部返回能力信封 `{ok, ...}`；
+  协议层 `error` 只用于传输、校验或派发失败；
+- 世界能力：`run_world_command`、`get_look_block`、`find_entities`；`get_inventory_snapshot`
+  来自 SDK 默认注册，产品代码不覆盖；
+
+`host.command.request` 是 Addon → Host 的反向方法：`ctx.cmd` 把玩家名与命令发给 Host，
+由 `services/gateway/business.py` 校验连接归属、认证、管理员与 `command_denylist` 后调用
+`WorldGateway`。Addon 不自行过滤命令。
 
 新增能力必须同时更新 Host 调用点、Agent 工具契约、拒绝列表和测试。写入世界或高权限能力
-必须先设计审批、超时、失败与回退语义，再解除拒绝桩。
+必须先设计审批、超时、失败与回退语义，再解除拒绝桩；动态 JS 是默认关闭的管理员例外。
 
 ## 错误语义
 

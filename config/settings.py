@@ -391,6 +391,77 @@ class MidTurnConfig(BaseModel):
         return value
 
 
+class DynamicJsConfig(BaseModel):
+    """管理员动态 JS 执行器（``script_eval``）的开关与上限。
+
+    这里只在 ``enabled=true`` 时校验路径；``V2DynamicCodeGateway`` 在网关构造时
+    无条件读取 ``guards_file`` 并检查 ``audit_file`` 父目录，因为两者是部署资产
+    而不是运行时功能开关。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    max_code_bytes: int = Field(default=16384, ge=1, le=16384)
+    timeout_ms: int = Field(default=3000, ge=100, le=3000)
+    max_subscriptions: int = Field(default=32, ge=1, le=256)
+    guards_file: Path = Path(
+        "MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/guards.rules.json"
+    )
+    audit_file: Path = Path("data/dynamic_js_audit.jsonl")
+    notify_risk: bool = True
+    allow_commands: bool = True
+
+    @field_validator("enabled", "notify_risk", "allow_commands", mode="before")
+    @classmethod
+    def _strict_bool(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("must be a boolean")
+        return value
+
+    @field_validator("guards_file", "audit_file", mode="before")
+    @classmethod
+    def _path_not_blank(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("path must not be blank")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_runtime_paths(self) -> DynamicJsConfig:
+        if not self.enabled:
+            return self
+        path = self.guards_file
+        if not path.is_file():
+            raise ValueError(
+                f"agent.dynamic_js.guards_file does not exist or is not a file: {path}"
+            )
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"agent.dynamic_js.guards_file is not valid JSON: {path}: {exc}"
+            ) from exc
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"agent.dynamic_js.guards_file root must be an object: {path}"
+            )
+        for key in ("banned_keywords", "banned_identifiers"):
+            value = raw.get(key)
+            if not isinstance(value, list) or not all(
+                isinstance(item, str) and item.strip() for item in value
+            ):
+                raise ValueError(
+                    "agent.dynamic_js.guards_file field "
+                    f"{key!r} must be a list of non-empty strings: {path}"
+                )
+        if not self.audit_file.parent.exists():
+            raise ValueError(
+                "agent.dynamic_js.audit_file parent directory does not exist: "
+                f"{self.audit_file.parent}"
+            )
+        return self
+
+
 class AgentConfig(BaseModel):
     """Agent 的运行配置。"""
 
@@ -417,6 +488,7 @@ class AgentConfig(BaseModel):
     wiki_base_url: str = "https://mcwiki.rice-awa.top"
     wiki_timeout_seconds: float = Field(default=10.0, gt=0)
     wiki_max_chars: int = Field(default=8000, ge=500)
+    dynamic_js: DynamicJsConfig = Field(default_factory=DynamicJsConfig)
     command_denylist: list[str] = Field(
         default_factory=lambda: list(DEFAULT_COMMAND_DENYLIST)
     )

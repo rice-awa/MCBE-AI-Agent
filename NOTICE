@@ -1,0 +1,26 @@
+MCBE AI Agent
+Copyright (C) 2026 rice-awa and contributors
+
+This project is distributed under the GNU Affero General Public License,
+version 3 or later (AGPL-3.0-or-later). See LICENSE for the full text.
+
+Third-party components and references
+=====================================
+
+1. JaylyDev/interpreter
+   Source:  https://github.com/JaylyDev/interpreter
+   License: GNU General Public License v3.0 (GPL-3.0)
+   Use:     Design reference for the in-game JavaScript executor. Files that
+            copy or adapt its code keep the original copyright header and
+            attribution. The executor under
+            MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/ is an
+            original implementation unless a file header says otherwise.
+
+2. JaylyDev/GametestDB -- timers.ts
+   Source:  https://github.com/JaylyDev/GametestDB
+   License: MIT
+   Use:     Tick timer mapping reference. Any copied portion keeps its MIT
+            notice and source attribution in the file header.
+
+Combining GPL-3.0 and AGPL-3.0-or-later is permitted by GPLv3 section 13.
+New code added to this repository is distributed under AGPL-3.0-or-later.

@@ -1,0 +1,878 @@
+"""动态 JS 网关：门禁、协议调用、异常映射与审计。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from mcbe_ws_sdk import (
+    CapabilityContext,
+    FrameTooLargeError,
+    NegotiationError,
+    RemoteCallError,
+    RequestClosedError,
+    RequestTimeoutError,
+)
+
+from config.settings import Settings
+from services.agent.contracts import (
+    CommandExecutor,
+    CommandOutcome,
+    CommandStatus,
+    DynamicCodeStatus,
+)
+from services.agent.dynamic_js.guards import GuardRulesError
+from services.gateway.business import HostBusiness
+from services.gateway.dynamic_code import V2DynamicCodeGateway
+from services.gateway.events import EventBusRegistry
+from services.gateway.session_store import HostSessionStore
+from services.gateway.settings_map import build_gateway_settings
+
+ROOT = Path(__file__).resolve().parents[1]
+GUARDS_FILE = (
+    ROOT
+    / "MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/guards.rules.json"
+)
+
+
+class FakeBridge:
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, str, dict[str, Any]]] = []
+        self.handler = None
+
+    async def request(
+        self, connection_id: Any, method: str, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        self.calls.append((connection_id, method, params))
+        if self.handler is not None:
+            return await self.handler(method, params)
+        return {"result": {"ok": True, "value_preview": "3", "value_type": "number"}}
+
+
+def _settings(tmp_path: Path, **overrides: object) -> Settings:
+    dynamic: dict[str, object] = {
+        "enabled": True,
+        "guards_file": str(GUARDS_FILE),
+        "audit_file": str(tmp_path / "dynamic_js_audit.jsonl"),
+    }
+    dynamic.update(overrides)
+    return Settings.model_validate(
+        {
+            "auth": {"admins": ["Admin"]},
+            "agent": {"dynamic_js": dynamic},
+        }
+    )
+
+
+def _gateway(
+    bridge: FakeBridge, tmp_path: Path, **overrides: object
+) -> V2DynamicCodeGateway:
+    return V2DynamicCodeGateway(bridge, _settings(tmp_path, **overrides))
+
+
+def _audit(path: Path) -> list[dict[str, Any]]:
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_disabled_does_not_touch_the_bridge(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path, enabled=False)
+
+    outcome = await gateway.execute(uuid4(), "Admin", code="return 1", mode="function")
+
+    assert outcome.status is DynamicCodeStatus.DISABLED
+    assert bridge.calls == []
+    assert not audit_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_non_admin_is_rejected_without_a_request(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path)
+
+    outcome = await gateway.execute(uuid4(), "Bob", code="return 1", mode="function")
+
+    assert outcome.status is DynamicCodeStatus.REJECTED
+    assert outcome.reason == "FORBIDDEN"
+    assert bridge.calls == []
+    [line] = _audit(audit_path)
+    assert line["kind"] == "reject"
+    assert line["player"] == "Bob"
+    assert line["ok"] is False
+    assert line["reason"] == "FORBIDDEN"
+
+
+@pytest.mark.asyncio
+async def test_oversized_code_is_rejected_without_a_request(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path, max_code_bytes=8)
+
+    outcome = await gateway.execute(
+        uuid4(), "Admin", code="return 1234567", mode="function"
+    )
+
+    assert outcome.status is DynamicCodeStatus.REJECTED
+    assert outcome.reason == "CODE_TOO_LARGE"
+    assert bridge.calls == []
+    [line] = _audit(audit_path)
+    assert line["reason"] == "CODE_TOO_LARGE"
+    assert line["bytes"] > 8
+
+
+@pytest.mark.asyncio
+async def test_guard_rejection_never_reaches_the_bridge(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path)
+
+    outcome = await gateway.execute(
+        uuid4(), "Admin", code="while (true) {}", mode="function"
+    )
+
+    assert outcome.status is DynamicCodeStatus.REJECTED
+    assert outcome.reason == "GUARD_REJECTED"
+    assert bridge.calls == []
+    [line] = _audit(audit_path)
+    assert line["kind"] == "reject"
+    assert line["reason"] == "GUARD_REJECTED"
+
+
+@pytest.mark.asyncio
+async def test_successful_execute_forwards_grants_and_audits(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        assert method == "eval_execute"
+        return {
+            "result": {
+                "ok": True,
+                "value_preview": "3",
+                "value_type": "number",
+                "ticks": 2,
+                "logs": ["a"],
+                "frames": [],
+            }
+        }
+
+    bridge.handler = handler
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path)
+    connection_id = uuid4()
+    code = "return 1 + 2;"
+
+    outcome = await gateway.execute(connection_id, "Admin", code=code, mode="function")
+
+    assert outcome.status is DynamicCodeStatus.EXECUTED
+    assert outcome.value_preview == "3"
+    assert outcome.value_type == "number"
+    assert outcome.logs == ("a",)
+
+    _, method, params = bridge.calls[0]
+    assert method == "eval_execute"
+    assert params["code"] == code
+    assert params["mode"] == "function"
+    assert params["grants"] == ["world_write", "command"]
+    assert params["player"] == "Admin"
+    assert params["timeout_ms"] == 3000
+    assert params["notify_risk"] is True
+
+    [line] = _audit(audit_path)
+    assert line["kind"] == "execute"
+    assert line["player"] == "Admin"
+    assert line["connection_id"] == str(connection_id)
+    assert len(line["code_hash"]) == 16
+    assert line["mode"] == "function"
+    assert line["grants"] == ["world_write", "command"]
+    assert line["ok"] is True
+    assert line["reason"] is None
+    assert line["ticks"] == 2
+    assert line["bytes"] == len(code.encode("utf-8"))
+    assert line["frames"] == 0
+
+
+@pytest.mark.asyncio
+async def test_allow_commands_false_omits_the_command_grant(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path, allow_commands=False)
+
+    await gateway.execute(uuid4(), "Admin", code="return 1", mode="function")
+
+    assert bridge.calls[0][2]["grants"] == ["world_write"]
+
+
+@pytest.mark.asyncio
+async def test_request_timeout_maps_to_unknown_and_cancels(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_execute":
+            raise RequestTimeoutError("p.x.7")
+        return {"result": {"ok": True, "cancelled": True}}
+
+    bridge.handler = handler
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path)
+
+    outcome = await gateway.execute(uuid4(), "Admin", code="return 1", mode="function")
+
+    assert outcome.status is DynamicCodeStatus.UNKNOWN
+    assert outcome.reason == "TIMEOUT"
+    assert bridge.calls[0][1] == "eval_execute"
+    execution_id = bridge.calls[0][2]["request_id"]
+    assert isinstance(execution_id, str) and execution_id
+    assert bridge.calls[1][1] == "eval_cancel"
+    assert bridge.calls[1][2] == {"id": "p.x.7", "request_id": execution_id}
+
+    kinds = [line["kind"] for line in _audit(audit_path)]
+    assert set(kinds) == {"execute", "cancel"}
+
+
+@pytest.mark.asyncio
+async def test_closed_and_negotiation_errors_are_unavailable(tmp_path: Path) -> None:
+    for error in (
+        RequestClosedError(),
+        NegotiationError("UNSUPPORTED_PROTOCOL", "no v2"),
+    ):
+        bridge = FakeBridge()
+
+        async def handler(
+            method: str, params: dict[str, Any], error: Exception = error
+        ) -> dict[str, Any]:
+            raise error
+
+        bridge.handler = handler
+        gateway = _gateway(bridge, tmp_path)
+        outcome = await gateway.execute(
+            uuid4(), "Admin", code="return 1", mode="function"
+        )
+        assert outcome.status is DynamicCodeStatus.UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_remote_call_codes_map_to_expected_statuses(tmp_path: Path) -> None:
+    cases = {
+        "TIMEOUT": DynamicCodeStatus.UNKNOWN,
+        "UNSUPPORTED_METHOD": DynamicCodeStatus.UNAVAILABLE,
+        "INVALID_PARAMS": DynamicCodeStatus.REJECTED,
+    }
+    for code, expected in cases.items():
+        bridge = FakeBridge()
+
+        async def handler(
+            method: str, params: dict[str, Any], code: str = code
+        ) -> dict[str, Any]:
+            raise RemoteCallError("p.x.1", code=code, message="remote failure")
+
+        bridge.handler = handler
+        gateway = _gateway(bridge, tmp_path)
+        outcome = await gateway.execute(
+            uuid4(), "Admin", code="return 1", mode="function"
+        )
+        assert outcome.status is expected, code
+
+
+@pytest.mark.asyncio
+async def test_frame_too_large_is_rejected(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        raise FrameTooLargeError("frame too large")
+
+    bridge.handler = handler
+    gateway = _gateway(bridge, tmp_path)
+
+    outcome = await gateway.execute(uuid4(), "Admin", code="return 1", mode="function")
+
+    assert outcome.status is DynamicCodeStatus.REJECTED
+    assert outcome.reason == "FRAME_TOO_LARGE"
+
+
+@pytest.mark.asyncio
+async def test_envelope_failures_are_classified(tmp_path: Path) -> None:
+    cases = {
+        "WORLD_NOT_READY": DynamicCodeStatus.UNAVAILABLE,
+        "EVAL_UNAVAILABLE": DynamicCodeStatus.UNAVAILABLE,
+        "RUNTIME_ERROR": DynamicCodeStatus.REJECTED,
+        "SYNTAX_ERROR": DynamicCodeStatus.REJECTED,
+    }
+    for reason, expected in cases.items():
+        bridge = FakeBridge()
+
+        async def handler(
+            method: str, params: dict[str, Any], reason: str = reason
+        ) -> dict[str, Any]:
+            return {
+                "result": {
+                    "ok": False,
+                    "reason": reason,
+                    "error": {"code": "HANDLER_FAILED", "message": "boom"},
+                    "frames": ["at <input>:2"],
+                    "logs": ["partial"],
+                }
+            }
+
+        bridge.handler = handler
+        gateway = _gateway(bridge, tmp_path)
+        outcome = await gateway.execute(
+            uuid4(), "Admin", code="return 1", mode="function"
+        )
+        assert outcome.status is expected, reason
+        assert outcome.reason == reason
+        assert outcome.frames == ("at <input>:2",)
+        assert outcome.logs == ("partial",)
+
+
+@pytest.mark.asyncio
+async def test_audit_write_failure_does_not_change_the_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+
+    def boom(payload: dict[str, object]) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(gateway, "_append_audit_line", boom)
+
+    outcome = await gateway.execute(uuid4(), "Admin", code="return 1", mode="function")
+
+    assert outcome.status is DynamicCodeStatus.EXECUTED
+
+
+@pytest.mark.asyncio
+async def test_subscribe_forces_the_player_owner(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "result": {
+                "ok": True,
+                "key": params["key"],
+                "signal": params["signal"],
+                "active": True,
+            }
+        }
+
+    bridge.handler = handler
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path)
+
+    outcome = await gateway.subscribe(
+        uuid4(),
+        "Admin",
+        key="demo",
+        signal="world.afterEvents.itemUse",
+        code="ctx.log(__ev)",
+    )
+
+    assert outcome.status is DynamicCodeStatus.EXECUTED
+    assert outcome.data == {
+        "key": "demo",
+        "signal": "world.afterEvents.itemUse",
+        "active": True,
+    }
+    assert bridge.calls[0][2]["owner"] == "player:Admin"
+    assert bridge.calls[0][2]["max_subscriptions"] == 32
+    [line] = _audit(audit_path)
+    assert line["kind"] == "subscribe"
+    assert line["grants"] == ["world_write"]
+
+
+@pytest.mark.asyncio
+async def test_before_events_subscription_is_rejected_without_a_request(
+    tmp_path: Path,
+) -> None:
+    bridge = FakeBridge()
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path)
+
+    outcome = await gateway.subscribe(
+        uuid4(),
+        "Admin",
+        key="demo",
+        signal="world.beforeEvents.playerBreakBlock",
+        code="ctx.log(__ev)",
+    )
+
+    assert outcome.status is DynamicCodeStatus.REJECTED
+    assert outcome.reason == "BEFORE_EVENTS_UNSUPPORTED"
+    assert bridge.calls == []
+    [line] = _audit(audit_path)
+    assert line["reason"] == "BEFORE_EVENTS_UNSUPPORTED"
+
+
+@pytest.mark.asyncio
+async def test_unsubscribe_requires_ownership(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_registry":
+            return {
+                "result": {
+                    "ok": True,
+                    "entries": [
+                        {"key": "demo", "signal": "s", "owner": "player:Other", "hits": 1}
+                    ],
+                }
+            }
+        return {"result": {"ok": True, "key": "demo", "removed": True}}
+
+    bridge.handler = handler
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path)
+
+    outcome = await gateway.unsubscribe(uuid4(), "Admin", key="demo")
+
+    assert outcome.status is DynamicCodeStatus.REJECTED
+    assert outcome.reason == "NOT_FOUND"
+    assert [call[1] for call in bridge.calls] == ["eval_registry"]
+    [line] = _audit(audit_path)
+    assert line["kind"] == "unsubscribe"
+    assert line["reason"] == "NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_unsubscribe_removes_an_owned_entry(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_registry":
+            return {
+                "result": {
+                    "ok": True,
+                    "entries": [
+                        {"key": "demo", "signal": "s", "owner": "player:Admin", "hits": 1}
+                    ],
+                }
+            }
+        return {"result": {"ok": True, "key": "demo", "removed": True}}
+
+    bridge.handler = handler
+    gateway = _gateway(bridge, tmp_path)
+
+    outcome = await gateway.unsubscribe(uuid4(), "Admin", key="demo")
+
+    assert outcome.status is DynamicCodeStatus.EXECUTED
+    assert outcome.data == {"key": "demo", "removed": True}
+    assert [call[1] for call in bridge.calls] == [
+        "eval_registry",
+        "eval_unsubscribe",
+    ]
+    assert bridge.calls[1][2] == {"key": "demo", "owner": "player:Admin"}
+
+
+@pytest.mark.asyncio
+async def test_another_admin_cannot_unsubscribe_someone_elses_key(
+    tmp_path: Path,
+) -> None:
+    bridge = FakeBridge()
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_registry":
+            return {
+                "result": {
+                    "ok": True,
+                    "entries": [
+                        {
+                            "key": "demo",
+                            "signal": "s",
+                            "owner": "player:Admin",
+                            "hits": 1,
+                        }
+                    ],
+                }
+            }
+        return {"result": {"ok": True, "key": "demo", "removed": True}}
+
+    bridge.handler = handler
+    settings = Settings.model_validate(
+        {
+            "auth": {"admins": ["Admin", "Bob"]},
+            "agent": {
+                "dynamic_js": {
+                    "enabled": True,
+                    "guards_file": str(GUARDS_FILE),
+                    "audit_file": str(audit_path),
+                }
+            },
+        }
+    )
+    gateway = V2DynamicCodeGateway(bridge, settings)
+
+    outcome = await gateway.unsubscribe(uuid4(), "Bob", key="demo")
+
+    assert outcome.status is DynamicCodeStatus.REJECTED
+    assert outcome.reason == "NOT_FOUND"
+    assert [call[1] for call in bridge.calls] == ["eval_registry"]
+    [line] = _audit(audit_path)
+    assert line["kind"] == "unsubscribe"
+    assert line["reason"] == "NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_list_subscriptions_filters_by_owner(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "result": {
+                "ok": True,
+                "size": 2,
+                "entries": [
+                    {"key": "mine", "signal": "s1", "owner": "player:Admin", "hits": 2},
+                    {"key": "theirs", "signal": "s2", "owner": "player:Other", "hits": 4},
+                ],
+            }
+        }
+
+    bridge.handler = handler
+    gateway = _gateway(bridge, tmp_path)
+    connection_id = uuid4()
+
+    outcome = await gateway.list_subscriptions(connection_id, "Admin")
+
+    assert outcome.status is DynamicCodeStatus.EXECUTED
+    assert outcome.data == {
+        "size": 1,
+        "entries": [
+            {"key": "mine", "signal": "s1", "owner": "player:Admin", "hits": 2}
+        ],
+    }
+    assert bridge.calls[0][1] == "eval_registry"
+
+
+@pytest.mark.asyncio
+async def test_outer_deadline_returns_unknown_and_cancels_by_correlation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_execute":
+            await asyncio.sleep(0.05)
+            raise RequestTimeoutError("p.epoch.42")
+        return {"result": {"ok": True, "cancelled": True}}
+
+    bridge.handler = handler
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path)
+    monkeypatch.setattr(gateway, "_deadline_seconds", lambda: 0.01)
+
+    outcome = await gateway.execute(uuid4(), "Admin", code="return 1", mode="function")
+
+    assert outcome.status is DynamicCodeStatus.UNKNOWN
+    assert outcome.reason == "TIMEOUT"
+
+    await asyncio.sleep(0.15)
+    execution_id = bridge.calls[0][2]["request_id"]
+    cancels = [call for call in bridge.calls if call[1] == "eval_cancel"]
+    assert cancels, bridge.calls
+    assert cancels[0][2] == {"id": execution_id, "request_id": execution_id}
+    kinds = [line["kind"] for line in _audit(audit_path)]
+    assert set(kinds) == {"execute", "cancel"}
+
+
+@pytest.mark.asyncio
+async def test_tool_cancellation_sends_an_immediate_targeted_cancel(
+    tmp_path: Path,
+) -> None:
+    bridge = FakeBridge()
+    release = asyncio.Event()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_execute":
+            await release.wait()
+            return {"result": {"ok": True}}
+        return {"result": {"ok": True, "cancelled": True}}
+
+    bridge.handler = handler
+    gateway = _gateway(bridge, tmp_path)
+
+    run = asyncio.create_task(
+        gateway.execute(uuid4(), "Admin", code="return 1", mode="function")
+    )
+    for _ in range(100):
+        if bridge.calls:
+            break
+        await asyncio.sleep(0.001)
+    execution_id = bridge.calls[0][2]["request_id"]
+
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+
+    for _ in range(100):
+        if any(call[1] == "eval_cancel" for call in bridge.calls):
+            break
+        await asyncio.sleep(0.001)
+
+    cancel = next(call for call in bridge.calls if call[1] == "eval_cancel")
+    assert cancel[2] == {"id": execution_id, "request_id": execution_id}
+
+    release.set()
+    await asyncio.sleep(0.01)
+
+
+# ---------------------------------------------------------------------------
+# host.command.request (ctx.cmd reverse channel)
+# ---------------------------------------------------------------------------
+
+
+class FakeJWT:
+    def restore(self, player_name: str) -> None:
+        return None
+
+    def verify(self, player_name: str, token: str) -> bool:
+        return False
+
+    def refresh(self, player_name: str) -> None:
+        return None
+
+
+class FakeWorld:
+    def __init__(self, outcome: CommandOutcome | None = None) -> None:
+        self.calls: list[dict[str, object]] = []
+        self.outcome = outcome or CommandOutcome(
+            status=CommandStatus.OK,
+            executor=CommandExecutor.ADDON,
+            command="say hi",
+            output="hi",
+            success_count=1,
+        )
+
+    async def run_command(
+        self, connection_id: Any, player_name: str, *, command: str, executor: Any
+    ) -> CommandOutcome:
+        self.calls.append(
+            {
+                "connection_id": connection_id,
+                "player_name": player_name,
+                "command": command,
+                "executor": executor,
+            }
+        )
+        return self.outcome
+
+
+def _command_business(
+    settings: Settings,
+    sessions: HostSessionStore,
+    world: FakeWorld,
+) -> HostBusiness:
+    return HostBusiness(
+        registry=SimpleNamespace(register=lambda *args, **kwargs: None),  # type: ignore[arg-type]
+        streams=SimpleNamespace(register=lambda *args, **kwargs: None),  # type: ignore[arg-type]
+        manager=None,
+        sessions=sessions,
+        buses=EventBusRegistry(),
+        agent_app=SimpleNamespace(),
+        settings=settings,
+        jwt_handler=FakeJWT(),  # type: ignore[arg-type]
+        flow=build_gateway_settings(settings).flow,
+        world=world,
+    )
+
+
+def _command_settings() -> Settings:
+    return Settings.model_validate({"auth": {"admins": ["Admin"]}})
+
+
+@pytest.mark.asyncio
+async def test_host_command_request_runs_for_an_authenticated_admin() -> None:
+    settings = _command_settings()
+    sessions = HostSessionStore()
+    connection_id = uuid4()
+    sessions.create(connection_id)
+    sessions.player(connection_id, "Admin").authenticated = True
+    world = FakeWorld()
+    business = _command_business(settings, sessions, world)
+    context = CapabilityContext(connection_id=str(connection_id))
+
+    result = await business._handle_command_request(  # noqa: SLF001
+        "host.command.request",
+        {"command": "say hi", "player": "Admin"},
+        context,
+    )
+
+    assert result == {"ok": True, "output": "hi", "success_count": 1}
+    assert world.calls == [
+        {
+            "connection_id": connection_id,
+            "player_name": "Admin",
+            "command": "say hi",
+            "executor": CommandExecutor.ADDON,
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_host_command_request_rejects_non_admin() -> None:
+    settings = _command_settings()
+    sessions = HostSessionStore()
+    connection_id = uuid4()
+    sessions.create(connection_id)
+    sessions.player(connection_id, "Bob").authenticated = True
+    world = FakeWorld()
+    business = _command_business(settings, sessions, world)
+    context = CapabilityContext(connection_id=str(connection_id))
+
+    result = await business._handle_command_request(  # noqa: SLF001
+        "host.command.request",
+        {"command": "say hi", "player": "Bob"},
+        context,
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "FORBIDDEN"
+    assert world.calls == []
+
+
+@pytest.mark.asyncio
+async def test_host_command_request_rejects_an_unknown_identity() -> None:
+    settings = _command_settings()
+    sessions = HostSessionStore()
+    connection_id = uuid4()
+    sessions.create(connection_id)
+    sessions.player(connection_id, "Admin").authenticated = True
+    world = FakeWorld()
+    business = _command_business(settings, sessions, world)
+    context = CapabilityContext(connection_id=str(connection_id))
+
+    result = await business._handle_command_request(  # noqa: SLF001
+        "host.command.request",
+        {"command": "say hi", "player": "Mallory"},
+        context,
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "UNAUTHORIZED"
+    assert world.calls == []
+
+
+@pytest.mark.asyncio
+async def test_host_command_request_applies_the_denylist_before_the_world() -> None:
+    settings = _command_settings()
+    sessions = HostSessionStore()
+    connection_id = uuid4()
+    sessions.create(connection_id)
+    sessions.player(connection_id, "Admin").authenticated = True
+    world = FakeWorld()
+    business = _command_business(settings, sessions, world)
+    context = CapabilityContext(connection_id=str(connection_id))
+
+    result = await business._handle_command_request(  # noqa: SLF001
+        "host.command.request",
+        {"command": "execute as @a run op @s", "player": "Admin"},
+        context,
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "COMMAND_DENIED"
+    assert "op" in str(result["message"])
+    assert world.calls == []
+
+
+@pytest.mark.asyncio
+async def test_host_command_request_reports_an_unbound_world() -> None:
+    settings = _command_settings()
+    sessions = HostSessionStore()
+    connection_id = uuid4()
+    sessions.create(connection_id)
+    sessions.player(connection_id, "Admin").authenticated = True
+    business = HostBusiness(
+        registry=SimpleNamespace(register=lambda *args, **kwargs: None),  # type: ignore[arg-type]
+        streams=SimpleNamespace(register=lambda *args, **kwargs: None),  # type: ignore[arg-type]
+        manager=None,
+        sessions=sessions,
+        buses=EventBusRegistry(),
+        agent_app=SimpleNamespace(),
+        settings=settings,
+        jwt_handler=FakeJWT(),  # type: ignore[arg-type]
+        flow=build_gateway_settings(settings).flow,
+    )
+    context = CapabilityContext(connection_id=str(connection_id))
+
+    result = await business._handle_command_request(  # noqa: SLF001
+        "host.command.request",
+        {"command": "say hi", "player": "Admin"},
+        context,
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "UNAVAILABLE"
+
+
+# ---------------------------------------------------------------------------
+# Startup validation (independent of the enabled switch)
+# ---------------------------------------------------------------------------
+
+
+def test_gateway_requires_the_guards_file_even_when_disabled(tmp_path: Path) -> None:
+    settings = Settings.model_validate(
+        {
+            "agent": {
+                "dynamic_js": {
+                    "enabled": False,
+                    "guards_file": str(tmp_path / "missing-guards.json"),
+                    "audit_file": str(tmp_path / "audit.jsonl"),
+                }
+            }
+        }
+    )
+
+    with pytest.raises(GuardRulesError, match="missing-guards.json"):
+        V2DynamicCodeGateway(FakeBridge(), settings)
+
+
+def test_gateway_rejects_a_malformed_guards_file_even_when_disabled(
+    tmp_path: Path,
+) -> None:
+    broken = tmp_path / "guards.json"
+    broken.write_text("{not json", encoding="utf-8")
+    settings = Settings.model_validate(
+        {
+            "agent": {
+                "dynamic_js": {
+                    "enabled": False,
+                    "guards_file": str(broken),
+                    "audit_file": str(tmp_path / "audit.jsonl"),
+                }
+            }
+        }
+    )
+
+    with pytest.raises(GuardRulesError, match="valid JSON"):
+        V2DynamicCodeGateway(FakeBridge(), settings)
+
+
+def test_gateway_requires_the_audit_parent_even_when_disabled(
+    tmp_path: Path,
+) -> None:
+    settings = Settings.model_validate(
+        {
+            "agent": {
+                "dynamic_js": {
+                    "enabled": False,
+                    "guards_file": str(GUARDS_FILE),
+                    "audit_file": str(tmp_path / "missing" / "audit.jsonl"),
+                }
+            }
+        }
+    )
+
+    with pytest.raises(ValueError, match="parent directory"):
+        V2DynamicCodeGateway(FakeBridge(), settings)

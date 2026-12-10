@@ -29,9 +29,11 @@ from mcbe_ws_sdk import (
 
 from config.logging import get_logger
 from config.settings import Settings
+from services.agent.command_policy import find_denied_command
+from services.agent.contracts import CommandExecutor, CommandStatus, WorldGateway
 from services.agent.events import EventSink
 from services.auth.jwt_handler import JWTHandler
-from services.gateway.auth import ensure_authenticated
+from services.gateway.auth import ensure_authenticated, is_admin
 from services.gateway.broadcast import (
     BroadcastPolicy,
     BroadcastSink,
@@ -57,9 +59,19 @@ _SESSION_CHANGE_ACTIONS = frozenset({"new", "clear", "resume"})
 _EVENTS_KEEPALIVE_SECONDS = 10.0
 _EVENTS_KEEPALIVE_ITEM: dict[str, object] = {"type": "heartbeat"}
 
+# ``ctx.cmd`` runs while the Addon capability is still on the stack; bound the
+# nested request so a stuck world command cannot pin the eval response forever.
+_COMMAND_REQUEST_TIMEOUT_SECONDS = 5.0
+
 
 def _error(code: str, message: str) -> dict[str, object]:
     return {"ok": False, "error": {"code": code, "message": message}}
+
+
+def _command_failure(reason: str, message: str) -> dict[str, object]:
+    """``ctx.cmd`` expects ``{ok, reason, message}`` instead of an error object."""
+
+    return {"ok": False, "reason": reason, "message": message}
 
 
 def _connection_id(context: CapabilityContext) -> UUID | None:
@@ -96,6 +108,7 @@ class HostBusiness:
         flow: FlowControlSettings,
         broadcast_policy: BroadcastPolicy | None = None,
         log_raw: bool = False,
+        world: WorldGateway | None = None,
     ) -> None:
         self._registry = registry
         self._streams = streams
@@ -108,11 +121,18 @@ class HostBusiness:
         self._flow = flow
         self._broadcast = broadcast_policy
         self._log_raw = log_raw
+        # The SDK world gateway is created after ``McbeServer``; bind it later
+        # instead of duplicating world-command handling here.
+        self._world = world
+
+    def bind_world(self, world: WorldGateway) -> None:
+        self._world = world
 
     def register(self) -> None:
         """Register capabilities and the ``host.events`` stream."""
         self._registry.register("host.chat.submit", self._handle_chat_submit)
         self._registry.register("host.session.request", self._handle_session_request)
+        self._registry.register("host.command.request", self._handle_command_request)
         self._streams.register("host.events", self._handle_events_stream)
 
     # -- capabilities ---------------------------------------------------------
@@ -269,6 +289,98 @@ class HostBusiness:
         if isinstance(title, str) and title:
             event["title"] = title
         return event
+
+    async def _handle_command_request(
+        self,
+        _name: str,
+        payload: Mapping[str, Any],
+        context: CapabilityContext,
+    ) -> dict[str, Any]:
+        """Serve ``ctx.cmd`` from the dynamic-JS executor.
+
+        The request only runs for an already-authenticated administrator whose
+        runtime belongs to this connection.  The host applies the same command
+        denylist as ``run_command``; denial returns a structured error and never
+        reaches the addon.
+        """
+
+        connection_id = _connection_id(context)
+        if connection_id is None:
+            return _command_failure("INVALID_CONNECTION", "connection id is missing")
+
+        command = _text(payload, "command")
+        player_name = _text(payload, "player")
+        if not command:
+            return _command_failure("INVALID_PARAMS", "command is required")
+        if not player_name:
+            return _command_failure("INVALID_PLAYER", "player is required")
+
+        runtime = self._sessions.get(connection_id)
+        if runtime is None:
+            return _command_failure(
+                "UNKNOWN_CONNECTION", "connection is not registered"
+            )
+        player = runtime.players.get(player_name)
+        if player is None:
+            # Never materialise an identity from an untrusted payload.
+            return _command_failure(
+                "UNAUTHORIZED", "player is not authenticated on this connection"
+            )
+        if not ensure_authenticated(
+            settings=self._settings,
+            jwt_handler=self._jwt,
+            runtime=player,
+            player_name=player_name,
+        ):
+            return _command_failure(
+                "UNAUTHORIZED", "player is not authenticated on this connection"
+            )
+        if not is_admin(self._settings, player_name):
+            return _command_failure("FORBIDDEN", "administrator role required")
+
+        denied = find_denied_command(
+            command, self._settings.agent.command_denylist
+        )
+        if denied is not None:
+            return _command_failure(
+                "COMMAND_DENIED",
+                f"命令 {denied} 被宿主策略拒绝，未执行。",
+            )
+
+        world = self._world
+        if world is None:
+            return _command_failure("UNAVAILABLE", "世界能力尚未就绪")
+        try:
+            async with asyncio.timeout(_COMMAND_REQUEST_TIMEOUT_SECONDS):
+                outcome = await world.run_command(
+                    connection_id,
+                    player_name,
+                    command=command,
+                    executor=CommandExecutor.ADDON,
+                )
+        except TimeoutError:
+            return _command_failure("TIMEOUT", "命令请求超时，未重试。")
+        except Exception as exc:  # noqa: BLE001 - nested request is best effort
+            logger.warning(
+                "host_command_request_failed",
+                connection_id=str(connection_id),
+                player_name=player_name,
+                error_type=type(exc).__name__,
+            )
+            return _command_failure(
+                "FAILED", f"命令请求异常（{type(exc).__name__}）。"
+            )
+
+        ok = outcome.status is CommandStatus.OK
+        result: dict[str, object] = {
+            "ok": ok,
+            "output": outcome.output,
+            "success_count": outcome.success_count,
+        }
+        if not ok:
+            result["reason"] = outcome.status.value
+            result["message"] = outcome.message
+        return result
 
     # -- stream ---------------------------------------------------------------
 

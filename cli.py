@@ -19,12 +19,18 @@ from _version import __version__
 from config.logging import get_logger, setup_logging
 from config.settings import CONFIG_FILE, DOTENV_FILE, Settings, get_settings, load_settings
 from services.agent.application import AgentApplication
-from services.agent.contracts import SnapshotBinding, WorldBinding
+from services.agent.contracts import (
+    DynamicCodeBinding,
+    SnapshotBinding,
+    WorldBinding,
+)
+from services.agent.dynamic_js.guards import GuardRulesError
 from services.agent.prompts import PromptConfigurationError
 from services.agent.tools import ToolConfigurationError, ToolManager
 from services.agent.wiki import HttpWikiGateway
 from services.auth.jwt_handler import JWTHandler
 from services.gateway.broadcast import BroadcastPolicy
+from services.gateway.dynamic_code import DynamicJsConfigurationError
 from services.gateway.server import HostGatewayServer
 
 logger = get_logger(__name__)
@@ -46,12 +52,14 @@ class Application:
         self.jwt_handler = JWTHandler(self.settings)
         self.snapshot_binding = SnapshotBinding()
         self.world_binding = WorldBinding()
+        self.dynamic_code_binding = DynamicCodeBinding()
         self.wiki = HttpWikiGateway(self.settings)
         self.agent_app = AgentApplication(
             self.settings,
             self.snapshot_binding,
             world=self.world_binding,
             wiki=self.wiki,
+            dynamic_code=self.dynamic_code_binding,
         )
         self.ws_server = HostGatewayServer(
             self.settings,
@@ -59,6 +67,7 @@ class Application:
             self.agent_app,
             self.snapshot_binding,
             self.world_binding,
+            self.dynamic_code_binding,
         )
         self._shutdown_event = asyncio.Event()
 
@@ -73,6 +82,14 @@ class Application:
         )
         await self.agent_app.start()
         await self.ws_server.start()
+        if self.settings.agent.dynamic_js.enabled:
+            logger.warning(
+                "dynamic_js_enabled",
+                message=(
+                    "管理员动态 JS 执行已启用 - 代码与附加包同权限，"
+                    "无法沙箱隔离；仅限可信管理员使用！"
+                ),
+            )
         logger.info("application_started")
         await self._shutdown_event.wait()
 
@@ -202,6 +219,25 @@ def _echo_weak_jwt_secret(settings: Settings) -> None:
     click.echo("   更换密钥后，已登录玩家需要重新 #登录。", err=True)
 
 
+def _echo_dynamic_js_warning(settings: Settings) -> None:
+    """Enabled dynamic-JS execution is an explicit administrator risk gate."""
+
+    dynamic_js = settings.agent.dynamic_js
+    if not dynamic_js.enabled:
+        return
+    click.echo(
+        "⚠️  动态 JS 执行已启用：管理员可让 Agent 在世界中执行任意 "
+        "@minecraft/server 代码，权限与附加包相同，无法沙箱隔离。",
+        err=True,
+    )
+    click.echo(
+        f"   上限: 代码 {dynamic_js.max_code_bytes} 字节 / "
+        f"超时 {dynamic_js.timeout_ms} ms / 订阅 {dynamic_js.max_subscriptions}；"
+        f"审计写入 {dynamic_js.audit_file}。",
+        err=True,
+    )
+
+
 def _start_audit_viewer(settings: Settings, *, port: int = 8765) -> tuple[Any, Any]:
     """随 Host 启动本地审计前端；返回 ``(server, store)`` 供退出时关闭。"""
 
@@ -287,6 +323,7 @@ def serve(
 
     _echo_missing_provider_keys(settings)
     _echo_weak_jwt_secret(settings)
+    _echo_dynamic_js_warning(settings)
 
     os.environ.setdefault("LOG_LEVEL", settings.logging.level)
     setup_logging(
@@ -312,6 +349,9 @@ def serve(
         raise SystemExit(1) from exc
     except ToolConfigurationError as exc:
         click.echo(f"❌ 工具配置错误: {exc}", err=True)
+        raise SystemExit(1) from exc
+    except (GuardRulesError, DynamicJsConfigurationError) as exc:
+        click.echo(f"❌ 动态 JS 配置错误: {exc}", err=True)
         raise SystemExit(1) from exc
     except KeyboardInterrupt:
         click.echo("\n已停止。")
@@ -373,6 +413,34 @@ def info() -> None:
     disabled = ", ".join(tools.disabled_names())
     click.echo(f"启用工具: {enabled or '无'}")
     click.echo(f"未启用工具: {disabled or '无'}")
+    dynamic_js = settings.agent.dynamic_js
+    dynamic_tool_names = {
+        "execute_js",
+        "subscribe_js",
+        "unsubscribe_js",
+        "list_js_subscriptions",
+    }
+    dynamic_enabled = [
+        spec.name for spec in tools.enabled if spec.name in dynamic_tool_names
+    ]
+    click.echo(
+        f"动态 JS 执行: {'已启用 ⚠️' if dynamic_js.enabled else '未启用'}"
+    )
+    click.echo(
+        f"  上限: 代码={dynamic_js.max_code_bytes} 字节"
+        f" / 超时={dynamic_js.timeout_ms} ms"
+        f" / 订阅={dynamic_js.max_subscriptions}"
+    )
+    click.echo(f"  准入规则: {dynamic_js.guards_file}")
+    click.echo(f"  审计文件: {dynamic_js.audit_file}")
+    click.echo(
+        "  命令通道: "
+        + ("允许（经 host.command.request denylist）" if dynamic_js.allow_commands else "关闭")
+    )
+    click.echo(
+        "  动态 JS 工具: "
+        + ("、".join(dynamic_enabled) if dynamic_enabled else "未启用")
+    )
     compaction = settings.agent.compaction
     click.echo(
         f"上下文压缩: {'开启' if compaction.enabled else '关闭'}"
