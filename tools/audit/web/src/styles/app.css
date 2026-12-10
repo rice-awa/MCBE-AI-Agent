@@ -370,6 +370,18 @@
   background: var(--brand-soft);
 }
 
+/* 第二行：会话总计。与状态 chips 留一点呼吸，标签 chip 用结构色而不是语义色。 */
+.audit-chips--stats {
+  margin-top: 4px;
+}
+
+.audit-chip--lead {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+  font-weight: 600;
+}
+
 .audit-head-actions {
   margin-left: auto;
   display: flex;

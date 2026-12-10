@@ -1,5 +1,6 @@
 import { memo } from "react";
 import { fmtClock, fmtTokens, TURN_STATUS_LABEL } from "../../format";
+import { turnStats } from "../../stats";
 import type { TrajectoryTurn } from "../../types";
 import { Duration, StatusDot } from "../atoms";
 
@@ -18,6 +19,7 @@ interface TurnHeaderProps {
  * 整行可点，切换折叠；折叠箭头瞬时旋转，不做动画。
  */
 function TurnHeaderImpl({ turn, turnNo, stepCount, collapsed, onToggle }: TurnHeaderProps) {
+  const stats = turnStats(turn);
   const tokens = turn.input_tokens + turn.output_tokens;
   return (
     <button
@@ -46,10 +48,14 @@ function TurnHeaderImpl({ turn, turnNo, stepCount, collapsed, onToggle }: TurnHe
         <span className="audit-turn-head__sep">·</span>
         {/* 运行中 duration_ms 为 null → `—`，不伪造递增耗时 */}
         <Duration ms={turn.duration_ms} />
+        <span className="audit-turn-head__sep">·</span>
+        <span title="本轮的只读世界 / 命令工具调用次数">{stats.toolCalls} 工具</span>
         {tokens > 0 ? (
           <>
             <span className="audit-turn-head__sep">·</span>
-            <span>{fmtTokens(tokens)} tok</span>
+            <span title={`输入 ${turn.input_tokens} / 输出 ${turn.output_tokens} token`}>
+              {fmtTokens(turn.input_tokens)}/{fmtTokens(turn.output_tokens)} tok
+            </span>
           </>
         ) : null}
         <span className="audit-turn-head__sep">·</span>
