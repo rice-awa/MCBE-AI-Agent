@@ -63,6 +63,8 @@ from services.agent.skills import build_skills, load_skill_catalog
 from services.agent.steering import SteerInbox
 from services.agent.tools import TOOL_REGISTRY, AgentDeps, ToolManager
 from services.agent.wiki import UnavailableWikiGateway
+from services.agent.workspace import WorkspaceRuntime, build_workspace
+from services.gateway.auth import is_admin
 
 logger = get_logger(__name__)
 
@@ -117,8 +119,15 @@ class AgentApplication:
         instructions = load_system_prompt(settings.agent.system_prompt_file)
         note = self._tools.disabled_prompt_note()
         self._instructions = f"{instructions}\n\n{note}" if note else instructions
+        # 工作区关闭时返回 None：不建目录、不构造 FileSystem、也不挂 workspace。
+        self._workspace: WorkspaceRuntime | None = build_workspace(settings)
         self._agent = build_agent(
-            settings, instructions=self._instructions, tools=self._tools
+            settings,
+            instructions=self._instructions,
+            tools=self._tools,
+            capabilities=(
+                self._workspace.capabilities() if self._workspace else ()
+            ),
         )
         # MCP 与 Skills 在 start() 中探测/解析后重建 Agent；__init__ 的 Agent 保持
         # 纯本地工具，离线测试与未 start 的构造路径不会发起任何网络请求。
@@ -147,6 +156,9 @@ class AgentApplication:
     # -- 生命周期 ---------------------------------------------------------
     async def start(self) -> None:
         await asyncio.to_thread(self._store.ensure_root)
+        if self._workspace is not None:
+            # 目录创建失败让 ``serve`` 在监听前退出（WorkspaceConfigurationError）。
+            await asyncio.to_thread(self._workspace.ensure_root)
         # Skill 解析失败（缺 description、YAML 非法、目录缺失）属于部署错误，在监听
         # 之前直接向上抛；MCP 探测失败只跳过对应 server，不阻塞聊天。
         skills = build_skills()
@@ -156,12 +168,15 @@ class AgentApplication:
             self._settings.agent.mcp,
             local_tool_names={spec.name for spec in TOOL_REGISTRY},
         )
+        capabilities = [skills]
+        if self._workspace is not None:
+            capabilities.extend(self._workspace.capabilities())
         self._agent = build_agent(
             self._settings,
             instructions=self._instructions,
             tools=self._tools,
             toolsets=self._mcp.toolsets,
-            capabilities=[skills],
+            capabilities=capabilities,
         )
 
     def mcp_status(self) -> tuple[McpServerStatus, ...]:
@@ -172,6 +187,8 @@ class AgentApplication:
 
     async def shutdown(self) -> None:
         self._shutdown = True
+        if self._workspace is not None:
+            await self._workspace.lock.clear()
         tasks = [task for bucket in list(self._tasks.values()) for task in bucket]
         for task in tasks:
             task.cancel()
@@ -487,6 +504,10 @@ class AgentApplication:
                         ),
                         reminder_text=reminder_text,
                         steering=steer_inbox,
+                        is_admin=is_admin(self._settings, player_name),
+                        workspace_lock=(
+                            self._workspace.lock if self._workspace else None
+                        ),
                     ),
                     settings=self._settings,
                     sink=capture_sink,
@@ -496,6 +517,9 @@ class AgentApplication:
                     provider_name=provider_label,
                     # 步骤级审计：审计关闭时是 None，Agent 事件循环直接跳过。
                     audit=step_event_recorder(response_id),
+                    workspace=(
+                        self._workspace.backend if self._workspace else None
+                    ),
                 )
 
                 # run 已结束：立即注销 inbox，让落盘/收尾窗口内到达的消息走普通
@@ -1167,6 +1191,10 @@ class AgentApplication:
 
         for key in player_keys:
             self._purge_player(key)
+        if self._workspace is not None:
+            # 断线只释放该玩家自己持有的锁，不动其他玩家的锁。
+            for key in player_keys:
+                await self._workspace.lock.release(key[1])
 
     async def cancel_player(self, connection_id: UUID, player_name: str) -> None:
         player = (player_name or "").strip()
@@ -1181,6 +1209,9 @@ class AgentApplication:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._purge_player(player_key)
+        if self._workspace is not None:
+            # 会话切换 / 取消也会离开当前会话语境：只释放该玩家自己的锁。
+            await self._workspace.lock.release(player)
 
     def request_stop(self, connection_id: UUID, player_name: str) -> bool:
         """取消该玩家在本连接上排队/运行中的轮次，立即返回是否确有轮次。

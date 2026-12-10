@@ -32,6 +32,9 @@ EXPECTED_ORDER = [
     "subscribe_js",
     "unsubscribe_js",
     "list_js_subscriptions",
+    "workspace_lock",
+    "workspace_unlock",
+    "workspace_status",
 ]
 DYNAMIC_JS_TOOLS = {
     "execute_js",
@@ -39,7 +42,19 @@ DYNAMIC_JS_TOOLS = {
     "unsubscribe_js",
     "list_js_subscriptions",
 }
-BASE_TOOLS = [name for name in EXPECTED_ORDER if name not in DYNAMIC_JS_TOOLS]
+WORKSPACE_TOOLS = {
+    "workspace_lock",
+    "workspace_unlock",
+    "workspace_status",
+}
+FORCED_DISABLED_BY_DEFAULT = tuple(
+    name for name in EXPECTED_ORDER if name in DYNAMIC_JS_TOOLS | WORKSPACE_TOOLS
+)
+BASE_TOOLS = [
+    name
+    for name in EXPECTED_ORDER
+    if name not in DYNAMIC_JS_TOOLS and name not in WORKSPACE_TOOLS
+]
 
 
 def _manager(**overrides: object) -> ToolManager:
@@ -59,9 +74,7 @@ def test_default_config_registers_every_tool_in_registry_order() -> None:
     manager = _manager()
 
     assert _names(manager) == BASE_TOOLS
-    assert manager.disabled_names() == tuple(
-        name for name in EXPECTED_ORDER if name in DYNAMIC_JS_TOOLS
-    )
+    assert manager.disabled_names() == FORCED_DISABLED_BY_DEFAULT
     assert "本次未启用以下工具" in manager.disabled_prompt_note()
 
 
@@ -73,14 +86,12 @@ def test_disabled_tools_removes_named_tools() -> None:
     ]
     assert manager.disabled_names() == (
         "run_command",
-        "execute_js",
-        "subscribe_js",
-        "unsubscribe_js",
-        "list_js_subscriptions",
+        *FORCED_DISABLED_BY_DEFAULT,
     )
     assert manager.disabled_prompt_note() == (
         "本次未启用以下工具：run_command、execute_js、subscribe_js、"
-        "unsubscribe_js、list_js_subscriptions。不要尝试调用，也不要声称已经调用；"
+        "unsubscribe_js、list_js_subscriptions、workspace_lock、"
+        "workspace_unlock、workspace_status。不要尝试调用，也不要声称已经调用；"
         "需要它们才能回答时，直接说明这些工具未启用。"
     )
 
@@ -164,10 +175,14 @@ def test_disabled_prompt_note_lists_every_disabled_tool() -> None:
         "subscribe_js",
         "unsubscribe_js",
         "list_js_subscriptions",
+        "workspace_lock",
+        "workspace_unlock",
+        "workspace_status",
     )
     assert (
         "本次未启用以下工具：run_command、wiki_get_page、execute_js、"
-        "subscribe_js、unsubscribe_js、list_js_subscriptions。"
+        "subscribe_js、unsubscribe_js、list_js_subscriptions、workspace_lock、"
+        "workspace_unlock、workspace_status。"
     ) in manager.disabled_prompt_note()
 
 
@@ -199,3 +214,29 @@ def test_dynamic_js_enabled_registers_tools(tmp_path: Path) -> None:
     assert _names(manager) == [
         name for name in EXPECTED_ORDER if name in DYNAMIC_JS_TOOLS
     ]
+
+
+def test_workspace_disabled_forces_lock_tools_off() -> None:
+    with capture_logs() as logs:
+        manager = _manager(
+            enabled_tools=["wiki_search", "workspace_lock"],
+        )
+
+    assert _names(manager) == ["wiki_search"]
+    assert "workspace_lock" in manager.disabled_names()
+    assert any(
+        entry.get("event") == "workspace_tools_forced_disabled"
+        for entry in logs
+    )
+
+
+def test_workspace_enabled_registers_lock_tools(tmp_path: Path) -> None:
+    manager = _manager(
+        enabled_tools=sorted(WORKSPACE_TOOLS),
+        workspace={"enabled": True, "root_dir": str(tmp_path / "ws")},
+    )
+
+    assert _names(manager) == [
+        name for name in EXPECTED_ORDER if name in WORKSPACE_TOOLS
+    ]
+    assert "workspace_lock" not in manager.disabled_names()

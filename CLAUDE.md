@@ -85,16 +85,20 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 ## Agent 约束
 
 - 工具定义集中在 `services/agent/tools/` 包（`deps.py` / `world.py` / `command.py` /
-  `wiki.py` / `dynamic_js.py`），由 `services/agent/tools/manager.py` 的 `ToolManager` 统一注册；
+  `wiki.py` / `dynamic_js.py` / `workspace.py`），由 `services/agent/tools/manager.py` 的
+  `ToolManager` 统一注册；
   `agent_core.py` 的 `build_agent` 只从管理器取得工具列表，不再维护硬编码列表。新增工具 =
   在包内加模块 + 在 `TOOL_REGISTRY` 登记一行（工具名必须等于函数名）。当前工具：只读世界
   工具 `get_player_snapshot`、`get_look_block`、`get_inventory_snapshot`、`find_entities`，
   命令工具 `run_command`（`server` / `addon` 两种执行通道），`wiki_search` /
-  `wiki_get_page`，以及默认关闭的管理员动态 JS 工具 `execute_js` / `subscribe_js` /
-  `unsubscribe_js` / `list_js_subscriptions`。新增只读能力直接扩展；写入、Shell、SubAgent、
-  Code Mode 等有副作用或高权限能力必须先设计审批、超时与失败语义，不能作为普通工具直接
-  暴露。动态 JS 是唯一的例外：默认关闭、仅管理员可用、不设逐次审批，靠管理员门禁 +
-  准入 guards + `host.command.request` 的 denylist 控制。
+  `wiki_get_page`，默认关闭的管理员动态 JS 工具 `execute_js` / `subscribe_js` /
+  `unsubscribe_js` / `list_js_subscriptions`，以及默认关闭的世界级工作区写锁工具
+  `workspace_lock` / `workspace_unlock` / `workspace_status`。新增只读能力直接扩展；写入、
+  Shell、SubAgent、Code Mode 等有副作用或高权限能力必须先设计审批、超时与失败语义，不能
+  作为普通工具直接暴露。动态 JS 是唯一的例外：默认关闭、仅管理员可用、不设逐次审批，靠
+  管理员门禁 + 准入 guards + `host.command.request` 的 denylist 控制。工作区文件工具来自
+  Harness `FileSystem` capability，不经 `TOOL_REGISTRY`；同样仅管理员可见，写类工具受世界级
+  写锁约束。
 - MCP 是只读查询能力，不是聊天主链路：`services/agent/mcp.py` 用 pydantic-ai
   `MCPToolset` 逐 server 构造（HTTP streamable 或 stdio），启动时带超时探测，失败只跳过
   该 server 并记 warning；运行期连接失败降级为本轮无 MCP 工具，`AI 你好` 等聊天不受影响。
@@ -190,7 +194,9 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `services/agent/compaction.py` | 摘要式上下文压缩：惰性触发、尾部轮次保留、摘要落盘与失败降级 |
 | `services/agent/reminders.py` | `<system_remind>` 注入通道：去重 / 优先级 / 预算、渲染与持久化前剔除 |
 | `services/agent/error_feedback.py` | 上一轮失败/取消/超时的终态缓存与 `volatile` 提醒渲染 |
-| `services/agent/tools/` | 工具包：`deps.py`（`AgentDeps`）、`world.py`（四个只读世界工具）/ `command.py` / `wiki.py` / `dynamic_js.py`（工具实现）、`manager.py`（`ToolSpec` / `TOOL_REGISTRY` / `ToolManager`） |
+| `services/agent/tools/` | 工具包：`deps.py`（`AgentDeps`）、`world.py`（四个只读世界工具）/ `command.py` / `wiki.py` / `dynamic_js.py` / `workspace.py`（工具实现）、`manager.py`（`ToolSpec` / `TOOL_REGISTRY` / `ToolManager`） |
+| `services/agent/workspace.py` | 工作区：Harness `FileSystem` capability、管理员过滤、写锁门禁与根目录创建 |
+| `services/agent/workspace_lock.py` | 世界级工作区写锁：租约、获取/续期/释放/查询、断线清理 |
 | `services/agent/dynamic_js/guards.py` | 动态 JS 准入规则：共享规则文件加载与 Python tokenizer |
 | `services/agent/command_policy.py` | 宿主命令 denylist 解析与检查 |
 | `services/agent/wiki.py` | Wiki HTTP 客户端与不可用占位实现 |
@@ -310,6 +316,14 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
   `timeout_ms`（默认 3000）、`max_subscriptions`（默认 32）、`notify_risk`、`allow_commands`
   控制上限与行为。`grants` 只是审计标签，不是运行时隔离；非管理员在 Host 侧直接拒绝，
   不产生 bridge 请求；命令只能走 `ctx.cmd` → `host.command.request` 并复用 denylist。
+- `agent.workspace`：世界级工作区文件工具与写锁，默认 `enabled=false`。关闭时
+  `workspace_lock` / `workspace_unlock` / `workspace_status` 强制并入 disabled（优先于
+  `enabled_tools`），并且不构造 Harness `FileSystem`、不挂载 workspace、不创建工作区目录。
+  `root_dir`（默认 `data/workspaces/default`）是所有玩家共享的单根目录，多玩家隔离只是提示词
+  里的目录约定；`lock_lease_seconds`（默认 300）控制写锁租约；`max_read_lines` /
+  `max_read_chars` / `max_list_results` / `max_search_results` 透传给 `FileSystem`。文件工具
+  只对管理员可见（`dev_mode` 或 `auth.admins`），`write_file` / `edit_file` /
+  `create_directory` 未持锁时返回 `ToolFailed`。锁状态只在进程内，断线释放，重启清空。
 - `providers.<name>.vendor`：仅 `deepseek`，且只能用于 OpenAI 兼容协议。
 - `minecraft.command_tree`：层级命令树，节点 key 是稳定 ID，匹配只用 `aliases`；节点可带
   `type` / `children`。支持的 `type` 由 `config/settings.py` 的 `SUPPORTED_COMMAND_TYPES`

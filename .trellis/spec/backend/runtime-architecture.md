@@ -96,6 +96,22 @@ WebSocket 服务。
 命令策略在宿主工具层执行：`services/agent/command_policy.py` 读取
 `agent.command_denylist`，命中时不发送请求。SDK 与 Addon 不做命令过滤。
 
+## 工作区文件工具链路
+
+工作区关闭（默认）时 `AgentApplication` 不构造任何工作区对象。启用时：
+
+- `services/agent/workspace.py` 构造 Harness `FileSystem` capability 与
+  `WorkspaceAccessCapability`，并解析世界级单根目录；`AgentApplication.start()` 创建目录。
+- 每次 `run_agent` 通过 `workspace=LocalWorkspaceBackend(root)` 挂载同一个根目录；文件路径
+  规范化、越界拒绝、只读模式与体积上限全部由 Harness 负责，宿主不自造第二套路径校验。
+- `WorkspaceAccessCapability.get_wrapper_toolset` 包装本次运行已组装的工具集：
+  `get_tools` 对非管理员隐藏文件工具与三个锁工具；`call_tool` 对 `write_file` /
+  `edit_file` / `create_directory` 要求 `AgentDeps.workspace_lock` 由当前玩家持有，否则抛
+  `ToolFailed`。读类工具不加锁。
+- `AgentDeps.is_admin` 由 `services/gateway/auth.py:is_admin` 在每轮组装时计算；
+  `workspace_lock` 由 `AgentApplication` 持有并在 `cancel_player` / `cancel_connection` /
+  `shutdown` 释放（只释放该玩家自己的锁）。
+
 ## 动态 JS 链路
 
 `execute_js` / `subscribe_js` / `unsubscribe_js` / `list_js_subscriptions` 从

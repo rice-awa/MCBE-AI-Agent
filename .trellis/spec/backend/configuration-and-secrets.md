@@ -113,6 +113,19 @@
 - `grants` 只是审计标签，不是运行时隔离；非管理员在 Host 侧直接返回 `FORBIDDEN`，不产生
   bridge 请求。
 
+## Agent 工作区文件工具
+
+- `agent.workspace.enabled` 默认 `false`。关闭时不构造 Harness `FileSystem`、不挂载
+  workspace、不创建工作区目录，`workspace_lock` / `workspace_unlock` / `workspace_status`
+  强制并入 disabled（优先于 `enabled_tools`）。
+- `root_dir` 默认 `data/workspaces/default`，是**世界级单根目录**；所有玩家共享，多玩家
+  隔离只是提示词里的目录约定，不是 harness 沙箱。相对路径按当前工作目录解析，启动时
+  `mkdir(parents=True, exist_ok=True)`；创建失败 `serve` 在监听前退出。
+- `lock_lease_seconds` 默认 `300`；`max_read_lines` / `max_read_chars` /
+  `max_list_results` / `max_search_results` 透传给 `FileSystem`（默认沿用 Harness 值）。
+- 文件工具来自 capability，不在 `TOOL_REGISTRY`；只对管理员可见（`dev_mode` 或
+  `auth.admins`）。写锁状态只在进程内，断线与玩家离开释放，重启清空。
+
 ## 游戏内命令树与聊天触发
 
 `minecraft` 配置使用层级 `command_tree`，不再接受扁平 `commands`：

@@ -21,6 +21,11 @@ from services.agent.tools.dynamic_js import (
     unsubscribe_js,
 )
 from services.agent.tools.wiki import wiki_get_page, wiki_search
+from services.agent.tools.workspace import (
+    workspace_lock,
+    workspace_status,
+    workspace_unlock,
+)
 from services.agent.tools.world import (
     find_entities,
     get_inventory_snapshot,
@@ -73,12 +78,20 @@ TOOL_REGISTRY: tuple[ToolSpec, ...] = _build_registry(
     subscribe_js,
     unsubscribe_js,
     list_js_subscriptions,
+    workspace_lock,
+    workspace_unlock,
+    workspace_status,
 )
 
 # ``agent.dynamic_js.enabled=false`` 是安全开关：即使 ``enabled_tools`` 显式
 # 列出这些工具，也不注册它们。
 _DYNAMIC_JS_TOOL_NAMES = frozenset(
     {"execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions"}
+)
+
+# 同理：``agent.workspace.enabled=false`` 时锁工具必须不可见。
+_WORKSPACE_TOOL_NAMES = frozenset(
+    {"workspace_lock", "workspace_unlock", "workspace_status"}
 )
 
 
@@ -120,11 +133,11 @@ class ToolManager:
         enabled_names = _validate_names(
             "enabled_tools", config.enabled_tools, available
         )
-        forced_disabled = (
-            set()
-            if config.dynamic_js.enabled
-            else set(_DYNAMIC_JS_TOOL_NAMES)
-        )
+        forced_disabled: set[str] = set()
+        if not config.dynamic_js.enabled:
+            forced_disabled |= _DYNAMIC_JS_TOOL_NAMES
+        if not config.workspace.enabled:
+            forced_disabled |= _WORKSPACE_TOOL_NAMES
         if config.enabled_tools is not None:
             if disabled_names:
                 logger.warning(
@@ -133,12 +146,27 @@ class ToolManager:
                     disabled_tools=sorted(disabled_names),
                 )
             selected = enabled_names
-            forced_requested = forced_disabled & enabled_names
-            if forced_requested:
+            dynamic_requested = (
+                set()
+                if config.dynamic_js.enabled
+                else _DYNAMIC_JS_TOOL_NAMES & enabled_names
+            )
+            if dynamic_requested:
                 logger.warning(
                     "dynamic_js_tools_forced_disabled",
                     reason="agent.dynamic_js.enabled=false",
-                    tools=sorted(forced_requested),
+                    tools=sorted(dynamic_requested),
+                )
+            workspace_requested = (
+                set()
+                if config.workspace.enabled
+                else _WORKSPACE_TOOL_NAMES & enabled_names
+            )
+            if workspace_requested:
+                logger.warning(
+                    "workspace_tools_forced_disabled",
+                    reason="agent.workspace.enabled=false",
+                    tools=sorted(workspace_requested),
                 )
         else:
             selected = set(available) - disabled_names

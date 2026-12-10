@@ -588,6 +588,39 @@ class McpConfig(BaseModel):
         return self
 
 
+class WorkspaceConfig(BaseModel):
+    """世界级工作区（文件工具与世界级写锁）的开关与上限。
+
+    关闭时整个功能不构造：不建目录、不注册文件工具、也不挂载 workspace。
+    文件读取上限透传给 Harness ``FileSystem``；路径合法性与目录创建在
+    ``AgentApplication.start()`` 处理。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    root_dir: Path = Path("data/workspaces/default")
+    lock_lease_seconds: float = Field(default=300.0, gt=0)
+    max_read_lines: int = Field(default=2000, ge=1)
+    max_read_chars: int = Field(default=50_000, ge=1)
+    max_list_results: int = Field(default=1000, ge=1)
+    max_search_results: int = Field(default=1000, ge=1)
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _strict_bool(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("must be a boolean")
+        return value
+
+    @field_validator("root_dir", mode="before")
+    @classmethod
+    def _path_not_blank(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("root_dir must not be blank")
+        return value
+
+
 class AgentConfig(BaseModel):
     """Agent 的运行配置。"""
 
@@ -616,6 +649,7 @@ class AgentConfig(BaseModel):
     wiki_max_chars: int = Field(default=8000, ge=500)
     mcp: McpConfig = Field(default_factory=McpConfig)
     dynamic_js: DynamicJsConfig = Field(default_factory=DynamicJsConfig)
+    workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
     command_denylist: list[str] = Field(
         default_factory=lambda: list(DEFAULT_COMMAND_DENYLIST)
     )

@@ -423,11 +423,14 @@ TOOL_ORDER = [
     "subscribe_js",
     "unsubscribe_js",
     "list_js_subscriptions",
+    "workspace_lock",
+    "workspace_unlock",
+    "workspace_status",
 ]
-# ``agent.dynamic_js.enabled`` defaults to false, so the four dynamic tools are
-# registered but never offered to the model.
+# ``agent.dynamic_js.enabled`` / ``agent.workspace.enabled`` default to false, so
+# these tools are registered but never offered to the model.
 DEFAULT_TOOL_ORDER = TOOL_ORDER[:7]
-DYNAMIC_JS_TOOLS = TOOL_ORDER[7:]
+DYNAMIC_JS_TOOLS = TOOL_ORDER[7:11]
 
 
 async def _run_once(
@@ -1246,7 +1249,8 @@ async def test_application_compacts_and_persists_summary(tmp_path: Path) -> None
                     "protocol": "openai-chat-completions",
                     "model": "test-model",
                     # 预算必须小于历史、大于 instructions（默认提示词 + 未启用工具说明）。
-                    "context_window": 640,
+                    # 工具集增长会拉长未启用说明，这里留足 instructions 的余量。
+                    "context_window": 760,
                 },
             },
             "agent": {
