@@ -11,7 +11,11 @@ from uuid import uuid4
 
 import pytest
 from pydantic_ai.messages import ToolReturnPart
-from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+from pydantic_ai.models.function import (
+    DeltaThinkingPart,
+    DeltaToolCall,
+    FunctionModel,
+)
 
 from config import observability
 from config.settings import Settings
@@ -180,6 +184,12 @@ async def _stream_with_tool(messages, info):
     }
 
 
+async def _stream_with_thinking(messages, info):
+    yield {0: DeltaThinkingPart(content="先想")}
+    yield {0: DeltaThinkingPart(content="一想。")}
+    yield "你在 0, 64, 0。"
+
+
 async def _exercise_app(app: AgentApplication, store: AuditStore) -> None:
     await app.start()
     finished = asyncio.Event()
@@ -299,6 +309,42 @@ def test_agent_application_writes_step_events_during_run(
         assert text["payload"]["kind"] == "text"
         assert text["payload"]["index"] == 0
         assert "0, 64, 0" in text["payload"]["delta"]
+    finally:
+        store.close()
+
+
+def test_agent_application_records_think_block_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """思考 part 的 started / finished 事件带真实块时钟。"""
+
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    monkeypatch.setattr(observability, "_audit_store", store)
+    try:
+        app = AgentApplication(
+            Settings(),
+            _Snapshots(),
+            model_factory=lambda config: FunctionModel(
+                stream_function=_stream_with_thinking, model_name="app-model"
+            ),
+        )
+        request_id = asyncio.run(_exercise_tool_run(app, store))
+
+        events = store.get_events(request_id)
+        types = [event["type"] for event in events]
+        assert "step.think_started" in types
+        assert "step.think_finished" in types
+        assert types.index("step.think_started") < types.index("step.think_finished")
+
+        started = next(e for e in events if e["type"] == "step.think_started")
+        assert started["payload"]["index"] == 0
+        assert started["payload"]["t0"] > 0
+
+        finished = next(e for e in events if e["type"] == "step.think_finished")
+        assert finished["payload"]["index"] == 0
+        assert finished["payload"]["t1"] >= finished["payload"]["t0"]
+        assert finished["payload"]["duration_ms"] >= 0
+        assert "interrupted" not in finished["payload"]
     finally:
         store.close()
 

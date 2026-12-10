@@ -8,6 +8,7 @@
 
 export type StepKind =
   | "user"
+  | "remind"
   | "model"
   | "think"
   | "tool"
@@ -185,6 +186,8 @@ export type AuditEventType =
   | "step.tool_started"
   | "step.tool_finished"
   | "step.text"
+  | "step.think_started"
+  | "step.think_finished"
   | "step.error"
   | "step.compaction_started"
   | "step.compaction_finished"
@@ -203,15 +206,20 @@ export interface StepTextDelta {
 }
 
 /**
- * `step.tool_started` / `step.tool_finished` / `step.error` 的 payload。
+ * `step.tool_started` / `step.tool_finished` / `step.think_started` /
+ * `step.think_finished` / `step.error` 的 payload。
  * 时间戳由后端给（epoch 秒），前端不猜时间。
  */
 export interface StepEventPayload {
   request_id: string;
   /** epoch 秒。 */
   t0: number;
-  /** epoch 秒；仅 tool_finished 有。 */
+  /** epoch 秒；仅 tool_finished / think_finished 有。 */
   t1?: number;
+  /** 仅 think_*：think part 在本轮内的 0 基序号，与 step id 的 index 一致。 */
+  index?: number;
+  /** 仅 think_finished：思考被取消 / 异常打断（不是自然结束）。 */
+  interrupted?: boolean;
   tool?: string;
   call_id?: string;
   channel?: ToolChannel;

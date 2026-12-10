@@ -17,12 +17,12 @@ interface LedgerRowProps {
 /**
  * 运行中的行：`status === "running"`，或没有结束时刻。
  *
- * think 是例外——它没有 block 级时钟（prd R2），后端给的 `t1` 为 null 不代表还在跑，
- * 所以 think 只认 `status === "running"`，否则已完成的思考会永远脉动。
+ * think 与其它行一样有 block 级时钟（`step.think_started` / `step.think_finished`）；
+ * 只有没收到完成事件时 `t1` 才为 null。
  */
 function isRunning(step: TrajectoryStep): boolean {
   if (step.status === "running") return true;
-  return step.t1 === null && step.kind !== "think";
+  return step.t1 === null;
 }
 
 function resultNode(step: TrajectoryStep, running: boolean): ReactNode {
@@ -64,6 +64,9 @@ function rowContent(step: TrajectoryStep, running: boolean, thinkOpen: boolean):
     case "user":
     case "answer":
       return <span className="audit-row__text">{step.text ?? ""}</span>;
+
+    case "remind":
+      return <span className="audit-row__dim">{step.text ?? ""}</span>;
 
     case "think": {
       const text = step.text ?? "";
@@ -142,12 +145,12 @@ function rowMetrics(step: TrajectoryStep, running: boolean): ReactNode {
   switch (step.kind) {
     case "user":
     case "answer":
+    case "remind":
     case "error":
       return fmtClock(step.t0);
 
     case "think":
-      // 没有 block 级时钟：不显示耗时，也不画 `—`（prd R2）。
-      return null;
+      return <Duration ms={running || step.t1 == null ? null : (step.t1 - step.t0) * 1000} />;
 
     case "model": {
       if (running) return <Duration ms={null} />;

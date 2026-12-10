@@ -35,8 +35,18 @@ class AgentDeps:
     command_denylist: tuple[str, ...] = DEFAULT_COMMAND_DENYLIST
     # 本轮注入的 <system_remind> 文本；None 表示不注入。
     reminder_text: str | None = None
+    # harness 的 dynamic reminder 每个 model request 都会调用一次；标记保证一轮只注入一次。
+    reminder_taken: bool = False
     # 本轮活跃 run 的中途消息入口；为 None 时 SteeringCapability 不注入任何内容。
     steering: SteerInbox | None = None
+
+    def take_reminder(self) -> str | None:
+        """取走本轮的提醒文本：第一次调用返回内容，之后一律 ``None``。"""
+
+        if self.reminder_taken or not self.reminder_text:
+            return None
+        self.reminder_taken = True
+        return self.reminder_text
 
 
 __all__ = ["AgentDeps"]

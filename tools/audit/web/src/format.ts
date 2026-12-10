@@ -70,6 +70,7 @@ export function prettyJson(value: unknown): string {
 
 export const STEP_LABEL: Record<StepKind, string> = {
   user: "USER",
+  remind: "提醒",
   model: "MODEL",
   think: "THINK",
   tool: "TOOL",

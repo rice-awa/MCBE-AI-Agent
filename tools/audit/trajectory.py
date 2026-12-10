@@ -8,8 +8,10 @@
 1. 从根 span attributes 读 ``pydantic_ai.new_message_index``；缺失时把 ``messages``
    全部视为本轮（``has_new_message_index = False``）。
 2. 本轮 messages 展开成 part 序列：user ``text`` → ``user`` 行，``thinking`` →
-   ``think`` 行，``tool_call`` → ``tool`` 行，``tool_call_response`` 并入对应
-   ``tool`` 行（按 ``tool_call.id``），assistant ``text`` 拼成**一条** ``answer`` 行。
+   ``think`` 行（有 ``step.think_*`` 事件时用真实块时钟），``tool_call`` → ``tool`` 行，
+   ``tool_call_response`` 并入对应 ``tool`` 行（按 ``tool_call.id``），assistant ``text``
+   拼成**一条** ``answer`` 行；system ``text``（request-scoped 系统提示，如
+   ``<system_remind>``）→ ``remind`` 行，一条消息一行，不并进 ``user`` 行。
 3. ``chat`` span → ``model`` 行；``execute_tool`` span → ``tool`` 行；
    ``opentelemetry.instrumentation.httpx`` 子 span → ``sub`` 行。
 4. 关联键：message part 的 ``tool_call.id`` ↔ ``execute_tool`` span 的
@@ -20,11 +22,12 @@
    ``step.compaction_finished`` / ``step.compaction_failed`` 配对成压缩周期，每个周期
    一条（没有压缩事件时完全不产生）。
 7. 排序：``t0`` 升序，同 ``t0`` 按 kind 优先级
-   ``user < think < model < tool < sub < answer < error < compact``，再按产生顺序稳定排序。
+   ``user < remind < think < model < tool < sub < answer < error < compact``，再按产生顺序稳定排序。
 
 步骤 id 方案（前端按 id 合并 SSE 增量，必须稳定可预测）::
 
     ${request_id}:user:0 · ${request_id}:answer:0 · ${request_id}:think:${index}
+    ${request_id}:remind:${index}
     ${request_id}:tool:${call_id} · ${request_id}:sub:${span_id}
     ${request_id}:model:${span_id} · ${request_id}:error:0
     ${request_id}:compact:${index}
@@ -41,13 +44,14 @@ from typing import Any
 #: 排序用的 kind 优先级（``t0`` 相同时的次级键）。
 KIND_PRIORITY: dict[str, int] = {
     "user": 0,
-    "think": 1,
-    "model": 2,
-    "tool": 3,
-    "sub": 4,
-    "answer": 5,
-    "error": 6,
-    "compact": 7,
+    "remind": 1,
+    "think": 2,
+    "model": 3,
+    "tool": 4,
+    "sub": 5,
+    "answer": 6,
+    "error": 7,
+    "compact": 8,
 }
 
 _HTTP_SCOPE = "opentelemetry.instrumentation.httpx"
@@ -71,6 +75,12 @@ _COMPACTION_FAILED = "step.compaction_failed"
 _COMPACTION_EVENTS = frozenset(
     {_COMPACTION_STARTED, _COMPACTION_FINISHED, _COMPACTION_FAILED}
 )
+
+#: 思考块的 block 级时钟（见 ``services/agent/agent_core.py``）：part 事件本身不带
+#: 时间戳，时钟由宿主在流事件到达时记录。
+_THINK_STARTED = "step.think_started"
+_THINK_FINISHED = "step.think_finished"
+_THINK_EVENTS = frozenset({_THINK_STARTED, _THINK_FINISHED})
 
 #: model 步骤附带的真实请求 / 响应属性（inspector 用，避免界面造假数据）。
 _MODEL_PAYLOAD_FIELDS: tuple[tuple[str, str], ...] = (
@@ -324,6 +334,44 @@ def _event_payload(event: Any) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+def _think_timings(
+    events: list[Any] | None,
+) -> dict[int, tuple[float, float | None, bool]]:
+    """把 ``step.think_started`` / ``step.think_finished`` 配成每个 think part 的时钟。
+
+    返回 ``index → (t0, t1, interrupted)``。``t1`` 为 ``None`` 表示没有完成事件；
+    ``interrupted`` 表示思考被取消 / 异常打断。旧数据没有这两类事件时返回空表，
+    调用方回落到原来的 span 时间。
+    """
+
+    started: dict[int, float] = {}
+    timings: dict[int, tuple[float, float | None, bool]] = {}
+    for event in events if isinstance(events, list) else []:
+        if not isinstance(event, dict):
+            continue
+        event_type = event.get("type")
+        if event_type not in _THINK_EVENTS:
+            continue
+        payload = _event_payload(event)
+        index = _int(payload.get("index"))
+        if index is None:
+            continue
+        t0 = _float(payload.get("t0"))
+        if event_type == _THINK_STARTED:
+            if t0 is None:
+                continue
+            started[index] = t0
+            timings[index] = (t0, None, False)
+            continue
+        t1 = _float(payload.get("t1"))
+        if t0 is None:
+            t0 = started.get(index)
+        if t0 is None:
+            continue
+        timings[index] = (t0, t1, bool(payload.get("interrupted")))
+    return timings
+
+
 def _compaction_cycles(
     events: list[Any] | None,
 ) -> list[tuple[dict[str, Any], str | None, dict[str, Any] | None]]:
@@ -496,8 +544,9 @@ def build_trajectory(
         spans: 该 trace 的 span 行（``store.get_spans`` 的结果，已解析 attributes）。
         messages: ``input_messages_json``（list 或原始 JSON 文本）；非法 / 缺失时
             回落到 spans-only，仍会产出 model / tool / sub / error 行。
-        events: ``store.get_events`` 的结果；只读取 ``step.compaction_*``，用来生成
-            ``compact`` 行。缺省 / 没有压缩事件时不产生该行（与旧行为完全一致）。
+        events: ``store.get_events`` 的结果；读取 ``step.think_*``（思考块时钟）与
+            ``step.compaction_*``（压缩周期）。缺省 / 没有对应事件时回落到时间轴兜底
+            与旧行为（不产生 ``compact`` 行）。
     """
 
     request = request if isinstance(request, dict) else {}
@@ -509,6 +558,7 @@ def build_trajectory(
     parsed = parse_messages(messages)
     index = new_message_index(span_rows)
     turn_messages = _turn_messages(parsed, index)
+    think_timings = _think_timings(events)
 
     chat_spans = [s for s in span_rows if s.get("operation") == "chat"]
     chat_spans.sort(key=lambda span: _int(span.get("start_ns"), 0) or 0)
@@ -535,6 +585,7 @@ def build_trajectory(
     answer_parts: list[str] = []
     user_parts: list[str] = []
     think_index = 0
+    remind_index = 0
     round_tool_names: dict[int, list[str]] = {}
     pending_tool_calls: dict[str, dict[str, Any]] = {}
 
@@ -554,7 +605,19 @@ def build_trajectory(
         id(message): position for position, message in enumerate(assistant_messages)
     }
 
-    for message in turn_messages:
+    def _round_span_after(start: int) -> dict[str, Any] | None:
+        """system 消息没有自己的时间轴：挂到它后面那一次模型请求上。"""
+
+        for later in turn_messages[start + 1 :]:
+            if not isinstance(later, dict):
+                continue
+            later_index = assistant_order.get(id(later))
+            if later_index is None:
+                continue
+            return _round_span(later_index)
+        return None
+
+    for position, message in enumerate(turn_messages):
         if not isinstance(message, dict):
             continue
         role = message.get("role")
@@ -573,14 +636,56 @@ def build_trajectory(
                     continue
                 if role == "assistant":
                     answer_parts.append(text)
+                elif role == "system":
+                    # request-scoped 系统提示（``<system_remind>`` 走这条路）。``visible=False``
+                    # 表示是更早一次请求的残留，模型这次看不到，不画行。
+                    if part.get("visible") is False:
+                        continue
+                    span = _round_span_after(position)
+                    if span is not None:
+                        t0, _ = _span_time(span)
+                        status = _span_status(span)
+                        t1 = None if status == "running" else t0
+                    else:
+                        t0, t1, status = _fallback_time()
+                    steps.append(
+                        _step(
+                            request_id=request_id,
+                            kind="remind",
+                            key=str(remind_index),
+                            t0=t0,
+                            t1=t1,
+                            status=status,
+                            text=text,
+                            span_id=span.get("span_id") if span else None,
+                            parent_span_id=span.get("parent_id") if span else None,
+                        )
+                    )
+                    remind_index += 1
                 else:
                     user_parts.append(text)
             elif part_type == "thinking":
                 content = part.get("content")
                 text = content if isinstance(content, str) else ""
-                if round_span is not None:
+                timing = think_timings.get(think_index)
+                if timing is not None:
+                    t0, t1, interrupted = timing
+                    if t1 is None:
+                        if request_status == "running":
+                            status = "running"
+                        else:
+                            # 请求已结束却没收到完成事件（取消 / 异常打断，或事件丢失）：
+                            # 不伪造耗时，退到模型调用终点，并标记为中断。
+                            if round_span is not None:
+                                _, t1 = _span_time(round_span)
+                            if t1 is None:
+                                t1 = t0
+                            status = "error"
+                    else:
+                        status = "error" if interrupted else "ok"
+                elif round_span is not None:
                     t0, _ = _span_time(round_span)
-                    t1: float | None = t0
+                    t1 = t0
                     status = _span_status(round_span)
                     if status == "running":
                         t1 = None
@@ -788,7 +893,7 @@ def build_trajectory(
         if last_span is not None:
             _, span_end = _span_time(last_span)
             t0 = span_end if span_end is not None else _span_time(last_span)[0]
-            t1: float | None = t0
+            t1 = t0
             status = _span_status(last_span)
             if status == "running":
                 t1 = None

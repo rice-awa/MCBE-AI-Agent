@@ -72,6 +72,8 @@ function titleOf(step: TrajectoryStep): string {
       return text(step.code);
     case "user":
       return "玩家消息";
+    case "remind":
+      return "上下文提醒";
     case "think":
       return "思考";
     case "answer":
@@ -202,9 +204,25 @@ function Overview({
         return (
           <dl className="audit-insp-kv">
             <Row label="字符数">{step.text?.length ?? 0}</Row>
+            {step.status === "error" ? (
+              <Row label="状态" tone="error">
+                已中断
+              </Row>
+            ) : null}
+            <Row label="开始">{fmtClock(step.t0, true)}</Row>
+            <Row label="结束">{endCell(step)}</Row>
+            <Row label="耗时">{durationCell(step)}</Row>
+          </dl>
+        );
+      case "remind":
+        return (
+          <dl className="audit-insp-kv">
+            <Row label="字符数">{step.text?.length ?? 0}</Row>
             <Row label="说明" tone="muted">
-              没有 block 级时钟，不显示耗时
+              request-scoped 系统提醒：只在该次模型请求里可见
             </Row>
+            <Row label="时间">{fmtClock(step.t0, true)}</Row>
+            <Row label="轮次">{turnLabel}</Row>
           </dl>
         );
       case "error":

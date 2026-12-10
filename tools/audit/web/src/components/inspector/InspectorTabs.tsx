@@ -22,6 +22,7 @@ const RAW: InspectorTab = { id: "raw", label: "Raw JSON" };
 
 const TABS_BY_KIND: Record<StepKind, InspectorTab[]> = {
   user: [SUM, TEXT, RAW],
+  remind: [SUM, TEXT, RAW],
   model: [SUM, REQ, RESP, RAW],
   think: [SUM, TEXT, RAW],
   tool: [SUM, ARGS, RES, RAW],

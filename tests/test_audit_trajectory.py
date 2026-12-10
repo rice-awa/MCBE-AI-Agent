@@ -174,6 +174,119 @@ def test_tool_call_part_is_joined_to_execute_tool_span() -> None:
     assert len(_by_kind(steps, "answer")) == 1
 
 
+def test_think_block_uses_stream_event_clock() -> None:
+    messages = [
+        {"role": "assistant", "parts": [{"type": "thinking", "content": "想"}]},
+    ]
+    events = [
+        _event(1, "step.think_started", {"index": 0, "t0": STARTED + 1.0}),
+        _event(
+            2,
+            "step.think_finished",
+            {
+                "index": 0,
+                "t0": STARTED + 1.0,
+                "t1": STARTED + 2.4,
+                "duration_ms": 1400,
+            },
+        ),
+    ]
+
+    think = _by_kind(build_trajectory(_request(), [_root({})], messages, events), "think")[0]
+    assert think["t0"] == STARTED + 1.0
+    assert think["t1"] == STARTED + 2.4
+    assert think["status"] == "ok"
+
+
+def test_think_without_finish_stays_running_while_request_runs() -> None:
+    messages = [
+        {"role": "assistant", "parts": [{"type": "thinking", "content": "想"}]},
+    ]
+    events = [_event(1, "step.think_started", {"index": 0, "t0": STARTED + 1.0})]
+
+    think = _by_kind(
+        build_trajectory(
+            _request(status="running", ended_at=None),
+            [_root({})],
+            messages,
+            events,
+        ),
+        "think",
+    )[0]
+    assert think["t0"] == STARTED + 1.0
+    assert think["t1"] is None
+    assert think["status"] == "running"
+
+
+def test_interrupted_think_is_marked_error() -> None:
+    messages = [
+        {"role": "assistant", "parts": [{"type": "thinking", "content": "想"}]},
+    ]
+    events = [
+        _event(1, "step.think_started", {"index": 0, "t0": STARTED + 1.0}),
+        _event(
+            2,
+            "step.think_finished",
+            {
+                "index": 0,
+                "t0": STARTED + 1.0,
+                "t1": STARTED + 1.5,
+                "interrupted": True,
+            },
+        ),
+    ]
+
+    think = _by_kind(build_trajectory(_request(), [_root({})], messages, events), "think")[0]
+    assert think["t1"] == STARTED + 1.5
+    assert think["status"] == "error"
+
+
+def test_unfinished_think_falls_back_to_model_span_end_after_request_ends() -> None:
+    messages = [
+        {"role": "assistant", "parts": [{"type": "thinking", "content": "想"}]},
+    ]
+    spans = [
+        _root({}),
+        _span(
+            "chat-1",
+            name="chat",
+            operation="chat",
+            start=1.0,
+            end=3.0,
+            attributes={"gen_ai.request.model": "m"},
+        ),
+    ]
+    events = [_event(1, "step.think_started", {"index": 0, "t0": STARTED + 1.0})]
+
+    think = _by_kind(build_trajectory(_request(), spans, messages, events), "think")[0]
+    assert think["t0"] == STARTED + 1.0
+    assert think["t1"] == STARTED + 3.0
+    assert think["status"] == "error"
+
+
+def test_think_without_events_keeps_span_fallback() -> None:
+    messages = [
+        {"role": "assistant", "parts": [{"type": "thinking", "content": "想"}]},
+    ]
+    spans = [
+        _root({}),
+        _span(
+            "chat-1",
+            name="chat",
+            operation="chat",
+            start=1.0,
+            end=3.0,
+            attributes={"gen_ai.request.model": "m"},
+        ),
+    ]
+
+    think = _by_kind(build_trajectory(_request(), spans, messages), "think")[0]
+    # 没有 think 事件时维持旧行为：t0 取模型调用起点、t1=t0（零时长）。
+    assert think["t0"] == STARTED + 1.0
+    assert think["t1"] == STARTED + 1.0
+    assert think["status"] == "ok"
+
+
 def test_history_is_excluded_by_new_message_index() -> None:
     spans = [_root({"pydantic_ai.new_message_index": 2})]
     steps = build_trajectory(_request(), spans, _messages())
@@ -231,6 +344,42 @@ def test_think_rows_are_indexed_in_turn_order() -> None:
         "req-1:think:0",
         "req-1:think:1",
     ]
+
+
+def test_system_reminder_gets_its_own_row_not_user_text() -> None:
+    """``<system_remind>`` 是独立的 system 消息，不能拼进 USER 行。"""
+
+    reminder = "<system_remind>\n- 上一轮对话被中断(#stop/CANCELLED)，未完成。\n</system_remind>"
+    messages = [
+        {"role": "user", "parts": [{"type": "text", "content": "什么情况？"}]},
+        {"role": "system", "parts": [{"type": "text", "content": reminder}]},
+        {"role": "assistant", "parts": [{"type": "text", "content": "被中断了。"}]},
+    ]
+    steps = build_trajectory(_request(), [_root({})], messages)
+
+    users = _by_kind(steps, "user")
+    assert len(users) == 1
+    assert users[0]["text"] == "什么情况？"
+
+    reminds = _by_kind(steps, "remind")
+    assert [step["text"] for step in reminds] == [reminder]
+    assert reminds[0]["id"] == "req-1:remind:0"
+
+
+def test_invisible_system_reminder_is_not_drawn() -> None:
+    """``visible=False`` 是更早请求的残留，本次模型看不到，不画行。"""
+
+    messages = [
+        {"role": "user", "parts": [{"type": "text", "content": "问题"}]},
+        {
+            "role": "system",
+            "parts": [{"type": "text", "content": "旧提醒", "visible": False}],
+        },
+        {"role": "assistant", "parts": [{"type": "text", "content": "答"}]},
+    ]
+    steps = build_trajectory(_request(), [_root({})], messages)
+
+    assert _by_kind(steps, "remind") == []
 
 
 def test_httpx_child_spans_become_sub_rows_under_their_tool() -> None:

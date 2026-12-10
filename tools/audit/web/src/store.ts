@@ -12,6 +12,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import { api } from "./api";
 import type {
   AuditEventFrame,
+  AuditEventType,
   RequestRecord,
   SessionSummary,
   SessionTurnRecord,
@@ -94,13 +95,14 @@ type Action =
 
 const KIND_ORDER: Record<StepKind, number> = {
   user: 0,
-  think: 1,
-  model: 2,
-  tool: 3,
-  sub: 4,
-  answer: 5,
-  error: 6,
-  compact: 7,
+  remind: 1,
+  think: 2,
+  model: 3,
+  tool: 4,
+  sub: 5,
+  answer: 6,
+  error: 7,
+  compact: 8,
 };
 
 /** 后端把 NULL / '' / '(default)' 归一成 '(default)'。 */
@@ -244,6 +246,30 @@ function applyStepEvent(turn: TrajectoryTurn, payload: StepEventPayload, created
   return upsertStep(turn, step);
 }
 
+function applyThinkEvent(
+  turn: TrajectoryTurn,
+  payload: StepEventPayload,
+  event: AuditEventType,
+  createdAt: number,
+): TrajectoryTurn {
+  if (payload.index === undefined) return turn;
+  const id = `${turn.request_id}:think:${payload.index}`;
+  const existing = turn.steps.find((s) => s.id === id);
+  const finished = event === "step.think_finished";
+  const t0 = payload.t0 ?? existing?.t0 ?? createdAt;
+  const step: TrajectoryStep = {
+    id,
+    n: 0,
+    kind: "think",
+    turn: 1,
+    status: finished ? (payload.interrupted ? "error" : "ok") : "running",
+    t0,
+    t1: finished ? (payload.t1 ?? t0) : null,
+    text: existing?.text,
+  };
+  return upsertStep(turn, step);
+}
+
 function applyTextDelta(turn: TrajectoryTurn, delta: StepTextDelta, createdAt: number): TrajectoryTurn {
   const kind: StepKind = delta.kind === "thinking" ? "think" : "answer";
   const id = `${turn.request_id}:${kind}:${delta.index ?? 0}`;
@@ -340,7 +366,10 @@ function applyFrame(state: AuditState, frame: AuditEventFrame): AuditState {
   // applyStepEvent 会被当成 `step.error` 把整轮标成失败。compact 行由终态重取的
   // trajectory 提供（见 tools/audit/trajectory.py）。
   if (frame.step && !frame.event.startsWith("step.compaction_")) {
-    turn = applyStepEvent(turn, frame.step, frame.created_at);
+    turn =
+      frame.event === "step.think_started" || frame.event === "step.think_finished"
+        ? applyThinkEvent(turn, frame.step, frame.event, frame.created_at)
+        : applyStepEvent(turn, frame.step, frame.created_at);
   }
   if (frame.delta) turn = applyTextDelta(turn, frame.delta, frame.created_at);
   if (frame.span) turn = applySpan(turn, frame.span);

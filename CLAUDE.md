@@ -112,11 +112,13 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   `compact` 步骤；审计关闭时 no-op。
 - 上下文注入：`services/agent/reminders.py` 是唯一入口，把若干 `Reminder` 条目合并成一段
   `<system_remind>` 文本，经 `AgentDeps.reminder_text` 交给 `build_agent` 挂载的
-  `SystemReminders`，以 request-scoped part 注入本次请求。条目按 key 去重、按 priority
+  `SystemReminders`，以 request-scoped part 注入本次请求。harness 的动态提醒回调每个
+  model request 都会调用，所以文本由 `AgentDeps.take_reminder()` 取一次：一轮只在第一次
+  请求注入，工具调用产生的后续请求不再重复。条目按 key 去重、按 priority
   截断，预算由 `agent.reminder_max_tokens`（默认 400）控制。volatile 只本轮可见；durable
   以结构化条目写入 `turn` 行的 `reminders` 字段并在下一轮重新组装，渲染文本与提醒 part
   不进入 JSONL 的 `messages`（`run_agent` 用 `strip_reminder_parts()` 兜底）。审计记录
-  `step.reminder`。
+  `step.reminder`；轨迹里 system 消息是独立的 `remind` 行，不并进 `user` 行。
 - 错误反馈：`services/agent/error_feedback.py` 把每玩家上一轮的终态
   （`ok` / `failed` / `cancelled` / `timeout`）缓存为 `LastOutcome`；下一轮组装时若上轮非
   `ok`，追加一条 `volatile` 的 `prev_error` 提醒（一次性，取出即消费），渲染文案为

@@ -22,9 +22,10 @@ from pydantic_ai.messages import (
     OperatorSource,
     OperatorText,
     TextPart,
+    ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai_harness.system_reminders import GeneratedReminderPart, ReminderPart
 
 from config.settings import Settings
@@ -237,6 +238,62 @@ async def test_run_agent_injects_reminder_but_strips_it_from_outcome() -> None:
     assert not any(
         "system_remind" in content for content in _user_prompt_texts(outcome.messages)
     )
+
+
+@pytest.mark.asyncio
+async def test_reminder_is_injected_only_on_the_first_model_request() -> None:
+    """工具调用会让一轮产生多次 model request；提醒只跟第一次请求走，不重复注入。"""
+
+    text = "<system_remind>\n- 临时约束\n</system_remind>"
+    requests: list[list[Any]] = []
+
+    async def stream(messages: list[Any], info: AgentInfo) -> Any:
+        requests.append(list(messages))
+        returned = any(
+            isinstance(part, ToolReturnPart)
+            for message in messages
+            for part in getattr(message, "parts", ())
+        )
+        if not returned:
+            yield {
+                0: DeltaToolCall(
+                    name="get_player_snapshot", json_args="{}", tool_call_id="call-1"
+                )
+            }
+            return
+        yield "ok"
+
+    settings = _settings()
+    agent = build_agent(
+        settings,
+        instructions="你是测试助手。",
+        tools=ToolManager.from_settings(settings.agent),
+    )
+    deps = AgentDeps(
+        connection_id=uuid4(),
+        player_name="Alex",
+        snapshots=SnapshotBinding(),
+        world=WorldBinding(),
+        wiki=UnavailableWikiGateway(),
+        reminder_text=text,
+    )
+    outcome = await run_agent(
+        agent,
+        model=FunctionModel(stream_function=stream),
+        model_settings=None,
+        prompt="你好",
+        history=[],
+        deps=deps,
+        settings=settings,
+        sink=None,
+    )
+    assert outcome.success
+    assert len(requests) == 2
+    injected = [
+        any(text in content for content in _user_prompt_texts(request))
+        for request in requests
+    ]
+    assert injected == [True, False]
 
 
 @pytest.mark.asyncio

@@ -23,6 +23,7 @@ from pydantic_ai import (
     FunctionToolResultEvent,
     ModelSettings,
     PartDeltaEvent,
+    PartEndEvent,
     PartStartEvent,
     TextPart,
     TextPartDelta,
@@ -84,10 +85,12 @@ AGENT_NAME = "mcbe-ai-agent"
 def _deps_reminder(ctx: RunContext[AgentDeps]) -> str | None:
     """把本轮组装好的 ``<system_remind>`` 文本交给 harness。
 
-    回调只读 deps，不做 I/O；``None`` 或空串时不注入。
+    ``SystemReminders`` 对**每个** model request 都会调用一次动态提醒；本轮的提醒属于
+    这一轮的上下文，不是步骤级提示，所以只在第一次请求注入，之后由
+    :meth:`AgentDeps.take_reminder` 返回 ``None``。回调只读 deps，不做 I/O。
     """
 
-    return ctx.deps.reminder_text or None
+    return ctx.deps.take_reminder()
 
 
 def build_agent(
@@ -288,7 +291,38 @@ async def run_agent(
     streamed: list[str] = []
     text_buffer = _StepTextBuffer(audit)
     think_index = 0
+    current_think_index: int | None = None
+    think_started_at: dict[int, float] = {}
     tool_started_at: dict[str, float] = {}
+
+    def _close_think(*, interrupted: bool) -> None:
+        """结束当前思考块的 block 级时钟。
+
+        pydantic-ai 的 part 事件不带时间戳，真正的「思考耗时」只能在宿主侧按
+        ``PartStartEvent`` → ``PartEndEvent`` 到达时刻记录。异常 / 取消时没有
+        ``PartEndEvent``，由 ``finally`` 以 ``interrupted`` 收尾，避免历史里留下
+        永远运行中的思考行。
+        """
+
+        nonlocal current_think_index
+        index = current_think_index
+        if index is None:
+            return
+        current_think_index = None
+        started = think_started_at.pop(index, None)
+        if started is None:
+            return
+        finished = time.time()
+        text_buffer.flush()
+        payload: dict[str, Any] = {
+            "index": index,
+            "t0": started,
+            "t1": finished,
+            "duration_ms": max(0.0, (finished - started) * 1_000),
+        }
+        if interrupted:
+            payload["interrupted"] = True
+        _audit_emit(audit, "step.think_finished", payload)
 
     def _capture(text: str) -> None:
         if text:
@@ -324,6 +358,12 @@ async def run_agent(
                         # 即使起始内容为空也要推进，否则后续增量会挂到上一个 part。
                         index = think_index
                         think_index += 1
+                        current_think_index = index
+                        started = time.time()
+                        think_started_at[index] = started
+                        _audit_emit(
+                            audit, "step.think_started", {"index": index, "t0": started}
+                        )
                         if part.content:
                             # 审计不跟随 show_thinking：思考增量始终入库，界面自己
                             # 决定是否展示（思考默认不输出到游戏内）。
@@ -376,6 +416,9 @@ async def run_agent(
                                 text=delta.content_delta,
                             ),
                         )
+                elif isinstance(event, PartEndEvent):
+                    if isinstance(getattr(event, "part", None), ThinkingPart):
+                        _close_think(interrupted=False)
                 elif isinstance(event, FunctionToolCallEvent):
                     part = getattr(event, "part", None)
                     tool_name = getattr(part, "tool_name", "")
@@ -485,6 +528,9 @@ async def run_agent(
         _audit_error("LLM_ERROR", message)
         return RunOutcome.failed("LLM_ERROR", message, "".join(streamed))
     finally:
+        # 成功路径下 PartEndEvent 已经收尾；走到这里还开着说明流被取消 / 超时 /
+        # 异常打断，按中断关闭思考块。
+        _close_think(interrupted=final is None)
         text_buffer.flush()
 
     if final is None:

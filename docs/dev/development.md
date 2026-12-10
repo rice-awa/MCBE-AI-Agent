@@ -234,6 +234,9 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 - **注入位置**：`AgentApplication` 在最终裁剪前组装文本，写入 `AgentDeps.reminder_text`；
   `build_agent` 挂 `SystemReminders(dynamic_reminders=[...])`，文本以 request-scoped part
   出现在本次 model request 尾部，不修改 instructions，也不进入下一轮请求。
+- **一轮一次**：harness 的动态提醒回调对**每个** model request 都会调用（一次工具调用就会
+  产生第二次请求）。本轮提醒属于回合级上下文，`AgentDeps.take_reminder()` 在第一次调用时
+  取走文本并置位，后续请求返回 `None`，因此同一轮里不会重复注入。
 - **volatile / durable**：`volatile` 只本轮可见；`durable` 以结构化条目
   （`key` / `text` / `priority`）写入 `turn` 行的可选 `reminders` 字段，下一轮重新组装。
   渲染后的 `<system_remind>` 文本、`ReminderPart` / `GeneratedReminderPart` 都不进入
@@ -267,7 +270,9 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   会先 `cancel_player` 并清理运行时，因此切换对话也会丢弃待注入的错误反馈——提醒不跨对话
   继续。
 - **审计**：由通道产生 `step.reminder`，另记 `step.error_feedback`
-  （`kind` / `code` / `message` / `injected`）说明来源终态；审计关闭时 no-op。
+  （`kind` / `code` / `message` / `injected`）说明来源终态；审计关闭时 no-op。注入的
+  system 消息在轨迹里是独立的 `remind` 行（`<system_remind>`，`visible=False` 的历史残留
+  不画），不会被拼进 `user` 行。
 - **未实机验证**：真实客户端下 `#stop` / 断线后重连的错误提醒表现尚未实机验证，离线测试
   使用 `FunctionModel`。
 ## 回合中途消息（steering / queue）
