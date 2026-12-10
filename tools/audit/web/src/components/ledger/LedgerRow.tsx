@@ -1,7 +1,7 @@
 import { memo, type KeyboardEvent, type ReactNode } from "react";
 import { compactJson, fmtClock, fmtSeconds, fmtTokens } from "../../format";
 import type { TrajectoryStep } from "../../types";
-import { Duration, KindTag } from "../atoms";
+import { Duration, KindTag, LiveDuration } from "../atoms";
 import { ThinkBlock } from "./ThinkBlock";
 
 interface LedgerRowProps {
@@ -150,7 +150,11 @@ function rowMetrics(step: TrajectoryStep, running: boolean): ReactNode {
       return fmtClock(step.t0);
 
     case "think":
-      return <Duration ms={running || step.t1 == null ? null : (step.t1 - step.t0) * 1000} />;
+      return (
+        <LiveDuration
+          ms={running || step.t1 == null ? null : (step.t1 - step.t0) * 1000}
+        />
+      );
 
     case "model": {
       if (running) return <Duration ms={null} />;
