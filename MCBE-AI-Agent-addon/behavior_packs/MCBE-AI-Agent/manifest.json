@@ -11,6 +11,7 @@
     ],
     "min_engine_version": [1, 21, 80]
   },
+  "capabilities": ["script_eval"],
   "modules": [
     {
       "description": "Script resources",

@@ -59,9 +59,22 @@ describe("product bootstrap", () => {
     configureProduct();
 
     expect([...mocks.registrations.keys()].sort()).toEqual(
-      ["find_entities", "get_look_block", "host.ready", "run_world_command"].sort()
+      [
+        "eval_cancel",
+        "eval_execute",
+        "eval_ping",
+        "eval_registry",
+        "eval_subscribe",
+        "eval_unsubscribe",
+        "find_entities",
+        "get_look_block",
+        "host.ready",
+        "run_world_command",
+      ].sort()
     );
     expect(mocks.registrations.get("host.ready")?.options?.replace).toBe(true);
+    expect(mocks.registrations.get("eval_execute")?.options?.replace).toBe(true);
+    expect(mocks.registrations.get("eval_ping")?.options?.replace).toBe(true);
     expect(mocks.registrations.get("run_world_command")?.options?.replace).toBe(true);
     expect(mocks.registrations.get("get_look_block")?.options?.replace).toBe(true);
     expect(mocks.registrations.get("find_entities")?.options?.replace).toBe(true);
