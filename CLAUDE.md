@@ -85,18 +85,22 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 ## Agent 约束
 
 - 工具定义集中在 `services/agent/tools/` 包（`deps.py` / `world.py` / `command.py` /
-  `wiki.py` / `dynamic_js.py` / `workspace.py`），由 `services/agent/tools/manager.py` 的
-  `ToolManager` 统一注册；
+  `wiki.py` / `dynamic_js.py` / `workspace.py` / `export.py`），由
+  `services/agent/tools/manager.py` 的 `ToolManager` 统一注册；
   `agent_core.py` 的 `build_agent` 只从管理器取得工具列表，不再维护硬编码列表。新增工具 =
   在包内加模块 + 在 `TOOL_REGISTRY` 登记一行（工具名必须等于函数名）。当前工具：只读世界
   工具 `get_player_snapshot`、`get_look_block`、`get_inventory_snapshot`、`find_entities`，
   命令工具 `run_command`（`server` / `addon` 两种执行通道），`wiki_search` /
   `wiki_get_page`，默认关闭的管理员动态 JS 工具 `execute_js` / `subscribe_js` /
-  `unsubscribe_js` / `list_js_subscriptions`，以及默认关闭的世界级工作区写锁工具
-  `workspace_lock` / `workspace_unlock` / `workspace_status`。新增只读能力直接扩展；写入、
-  Shell、SubAgent、Code Mode 等有副作用或高权限能力必须先设计审批、超时与失败语义，不能
-  作为普通工具直接暴露。动态 JS 是唯一的例外：默认关闭、仅管理员可用、不设逐次审批，靠
-  管理员门禁 + 准入 guards + `host.command.request` 的 denylist 控制。工作区文件工具来自
+  `unsubscribe_js` / `list_js_subscriptions`，默认关闭的世界级工作区写锁工具
+  `workspace_lock` / `workspace_unlock` / `workspace_status`，以及默认关闭的管理员工作区
+  导出工具 `export_workspace`（`runtime` 产出可直接放入 `behavior_packs` 的编译包，`dev`
+  产出可继续开发的 ts-starter 工程；受 `agent.workspace.export.enabled` 控制且要求工作区
+  开启）。新增只读能力直接扩展；写入、Shell、SubAgent、Code Mode 等有副作用或高权限能力
+  必须先设计审批、超时与失败语义，不能作为普通工具直接暴露。动态 JS 与工作区导出是例外：
+  默认关闭、仅管理员可用、不设逐次审批；动态 JS 靠管理员门禁 + 准入 guards +
+  `host.command.request` 的 denylist 控制，导出读取工作区快照、写独立产物目录（编译缓存
+  落在工作区 `build/`）并复用同一审计文件。工作区文件工具来自
   Harness `FileSystem` capability，不经 `TOOL_REGISTRY`；同样仅管理员可见，写类工具受世界级
   写锁约束。
 - MCP 是只读查询能力，不是聊天主链路：`services/agent/mcp.py` 用 pydantic-ai
@@ -194,9 +198,11 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `services/agent/compaction.py` | 摘要式上下文压缩：惰性触发、尾部轮次保留、摘要落盘与失败降级 |
 | `services/agent/reminders.py` | `<system_remind>` 注入通道：去重 / 优先级 / 预算、渲染与持久化前剔除 |
 | `services/agent/error_feedback.py` | 上一轮失败/取消/超时的终态缓存与 `volatile` 提醒渲染 |
-| `services/agent/tools/` | 工具包：`deps.py`（`AgentDeps`）、`world.py`（四个只读世界工具）/ `command.py` / `wiki.py` / `dynamic_js.py` / `workspace.py`（工具实现）、`manager.py`（`ToolSpec` / `TOOL_REGISTRY` / `ToolManager`） |
+| `services/agent/tools/` | 工具包：`deps.py`（`AgentDeps`）、`world.py`（四个只读世界工具）/ `command.py` / `wiki.py` / `dynamic_js.py` / `workspace.py` / `export.py`（工具实现）、`manager.py`（`ToolSpec` / `TOOL_REGISTRY` / `ToolManager`） |
 | `services/agent/workspace.py` | 工作区：Harness `FileSystem` capability、管理员过滤、写锁门禁与根目录创建 |
 | `services/agent/workspace_lock.py` | 世界级工作区写锁：租约、获取/续期/释放/查询、断线清理 |
+| `services/agent/export/` | 工作区导出：`models.py` 结果/错误码、`compiler.py` esbuild 编译与产物缓存、`templates.py` 模板加载、`runtime_pack.py` / `dev_project.py` 两种产物、`service.py` 门禁与原子落盘、`audit.py` 审计 |
+| `config/templates/addon/` | 导出模板资产：`compat.json` 版本源与 `runtime/` / `dev/` 骨架（全离线） |
 | `services/agent/dynamic_js/guards.py` | 动态 JS 准入规则：共享规则文件加载与 Python tokenizer |
 | `services/agent/command_policy.py` | 宿主命令 denylist 解析与检查 |
 | `services/agent/wiki.py` | Wiki HTTP 客户端与不可用占位实现 |
@@ -324,6 +330,19 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
   `max_read_chars` / `max_list_results` / `max_search_results` 透传给 `FileSystem`。文件工具
   只对管理员可见（`dev_mode` 或 `auth.admins`），`write_file` / `edit_file` /
   `create_directory` 未持锁时返回 `ToolFailed`。锁状态只在进程内，断线释放，重启清空。
+- `agent.workspace.export`：管理员工作区导出，默认 `enabled=false`。关闭时
+  `export_workspace` 强制并入 disabled（优先于 `enabled_tools`），不构造 exporter、不建
+  产物目录、也不校验模板；`enabled=true` 要求 `agent.workspace.enabled=true`，否则启动失败。
+  `template_dir`（默认 `config/templates/addon`，必须含 `runtime/` 与 `dev/`）、
+  `output_dir`（默认 `data/exports`）、`server_id`（默认 `default`，产物落在
+  `<output_dir>/<server_id>/`）、`entry`（默认 `src/main.ts`，必须是工作区内相对路径）、
+  `esbuild_path`（默认按 PATH 查找）、`compile_timeout_seconds`、`max_export_bytes`、
+  `keep_exports`、`include_pack_icon`、`script_eval`、`pack_name_prefix` 控制导出。`runtime`
+  模式找不到 esbuild 返回 `ESBUILD_MISSING` 且不产出目录；`dev` 模式照常导出源码，并在
+  `export_meta.json` 写 `compile.status="unavailable"` 与 warning。导出全程持有工作区写锁，
+  失败不留下半成品目录；编译产物落在 `<workspace>/build/<compile_hash>/main.js`，导出直接
+  复制同一份字节，同一工作区再次导出命中缓存；审计复用 `agent.dynamic_js.audit_file`，
+  只记录路径、体积与 compile hash。
 - `providers.<name>.vendor`：仅 `deepseek`，且只能用于 OpenAI 兼容协议。
 - `minecraft.command_tree`：层级命令树，节点 key 是稳定 ID，匹配只用 `aliases`；节点可带
   `type` / `children`。支持的 `type` 由 `config/settings.py` 的 `SUPPORTED_COMMAND_TYPES`

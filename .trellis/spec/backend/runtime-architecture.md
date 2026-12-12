@@ -112,6 +112,24 @@ WebSocket 服务。
   `workspace_lock` 由 `AgentApplication` 持有并在 `cancel_player` / `cancel_connection` /
   `shutdown` 释放（只释放该玩家自己的锁）。
 
+## 工作区导出链路
+
+`export_workspace` 只从 `AgentDeps.export_service` 取 `WorkspaceExporter`；开关关闭时服务为
+`None`，工具也已被强制禁用（fail closed）。启用时：
+
+- `services/agent/export/service.py` 依次执行开关、管理员、mode、entry 与写锁门禁；非管理员
+  在触碰文件系统前返回 `NOT_ADMIN`，锁被其他玩家持有时立即 `BUSY`。
+- 编译由 `compiler.py` 调用 esbuild（不经 shell），产物落到
+  `<workspace>/build/<compile_hash>/main.js`；同一源码集合再次导出直接复用缓存。找不到
+  esbuild 时 `runtime` 返回 `ESBUILD_MISSING` 且不产出目录，`dev` 照常导出源码并写
+  `compile.status="unavailable"`。
+- `runtime_pack.py` / `dev_project.py` 在 `<output_dir>/<server_id>/.tmp-*` 内组装 payload，
+  校验 manifest 与体积后一次 `rename` 成最终目录；失败删除临时目录，调用方看不到半成品。
+- 产物 `payload/<pack_name>/scripts/main.js` 与编译缓存字节相同；manifest 的 header 与 module
+  uuid 每次新生成 v4，`min_engine_version` 与依赖版本来自模板 `compat.json`。
+- 审计由 `audit.py` 写入 `agent.dynamic_js.audit_file`（`kind: "export"`），失败只记 warning，
+  不改变导出结果。
+
 ## 动态 JS 链路
 
 `execute_js` / `subscribe_js` / `unsubscribe_js` / `list_js_subscriptions` 从

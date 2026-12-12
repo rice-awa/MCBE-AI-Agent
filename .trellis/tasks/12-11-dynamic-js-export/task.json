@@ -1,0 +1,29 @@
+{
+  "id": "dynamic-js-export",
+  "name": "dynamic-js-export",
+  "title": "动态 JS 工作区导出为独立 addon（纯使用 / 开发模式）",
+  "description": "把 TS 工作区导出成可直接加载的独立 addon：纯使用模式产出 behavior_packs 包，开发模式产出可继续开发的 ts-starter 工程，两者共用同一份编译产物，全离线不联网拉模板。",
+  "status": "in_progress",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P2",
+  "creator": "rice-awa",
+  "assignee": "rice-awa",
+  "createdAt": "2026-12-11",
+  "completedAt": null,
+  "branch": "dev",
+  "base_branch": "master",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "parent_task": "12-11-dynamic-js-eval",
+    "phase": "dynamic-js-eval-R3"
+  }
+}

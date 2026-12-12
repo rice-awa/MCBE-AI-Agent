@@ -126,6 +126,27 @@
 - 文件工具来自 capability，不在 `TOOL_REGISTRY`；只对管理员可见（`dev_mode` 或
   `auth.admins`）。写锁状态只在进程内，断线与玩家离开释放，重启清空。
 
+## 工作区导出配置
+
+- `agent.workspace.export.enabled` 默认 `false`。关闭时 `export_workspace` 强制并入
+  disabled（优先于 `enabled_tools`），不构造 `WorkspaceExporter`、不创建 `output_dir`，也
+  不校验 `template_dir`。`enabled=true` 要求 `agent.workspace.enabled=true`，否则 Settings
+  校验期失败。
+- `template_dir` 默认 `config/templates/addon`，必须含 `compat.json`、`runtime/` 与 `dev/`
+  全套资产；缺失让 `serve` 在监听前退出。`compat.json` 是导出自己的版本源
+  （`min_engine_version` 与 `@minecraft/*` 版本），不读产品 addon 的 manifest。
+- `output_dir` 默认 `data/exports`，产物落在
+  `<output_dir>/<server_id>/<yyyymmdd-hhmmss>-<4hex>/`（`server_id` 默认 `default`）；启动时
+  创建，失败即退出。`keep_exports` 只清理匹配导出 id 的旧目录，其他文件不动。
+- `entry` 默认 `src/main.ts`，必须是工作区内相对路径；绝对路径、`..` 越界或文件不存在返回
+  `INVALID_PARAMS`。`esbuild_path` 含路径分隔符时按文件校验，否则按 `PATH` 查找，启动不校验。
+- `compile_timeout_seconds` 默认 `30`；`max_export_bytes` 默认 8388608（payload 字节总和）；
+  `include_pack_icon`、`script_eval`（仅显式为真时写 `capabilities: ["script_eval"]`）、
+  `pack_name_prefix` 控制产物内容。
+- 失败语义固定：除 `DEST_EXISTS` 外任何失败都删除临时目录且不写 `export_meta.json`；导出全程
+  持有工作区写锁，锁被其他玩家持有时立即返回 `BUSY`。审计复用
+  `agent.dynamic_js.audit_file`，一行 `kind: "export"`，不写源码或密钥。
+
 ## 游戏内命令树与聊天触发
 
 `minecraft` 配置使用层级 `command_tree`，不再接受扁平 `commands`：
