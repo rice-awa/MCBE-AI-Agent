@@ -52,13 +52,18 @@ async def workspace_lock(ctx: RunContext[AgentDeps]) -> dict[str, object]:
         return error
     assert lock is not None
     player = ctx.deps.player_name
-    result = await lock.acquire(player)
+    result = await lock.acquire(
+        player,
+        ctx.deps.workspace_lease_token,
+        request_id=ctx.deps.request_id,
+    )
     if not result.acquired:
         holder = result.state.holder or "其他玩家"
         return {
             "ok": False,
             "status": "busy",
             "holder": holder,
+            "generation": result.state.generation,
             "expires_in": _round_seconds(result.state.expires_in),
             "message": (
                 f"工作区写锁由 {holder} 持有，剩余 "
@@ -66,10 +71,12 @@ async def workspace_lock(ctx: RunContext[AgentDeps]) -> dict[str, object]:
                 "不要等待，先做只读工作或说明情况。"
             ),
         }
+    ctx.deps.workspace_lease_token = result.state.lease_token
     return {
         "ok": True,
         "status": "renewed" if result.renewed else "acquired",
         "holder": player,
+        "generation": result.state.generation,
         "expires_in": _round_seconds(result.state.expires_in),
         "message": "已持有工作区写锁。" if result.renewed else "已获取工作区写锁。",
     }
@@ -78,7 +85,7 @@ async def workspace_lock(ctx: RunContext[AgentDeps]) -> dict[str, object]:
 async def workspace_unlock(ctx: RunContext[AgentDeps]) -> dict[str, object]:
     """释放世界级工作区写锁（仅管理员）。
 
-    管理员可以释放任意玩家持有的锁；没有锁时返回 ``not_held``，不视为错误。
+    只能释放本轮持有的匹配租约；没有匹配租约时返回 ``not_held``。
     """
 
     lock, error = _lock_of(ctx)
@@ -86,8 +93,12 @@ async def workspace_unlock(ctx: RunContext[AgentDeps]) -> dict[str, object]:
         return error
     assert lock is not None
     released = await lock.release(
-        ctx.deps.player_name, force=ctx.deps.is_admin
+        ctx.deps.player_name,
+        lease_token=ctx.deps.workspace_lease_token,
+        request_id=ctx.deps.request_id,
     )
+    if released:
+        ctx.deps.workspace_lease_token = None
     state = await lock.status()
     return {
         "ok": True,

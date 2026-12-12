@@ -362,7 +362,7 @@ async def test_lock_tools_report_unavailable_and_non_admin() -> None:
 
 
 @pytest.mark.asyncio
-async def test_lock_tools_report_busy_status_and_force_release() -> None:
+async def test_lock_tools_report_busy_status_without_force_release() -> None:
     lock = WorkspaceLock(300)
     await lock.acquire("Bob")
 
@@ -379,8 +379,8 @@ async def test_lock_tools_report_busy_status_and_force_release() -> None:
 
     released = await unlock_tool(_deps(lock=lock))
     assert released["ok"] is True
-    assert released["status"] == "released"
-    assert (await lock.status()).held is False
+    assert released["status"] == "not_held"
+    assert (await lock.status()).holder == "Bob"
 
 
 class _EchoToolset(AbstractToolset[AgentDeps]):
@@ -421,7 +421,8 @@ async def test_guard_rejects_write_without_lock_and_allows_read() -> None:
         {"path": "x"},
     )
 
-    await lock.acquire("Alice")
+    acquired = await lock.acquire("Alice")
+    ctx.deps.workspace_lease_token = acquired.state.lease_token
     assert await guard.call_tool("write_file", {}, ctx, None) == ("write_file", {})
 
 

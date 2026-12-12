@@ -876,3 +876,81 @@ def test_gateway_requires_the_audit_parent_even_when_disabled(
 
     with pytest.raises(ValueError, match="parent directory"):
         V2DynamicCodeGateway(FakeBridge(), settings)
+
+
+@pytest.mark.asyncio
+async def test_deployment_capabilities_use_addon_contract_and_admin_gate(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    connection_id = uuid4()
+
+    put = await gateway.put_deployment(
+        connection_id,
+        "Admin",
+        deployment_id="build_gate",
+        signal="world.afterEvents.itemUse",
+        code="ctx.log(__ev)",
+    )
+    listed = await gateway.list_deployments(connection_id, "Admin")
+    disabled = await gateway.disable_deployment(
+        connection_id, "Admin", deployment_id="build_gate"
+    )
+    deleted = await gateway.delete_deployment(
+        connection_id, "Admin", deployment_id="build_gate"
+    )
+
+    assert put.status is DynamicCodeStatus.EXECUTED
+    assert [call[1] for call in bridge.calls] == [
+        "eval_deployment_put",
+        "eval_deployment_list",
+        "eval_deployment_disable",
+        "eval_deployment_delete",
+    ]
+    assert bridge.calls[0][2] == {
+        "deployment_id": "build_gate",
+        "signal": "world.afterEvents.itemUse",
+        "code": "ctx.log(__ev)",
+    }
+    assert bridge.calls[1][2] == {}
+    assert bridge.calls[2][2] == {"deployment_id": "build_gate"}
+    assert bridge.calls[3][2] == {"deployment_id": "build_gate"}
+    assert listed.execution_phase == "persisted"
+    assert disabled.side_effects == "deployment_state"
+    assert deleted.status is DynamicCodeStatus.EXECUTED
+
+    denied = await gateway.list_deployments(connection_id, "Guest")
+    assert denied.status is DynamicCodeStatus.REJECTED
+    assert len(bridge.calls) == 4
+
+
+@pytest.mark.asyncio
+async def test_temporary_subscription_cleanup_is_scoped_to_player_and_request(
+    tmp_path: Path,
+) -> None:
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    connection_id = uuid4()
+
+    outcome = await gateway.subscribe(
+        connection_id,
+        "Admin",
+        key="probe",
+        signal="world.afterEvents.itemUse",
+        code="ctx.log(__ev)",
+        temporary=True,
+        request_id="turn-123",
+    )
+    cleaned = await gateway.cleanup("Admin", "turn-123")
+    repeated = await gateway.cleanup("Admin", "turn-123")
+
+    assert outcome.status is DynamicCodeStatus.EXECUTED
+    assert bridge.calls[0][2]["temporary"] is True
+    assert bridge.calls[0][2]["request_id"] == "turn-123"
+    assert bridge.calls[1] == (
+        connection_id,
+        "eval_cleanup",
+        {"owner": "player:Admin", "request_id": "turn-123"},
+    )
+    assert cleaned.data == {"removed": 0}
+    assert repeated.data == {"removed": 0}
+    assert len(bridge.calls) == 2

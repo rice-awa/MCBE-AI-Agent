@@ -100,6 +100,8 @@ async def subscribe_js(
         key=subscription_key,
         signal=subscription_signal,
         code=code,
+        temporary=True,
+        request_id=ctx.deps.request_id,
     )
     return _result(outcome)
 
@@ -142,9 +144,79 @@ async def list_js_subscriptions(
     return _result(outcome)
 
 
+async def put_js_deployment(
+    ctx: RunContext[AgentDeps], deployment_id: str, signal: str, code: str
+) -> dict[str, object]:
+    """创建或更新管理员的世界级持久 JS 部署。
+
+    Args:
+        deployment_id: 调用方提供的稳定部署 ID，同 ID 更新原部署。
+        signal: ``world.afterEvents.*`` 或 ``system.afterEvents.*``。
+        code: 持久事件处理函数体。该代码会在世界就绪时恢复并长期运行。
+    """
+
+    normalized_id = deployment_id.strip()
+    normalized_signal = signal.strip()
+    if not normalized_id or not normalized_signal or not code.strip():
+        return _not_executed("deployment_id、signal 和 code 均不能为空。")
+    return _result(
+        await ctx.deps.dynamic_js.put_deployment(
+            ctx.deps.connection_id,
+            ctx.deps.player_name,
+            deployment_id=normalized_id,
+            signal=normalized_signal,
+            code=code,
+        )
+    )
+
+
+async def list_js_deployments(ctx: RunContext[AgentDeps]) -> dict[str, object]:
+    """列出当前世界的持久 JS 部署及恢复状态（仅管理员）。"""
+
+    return _result(
+        await ctx.deps.dynamic_js.list_deployments(
+            ctx.deps.connection_id, ctx.deps.player_name
+        )
+    )
+
+
+async def disable_js_deployment(
+    ctx: RunContext[AgentDeps], deployment_id: str
+) -> dict[str, object]:
+    """停用持久部署并移除当前运行中的 handler（仅管理员）。"""
+
+    normalized_id = deployment_id.strip()
+    if not normalized_id:
+        return _not_executed("deployment_id 不能为空。")
+    return _result(
+        await ctx.deps.dynamic_js.disable_deployment(
+            ctx.deps.connection_id, ctx.deps.player_name, deployment_id=normalized_id
+        )
+    )
+
+
+async def delete_js_deployment(
+    ctx: RunContext[AgentDeps], deployment_id: str
+) -> dict[str, object]:
+    """删除持久部署记录并移除当前运行中的 handler（仅管理员）。"""
+
+    normalized_id = deployment_id.strip()
+    if not normalized_id:
+        return _not_executed("deployment_id 不能为空。")
+    return _result(
+        await ctx.deps.dynamic_js.delete_deployment(
+            ctx.deps.connection_id, ctx.deps.player_name, deployment_id=normalized_id
+        )
+    )
+
+
 __all__ = [
+    "delete_js_deployment",
+    "disable_js_deployment",
     "execute_js",
+    "list_js_deployments",
     "list_js_subscriptions",
+    "put_js_deployment",
     "subscribe_js",
     "unsubscribe_js",
 ]

@@ -139,6 +139,7 @@ class V2DynamicCodeGateway:
         # Execution ids whose cancel the addon acknowledged; a timeout watcher
         # must not send a second cancel and audit it twice.
         self._cancelled_executions: set[str] = set()
+        self._temporary_requests: dict[tuple[str, str], UUID] = {}
 
     # -- public capabilities --------------------------------------------------
 
@@ -188,11 +189,21 @@ class V2DynamicCodeGateway:
         if result is None:
             return outcome
         return DynamicCodeOutcome(
-            status=DynamicCodeStatus.EXECUTED,
+            status=(
+                DynamicCodeStatus.EXECUTED
+                if result.get("ok") is True
+                else DynamicCodeStatus.CANCELLED
+                if result.get("reason") == "CANCELLED"
+                else DynamicCodeStatus.FAILED
+            ),
             value_preview=_string(result.get("value_preview")),
             value_type=_string(result.get("value_type")),
             logs=_string_tuple(result.get("logs")),
             frames=_string_tuple(result.get("frames")),
+            reason=_string(result.get("reason")),
+            message=addon_error_message(result, "动态 JS 执行失败。"),
+            execution_phase=_string(result.get("phase")) or "completed",
+            side_effects=_string(result.get("side_effects")) or "possible",
         )
 
     async def subscribe(
@@ -203,6 +214,8 @@ class V2DynamicCodeGateway:
         key: str,
         signal: str,
         code: str,
+        temporary: bool = False,
+        request_id: str = "",
     ) -> DynamicCodeOutcome:
         grants = ["world_write"]
         rejection = await self._authorize(
@@ -233,7 +246,12 @@ class V2DynamicCodeGateway:
             "code": code,
             "owner": _owner(player_name),
             "max_subscriptions": self._config.max_subscriptions,
+            "temporary": temporary,
+            "owner_only": True,
         }
+        if temporary:
+            params["request_id"] = request_id
+            self._temporary_requests[(player_name, request_id)] = connection_id
         result, outcome = await self._call(
             connection_id,
             player_name,
@@ -259,6 +277,153 @@ class V2DynamicCodeGateway:
             value_preview=_string(data.get("key")),
             value_type="subscription",
             data=data,
+            execution_phase="registered",
+            side_effects="subscription",
+        )
+
+    async def cleanup(self, player_name: str, request_id: str) -> DynamicCodeOutcome:
+        connection_id = self._temporary_requests.pop((player_name, request_id), None)
+        if connection_id is None:
+            return DynamicCodeOutcome(
+                status=DynamicCodeStatus.EXECUTED,
+                value_type="cleanup",
+                data={"removed": 0},
+                execution_phase="completed",
+                side_effects="none",
+            )
+        owner = _owner(player_name)
+        result, outcome = await self._call(
+            connection_id,
+            player_name,
+            method="eval_cleanup",
+            params={"owner": owner, "request_id": request_id},
+            kind="cleanup",
+            code="",
+            mode="",
+            grants=(),
+        )
+        if result is None:
+            return outcome
+        return DynamicCodeOutcome(
+            status=DynamicCodeStatus.EXECUTED,
+            value_type="cleanup",
+            data={"removed": _integer(result.get("removed"))},
+            execution_phase="completed",
+            side_effects="subscription_cleanup",
+        )
+
+    async def put_deployment(
+        self,
+        connection_id: UUID,
+        player_name: str,
+        *,
+        deployment_id: str,
+        signal: str,
+        code: str,
+    ) -> DynamicCodeOutcome:
+        grants = ["world_write"]
+        rejection = await self._authorize(
+            connection_id, player_name, code=code, mode="", grants=grants
+        )
+        if rejection is not None:
+            return rejection
+        violation = check_subscription_signal(signal)
+        if violation is not None:
+            return self._violation_outcome(violation)
+        if not deployment_id or len(deployment_id) > 128:
+            return DynamicCodeOutcome(
+                status=DynamicCodeStatus.REJECTED,
+                reason="INVALID_DEPLOYMENT_ID",
+                message="deployment_id 必须是 1 到 128 个字符。",
+            )
+        result, outcome = await self._call(
+            connection_id,
+            player_name,
+            method="eval_deployment_put",
+            params={"deployment_id": deployment_id, "signal": signal, "code": code},
+            kind="deployment_put",
+            code=code,
+            mode="deployment",
+            grants=grants,
+        )
+        if result is None:
+            return outcome
+        return self._deployment_outcome(result, "deployment_put")
+
+    async def list_deployments(
+        self, connection_id: UUID, player_name: str
+    ) -> DynamicCodeOutcome:
+        rejection = await self._authorize(
+            connection_id, player_name, code="", mode="", grants=()
+        )
+        if rejection is not None:
+            return rejection
+        result, outcome = await self._call(
+            connection_id,
+            player_name,
+            method="eval_deployment_list",
+            params={},
+            kind="deployment_list",
+            code="",
+            mode="",
+            grants=(),
+        )
+        if result is None:
+            return outcome
+        return self._deployment_outcome(result, "deployment_list")
+
+    async def disable_deployment(
+        self, connection_id: UUID, player_name: str, *, deployment_id: str
+    ) -> DynamicCodeOutcome:
+        return await self._deployment_action(
+            connection_id, player_name, deployment_id, "eval_deployment_disable"
+        )
+
+    async def delete_deployment(
+        self, connection_id: UUID, player_name: str, *, deployment_id: str
+    ) -> DynamicCodeOutcome:
+        return await self._deployment_action(
+            connection_id, player_name, deployment_id, "eval_deployment_delete"
+        )
+
+    async def _deployment_action(
+        self, connection_id: UUID, player_name: str, deployment_id: str, method: str
+    ) -> DynamicCodeOutcome:
+        rejection = await self._authorize(
+            connection_id, player_name, code="", mode="", grants=()
+        )
+        if rejection is not None:
+            return rejection
+        if not deployment_id or len(deployment_id) > 128:
+            return DynamicCodeOutcome(
+                status=DynamicCodeStatus.REJECTED,
+                reason="INVALID_DEPLOYMENT_ID",
+                message="deployment_id 必须是 1 到 128 个字符。",
+            )
+        result, outcome = await self._call(
+            connection_id,
+            player_name,
+            method=method,
+            params={"deployment_id": deployment_id},
+            kind=method.removeprefix("eval_"),
+            code="",
+            mode="",
+            grants=(),
+        )
+        if result is None:
+            return outcome
+        return self._deployment_outcome(result, method.removeprefix("eval_"))
+
+    @staticmethod
+    def _deployment_outcome(
+        result: dict[str, Any], operation: str
+    ) -> DynamicCodeOutcome:
+        return DynamicCodeOutcome(
+            status=DynamicCodeStatus.EXECUTED,
+            value_type="deployment",
+            data={key: value for key, value in result.items() if key != "ok"},
+            execution_phase="persisted",
+            side_effects="deployment_state",
         )
 
     async def unsubscribe(
@@ -736,12 +901,29 @@ class V2DynamicCodeGateway:
                 ticks=ticks,
                 frames=len(frames),
             )
+        phase = _string(result.get("phase")) or "not_started"
+        side_effects = _string(result.get("side_effects")) or (
+            "possible" if phase in {"running", "completed"} else "none"
+        )
+        if kind == "execute" and phase in {"running", "completed"}:
+            status = (
+                DynamicCodeStatus.CANCELLED
+                if envelope_code == "CANCELLED"
+                else DynamicCodeStatus.FAILED
+            )
         return None, DynamicCodeOutcome(
             status=status,
             logs=logs,
             frames=frames,
             reason=reason or envelope_code,
             message=message,
+            execution_phase=phase,
+            side_effects=side_effects,
+            data={
+                key: value
+                for key, value in result.items()
+                if key not in {"logs", "frames", "error"}
+            },
         )
 
     async def _transport_failure(

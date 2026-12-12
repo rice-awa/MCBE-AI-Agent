@@ -53,9 +53,21 @@ async def test_dev_export_contains_buildable_project(
         (project / "package.json").read_text(encoding="utf-8")
     )
     assert package["private"] is True
-    assert package["type"] == "module"
-    assert package["scripts"]["build"] == "node esbuild.config.mjs"
-    assert {"esbuild", "typescript"} <= set(package["devDependencies"])
+    assert package["scripts"]["build"] == "just-scripts build"
+    assert {
+        "lint",
+        "build",
+        "build:production",
+        "local-deploy",
+        "mcaddon",
+        "mcaddon:production",
+        "clean",
+    } <= set(package["scripts"])
+    assert {
+        "@minecraft/core-build-tasks",
+        "just-scripts",
+        "typescript",
+    } <= set(package["devDependencies"])
     assert package["dependencies"] == {"@minecraft/server": "2.8.0"}
 
     tsconfig = json.loads(
@@ -66,18 +78,27 @@ async def test_dev_export_contains_buildable_project(
     assert tsconfig["include"] == ["scripts/**/*.ts"]
 
     pack_name = meta["pack_name"]
-    esbuild_config = (project / "esbuild.config.mjs").read_text(
+    build_config = (project / "just.config.ts").read_text(
         encoding="utf-8"
     )
-    assert "external: [\"@minecraft/*\"]" in esbuild_config
-    assert pack_name in esbuild_config
-    assert "scripts/main.ts" in esbuild_config
+    assert 'external: ["@minecraft/server", "@minecraft/server-ui"]' in build_config
+    assert 'getOrThrowFromProcess("PROJECT_NAME")' in build_config
+    assert '"./scripts/src/main.ts"' in build_config
+    assert 'task("typescript", tscTask())' in build_config
+    assert 'task("mcaddon", series("clean-local", "build", "createMcaddonFile"))' in build_config
+    assert (project / "README.md").is_file()
+    assert (project / ".vscode" / "launch.json").is_file()
+    assert (project / ".env").read_text(encoding="utf-8").splitlines() == [
+        f"PROJECT_NAME={pack_name}",
+        "MINECRAFT_PRODUCT=Custom",
+        "CUSTOM_DEPLOYMENT_PATH=./.minecraft-deployment",
+    ]
 
-    entry = project / "scripts" / "main.ts"
+    entry = project / "scripts" / "src" / "main.ts"
     assert entry.read_text(encoding="utf-8") == (
         workspace_root / "src" / "main.ts"
     ).read_text(encoding="utf-8")
-    util = project / "scripts" / "util.ts"
+    util = project / "scripts" / "src" / "util.ts"
     assert util.read_text(encoding="utf-8") == (
         workspace_root / "src" / "util.ts"
     ).read_text(encoding="utf-8")
@@ -119,6 +140,34 @@ async def test_dev_export_contains_buildable_project(
 
 
 @pytest.mark.asyncio
+async def test_dev_export_preserves_cross_directory_imports(
+    make_exporter, workspace_root: Path
+) -> None:
+    external = workspace_root / "players" / "A" / "a.ts"
+    external.parent.mkdir(parents=True)
+    external.write_text('export const label = "ENTRY_A";\n', encoding="utf-8")
+    entry_source = workspace_root / "src" / "main.ts"
+    entry_source.write_text(
+        'import { label } from "../players/A/a";\nconsole.log(label);\n',
+        encoding="utf-8",
+    )
+
+    outcome = await _export(make_exporter())
+
+    assert outcome.ok is True
+    project = _project_root(outcome)
+    assert (project / "scripts" / "src" / "main.ts").read_text(
+        encoding="utf-8"
+    ) == entry_source.read_text(encoding="utf-8")
+    assert (project / "scripts" / "players" / "A" / "a.ts").read_text(
+        encoding="utf-8"
+    ) == external.read_text(encoding="utf-8")
+    assert "./scripts/src/main.ts" in (project / "just.config.ts").read_text(
+        encoding="utf-8"
+    )
+
+
+@pytest.mark.asyncio
 async def test_dev_export_succeeds_without_esbuild(make_exporter) -> None:
     exporter = make_exporter(esbuild_path="definitely-not-installed-esbuild")
 
@@ -132,7 +181,7 @@ async def test_dev_export_succeeds_without_esbuild(make_exporter) -> None:
     meta = _meta(outcome)
     assert meta["compile"] == {"status": "unavailable", "hash": None, "bytes": 0}
     assert meta["compile_hash"] is None
-    assert (_project_root(outcome) / "scripts" / "main.ts").is_file()
+    assert (_project_root(outcome) / "scripts" / "src" / "main.ts").is_file()
 
 
 @pytest.mark.asyncio

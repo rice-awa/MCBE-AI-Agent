@@ -15,12 +15,17 @@ from config.logging import get_logger
 from config.settings import AgentConfig
 from services.agent.tools.command import run_command
 from services.agent.tools.dynamic_js import (
+    delete_js_deployment,
+    disable_js_deployment,
     execute_js,
+    list_js_deployments,
     list_js_subscriptions,
+    put_js_deployment,
     subscribe_js,
     unsubscribe_js,
 )
 from services.agent.tools.export import export_workspace
+from services.agent.tools.run_workspace import run_workspace
 from services.agent.tools.skills import read_skill
 from services.agent.tools.wiki import wiki_get_page, wiki_search
 from services.agent.tools.workspace import (
@@ -81,21 +86,35 @@ TOOL_REGISTRY: tuple[ToolSpec, ...] = _build_registry(
     subscribe_js,
     unsubscribe_js,
     list_js_subscriptions,
+    put_js_deployment,
+    list_js_deployments,
+    disable_js_deployment,
+    delete_js_deployment,
     workspace_lock,
     workspace_unlock,
     workspace_status,
     export_workspace,
+    run_workspace,
 )
 
 # ``agent.dynamic_js.enabled=false`` 是安全开关：即使 ``enabled_tools`` 显式
 # 列出这些工具，也不注册它们。
 _DYNAMIC_JS_TOOL_NAMES = frozenset(
-    {"execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions"}
+    {
+        "execute_js",
+        "subscribe_js",
+        "unsubscribe_js",
+        "list_js_subscriptions",
+        "put_js_deployment",
+        "list_js_deployments",
+        "disable_js_deployment",
+        "delete_js_deployment",
+    }
 )
 
 # 同理：``agent.workspace.enabled=false`` 时锁工具必须不可见。
 _WORKSPACE_TOOL_NAMES = frozenset(
-    {"workspace_lock", "workspace_unlock", "workspace_status"}
+    {"workspace_lock", "workspace_unlock", "workspace_status", "run_workspace"}
 )
 
 # ``agent.workspace.export.enabled=false`` 时导出工具必须不可见。
@@ -149,8 +168,11 @@ class ToolManager:
         hidden_note_names: set[str] = set()
         if not config.dynamic_js.enabled:
             forced_disabled |= _DYNAMIC_JS_TOOL_NAMES
+            forced_disabled.add("run_workspace")
+            hidden_note_names.add("run_workspace")
         if not config.workspace.enabled:
             forced_disabled |= _WORKSPACE_TOOL_NAMES
+            hidden_note_names.add("run_workspace")
         if not config.workspace.export.enabled:
             forced_disabled |= _EXPORT_TOOL_NAMES
             # 导出开关关闭是部署选择，不是模型需要知道的能力缺口；提示词

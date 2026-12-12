@@ -1182,9 +1182,8 @@ async def test_application_compacts_and_persists_summary(tmp_path: Path) -> None
                 "main": {
                     "protocol": "openai-chat-completions",
                     "model": "test-model",
-                    # 预算 = context_window - instructions，必须为正；阈值由
-                    # trigger_tokens 提前，避免依赖具体的提示词长度。
-                    "context_window": 1200,
+                    # 留出当前系统指令和可用能力说明的空间，同时让这组历史超过预算。
+                    "context_window": 1800,
                 },
             },
             "agent": {
@@ -1202,7 +1201,7 @@ async def test_application_compacts_and_persists_summary(tmp_path: Path) -> None
     )
     app = AgentApplication(settings, FakeSnapshotGateway(), model_factory=factory)
     connection_id = uuid4()
-    prompts = [f"A{i}-" + "x" * 80 for i in range(1, 11)]
+    prompts = [f"A{i}-" + "x" * 600 for i in range(1, 8)]
     for prompt in prompts:
         collector = Collector()
         app.submit(

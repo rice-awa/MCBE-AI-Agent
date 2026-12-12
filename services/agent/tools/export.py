@@ -78,6 +78,8 @@ async def export_workspace(
         mode=normalized,
         name=name,
         description=description,
+        lease_token=ctx.deps.workspace_lease_token,
+        request_id=ctx.deps.request_id,
     )
     return outcome.as_tool_result()
 

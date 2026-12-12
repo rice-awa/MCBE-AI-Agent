@@ -3,6 +3,10 @@ import { assertWorldReady, isWorldReady } from "./lifecycle";
 export type ProbeReport = {
   eval_available: boolean;
   direct_subscribe: boolean;
+  probe_function_created: boolean;
+  probe_registered: boolean;
+  probe_event_hit: boolean;
+  probe_unsubscribe_stopped: boolean;
   world_ready: boolean;
   mode_supported: string[];
 };
@@ -43,6 +47,10 @@ async function runProbe(): Promise<ProbeReport> {
   const mode_supported = eval_available ? supportedModes() : [];
   let world_ready = false;
   let direct_subscribe = false;
+  let probe_function_created = false;
+  let probe_registered = false;
+  let probe_event_hit = false;
+  let probe_unsubscribe_stopped = false;
 
   try {
     const mc = await import("@minecraft/server" /* webpackIgnore: true */);
@@ -55,22 +63,22 @@ async function runProbe(): Promise<ProbeReport> {
 
     if (eval_available) {
       try {
-        const resolve = new Function(
+        const create = new Function(
           "__mc",
-          '"use strict";\nconst { world } = __mc; const events = world && world.afterEvents; const evt = events && events.playerSpawn; return evt && evt.subscribe;'
-        ) as (module: unknown) => unknown;
-        const subscribe = resolve(mc);
-        if (typeof subscribe === "function") {
-          const handler = (): void => {};
-          const subscription = (subscribe as (cb: () => void) => { unsubscribe?: () => void } | void)(handler);
-          if (subscription && typeof subscription.unsubscribe === "function") {
-            subscription.unsubscribe();
-          } else {
-            const event = mc.world.afterEvents.playerSpawn as { unsubscribe?: (cb: () => void) => void };
-            event.unsubscribe?.(handler);
-          }
-          direct_subscribe = true;
-        }
+          '"use strict"; const { world } = __mc; const evt = world.afterEvents.playerSpawn; let hit = false; const handler = () => { hit = true; }; const registration = evt.subscribe(handler); const unsubscribe = () => { if (registration && typeof registration.unsubscribe === "function") registration.unsubscribe(); else evt.unsubscribe?.(handler); }; return { evt, handler, unsubscribe, hit: () => hit };'
+        ) as (module: unknown) => {
+          evt: { subscribe: Function };
+          handler: () => void;
+          unsubscribe: () => void;
+          hit: () => boolean;
+        };
+        probe_function_created = true;
+        const probe = create(mc);
+        probe_registered = true;
+        probe.unsubscribe();
+        probe_unsubscribe_stopped = true;
+        probe_event_hit = probe.hit();
+        direct_subscribe = probe_registered && probe_unsubscribe_stopped;
       } catch {
         direct_subscribe = false;
       }
@@ -79,7 +87,16 @@ async function runProbe(): Promise<ProbeReport> {
     world_ready = isWorldReady();
   }
 
-  return { eval_available, direct_subscribe, world_ready, mode_supported };
+  return {
+    eval_available,
+    direct_subscribe,
+    probe_function_created,
+    probe_registered,
+    probe_event_hit,
+    probe_unsubscribe_stopped,
+    world_ready,
+    mode_supported,
+  };
 }
 
 /** Probe once per module generation and reuse the result for later pings. */

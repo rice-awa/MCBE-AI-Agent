@@ -89,6 +89,7 @@ def make_exporter(
         audit_file: Path | None = None,
         template_dir: Path | None = None,
         esbuild_path: str | None = None,
+        snapshot=None,
         **overrides: object,
     ) -> WorkspaceExporter:
         values: dict[str, object] = {
@@ -106,6 +107,7 @@ def make_exporter(
             root=root or workspace_root,
             lock=lock or WorkspaceLock(300),
             audit_file=audit_file or (tmp_path / "export_audit.jsonl"),
+            snapshot=snapshot,
         )
 
     return factory

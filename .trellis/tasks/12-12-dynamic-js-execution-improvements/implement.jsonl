@@ -1,0 +1,9 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "Relevant implementation guidance and original review findings for this change."}
+{"file": ".trellis/spec/backend/runtime-architecture.md", "reason": "Relevant implementation guidance and original review findings for this change."}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "Relevant implementation guidance and original review findings for this change."}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Relevant implementation guidance and original review findings for this change."}
+{"file": ".trellis/spec/addon/index.md", "reason": "Relevant implementation guidance and original review findings for this change."}
+{"file": ".trellis/spec/addon/bridge-protocol.md", "reason": "Relevant implementation guidance and original review findings for this change."}
+{"file": ".trellis/spec/addon/state-testing-and-build.md", "reason": "Relevant implementation guidance and original review findings for this change."}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Relevant implementation guidance and original review findings for this change."}
+{"file": ".trellis/tasks/12-12-dynamic-js-execution-improvements/research/dynamic-js-execution-review-20261212.md", "reason": "Relevant implementation guidance and original review findings for this change."}

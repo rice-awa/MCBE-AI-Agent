@@ -270,7 +270,7 @@ def test_info_probes_and_lists_mcp_tools(
     assert "sapi_docs: http / 就绪" in result.output
     assert "resolve_versions" in result.output
     assert "search_docs" in result.output
-    assert "Skills: dynamic-js" in result.output
+    assert "Skills: addon-export、dynamic-js、script-workspace" in result.output
 
 
 def test_info_shows_unavailable_server(

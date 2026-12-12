@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import errno
+import json
+import shutil
+from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -81,6 +84,110 @@ async def test_third_party_import_is_rejected_before_esbuild(
     assert outcome.reason is ExportErrorCode.THIRD_PARTY_IMPORT
     assert "lodash" in outcome.message
     _assert_no_partial_output(exporter)
+
+
+@pytest.mark.asyncio
+async def test_export_renews_and_preserves_callers_workspace_lease(
+    make_exporter,
+) -> None:
+    lock = WorkspaceLock(300)
+    request_id = "response-1"
+    acquired = await lock.acquire("Admin", request_id=request_id)
+    assert acquired.acquired is True
+    lease_token = acquired.state.lease_token
+    assert lease_token is not None
+    exporter = make_exporter(lock=lock)
+    exporter.ensure_output_root()
+
+    outcome = await exporter.export(
+        connection_id=uuid4(),
+        player_name="Admin",
+        is_admin=True,
+        mode="runtime",
+        lease_token=lease_token,
+        request_id=request_id,
+    )
+
+    assert outcome.ok is True
+    assert await lock.held_by("Admin", lease_token) is True
+    assert (await lock.status()).request_id == request_id
+
+
+@pytest.mark.asyncio
+async def test_export_does_not_renew_another_request_lease(make_exporter) -> None:
+    lock = WorkspaceLock(300)
+    acquired = await lock.acquire("Admin", request_id="response-old")
+    exporter = make_exporter(lock=lock)
+
+    outcome = await exporter.export(
+        connection_id=uuid4(),
+        player_name="Admin",
+        is_admin=True,
+        mode="runtime",
+        lease_token=acquired.state.lease_token,
+        request_id="response-new",
+    )
+
+    assert outcome.reason is ExportErrorCode.BUSY
+    assert (await lock.status()).request_id == "response-old"
+
+
+@pytest.mark.asyncio
+async def test_export_releases_its_own_workspace_lease(make_exporter) -> None:
+    lock = WorkspaceLock(300)
+    exporter = make_exporter(lock=lock)
+    exporter.ensure_output_root()
+
+    outcome = await exporter.export(
+        connection_id=uuid4(),
+        player_name="Admin",
+        is_admin=True,
+        mode="runtime",
+    )
+
+    assert outcome.ok is True
+    assert (await lock.status()).held is False
+
+
+@pytest.mark.asyncio
+async def test_export_compiles_and_copies_from_workspace_snapshot(
+    make_exporter, workspace_root: Path, tmp_path: Path
+) -> None:
+    snapshot_root = tmp_path / "snapshot"
+    shutil.copytree(workspace_root, snapshot_root)
+    (snapshot_root / "src" / "main.ts").write_text(
+        'export const marker = "SNAPSHOT_SOURCE";\n', encoding="utf-8"
+    )
+    snapshot_lifecycle: list[str] = []
+
+    @contextmanager
+    def snapshot():
+        snapshot_lifecycle.append("enter")
+        try:
+            yield snapshot_root
+        finally:
+            snapshot_lifecycle.append("exit")
+
+    exporter = make_exporter(snapshot=snapshot)
+    exporter.ensure_output_root()
+    outcome = await _export(exporter)
+
+    assert outcome.ok is True
+    assert snapshot_lifecycle == ["enter", "exit"]
+    meta = json.loads(
+        (Path(outcome.export_dir) / "export_meta.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    artifact = (
+        Path(outcome.export_dir)
+        / "payload"
+        / "behavior_packs"
+        / meta["pack_name"]
+        / "scripts"
+        / "main.js"
+    )
+    assert b"SNAPSHOT_SOURCE" in artifact.read_bytes()
 
 
 @pytest.mark.asyncio

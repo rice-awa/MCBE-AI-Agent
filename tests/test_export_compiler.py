@@ -61,6 +61,32 @@ async def test_compile_workspace_reuses_cached_artifact(
 
 
 @pytest.mark.asyncio
+async def test_compile_cache_key_includes_entry(
+    workspace_root: Path, fake_esbuild: str, esbuild_log: Path
+) -> None:
+    second_entry = workspace_root / "src" / "other.ts"
+    second_entry.write_text('export const marker = "ENTRY_B";\n', encoding="utf-8")
+    (workspace_root / "src" / "main.ts").write_text(
+        'export const marker = "ENTRY_A";\n', encoding="utf-8"
+    )
+
+    first = await compile_workspace(
+        workspace_root, "src/main.ts", esbuild_path=fake_esbuild, timeout_seconds=5
+    )
+    second = await compile_workspace(
+        workspace_root, "src/other.ts", esbuild_path=fake_esbuild, timeout_seconds=5
+    )
+    first_again = await compile_workspace(
+        workspace_root, "src/main.ts", esbuild_path=fake_esbuild, timeout_seconds=5
+    )
+
+    assert b"ENTRY_A" in first.js
+    assert b"ENTRY_B" in second.js
+    assert first_again.cached is True
+    assert len(_calls(esbuild_log)) == 2
+
+
+@pytest.mark.asyncio
 async def test_runtime_export_ships_the_cached_compile_artifact(
     workspace_root: Path,
     fake_esbuild: str,

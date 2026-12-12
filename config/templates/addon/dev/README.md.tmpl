@@ -1,0 +1,30 @@
+# {{PACK_NAME}}
+
+独立的 Minecraft Bedrock TypeScript Addon 工程。此目录可脱离 MCBE AI Agent 仓库使用。
+
+## 安装与构建
+
+需要 Node.js 及 npm。在项目根目录运行 `npm install`，再运行 `npm run lint` 和 `npm run build`。
+类型检查先于打包执行，构建产物位于 `dist/scripts/main.js`，source map 位于 `dist/debug/`。
+
+`.env` 中的 `PROJECT_NAME` 决定本地部署包目录与 `.mcaddon` 文件名。默认值已设置为本项目名。
+`MINECRAFT_PRODUCT=Custom` 配合 `CUSTOM_DEPLOYMENT_PATH` 将本地部署放到项目的
+`.minecraft-deployment/` 测试目录。连接游戏前，将其改为客户端的 `com.mojang` 数据目录。
+本工程不包含宿主配置或凭据。
+
+## 游戏内调试
+
+配置好 `.env` 部署目标后，`npm run local-deploy` 先构建并复制一次，随后监听源码和包资源变更
+并重新部署。需要 Windows UWP Minecraft 时，按 Microsoft Minecraft TypeScript Starter 的
+说明为当前客户端启用 loopback 访问。
+
+在 VS Code 中打开本目录，运行 `Minecraft: Launch Game` 调试配置。断点使用
+`scripts/` 源码和构建生成的 source map。
+
+## 生产构建与分享
+
+`npm run build:production` 会移除带 `dev:` 标签的开发语句。
+`npm run mcaddon` 或 `npm run mcaddon:production` 会生成
+`dist/packages/{{PACKAGE_NAME}}.mcaddon`。导入该文件可在另一个世界使用双包。
+
+`npm run clean` 清理构建、临时部署和归档产物，保留源码与原始包资源。

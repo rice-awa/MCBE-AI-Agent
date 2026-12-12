@@ -14,6 +14,8 @@ import secrets
 import shutil
 import tempfile
 import time
+from collections.abc import Callable
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -124,10 +126,12 @@ class WorkspaceExporter:
         root: Path,
         lock: WorkspaceLock,
         audit_file: Path | str,
+        snapshot: Callable[[], AbstractContextManager[Path]] | None = None,
     ) -> None:
         self._config = config
         self._root = _resolve_path(root)
         self._lock = lock
+        self._snapshot_factory = snapshot
         self._audit_file = Path(audit_file)
         try:
             self._templates: AddonTemplates = load_templates(config.template_dir)
@@ -170,6 +174,8 @@ class WorkspaceExporter:
         mode: str = ExportMode.RUNTIME.value,
         name: str = "",
         description: str = "",
+        lease_token: str | None = None,
+        request_id: str | None = None,
     ) -> ExportOutcome:
         """执行一次导出；门禁与参数错误不触碰文件系统。"""
 
@@ -227,7 +233,7 @@ class WorkspaceExporter:
                     mode=normalized,
                 ),
             )
-        entry_rel = self._entry_rel()
+        entry_rel = self._entry_rel(check_exists=False)
         if entry_rel is None:
             return await self._audit(
                 connection_id,
@@ -240,7 +246,9 @@ class WorkspaceExporter:
                 ),
             )
 
-        acquisition = await self._lock.acquire(player_name)
+        acquisition = await self._lock.acquire(
+            player_name, lease_token, request_id=request_id
+        )
         if not acquisition.acquired:
             holder = acquisition.state.holder or "其他玩家"
             return await self._audit(
@@ -254,36 +262,116 @@ class WorkspaceExporter:
                 ),
             )
         newly_acquired = not acquisition.renewed
+        acquired_token = acquisition.state.lease_token
         try:
-            outcome = await self._export_locked(
-                entry_rel=entry_rel,
-                mode=ExportMode(normalized),
-                player_name=player_name,
-                display_name=display_name,
-                description=display_description,
-            )
+            if not await self._lease_matches(
+                player_name, acquired_token, request_id
+            ):
+                outcome = ExportOutcome.rejected(
+                    ExportErrorCode.BUSY,
+                    "工作区写入租约已失效，导出未开始。",
+                    mode=normalized,
+                )
+            else:
+                try:
+                    with self._snapshot() as snapshot_root:
+                        lease_valid = await self._lease_matches(
+                            player_name, acquired_token, request_id
+                        )
+                        snapshot_entry = self._entry_rel(snapshot_root)
+                        if not lease_valid:
+                            outcome = ExportOutcome.rejected(
+                                ExportErrorCode.BUSY,
+                                "工作区写入租约在创建快照期间失效，导出未开始。",
+                                mode=normalized,
+                            )
+                        elif snapshot_entry is None:
+                            outcome = ExportOutcome.rejected(
+                                ExportErrorCode.INVALID_PARAMS,
+                                f"快照入口不存在或越出工作区: {self._config.entry}",
+                                mode=normalized,
+                            )
+                        elif not source_files(snapshot_root):
+                            outcome = ExportOutcome.rejected(
+                                ExportErrorCode.INVALID_PARAMS,
+                                "工作区没有可导出的 TypeScript 源文件。",
+                                mode=normalized,
+                            )
+                        else:
+                            outcome = await self._export_locked(
+                                source_root=snapshot_root,
+                                entry_rel=snapshot_entry,
+                                mode=ExportMode(normalized),
+                                player_name=player_name,
+                                display_name=display_name,
+                                description=display_description,
+                            )
+                except RuntimeError:
+                    outcome = ExportOutcome.failed(
+                        ExportErrorCode.IO_ERROR,
+                        "工作区快照创建失败，导出未开始。请重读工作区后重试。",
+                        mode=normalized,
+                    )
         finally:
-            if newly_acquired:
-                await self._lock.release(player_name)
+            if newly_acquired and acquired_token is not None:
+                await self._lock.release(
+                    player_name,
+                    lease_token=acquired_token,
+                    request_id=request_id,
+                )
         return await self._audit(
             connection_id, player_name, normalized, outcome
         )
 
     # -- internals ---------------------------------------------------------
 
-    def _entry_rel(self) -> str | None:
+    def _entry_rel(
+        self, root: Path | None = None, *, check_exists: bool = True
+    ) -> str | None:
         raw = self._config.entry.strip()
         relative = Path(raw)
         if relative.is_absolute() or any(
             part == ".." for part in relative.parts
         ):
             return None
-        target = (self._root / relative).resolve()
-        if not target.is_relative_to(self._root):
+        workspace_root = root or self._root
+        target = (workspace_root / relative).resolve()
+        if not target.is_relative_to(workspace_root.resolve()):
             return None
-        if not target.is_file():
+        if target.suffix not in {".ts", ".tsx", ".mts"}:
+            return None
+        if check_exists and not target.is_file():
             return None
         return relative.as_posix()
+
+    async def _lease_matches(
+        self, player_name: str, lease_token: str | None, request_id: str | None
+    ) -> bool:
+        if not await self._lock.held_by(player_name, lease_token):
+            return False
+        state = await self._lock.status()
+        return (
+            state.holder == player_name
+            and state.lease_token == lease_token
+            and state.request_id == request_id
+        )
+
+    @contextmanager
+    def _snapshot(self):
+        """提供一次导出期间稳定的源码树。"""
+
+        if self._snapshot_factory is not None:
+            with self._snapshot_factory() as root:
+                yield root
+            return
+        with tempfile.TemporaryDirectory(prefix="mcbe-export-source-") as tmp:
+            snapshot_root = Path(tmp) / "source"
+            shutil.copytree(
+                self._root,
+                snapshot_root,
+                ignore=shutil.ignore_patterns("node_modules", "build", ".git"),
+            )
+            yield snapshot_root
 
     def _new_export_id(self) -> str:
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -300,6 +388,7 @@ class WorkspaceExporter:
     async def _export_locked(
         self,
         *,
+        source_root: Path,
         entry_rel: str,
         mode: ExportMode,
         player_name: str,
@@ -310,7 +399,7 @@ class WorkspaceExporter:
         staging: Path | None = None
         warnings: tuple[str, ...] = ()
         try:
-            scan = scan_workspace_imports(self._root)
+            scan = scan_workspace_imports(source_root)
             if scan.third_party:
                 raise _ExportFailure(
                     ExportErrorCode.THIRD_PARTY_IMPORT,
@@ -333,10 +422,11 @@ class WorkspaceExporter:
                 )
             else:
                 artifact = await compile_workspace(
-                    self._root,
+                    source_root,
                     entry_rel,
                     esbuild_path=config.esbuild_path,
                     timeout_seconds=config.compile_timeout_seconds,
+                    cache_root=self._root,
                 )
 
             export_id = self._pick_export_id()
@@ -349,7 +439,7 @@ class WorkspaceExporter:
                 if mode is ExportMode.RUNTIME
                 else DEFAULT_DEV_DESCRIPTION
             )
-            versions = workspace_module_versions(self._root)
+            versions = workspace_module_versions(source_root)
             staging = Path(
                 tempfile.mkdtemp(
                     prefix=f".tmp-{export_id}-", dir=str(self._output_root)
@@ -381,9 +471,9 @@ class WorkspaceExporter:
                     payload,
                     self._templates,
                     pack_name=pack_name,
-                    source_root=self._root,
+                    source_root=source_root,
                     entry_rel=entry_rel,
-                    source_files=source_files(self._root),
+                    source_files=source_files(source_root),
                     modules=scan.minecraft_modules,
                     include_pack_icon=config.include_pack_icon,
                     display_name=pack_title,
@@ -597,6 +687,7 @@ def build_exporter(
         root=workspace.root,
         lock=workspace.lock,
         audit_file=settings.agent.dynamic_js.audit_file,
+        snapshot=getattr(workspace, "snapshot", None),
     )
 
 

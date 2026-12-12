@@ -61,6 +61,11 @@ describe("product bootstrap", () => {
     expect([...mocks.registrations.keys()].sort()).toEqual(
       [
         "eval_cancel",
+        "eval_cleanup",
+        "eval_deployment_delete",
+        "eval_deployment_disable",
+        "eval_deployment_list",
+        "eval_deployment_put",
         "eval_execute",
         "eval_ping",
         "eval_registry",

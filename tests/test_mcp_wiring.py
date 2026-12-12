@@ -326,7 +326,13 @@ async def test_build_agent_offers_read_skill_and_catalog_only(tmp_path: Path) ->
     settings = _settings(tmp_path)
     captured: dict[str, Any] = {}
     catalog = await load_skill_catalog(build_skills())
-    instructions = f"base\n\n{skill_catalog_text(catalog)}"
+    available_tools = {
+        "execute_js",
+        "subscribe_js",
+        "unsubscribe_js",
+        "list_js_subscriptions",
+    }
+    instructions = f"base\n\n{skill_catalog_text(catalog, available_tools=available_tools, is_admin=True)}"
 
     agent = build_agent(
         settings,
