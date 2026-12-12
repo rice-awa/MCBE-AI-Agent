@@ -13,7 +13,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, cast
 
 from pydantic_ai import (
     Agent,
@@ -74,24 +74,34 @@ STEP_TEXT_FLUSH_SECONDS = 0.15
 _monotonic = time.monotonic
 
 
+_SCRUBBED_TODO_RESULT = "请重新读取当前任务。"
+
+
+def _scrub_todo_part(part: Any) -> Any:
+    """抹掉 ``todo`` 的入参与返回，同时保留 part 类型、工具名和调用 ID。"""
+
+    if getattr(part, "tool_name", None) != "todo":
+        return part
+    if isinstance(part, ToolCallPart):
+        empty: dict[str, Any] = {}
+        return replace(part, args=empty)
+    if isinstance(part, ToolReturnPart):
+        return replace(part, content=_SCRUBBED_TODO_RESULT)
+    if isinstance(part, RetryPromptPart):
+        return replace(part, content=_SCRUBBED_TODO_RESULT)
+    return part
+
+
 def _history_messages(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
     """对话可跨世界恢复；保留调用配对，任务详情仅在当前作用域内读取。"""
     history = strip_reminder_parts(messages)
     for index, message in enumerate(history):
         if not any(getattr(part, "tool_name", None) == "todo" for part in message.parts):
             continue
-        if isinstance(message, ModelResponse):
-            history[index] = replace(message, parts=[
-                replace(part, args={})
-                if isinstance(part, ToolCallPart) and part.tool_name == "todo" else part
-                for part in message.parts
-            ])
-        elif isinstance(message, ModelRequest):
-            history[index] = replace(message, parts=[
-                replace(part, content="请重新读取当前任务。")
-                if isinstance(part, (ToolReturnPart, RetryPromptPart)) and part.tool_name == "todo"
-                else part for part in message.parts
-            ])
+        if isinstance(message, (ModelResponse, ModelRequest)):
+            # 两个 message 类型的 ``parts`` 是不同联合；先显式收集再一次性替换。
+            scrubbed: list[Any] = [_scrub_todo_part(part) for part in message.parts]
+            history[index] = replace(cast(Any, message), parts=scrubbed)
     return history
 
 

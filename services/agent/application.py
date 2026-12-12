@@ -25,6 +25,7 @@ from uuid import UUID, uuid4
 from pydantic_ai import ModelSettings
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import Model
+from pydantic_ai_harness.skills import SkillCatalog
 
 from config.logging import get_logger
 from config.observability import (
@@ -157,7 +158,7 @@ class AgentApplication:
         self._skill_names: tuple[str, ...] = ()
         # 已渲染的 Skill 正文，由 read_skill 按需返回；start() 之前为空。
         self._skills: dict[str, str] = {}
-        self._skill_catalog = None
+        self._skill_catalog: SkillCatalog | None = None
 
         self._locks: dict[PlayerKey, asyncio.Lock] = {}
         self._session_locks: dict[PlayerKey, asyncio.Lock] = {}
