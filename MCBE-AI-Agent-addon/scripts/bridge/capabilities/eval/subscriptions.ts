@@ -4,19 +4,8 @@ import { utf8ByteLength } from "../../../../../mcbe-ws-sdk/addon/scripts/bridge/
 import { checkCode } from "./guards";
 import { assertWorldReady, currentGeneration, isCurrentGeneration } from "./lifecycle";
 import { isEvalAvailable } from "./probe";
-import {
-  MAX_CODE_BYTES,
-  buildContext,
-  createLogCollector,
-  type EvalContext,
-} from "./runtime";
-import {
-  UNAVAILABLE_SYSTEM,
-  clearTimers,
-  createTimerOwner,
-  type SystemLike,
-  type TimerOwner,
-} from "./timers";
+import { MAX_CODE_BYTES, buildContext, createLogCollector, type EvalContext } from "./runtime";
+import { UNAVAILABLE_SYSTEM, clearTimers, createTimerOwner, type SystemLike, type TimerOwner } from "./timers";
 
 export const MAX_SUBSCRIPTIONS = 32;
 export const MAX_SUBSCRIPTIONS_CAP = 256;
@@ -31,7 +20,16 @@ type Subscription = {
   key: string;
   signal: string;
   owner: string;
+  ownerOnly: boolean;
   hits: number;
+  successes: number;
+  failures: number;
+  lastError?: string;
+  lastTriggerTick?: number;
+  lastTriggerPlayer?: string;
+  asyncTasks: number;
+  temporaryRequestId?: string;
+  version: number;
   generation: number;
   lastNotifyTick: number;
   client?: CapabilityContext["client"];
@@ -41,10 +39,26 @@ type Subscription = {
 };
 
 const registry = new Map<string, Subscription>();
+const closedTemporaryRequests = new Set<string>();
+const MAX_CLOSED_TEMPORARY_REQUESTS = 1024;
 let playerLeaveRegistered = false;
 
 function registryKey(owner: string, key: string): string {
   return `${owner}\u0000${key}`;
+}
+
+function temporaryLifecycleKey(owner: string, requestId: string, version?: number): string {
+  return `${owner}\u0000${requestId}\u0000${version === undefined ? "*" : version}`;
+}
+
+function rememberClosedTemporaryRequest(key: string): void {
+  closedTemporaryRequests.delete(key);
+  closedTemporaryRequests.add(key);
+  while (closedTemporaryRequests.size > MAX_CLOSED_TEMPORARY_REQUESTS) {
+    const oldest = closedTemporaryRequests.values().next().value as string | undefined;
+    if (oldest === undefined) break;
+    closedTemporaryRequests.delete(oldest);
+  }
 }
 
 function subscriptionLimit(value: unknown): number {
@@ -72,9 +86,7 @@ function resolveSignal(mc: Record<string, unknown>, signal: string): { event: Ev
   if (parts.length !== 3 || parts[1] !== "afterEvents" || (parts[0] !== "world" && parts[0] !== "system")) {
     return { reason: "UNKNOWN_SIGNAL" };
   }
-  const root = (parts[0] === "world" ? mc.world : mc.system) as
-    | { afterEvents?: Record<string, unknown> }
-    | undefined;
+  const root = (parts[0] === "world" ? mc.world : mc.system) as { afterEvents?: Record<string, unknown> } | undefined;
   const event = root?.afterEvents?.[parts[2]] as EventLike | undefined;
   if (!event || typeof event.subscribe !== "function") return { reason: "UNKNOWN_SIGNAL" };
   return { event };
@@ -119,6 +131,15 @@ function removeEntry(composite: string): Subscription | undefined {
   return entry;
 }
 
+function errorSummary(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replace(/[\r\n\t]+/g, " ").slice(0, 240);
+}
+
+function isBusinessFailure(value: unknown): boolean {
+  return typeof value === "object" && value !== null && (value as { ok?: unknown }).ok === false;
+}
+
 export async function handleEvalSubscribe(
   payload: Record<string, unknown>,
   context: CapabilityContext
@@ -138,10 +159,41 @@ export async function handleEvalSubscribe(
   const signal = typeof payload.signal === "string" ? payload.signal.trim() : "";
   const code = typeof payload.code === "string" ? payload.code : "";
   const owner = typeof payload.owner === "string" ? payload.owner : "";
+  const temporaryRequestId =
+    payload.temporary === true && typeof payload.request_id === "string" ? payload.request_id.trim() : undefined;
+  const version =
+    typeof payload.version === "number" && Number.isSafeInteger(payload.version) && payload.version >= 0
+      ? payload.version
+      : 1;
+  const ownerOnly =
+    typeof payload.owner_only === "boolean" ? payload.owner_only : owner.startsWith("player:");
   const limit = subscriptionLimit(payload.max_subscriptions);
 
   if (!key || !signal) {
-    return { ok: false, reason: "INVALID_PARAMS", error: { code: "INVALID_PARAMS", message: "key and signal are required" } };
+    return {
+      ok: false,
+      reason: "INVALID_PARAMS",
+      error: { code: "INVALID_PARAMS", message: "key and signal are required" },
+    };
+  }
+  if (payload.temporary === true && !temporaryRequestId) {
+    return {
+      ok: false,
+      reason: "INVALID_PARAMS",
+      error: { code: "INVALID_PARAMS", message: "temporary subscriptions require request_id" },
+    };
+  }
+  const lifecycleKey = temporaryRequestId ? temporaryLifecycleKey(owner, temporaryRequestId, version) : undefined;
+  if (
+    lifecycleKey &&
+    (closedTemporaryRequests.has(lifecycleKey) ||
+      closedTemporaryRequests.has(temporaryLifecycleKey(owner, temporaryRequestId as string)))
+  ) {
+    return {
+      ok: false,
+      reason: "REQUEST_CLOSED",
+      error: { code: "REQUEST_CLOSED", message: "temporary request has already ended" },
+    };
   }
   if (utf8ByteLength(code) > MAX_CODE_BYTES) {
     return {
@@ -188,15 +240,15 @@ export async function handleEvalSubscribe(
   }
 
   const composite = registryKey(owner, key);
-  removeEntry(composite);
-
   const generation = currentGeneration();
   const timerOwner = createTimerOwner(generation);
   const system = systemOf(mc);
   const ctx = buildContext({
     requestId: `subscribe:${key}`,
+    ownerName: owner.startsWith("player:") ? owner.slice("player:".length) : undefined,
     grants: [],
     client: context.client,
+    playerName: owner.startsWith("player:") ? owner.slice("player:".length) : undefined,
     timerOwner,
     system,
     logs: createLogCollector(),
@@ -208,7 +260,13 @@ export async function handleEvalSubscribe(
     key,
     signal,
     owner,
+    ownerOnly,
     hits: 0,
+    successes: 0,
+    failures: 0,
+    asyncTasks: 0,
+    temporaryRequestId,
+    version,
     generation,
     lastNotifyTick: -1,
     client: context.client,
@@ -220,10 +278,50 @@ export async function handleEvalSubscribe(
   const callback = (event: unknown): void => {
     if (!isCurrentGeneration(entry.generation) || entry.timerOwner.cancelled) return;
     entry.hits += 1;
+    entry.lastTriggerTick = typeof system.currentTick === "number" ? system.currentTick : undefined;
+    const eventPlayer = event as {
+      player?: { name?: unknown };
+      source?: { name?: unknown };
+      playerName?: unknown;
+      sourceName?: unknown;
+    } | null;
+    const triggerPlayer =
+      eventPlayer?.player?.name ??
+      eventPlayer?.source?.name ??
+      eventPlayer?.playerName ??
+      eventPlayer?.sourceName;
+    entry.lastTriggerPlayer = typeof triggerPlayer === "string" ? triggerPlayer : undefined;
+    if (entry.ownerOnly && entry.lastTriggerPlayer !== entry.owner.slice("player:".length)) return;
     try {
-      handler(mc, event, ctx);
-    } catch {
-      // A broken handler must not interrupt the engine's event dispatch.
+      const result = handler(mc, event, ctx);
+      if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+        entry.asyncTasks += 1;
+        void Promise.resolve(result)
+          .then(
+            (value: unknown) => {
+              if (isBusinessFailure(value)) {
+                entry.failures += 1;
+                entry.lastError = "handler returned ok:false";
+              } else entry.successes += 1;
+            },
+            (error: unknown) => {
+              entry.failures += 1;
+              entry.lastError = errorSummary(error);
+            }
+          )
+          .finally(() => {
+            entry.asyncTasks = Math.max(0, entry.asyncTasks - 1);
+            notifyHit(entry);
+          });
+      } else {
+        if (isBusinessFailure(result)) {
+          entry.failures += 1;
+          entry.lastError = "handler returned ok:false";
+        } else entry.successes += 1;
+      }
+    } catch (error) {
+      entry.failures += 1;
+      entry.lastError = errorSummary(error);
     }
     notifyHit(entry);
   };
@@ -239,6 +337,25 @@ export async function handleEvalSubscribe(
     };
   }
 
+  if (
+    lifecycleKey &&
+    (closedTemporaryRequests.has(lifecycleKey) ||
+      closedTemporaryRequests.has(temporaryLifecycleKey(owner, temporaryRequestId as string)))
+  ) {
+    try {
+      if (subscription && typeof subscription.unsubscribe === "function") subscription.unsubscribe();
+      else resolved.event.unsubscribe?.(callback);
+    } catch {
+      // A closed request must not leave its late registration active.
+    }
+    clearTimers(timerOwner, system);
+    return {
+      ok: false,
+      reason: "REQUEST_CLOSED",
+      error: { code: "REQUEST_CLOSED", message: "temporary request ended during registration" },
+    };
+  }
+
   entry.unsub = () => {
     try {
       if (subscription && typeof subscription.unsubscribe === "function") subscription.unsubscribe();
@@ -249,6 +366,7 @@ export async function handleEvalSubscribe(
     clearTimers(entry.timerOwner, entry.system);
   };
 
+  removeEntry(composite);
   registry.set(composite, entry);
 
   let evicted: string | undefined;
@@ -276,7 +394,16 @@ export function handleEvalRegistry(): Record<string, unknown> {
       key: entry.key,
       signal: entry.signal,
       owner: entry.owner,
+      owner_only: entry.ownerOnly,
       hits: entry.hits,
+      successes: entry.successes,
+      failures: entry.failures,
+      last_error: entry.lastError,
+      last_trigger_tick: entry.lastTriggerTick,
+      last_trigger_player: entry.lastTriggerPlayer,
+      async_tasks: entry.asyncTasks,
+      temporary_request_id: entry.temporaryRequestId,
+      version: entry.version,
     })),
   };
 }
@@ -286,6 +413,18 @@ export function clearSubscriptionsForOwner(owner: string): number {
   for (const entry of [...registry.values()]) {
     if (entry.owner !== owner) continue;
     if (removeEntry(entry.registryKey) !== undefined) removed += 1;
+  }
+  return removed;
+}
+
+/** Remove only temporary registrations owned by a specific execution request. */
+export function clearTemporarySubscriptions(owner: string, requestId: string, version?: number): number {
+  rememberClosedTemporaryRequest(temporaryLifecycleKey(owner, requestId, version));
+  let removed = 0;
+  for (const entry of [...registry.values()]) {
+    if (entry.owner !== owner || entry.temporaryRequestId !== requestId) continue;
+    if (version !== undefined && entry.version !== version) continue;
+    if (removeEntry(entry.registryKey)) removed += 1;
   }
   return removed;
 }
@@ -301,7 +440,9 @@ export function registerPlayerLeaveCleanup(): void {
       const generation = currentGeneration();
       const playerLeave = (
         mc.world as
-          | { afterEvents?: { playerLeave?: { subscribe?: (cb: (event: { playerName?: string }) => void) => unknown } } }
+          | {
+              afterEvents?: { playerLeave?: { subscribe?: (cb: (event: { playerName?: string }) => void) => unknown } };
+            }
           | undefined
       )?.afterEvents?.playerLeave;
       if (typeof playerLeave?.subscribe !== "function") {
@@ -322,4 +463,5 @@ export function registerPlayerLeaveCleanup(): void {
 export function resetSubscriptionsForTests(): void {
   for (const composite of [...registry.keys()]) removeEntry(composite);
   playerLeaveRegistered = false;
+  closedTemporaryRequests.clear();
 }

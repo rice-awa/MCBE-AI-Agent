@@ -1249,10 +1249,8 @@ async def test_application_compacts_and_persists_summary(tmp_path: Path) -> None
                 "main": {
                     "protocol": "openai-chat-completions",
                     "model": "test-model",
-                    # 预算必须小于历史、大于 instructions（默认提示词 + 未启用工具说明）。
-                    # 工具集增长会拉长未启用说明，提示词本身也会变长，这里留足 instructions
-                    # 的余量，同时让摘要 + 一轮原文仍然放得下。
-                    "context_window": 800,
+                    # 留出当前系统指令和可用能力说明的空间，同时让这组历史超过预算。
+                    "context_window": 1800,
                 },
             },
             "agent": {
@@ -1265,7 +1263,7 @@ async def test_application_compacts_and_persists_summary(tmp_path: Path) -> None
     )
     app = AgentApplication(settings, FakeSnapshotGateway(), model_factory=factory)
     connection_id = uuid4()
-    prompts = [f"A{i}-" + "x" * 80 for i in range(1, 8)]
+    prompts = [f"A{i}-" + "x" * 600 for i in range(1, 8)]
     for prompt in prompts:
         collector = Collector()
         app.submit(

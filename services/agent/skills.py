@@ -62,7 +62,7 @@ async def load_skill_catalog(skills: Skills) -> SkillCatalog:
 
 
 def model_skills(catalog: SkillCatalog) -> dict[str, str]:
-    """模型可读的 Skill 正文：名称 → 已渲染文本；``disable-model-invocation`` 的不在其中。"""
+    """模型可读的 Skill 正文：名称 → 已渲染文本。"""
 
     return {
         skill.name: skill.render()
@@ -71,13 +71,53 @@ def model_skills(catalog: SkillCatalog) -> dict[str, str]:
     }
 
 
-def skill_catalog_text(catalog: SkillCatalog) -> str:
-    """系统提示里的技能目录段（名称 + 描述）；没有模型可读的 Skill 时为空串。"""
+_DYNAMIC_JS_TOOLS = frozenset(
+    {"execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions"}
+)
+_WORKSPACE_TOOLS = frozenset(
+    {"workspace_lock", "workspace_unlock", "workspace_status"}
+)
 
+
+def available_model_skills(
+    catalog: SkillCatalog,
+    *,
+    available_tools: set[str] | frozenset[str],
+    is_admin: bool,
+) -> dict[str, str]:
+    """返回本轮可见且可读取的 Skill 正文。"""
+
+    bodies = model_skills(catalog)
+    available: dict[str, str] = {}
+    if is_admin and _DYNAMIC_JS_TOOLS.issubset(available_tools) and "dynamic-js" in bodies:
+        available["dynamic-js"] = bodies["dynamic-js"]
+    if is_admin and _WORKSPACE_TOOLS.intersection(available_tools):
+        if "script-workspace" in bodies:
+            available["script-workspace"] = bodies["script-workspace"]
+        if "export_workspace" in available_tools and "addon-export" in bodies:
+            available["addon-export"] = bodies["addon-export"]
+    return available
+
+
+def skill_catalog_text(
+    catalog: SkillCatalog,
+    *,
+    available_tools: set[str] | frozenset[str] | None = None,
+    is_admin: bool = False,
+) -> str:
+    """为具备权限且启用相应工具的本轮渲染 Skill 目录。"""
+
+    if available_tools is None:
+        return ""
+    allowed_names = set(
+        available_model_skills(
+            catalog, available_tools=available_tools, is_admin=is_admin
+        )
+    )
     entries = [
         f"- {skill.name}：{_catalog_summary(skill)}"
         for skill in catalog.skills
-        if skill.model_invocable
+        if skill.model_invocable and skill.name in allowed_names
     ]
     if not entries:
         return ""
@@ -96,6 +136,7 @@ __all__ = [
     "SKILLS_DIRECTORY",
     "SkillConfigurationError",
     "build_skills",
+    "available_model_skills",
     "load_skill_catalog",
     "model_skills",
     "skill_catalog_text",

@@ -56,6 +56,8 @@ describe("eval_execute", () => {
     const result = await handleEvalExecute({ code: "return 1 + 1" }, makeContext());
     expect(result).toEqual({
       ok: true,
+      phase: "completed",
+      side_effects: "possible",
       value_preview: "2",
       value_type: "number",
       ticks: 0,
@@ -79,10 +81,7 @@ describe("eval_execute", () => {
 
   it("keeps server exports when server-ui shares an identifier", async () => {
     // server-ui mock 意外导出内部辅助名时不应污染执行上下文。
-    const result = await handleEvalExecute(
-      { code: "return typeof __resetDduiMock" },
-      makeContext()
-    );
+    const result = await handleEvalExecute({ code: "return typeof __resetDduiMock" }, makeContext());
     expect(result).toMatchObject({ ok: true, value_preview: '"undefined"' });
   });
 
@@ -248,6 +247,23 @@ describe("eval_execute", () => {
     expect(handleEvalCancel({ id: "req-cancel" })).toEqual({ ok: true, cancelled: true });
     release({ result: { ok: true } });
     await expect(run).resolves.toMatchObject({ ok: false, reason: "CANCELLED" });
+  });
+
+  it("cancels a controlled wait, releases the execution slot, and suppresses its timer callback", async () => {
+    const run = handleEvalExecute(
+      {
+        code: "await new Promise(resolve => ctx.after(100, resolve)); return 1;",
+        request_id: "req-wait-cancel",
+      },
+      makeContext()
+    );
+    await waitFor(() => {
+      if (activeExecutions.size !== 1) throw new Error("controlled wait did not start");
+    });
+
+    expect(handleEvalCancel({ id: "req-wait-cancel" })).toMatchObject({ cancelled: true });
+    await expect(run).resolves.toMatchObject({ ok: false, reason: "CANCELLED", side_effects: "possible" });
+    await expect(handleEvalExecute({ code: "return 2" }, makeContext())).resolves.toMatchObject({ ok: true });
   });
 
   it("cancels through context.cancellation.onCancel and clears timers", async () => {

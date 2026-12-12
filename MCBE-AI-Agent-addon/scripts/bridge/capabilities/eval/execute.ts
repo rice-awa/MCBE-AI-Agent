@@ -4,6 +4,7 @@ import { utf8ByteLength } from "../../../../../mcbe-ws-sdk/addon/scripts/bridge/
 import { checkCode } from "./guards";
 import { assertWorldReady, currentGeneration } from "./lifecycle";
 import { isEvalAvailable } from "./probe";
+import { clearTemporarySubscriptions } from "./subscriptions";
 import {
   MAX_CODE_BYTES,
   buildContext,
@@ -14,7 +15,14 @@ import {
   finalizeResult,
   type Mode,
 } from "./runtime";
-import { UNAVAILABLE_SYSTEM, clearTimers, createTimerOwner, type SystemLike, type TimerOwner } from "./timers";
+import {
+  UNAVAILABLE_SYSTEM,
+  cancelTimerOwner,
+  createTimerOwner,
+  waitForCancellation,
+  type SystemLike,
+  type TimerOwner,
+} from "./timers";
 
 type PlayerLike = {
   name?: string;
@@ -152,8 +160,7 @@ export async function handleEvalExecute(
   activeExecutions.set(requestId, execution);
 
   const unregisterCancellation = context.cancellation?.onCancel(() => {
-    timerOwner.cancelled = true;
-    clearTimers(timerOwner, execution.system ?? undefined);
+    cancelTimerOwner(timerOwner, execution.system ?? undefined);
   });
 
   try {
@@ -162,6 +169,8 @@ export async function handleEvalExecute(
         ok: false,
         reason: "CANCELLED",
         error: { code: "CANCELLED", message: "cancelled" },
+        phase: "running",
+        side_effects: "possible",
         frames: [],
         ticks: 0,
       });
@@ -225,13 +234,21 @@ export async function handleEvalExecute(
     }
 
     try {
-      const value = await runner(ctx, mc, { player, dimension });
+      const runPromise = runner(ctx, mc, { player, dimension });
+      const value = await Promise.race([
+        runPromise,
+        waitForCancellation(timerOwner).then(() => {
+          throw new Error("cancelled");
+        }),
+      ]);
       const ticks = elapsedTicks(mc, startTick);
       if (timerOwner.cancelled) {
         return finalizeResult({
           ok: false,
           reason: "CANCELLED",
           error: { code: "CANCELLED", message: "cancelled" },
+          phase: "running",
+          side_effects: "possible",
           frames: [],
           ticks,
         });
@@ -240,6 +257,8 @@ export async function handleEvalExecute(
       const preview = describeValue(value);
       const result: Record<string, unknown> = {
         ok: true,
+        phase: "completed",
+        side_effects: "possible",
         value_preview: preview.text,
         value_type: preview.type,
         ticks,
@@ -255,6 +274,8 @@ export async function handleEvalExecute(
         ok: false,
         error: { code: details.reason, message: details.message },
         reason: details.reason,
+        phase: "running",
+        side_effects: "possible",
         frames: details.frames,
         ticks,
       };
@@ -263,6 +284,7 @@ export async function handleEvalExecute(
     }
   } finally {
     unregisterCancellation?.();
+    if (playerName) clearTemporarySubscriptions(`player:${playerName}`, requestId);
     running = false;
     activeExecutions.delete(requestId);
   }
@@ -278,12 +300,10 @@ export function handleEvalCancel(payload: Record<string, unknown>): Record<strin
   const id = typeof payload.id === "string" ? payload.id.trim() : "";
   const correlation = typeof payload.request_id === "string" ? payload.request_id.trim() : "";
   const target =
-    (id ? activeExecutions.get(id) : undefined) ??
-    (correlation ? activeExecutions.get(correlation) : undefined);
+    (id ? activeExecutions.get(id) : undefined) ?? (correlation ? activeExecutions.get(correlation) : undefined);
   if (!target) return { ok: true, cancelled: false };
 
-  target.timerOwner.cancelled = true;
-  clearTimers(target.timerOwner, target.system ?? undefined);
+  cancelTimerOwner(target.timerOwner, target.system ?? undefined);
   return { ok: true, cancelled: true };
 }
 

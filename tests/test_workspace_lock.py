@@ -12,7 +12,7 @@ from pydantic_ai.models.function import FunctionModel
 from config.settings import Settings
 from services.agent.application import AgentApplication
 from services.agent.contracts import PlayerSnapshotOutcome, SnapshotStatus
-from services.agent.workspace_lock import LockState, WorkspaceLock
+from services.agent.workspace_lock import WorkspaceLock
 
 
 class _Clock:
@@ -99,9 +99,9 @@ async def test_same_player_renews_the_lease() -> None:
     clock = _Clock()
     lock = WorkspaceLock(100, clock=clock)
 
-    await lock.acquire("Alice")
+    acquired = await lock.acquire("Alice")
     clock.advance(80)
-    renewed = await lock.acquire("Alice")
+    renewed = await lock.acquire("Alice", acquired.state.lease_token)
 
     assert renewed.acquired is True
     assert renewed.renewed is True
@@ -111,23 +111,28 @@ async def test_same_player_renews_the_lease() -> None:
 @pytest.mark.asyncio
 async def test_release_only_by_holder_without_force() -> None:
     lock = WorkspaceLock(300)
-    await lock.acquire("Alice")
+    acquired = await lock.acquire("Alice")
 
     assert await lock.release("Bob") is False
     assert await lock.held_by("Alice") is True
 
-    assert await lock.release("Alice") is True
-    assert await lock.status() == LockState(None, None)
+    assert await lock.release("Alice") is False
+    assert await lock.release("Alice", lease_token=acquired.state.lease_token) is True
+    assert (await lock.status()).held is False
 
 
 @pytest.mark.asyncio
-async def test_admin_force_release_removes_other_holders() -> None:
-    lock = WorkspaceLock(300)
-    await lock.acquire("Alice")
+async def test_expired_same_name_lease_cannot_release_new_generation() -> None:
+    clock = _Clock()
+    lock = WorkspaceLock(30, clock=clock)
+    old = await lock.acquire("Alice")
+    clock.advance(31)
+    new = await lock.acquire("Alice")
 
-    assert await lock.release("Bob", force=True) is True
-    status = await lock.status()
-    assert status.held is False
+    assert new.state.generation > old.state.generation
+    assert new.state.lease_token != old.state.lease_token
+    assert await lock.release("Alice", lease_token=old.state.lease_token) is False
+    assert (await lock.status()).lease_token == new.state.lease_token
 
 
 @pytest.mark.asyncio

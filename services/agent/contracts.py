@@ -166,6 +166,8 @@ class DynamicCodeStatus(StrEnum):
     """一次动态代码请求的终态。"""
 
     EXECUTED = "executed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
     REJECTED = "rejected"
     DISABLED = "disabled"
     UNAVAILABLE = "unavailable"
@@ -189,12 +191,16 @@ class DynamicCodeOutcome:
     message: str = ""
     reason: str = ""
     data: dict[str, object] | None = None
+    execution_phase: str = "not_started"
+    side_effects: str = "none"
 
     def as_tool_result(self) -> dict[str, object]:
         result: dict[str, object] = {
             "ok": self.status is DynamicCodeStatus.EXECUTED,
             "status": self.status.value,
             "message": self.message,
+            "execution_phase": self.execution_phase,
+            "side_effects": self.side_effects,
         }
         if self.reason:
             result["reason"] = self.reason
@@ -231,6 +237,32 @@ class DynamicCodeGateway(Protocol):
         key: str,
         signal: str,
         code: str,
+        temporary: bool = False,
+        request_id: str = "",
+    ) -> DynamicCodeOutcome: ...
+
+    async def cleanup(self, player_name: str, request_id: str) -> DynamicCodeOutcome: ...
+
+    async def put_deployment(
+        self,
+        connection_id: UUID,
+        player_name: str,
+        *,
+        deployment_id: str,
+        signal: str,
+        code: str,
+    ) -> DynamicCodeOutcome: ...
+
+    async def list_deployments(
+        self, connection_id: UUID, player_name: str
+    ) -> DynamicCodeOutcome: ...
+
+    async def disable_deployment(
+        self, connection_id: UUID, player_name: str, *, deployment_id: str
+    ) -> DynamicCodeOutcome: ...
+
+    async def delete_deployment(
+        self, connection_id: UUID, player_name: str, *, deployment_id: str
     ) -> DynamicCodeOutcome: ...
 
     async def unsubscribe(
@@ -286,12 +318,74 @@ class DynamicCodeBinding:
         key: str,
         signal: str,
         code: str,
+        temporary: bool = False,
+        request_id: str = "",
     ) -> DynamicCodeOutcome:
         gateway = self._gateway
         if gateway is None:
             return self._unavailable()
         return await gateway.subscribe(
-            connection_id, player_name, key=key, signal=signal, code=code
+            connection_id,
+            player_name,
+            key=key,
+            signal=signal,
+            code=code,
+            temporary=temporary,
+            request_id=request_id,
+        )
+
+    async def cleanup(self, player_name: str, request_id: str) -> DynamicCodeOutcome:
+        gateway = self._gateway
+        if gateway is None:
+            return self._unavailable()
+        return await gateway.cleanup(player_name, request_id)
+
+    async def put_deployment(
+        self,
+        connection_id: UUID,
+        player_name: str,
+        *,
+        deployment_id: str,
+        signal: str,
+        code: str,
+    ) -> DynamicCodeOutcome:
+        gateway = self._gateway
+        if gateway is None:
+            return self._unavailable()
+        return await gateway.put_deployment(
+            connection_id,
+            player_name,
+            deployment_id=deployment_id,
+            signal=signal,
+            code=code,
+        )
+
+    async def list_deployments(
+        self, connection_id: UUID, player_name: str
+    ) -> DynamicCodeOutcome:
+        gateway = self._gateway
+        if gateway is None:
+            return self._unavailable()
+        return await gateway.list_deployments(connection_id, player_name)
+
+    async def disable_deployment(
+        self, connection_id: UUID, player_name: str, *, deployment_id: str
+    ) -> DynamicCodeOutcome:
+        gateway = self._gateway
+        if gateway is None:
+            return self._unavailable()
+        return await gateway.disable_deployment(
+            connection_id, player_name, deployment_id=deployment_id
+        )
+
+    async def delete_deployment(
+        self, connection_id: UUID, player_name: str, *, deployment_id: str
+    ) -> DynamicCodeOutcome:
+        gateway = self._gateway
+        if gateway is None:
+            return self._unavailable()
+        return await gateway.delete_deployment(
+            connection_id, player_name, deployment_id=deployment_id
         )
 
     async def unsubscribe(

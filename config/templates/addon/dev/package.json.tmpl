@@ -2,13 +2,23 @@
   "name": "{{PACKAGE_NAME}}",
   "version": "1.0.0",
   "private": true,
-  "type": "module",
   "description": "{{PACK_NAME}} development project exported from MCBE AI Agent",
   "scripts": {
-    "build": "node esbuild.config.mjs"
+    "lint": "just-scripts lint",
+    "build": "just-scripts build",
+    "build:production": "just-scripts build --production",
+    "clean": "just-scripts clean",
+    "local-deploy": "just-scripts local-deploy",
+    "mcaddon": "just-scripts mcaddon",
+    "mcaddon:production": "just-scripts mcaddon --production"
   },
   "devDependencies": {
-    "esbuild": "^0.25.0",
+    "@minecraft/core-build-tasks": "^5.5.0",
+    "eslint-plugin-minecraft-linting": "^2.0.10",
+    "just-scripts": "^2.0.0",
+    "source-map": "^0.7.4",
+    "ts-node": "^10.9.1",
+    "typescript-eslint": "^8.18.1",
     "typescript": "^5.5.4"
   },
   "dependencies": {{MINECRAFT_DEPENDENCIES}}

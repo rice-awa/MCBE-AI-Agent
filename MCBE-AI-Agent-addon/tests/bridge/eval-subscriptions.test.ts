@@ -2,12 +2,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __emitAfterEvent, __resetMinecraftServerMock, system } from "@minecraft/server";
 
-import { markWorldReady, resetLifecycleForTests, currentGeneration } from "../../scripts/bridge/capabilities/eval/lifecycle";
+import {
+  markWorldReady,
+  resetLifecycleForTests,
+  currentGeneration,
+} from "../../scripts/bridge/capabilities/eval/lifecycle";
 import { resetProbeForTests } from "../../scripts/bridge/capabilities/eval/probe";
 import {
   handleEvalRegistry,
   handleEvalSubscribe,
   handleEvalUnsubscribe,
+  clearTemporarySubscriptions,
   registerPlayerLeaveCleanup,
   resetSubscriptionsForTests,
 } from "../../scripts/bridge/capabilities/eval/subscriptions";
@@ -203,9 +208,109 @@ describe("eval subscriptions", () => {
     const harness = makeHarness();
     await subscribe(harness, "k1", 'throw new Error("boom");');
 
-    expect(() => __emitAfterEvent("itemUse", {})).not.toThrow();
-    expect(() => __emitAfterEvent("itemUse", {})).not.toThrow();
+    expect(() => __emitAfterEvent("itemUse", { source: { name: "rice" } })).not.toThrow();
+    expect(() => __emitAfterEvent("itemUse", { source: { name: "rice" } })).not.toThrow();
     expect((handleEvalRegistry().entries as Array<{ hits: number }>)[0].hits).toBe(2);
+  });
+
+  it("records trigger identity and callback failures independently from event hits", async () => {
+    const harness = makeHarness();
+    await subscribe(harness, "stats", 'throw new Error("bad callback");');
+    __emitAfterEvent("itemUse", { player: { name: "rice" } });
+
+    expect(handleEvalRegistry().entries).toMatchObject([
+      {
+        owner: "player:rice",
+        hits: 1,
+        successes: 0,
+        failures: 1,
+        last_error: "bad callback",
+        last_trigger_player: "rice",
+      },
+    ]);
+  });
+
+  it("runs player-owned subscriptions only for that owner", async () => {
+    const harness = makeHarness();
+    await handleEvalSubscribe(
+      {
+        key: "personal",
+        signal: "world.afterEvents.itemUse",
+        code: 'if (__ev.source.name !== "rice") throw new Error("wrong owner ran");',
+        owner: "player:rice",
+        temporary: true,
+        request_id: "round-owner-filter",
+      },
+      harness.context
+    );
+
+    __emitAfterEvent("itemUse", {});
+    __emitAfterEvent("itemUse", { source: { name: "alex" } });
+    __emitAfterEvent("itemUse", { source: { name: "rice" } });
+
+    expect(handleEvalRegistry().entries).toMatchObject([
+      {
+        owner: "player:rice",
+        owner_only: true,
+        hits: 3,
+        successes: 1,
+        failures: 0,
+        last_trigger_player: "rice",
+      },
+    ]);
+  });
+
+  it("does not player-filter world-scoped deployments", async () => {
+    const harness = makeHarness();
+    await handleEvalSubscribe(
+      {
+        key: "world-handler",
+        signal: "world.afterEvents.itemUse",
+        code: "return { ok: true };",
+        owner: "world-deployment:daily",
+      },
+      harness.context
+    );
+
+    __emitAfterEvent("itemUse", { source: { name: "alex" } });
+
+    expect(handleEvalRegistry().entries).toMatchObject([
+      { owner: "world-deployment:daily", owner_only: false, hits: 1, successes: 1 },
+    ]);
+  });
+
+  it("cleans up request-scoped temporary subscriptions without touching persistent entries", async () => {
+    const harness = makeHarness();
+    await subscribe(harness, "stable", "", "player:rice");
+    const temporary = await handleEvalSubscribe(
+      {
+        key: "probe",
+        signal: "world.afterEvents.itemUse",
+        code: "",
+        owner: "player:rice",
+        temporary: true,
+        request_id: "round-1",
+        version: 3,
+      },
+      harness.context
+    );
+    expect(temporary).toMatchObject({ ok: true });
+    expect(clearTemporarySubscriptions("player:rice", "round-1", 3)).toBe(1);
+    expect(handleEvalRegistry().entries).toMatchObject([{ key: "stable" }]);
+    await expect(
+      handleEvalSubscribe(
+        {
+          key: "late",
+          signal: "world.afterEvents.itemUse",
+          code: "",
+          owner: "player:rice",
+          temporary: true,
+          request_id: "round-1",
+          version: 3,
+        },
+        harness.context
+      )
+    ).resolves.toMatchObject({ ok: false, reason: "REQUEST_CLOSED" });
   });
 
   it("sends at most one eval_event notification per key per tick", async () => {
@@ -213,13 +318,13 @@ describe("eval subscriptions", () => {
     await subscribe(harness, "k1");
 
     system.currentTick = 0;
-    __emitAfterEvent("itemUse", {});
-    __emitAfterEvent("itemUse", {});
+    __emitAfterEvent("itemUse", { source: { name: "rice" } });
+    __emitAfterEvent("itemUse", { source: { name: "rice" } });
     expect(harness.notify).toHaveBeenCalledTimes(1);
     expect((handleEvalRegistry().entries as Array<{ hits: number }>)[0].hits).toBe(2);
 
     system.currentTick = 1;
-    __emitAfterEvent("itemUse", {});
+    __emitAfterEvent("itemUse", { source: { name: "rice" } });
     expect(harness.notify).toHaveBeenCalledTimes(2);
   });
 

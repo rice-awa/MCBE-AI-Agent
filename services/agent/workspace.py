@@ -12,7 +12,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import asyncio
+import contextlib
+import hashlib
+import os
+import re
+import shutil
+import tempfile
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,6 +33,11 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FileSystem
 
 from config.settings import Settings
+from services.agent.export.compiler import (
+    find_esbuild,
+    parse_diagnostics,
+    scan_workspace_imports,
+)
 from services.agent.tools.deps import AgentDeps
 from services.agent.workspace_lock import WORKSPACE_LOCK_TOOL_NAMES, WorkspaceLock
 
@@ -38,10 +51,14 @@ WRITE_FILE_TOOL_NAMES: frozenset[str] = frozenset(
 
 #: 导出工具同样只对管理员可见；服务层还会再查一次 ``is_admin``。
 EXPORT_TOOL_NAMES: frozenset[str] = frozenset({"export_workspace"})
+RUN_WORKSPACE_TOOL_NAMES: frozenset[str] = frozenset({"run_workspace"})
 
 #: 非管理员看不到的全部工作区工具（文件工具 + 三个锁工具 + 导出工具）。
 WORKSPACE_TOOL_NAMES: frozenset[str] = (
-    FILE_TOOL_NAMES | WORKSPACE_LOCK_TOOL_NAMES | EXPORT_TOOL_NAMES
+    FILE_TOOL_NAMES
+    | WORKSPACE_LOCK_TOOL_NAMES
+    | EXPORT_TOOL_NAMES
+    | RUN_WORKSPACE_TOOL_NAMES
 )
 
 LOCK_REQUIRED_MESSAGE = "先调用 workspace_lock 获取工作区写锁，再修改工作区文件。"
@@ -49,6 +66,82 @@ LOCK_REQUIRED_MESSAGE = "先调用 workspace_lock 获取工作区写锁，再修
 
 class WorkspaceConfigurationError(RuntimeError):
     """工作区目录无法创建或不可用；``serve`` 在监听前退出。"""
+
+
+class WorkspaceSnapshotConflict(RuntimeError):
+    """源码复制期间工作区被修改，当前快照不能保证来自单一版本。"""
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceCompileResult:
+    """固定入口编译出的当前世界执行目标。"""
+
+    code: str | None
+    diagnostics: tuple[dict[str, object], ...] = ()
+    reason: str | None = None
+
+
+_SNAPSHOT_IGNORED_DIRS = frozenset({".git", "build", "node_modules"})
+_SAPI_IMPORT = re.compile(
+    r"import\s*\{([^}]+)\}\s*from\s*['\"](@minecraft/[^'\"]+)['\"]",
+    re.MULTILINE,
+)
+_SAPI_MODULE = re.compile(r"@minecraft/[A-Za-z0-9_-]+\Z")
+
+
+def _workspace_digest(root: Path) -> str:
+    digest = hashlib.sha256()
+    for directory, names, filenames in os.walk(root, followlinks=False):
+        names[:] = sorted(
+            name
+            for name in names
+            if name not in _SNAPSHOT_IGNORED_DIRS
+            and not (Path(directory) / name).is_symlink()
+        )
+        for filename in sorted(filenames):
+            path = Path(directory) / filename
+            if path.is_symlink():
+                continue
+            relative = path.relative_to(root).as_posix()
+            digest.update(relative.encode("utf-8"))
+            digest.update(b"\0")
+            try:
+                digest.update(path.read_bytes())
+            except OSError as exc:
+                raise WorkspaceSnapshotConflict(
+                    f"读取工作区文件失败: {relative}"
+                ) from exc
+            digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _snapshot_ignore(directory: str, names: list[str]) -> set[str]:
+    current = Path(directory)
+    return {
+        name
+        for name in names
+        if name in _SNAPSHOT_IGNORED_DIRS or (current / name).is_symlink()
+    }
+
+
+@contextmanager
+def _snapshot_workspace(root: Path) -> Iterator[Path]:
+    """复制工作区并确认复制期间源码未改变，退出时清理临时快照。"""
+
+    before = _workspace_digest(root)
+    with tempfile.TemporaryDirectory(prefix="mcbe-workspace-snapshot-") as tmp:
+        snapshot_root = Path(tmp) / "workspace"
+        shutil.copytree(
+            root,
+            snapshot_root,
+            ignore=_snapshot_ignore,
+        )
+        after = _workspace_digest(root)
+        if before != after:
+            raise WorkspaceSnapshotConflict(
+                "工作区在建立快照期间发生变化，请重新读取后再运行。"
+            )
+        yield snapshot_root
 
 
 def resolve_workspace_root(root_dir: Path | str) -> Path:
@@ -103,7 +196,9 @@ class WorkspaceToolsetGuard(WrapperToolset[AgentDeps]):
             raise ToolFailed("工作区工具仅管理员可用。")
         if name in WRITE_FILE_TOOL_NAMES:
             lock = getattr(ctx.deps, "workspace_lock", None) or self.lock
-            if not await lock.held_by(_player_name(ctx)):
+            if not await lock.held_by(
+                _player_name(ctx), ctx.deps.workspace_lease_token
+            ):
                 raise ToolFailed(LOCK_REQUIRED_MESSAGE)
         return await super().call_tool(name, tool_args, ctx, tool)
 
@@ -144,6 +239,227 @@ class WorkspaceRuntime:
     backend: LocalWorkspaceBackend
     filesystem: WorkspaceFileSystem
     lock: WorkspaceLock
+    entry: str = "src/main.ts"
+    esbuild_path: str = "esbuild"
+    compile_timeout_seconds: float = 30.0
+    max_execution_bytes: int = 16384
+
+    def snapshot(self) -> Any:
+        """创建稳定、独立且自动清理的工作区源码快照。
+
+        使用 ``with workspace.snapshot() as snapshot_root``。普通读取不需要写锁。
+        """
+
+        return _snapshot_workspace(self.root)
+
+    async def compile_execution_target(self) -> WorkspaceCompileResult:
+        """从稳定快照编译工作区配置入口，生成可交给 eval 的 IIFE。"""
+
+        entry = Path(self.entry)
+        if entry.is_absolute() or ".." in entry.parts:
+            return WorkspaceCompileResult(None, reason="INVALID_ENTRY")
+        esbuild = find_esbuild(self.esbuild_path)
+        if esbuild is None:
+            return WorkspaceCompileResult(None, reason="ESBUILD_MISSING")
+
+        try:
+            with self.snapshot() as snapshot_root:
+                entry_path = snapshot_root / entry
+                if not entry_path.is_file():
+                    return WorkspaceCompileResult(
+                        None,
+                        diagnostics=(
+                            {
+                                "file": entry.as_posix(),
+                                "line": None,
+                                "column": None,
+                                "message": "工作区配置入口不存在。",
+                            },
+                        ),
+                        reason="ENTRY_MISSING",
+                    )
+                import_scan = scan_workspace_imports(snapshot_root)
+                if import_scan.third_party:
+                    return WorkspaceCompileResult(
+                        None,
+                        reason="THIRD_PARTY_IMPORT",
+                        diagnostics=(
+                            {
+                                "file": entry.as_posix(),
+                                "line": None,
+                                "column": None,
+                                "message": "不支持第三方依赖: "
+                                + ", ".join(import_scan.third_party),
+                            },
+                        ),
+                    )
+                api_exports: dict[str, set[str]] = {}
+                for source_path in snapshot_root.rglob("*"):
+                    if not source_path.is_file() or source_path.suffix not in {
+                        ".ts",
+                        ".tsx",
+                        ".mts",
+                    }:
+                        continue
+                    relative = source_path.relative_to(snapshot_root)
+                    if any(part in _SNAPSHOT_IGNORED_DIRS for part in relative.parts):
+                        continue
+                    source = source_path.read_text(encoding="utf-8")
+                    for match in _SAPI_IMPORT.finditer(source):
+                        module = match.group(2)
+                        if not _SAPI_MODULE.fullmatch(module):
+                            return WorkspaceCompileResult(
+                                None,
+                                reason="UNSUPPORTED_SAPI_MODULE",
+                                diagnostics=(
+                                    {
+                                        "file": relative.as_posix(),
+                                        "line": source[: match.start()].count("\n") + 1,
+                                        "column": None,
+                                        "message": f"未支持的 Minecraft 模块：{module}",
+                                    },
+                                ),
+                            )
+                        names = []
+                        for item in match.group(1).split(","):
+                            imported_name = item.strip().split(" as ", 1)[0].strip()
+                            if not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", imported_name):
+                                return WorkspaceCompileResult(
+                                    None,
+                                    reason="UNSUPPORTED_SAPI_IMPORT",
+                                    diagnostics=(
+                                        {
+                                            "file": relative.as_posix(),
+                                            "line": source[: match.start()].count("\n") + 1,
+                                            "column": None,
+                                            "message": "当前运行目标只支持命名 SAPI 导入。",
+                                        },
+                                    ),
+                                )
+                            names.append(imported_name)
+                        if not names:
+                            continue
+                        api_exports.setdefault(module, set()).update(names)
+                aliases: dict[str, Path] = {}
+                for module, names in api_exports.items():
+                    shim = (
+                        snapshot_root
+                        / ".mcbe-sapi"
+                        / f"{module.rsplit('/', 1)[-1]}.js"
+                    )
+                    shim.parent.mkdir(parents=True, exist_ok=True)
+                    shim.write_text(
+                        "\n".join(
+                            f"export const {name} = globalThis.{name};"
+                            for name in sorted(names)
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    aliases[module] = shim
+                alias_args = [
+                    f"--alias:{module}={shim.relative_to(snapshot_root).as_posix()}"
+                    for module, shim in sorted(aliases.items())
+                ]
+                process = await asyncio.create_subprocess_exec(
+                    esbuild,
+                    entry.as_posix(),
+                    "--bundle",
+                    "--format=iife",
+                    "--platform=neutral",
+                    "--target=es2022",
+                    "--outfile=workspace.js",
+                    "--log-level=warning",
+                    "--log-limit=20",
+                    "--color=false",
+                    *alias_args,
+                    cwd=str(snapshot_root),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                try:
+                    stdout, stderr = await asyncio.wait_for(
+                        process.communicate(), self.compile_timeout_seconds
+                    )
+                except TimeoutError:
+                    process.kill()
+                    with contextlib.suppress(Exception):
+                        await process.wait()
+                    return WorkspaceCompileResult(None, reason="COMPILE_TIMEOUT")
+                if process.returncode:
+                    diagnostic = (stdout + b"\n" + stderr).decode(
+                        "utf-8", errors="replace"
+                    )[:8192]
+                    parsed = parse_diagnostics(diagnostic, snapshot_root, entry.as_posix())
+                    return WorkspaceCompileResult(
+                        None,
+                        diagnostics=tuple(item.as_dict() for item in parsed)
+                        or (
+                            {
+                                "file": entry.as_posix(),
+                                "line": None,
+                                "column": None,
+                                "message": diagnostic.strip()
+                                or "TypeScript 编译失败。",
+                            },
+                        ),
+                        reason="COMPILE_FAILED",
+                    )
+                code = (snapshot_root / "workspace.js").read_text(encoding="utf-8")
+                if len(code.encode("utf-8")) > self.max_execution_bytes:
+                    return WorkspaceCompileResult(
+                        None,
+                        reason="SIZE_EXCEEDED",
+                        diagnostics=(
+                            {
+                                "file": entry.as_posix(),
+                                "line": None,
+                                "column": None,
+                                "message": (
+                                    f"编译产物 {len(code.encode('utf-8'))} B，超过"
+                                    f" {self.max_execution_bytes} B 执行上限。"
+                                ),
+                            },
+                        ),
+                    )
+                imported_names = sorted(
+                    {
+                        name
+                        for names in api_exports.values()
+                        for name in names
+                    }
+                )
+                bindings = ", ".join(imported_names)
+                return WorkspaceCompileResult(
+                    f"const globalThis = __mc;\nconst {{ {bindings} }} = __mc;\n{code}"
+                )
+        except WorkspaceSnapshotConflict as exc:
+            return WorkspaceCompileResult(
+                None,
+                reason="SOURCE_CHANGED",
+                diagnostics=(
+                    {
+                        "file": entry.as_posix(),
+                        "line": None,
+                        "column": None,
+                        "message": str(exc),
+                    },
+                ),
+            )
+        except (OSError, UnicodeError) as exc:
+            return WorkspaceCompileResult(
+                None,
+                reason="COMPILE_IO_ERROR",
+                diagnostics=(
+                    {
+                        "file": entry.as_posix(),
+                        "line": None,
+                        "column": None,
+                        "message": f"工作区编译输入/输出失败：{type(exc).__name__}",
+                    },
+                ),
+            )
 
     def capabilities(self) -> Sequence[AbstractCapability[AgentDeps]]:
         return (self.filesystem, WorkspaceAccessCapability(lock=self.lock))
@@ -185,6 +501,10 @@ def build_workspace(settings: Settings) -> WorkspaceRuntime | None:
         backend=LocalWorkspaceBackend(root),
         filesystem=filesystem,
         lock=WorkspaceLock(config.lock_lease_seconds),
+        entry=config.export.entry,
+        esbuild_path=config.export.esbuild_path,
+        compile_timeout_seconds=config.export.compile_timeout_seconds,
+        max_execution_bytes=settings.agent.dynamic_js.max_code_bytes,
     )
 
 
@@ -192,12 +512,15 @@ __all__ = [
     "EXPORT_TOOL_NAMES",
     "FILE_TOOL_NAMES",
     "LOCK_REQUIRED_MESSAGE",
+    "RUN_WORKSPACE_TOOL_NAMES",
     "WORKSPACE_TOOL_NAMES",
     "WRITE_FILE_TOOL_NAMES",
     "WorkspaceAccessCapability",
     "WorkspaceConfigurationError",
     "WorkspaceFileSystem",
     "WorkspaceRuntime",
+    "WorkspaceCompileResult",
+    "WorkspaceSnapshotConflict",
     "WorkspaceToolsetGuard",
     "build_workspace",
     "resolve_workspace_root",

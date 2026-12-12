@@ -24,6 +24,7 @@ from services.agent.workspace_lock import WorkspaceLock
 if TYPE_CHECKING:
     from services.agent.export.service import WorkspaceExporter
     from services.agent.steering import SteerInbox
+    from services.agent.workspace import WorkspaceRuntime
 
 
 @dataclass(slots=True)
@@ -35,6 +36,7 @@ class AgentDeps:
     snapshots: SnapshotGateway
     world: WorldGateway
     wiki: WikiGateway
+    request_id: str = ""
     # Fail closed: an unbound binding reports UNAVAILABLE instead of executing.
     dynamic_js: DynamicCodeGateway = field(default_factory=DynamicCodeBinding)
     # Fail closed: a run path that forgets to inject settings still gets the
@@ -50,6 +52,9 @@ class AgentDeps:
     is_admin: bool = False
     # 世界级写锁；工作区关闭时为 None，写类文件工具也不会被注册。
     workspace_lock: WorkspaceLock | None = None
+    # 本轮工具获取写租约后保存其凭据，旧任务不能释放后来代次的同名玩家租约。
+    workspace_lease_token: str | None = None
+    workspace_runtime: WorkspaceRuntime | None = None
     # 工作区导出服务；开关关闭时为 None（工具也已强制禁用，fail closed）。
     export_service: WorkspaceExporter | None = None
     # 启动期解析出的 Skill 正文（名称 → 已渲染文本）；read_skill 只读这里。

@@ -208,8 +208,10 @@ def cached_artifact(root: Path, compile_hash: str) -> CompileArtifact | None:
     )
 
 
-def _load_cached_by_source(root: Path, digest: str) -> CompileArtifact | None:
-    """在已有 ``build/*/meta.json`` 中找同一份源码的产物。"""
+def _load_cached_by_source(
+    root: Path, digest: str, entry: str
+) -> CompileArtifact | None:
+    """在已有 ``build/*/meta.json`` 中找同入口、同源码的产物。"""
 
     build_root = root / BUILD_DIR
     if not build_root.is_dir():
@@ -219,7 +221,12 @@ def _load_cached_by_source(root: Path, digest: str) -> CompileArtifact | None:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if not isinstance(meta, dict) or meta.get("source_hash") != digest:
+        if (
+            not isinstance(meta, dict)
+            or meta.get("source_hash") != digest
+            or meta.get("entry") != entry
+            or meta.get("target") != "esm-es2022-neutral"
+        ):
             continue
         compile_hash = meta.get("compile_hash")
         if not isinstance(compile_hash, str):
@@ -242,6 +249,7 @@ def _write_cache(
     (target_dir / "main.js").write_bytes(artifact.js)
     meta = {
         "entry": entry,
+        "target": "esm-es2022-neutral",
         "compile_hash": artifact.compile_hash,
         "source_hash": source_hash,
         "bytes": artifact.byte_count,
@@ -339,6 +347,7 @@ async def compile_workspace(
     *,
     esbuild_path: str,
     timeout_seconds: float,
+    cache_root: Path | None = None,
 ) -> CompileArtifact:
     """编译工作区入口并写入构建缓存；失败时抛 :class:`CompileError`。"""
 
@@ -350,7 +359,8 @@ async def compile_workspace(
         )
     files = source_files(root)
     digest = source_digest(root, files)
-    cached = _load_cached_by_source(root, digest)
+    artifact_root = cache_root or root
+    cached = _load_cached_by_source(artifact_root, digest, entry_rel)
     if cached is not None:
         return cached
 
@@ -404,7 +414,7 @@ async def compile_workspace(
         js=js, compile_hash=compile_hash, byte_count=len(js)
     )
     try:
-        _write_cache(root, artifact, entry=entry_rel, source_hash=digest)
+        _write_cache(artifact_root, artifact, entry=entry_rel, source_hash=digest)
     except OSError as exc:
         raise CompileError(
             ExportErrorCode.IO_ERROR, f"写入构建缓存失败: {exc}"

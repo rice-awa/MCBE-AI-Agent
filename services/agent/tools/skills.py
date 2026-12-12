@@ -25,14 +25,15 @@ async def read_skill(
     """
 
     skill_name = name.strip()
-    instructions = ctx.deps.skills.get(skill_name)
+    available = _available_skills(ctx)
+    instructions = available.get(skill_name)
     if instructions is None:
         return {
             "ok": False,
             "status": "rejected",
             "reason": "UNKNOWN_SKILL",
             "message": f"没有名为 {skill_name or name} 的 Skill。",
-            "available": sorted(ctx.deps.skills),
+            "available": sorted(available),
         }
     return {
         "ok": True,
@@ -40,6 +41,22 @@ async def read_skill(
         "name": skill_name,
         "instructions": instructions,
     }
+
+
+def _available_skills(ctx: RunContext[AgentDeps]) -> dict[str, str]:
+    """Filter Skill bodies using this run's identity and constructed capabilities."""
+
+    available = dict(ctx.deps.skills)
+    if not ctx.deps.is_admin:
+        available.pop("dynamic-js", None)
+        available.pop("script-workspace", None)
+        available.pop("addon-export", None)
+    if ctx.deps.workspace_lock is None:
+        available.pop("script-workspace", None)
+        available.pop("addon-export", None)
+    if ctx.deps.export_service is None:
+        available.pop("addon-export", None)
+    return available
 
 
 __all__ = ["read_skill"]

@@ -65,6 +65,8 @@ class FakeDynamicCode:
         key: str,
         signal: str,
         code: str,
+        temporary: bool = False,
+        request_id: str = "",
     ) -> DynamicCodeOutcome:
         self.calls.append(
             (
@@ -75,9 +77,26 @@ class FakeDynamicCode:
                     "key": key,
                     "signal": signal,
                     "code": code,
+                    "temporary": temporary,
+                    "request_id": request_id,
                 },
             )
         )
+        return self.outcome
+
+    async def cleanup(self, player_name: str, request_id: str) -> DynamicCodeOutcome:
+        return self.outcome
+
+    async def put_deployment(self, connection_id: UUID, player_name: str, *, deployment_id: str, signal: str, code: str) -> DynamicCodeOutcome:
+        return self.outcome
+
+    async def list_deployments(self, connection_id: UUID, player_name: str) -> DynamicCodeOutcome:
+        return self.outcome
+
+    async def disable_deployment(self, connection_id: UUID, player_name: str, *, deployment_id: str) -> DynamicCodeOutcome:
+        return self.outcome
+
+    async def delete_deployment(self, connection_id: UUID, player_name: str, *, deployment_id: str) -> DynamicCodeOutcome:
         return self.outcome
 
     async def unsubscribe(
@@ -174,6 +193,8 @@ async def test_execute_binds_deps_identity_and_normalizes_mode() -> None:
         "ok": True,
         "status": "executed",
         "message": "",
+        "execution_phase": "not_started",
+        "side_effects": "none",
         "value_preview": "3",
         "value_type": "number",
     }

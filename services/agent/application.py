@@ -45,7 +45,6 @@ from services.agent.contracts import (
     WorldGateway,
 )
 from services.agent.error_feedback import LastOutcome, feedback_reminder
-from services.agent.export.service import build_exporter
 from services.agent.events import (
     EventSink,
     Notice,
@@ -55,12 +54,14 @@ from services.agent.events import (
     SubmitResult,
     TextDelta,
 )
+from services.agent.export.service import build_exporter
 from services.agent.history import ConversationStore
 from services.agent.mcp import McpRuntime, McpServerStatus, start_mcp
 from services.agent.prompts import load_system_prompt
 from services.agent.providers import ModelRegistry
 from services.agent.reminders import Reminder, build_reminder_text
 from services.agent.skills import (
+    available_model_skills,
     build_skills,
     load_skill_catalog,
     model_skills,
@@ -148,6 +149,7 @@ class AgentApplication:
         self._skill_names: tuple[str, ...] = ()
         # 已渲染的 Skill 正文，由 read_skill 按需返回；start() 之前为空。
         self._skills: dict[str, str] = {}
+        self._skill_catalog = None
 
         self._locks: dict[PlayerKey, asyncio.Lock] = {}
         self._session_locks: dict[PlayerKey, asyncio.Lock] = {}
@@ -182,13 +184,9 @@ class AgentApplication:
         skills = build_skills()
         catalog = await load_skill_catalog(skills)
         self._skill_names = tuple(skill.name for skill in catalog.skills)
+        self._skill_catalog = catalog
         self._skills = model_skills(catalog)
-        catalog_text = skill_catalog_text(catalog)
-        self._instructions = (
-            f"{self._base_instructions}\n\n{catalog_text}"
-            if catalog_text
-            else self._base_instructions
-        )
+        self._instructions = self._base_instructions
         self._mcp = await start_mcp(
             self._settings.agent.mcp,
             local_tool_names={spec.name for spec in TOOL_REGISTRY},
@@ -406,6 +404,7 @@ class AgentApplication:
         # 本轮的 steer 入口；注册前到达的消息走普通 queue。
         steer_inbox: SteerInbox | None = None
         discard_steer = False
+        run_deps: AgentDeps | None = None
 
         async def capture_sink(event: Any) -> None:
             if isinstance(event, TextDelta) and event.text:
@@ -463,6 +462,27 @@ class AgentApplication:
                     conversation,
                 )
                 reminder_items: list[Reminder] = [*durable_reminders]
+                available_tools = {spec.name for spec in self._tools.enabled}
+                run_is_admin = is_admin(self._settings, player_name)
+                if self._skill_catalog is not None:
+                    catalog_text = skill_catalog_text(
+                        self._skill_catalog,
+                        available_tools=available_tools,
+                        is_admin=run_is_admin,
+                    )
+                    if catalog_text:
+                        reminder_items.append(
+                            Reminder(key="available_skills", text=catalog_text, priority=100)
+                        )
+                run_skills = (
+                    available_model_skills(
+                        self._skill_catalog,
+                        available_tools=available_tools,
+                        is_admin=run_is_admin,
+                    )
+                    if self._skill_catalog is not None
+                    else {}
+                )
                 # 上一轮失败/取消/超时：注入一次 volatile 提醒，取走即消费，不在下一轮重放。
                 previous = self._last_outcome.pop(player_key, None)
                 error_feedback = feedback_reminder(previous)
@@ -509,31 +529,34 @@ class AgentApplication:
                 self._steer_inboxes[player_key] = steer_inbox
                 self._active_responses[player_key] = response_id
 
+                run_deps = AgentDeps(
+                    connection_id=connection_id,
+                    player_name=player_name,
+                    request_id=response_id,
+                    snapshots=self._snapshots,
+                    world=self._world,
+                    wiki=self._wiki,
+                    dynamic_js=self._dynamic_code,
+                    command_denylist=tuple(
+                        self._settings.agent.command_denylist
+                    ),
+                    reminder_text=reminder_text,
+                    steering=steer_inbox,
+                    is_admin=run_is_admin,
+                    workspace_lock=(
+                        self._workspace.lock if self._workspace else None
+                    ),
+                    workspace_runtime=self._workspace,
+                    export_service=self._export,
+                    skills=run_skills,
+                )
                 outcome: RunOutcome = await run_agent(
                     self._agent,
                     model=model,
                     model_settings=model_settings,
                     prompt=text,
                     history=trimmed,
-                    deps=AgentDeps(
-                        connection_id=connection_id,
-                        player_name=player_name,
-                        snapshots=self._snapshots,
-                        world=self._world,
-                        wiki=self._wiki,
-                        dynamic_js=self._dynamic_code,
-                        command_denylist=tuple(
-                            self._settings.agent.command_denylist
-                        ),
-                        reminder_text=reminder_text,
-                        steering=steer_inbox,
-                        is_admin=is_admin(self._settings, player_name),
-                        workspace_lock=(
-                            self._workspace.lock if self._workspace else None
-                        ),
-                        export_service=self._export,
-                        skills=self._skills,
-                    ),
+                    deps=run_deps,
                     settings=self._settings,
                     sink=capture_sink,
                     player_name=player_name,
@@ -751,6 +774,33 @@ class AgentApplication:
                     ),
                 )
         finally:
+            if (
+                self._workspace is not None
+                and run_deps is not None
+                and run_deps.workspace_lease_token is not None
+            ):
+                await self._workspace.lock.release(
+                    player_name,
+                    lease_token=run_deps.workspace_lease_token,
+                    request_id=response_id,
+                )
+            try:
+                cleanup = await asyncio.wait_for(
+                    self._dynamic_code.cleanup(player_name, response_id),
+                    timeout=2.0,
+                )
+                record_step_event(
+                    response_id,
+                    "step.dynamic_js_cleanup",
+                    cleanup.as_tool_result(),
+                )
+            except Exception:  # noqa: BLE001 - cleanup is best effort at a terminal boundary
+                logger.warning(
+                    "dynamic_js_cleanup_failed",
+                    player_name=player_name,
+                    request_id=response_id,
+                    exc_info=True,
+                )
             if not recorded_outcome and player_key in self._locks:
                 # 兜底：任何没走到已知终态的退出（例如任务在拿到锁之前就被取消）
                 # 都记成失败，下一轮据此告诉模型上一轮没有完成。运行时已被清理时
@@ -1217,9 +1267,8 @@ class AgentApplication:
         for key in player_keys:
             self._purge_player(key)
         if self._workspace is not None:
-            # 断线只释放该玩家自己持有的锁，不动其他玩家的锁。
             for key in player_keys:
-                await self._workspace.lock.release(key[1])
+                await self._workspace.lock.release_player(key[1])
 
     async def cancel_player(self, connection_id: UUID, player_name: str) -> None:
         player = (player_name or "").strip()
@@ -1235,8 +1284,7 @@ class AgentApplication:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._purge_player(player_key)
         if self._workspace is not None:
-            # 会话切换 / 取消也会离开当前会话语境：只释放该玩家自己的锁。
-            await self._workspace.lock.release(player)
+            await self._workspace.lock.release_player(player)
 
     def request_stop(self, connection_id: UUID, player_name: str) -> bool:
         """取消该玩家在本连接上排队/运行中的轮次，立即返回是否确有轮次。

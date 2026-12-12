@@ -14,6 +14,7 @@ from services.agent.dynamic_js.guards import check_code, load_guard_rules
 from services.agent.skills import (
     REPO_ROOT,
     SkillConfigurationError,
+    available_model_skills,
     build_skills,
     load_skill_catalog,
     model_skills,
@@ -52,19 +53,19 @@ async def test_skills_catalog_lists_dynamic_js() -> None:
     catalog = await load_skill_catalog(build_skills())
 
     names = [skill.name for skill in catalog.skills]
-    assert names == ["dynamic-js"]
-    skill = catalog.skills[0]
-    assert skill.description
-    assert skill.when_to_use
-    assert skill.model_invocable is True
-    assert skill.path.endswith("skills/dynamic-js/SKILL.md")
-    assert skill.body.startswith("# dynamic-js")
+    assert names == ["addon-export", "dynamic-js", "script-workspace"]
+    for skill in catalog.skills:
+        assert skill.description
+        assert skill.when_to_use
+        assert skill.model_invocable is True
+        assert skill.path.endswith(f"skills/{skill.name}/SKILL.md")
+        assert skill.body.startswith(f"# {skill.name}")
 
 
 @pytest.mark.asyncio
 async def test_skill_body_covers_constraints() -> None:
     catalog = await load_skill_catalog(build_skills())
-    body = catalog.skills[0].body
+    body = next(skill.body for skill in catalog.skills if skill.name == "dynamic-js")
 
     for required in (
         "execute_js",
@@ -161,13 +162,31 @@ async def test_empty_skill_directory_is_a_deployment_error(tmp_path: Path) -> No
 async def test_catalog_text_lists_names_and_descriptions_only() -> None:
     catalog = await load_skill_catalog(build_skills())
 
-    text = skill_catalog_text(catalog)
+    tools = {
+        "execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions"
+    }
+    text = skill_catalog_text(catalog, available_tools=tools, is_admin=True)
 
     assert "read_skill" in text
     assert "- dynamic-js：" in text
-    assert catalog.skills[0].description in text
+    assert next(skill.description for skill in catalog.skills if skill.name == "dynamic-js") in text
     # 目录只给摘要，正文不进入系统提示。
     assert "ctx.repeat(n, fn)" not in text
+    assert "script-workspace" not in text
+    assert "addon-export" not in text
+
+
+@pytest.mark.asyncio
+async def test_catalog_text_hides_all_skills_without_runtime_capabilities() -> None:
+    catalog = await load_skill_catalog(build_skills())
+
+    assert skill_catalog_text(catalog) == ""
+    assert skill_catalog_text(catalog, available_tools=set(), is_admin=True) == ""
+    assert skill_catalog_text(
+        catalog,
+        available_tools={"execute_js", "subscribe_js", "unsubscribe_js"},
+        is_admin=True,
+    ) == ""
 
 
 @pytest.mark.asyncio
@@ -176,11 +195,42 @@ async def test_model_skills_returns_rendered_body() -> None:
 
     bodies = model_skills(catalog)
 
-    assert set(bodies) == {"dynamic-js"}
+    assert set(bodies) == {"addon-export", "dynamic-js", "script-workspace"}
     assert "ctx.repeat(n, fn)" in bodies["dynamic-js"]
 
 
-def _tool_ctx(skills: dict[str, str]) -> SimpleNamespace:
+@pytest.mark.asyncio
+async def test_skill_selection_follows_admin_and_current_tool_set() -> None:
+    catalog = await load_skill_catalog(build_skills())
+    dynamic_tools = {
+        "execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions"
+    }
+    workspace_tools = {
+        "read_file", "read_many_files", "list_directory", "search", "write_file",
+        "edit_file", "create_directory", "workspace_lock", "workspace_unlock",
+        "workspace_status",
+    }
+
+    assert available_model_skills(
+        catalog, available_tools=dynamic_tools, is_admin=False
+    ) == {}
+    assert set(available_model_skills(
+        catalog, available_tools=dynamic_tools, is_admin=True
+    )) == {"dynamic-js"}
+    assert set(available_model_skills(
+        catalog, available_tools=workspace_tools, is_admin=True
+    )) == {"script-workspace"}
+    assert set(available_model_skills(
+        catalog,
+        available_tools=workspace_tools | {"export_workspace"},
+        is_admin=True,
+    )) == {"script-workspace", "addon-export"}
+
+
+def _tool_ctx(
+    skills: dict[str, str], *, is_admin: bool = True, workspace: bool = False,
+    export: bool = False,
+) -> SimpleNamespace:
     deps = AgentDeps(
         connection_id=uuid4(),
         player_name="Alex",
@@ -188,6 +238,9 @@ def _tool_ctx(skills: dict[str, str]) -> SimpleNamespace:
         world=SnapshotBinding(),  # type: ignore[arg-type]
         wiki=UnavailableWikiGateway(),
         skills=skills,
+        is_admin=is_admin,
+        workspace_lock=object() if workspace else None,
+        export_service=object() if export else None,
     )
     return SimpleNamespace(deps=deps)
 
@@ -224,3 +277,23 @@ async def test_read_skill_with_no_skills_available() -> None:
 
     assert result["ok"] is False
     assert result["available"] == []
+
+
+@pytest.mark.asyncio
+async def test_read_skill_enforces_player_permission_and_feature_availability() -> None:
+    skills = {
+        "dynamic-js": "动态",
+        "script-workspace": "工作区",
+        "addon-export": "导出",
+    }
+
+    non_admin = await read_skill(_tool_ctx(skills, is_admin=False), "dynamic-js")
+    assert non_admin["ok"] is False
+    no_workspace = await read_skill(
+        _tool_ctx(skills, workspace=False), "script-workspace"
+    )
+    assert no_workspace["ok"] is False
+    no_exporter = await read_skill(
+        _tool_ctx(skills, workspace=True, export=False), "addon-export"
+    )
+    assert no_exporter["ok"] is False

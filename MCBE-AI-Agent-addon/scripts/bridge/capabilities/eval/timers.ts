@@ -13,6 +13,7 @@ export type TimerOwner = {
   cancelled: boolean;
   generation: number;
   timers: Set<number>;
+  cancelWaiters: Set<() => void>;
 };
 
 /** Fallback used when a runtime import omits `system`; timers then fail loudly. */
@@ -26,7 +27,26 @@ export const UNAVAILABLE_SYSTEM: SystemLike = {
 let globalTimers = 0;
 
 export function createTimerOwner(generation: number): TimerOwner {
-  return { cancelled: false, generation, timers: new Set() };
+  return { cancelled: false, generation, timers: new Set(), cancelWaiters: new Set() };
+}
+
+export function waitForCancellation(owner: TimerOwner): Promise<void> {
+  if (owner.cancelled) return Promise.resolve();
+  let waiter = (): void => {};
+  const waiting = new Promise<void>((resolve) => {
+    waiter = () => resolve();
+    owner.cancelWaiters.add(waiter);
+  });
+  return waiting.finally(() => owner.cancelWaiters.delete(waiter));
+}
+
+export function cancelTimerOwner(owner: TimerOwner, system?: SystemLike): void {
+  if (!owner.cancelled) {
+    owner.cancelled = true;
+    for (const resolve of owner.cancelWaiters) resolve();
+    owner.cancelWaiters.clear();
+  }
+  clearTimers(owner, system);
 }
 
 /**

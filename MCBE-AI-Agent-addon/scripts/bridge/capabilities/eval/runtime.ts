@@ -20,6 +20,7 @@ export type EvalEnv = { player: unknown; dimension: unknown };
 
 export type EvalContext = {
   request_id: string;
+  ownerName?: string;
   log: (...args: unknown[]) => void;
   repeat: (count: number, fn: (index: number) => unknown) => void;
   after: (ticks: number, fn: () => void) => number;
@@ -104,6 +105,7 @@ export function createLogCollector(): LogCollector {
 
 export type ContextOptions = {
   requestId: string;
+  ownerName?: string;
   grants: readonly string[];
   client: CapabilityContext["client"];
   playerName?: string;
@@ -117,6 +119,7 @@ export function buildContext(options: ContextOptions): EvalContext {
   const { timerOwner, logs, grants } = options;
   const ctx: EvalContext = {
     request_id: options.requestId,
+    ownerName: options.ownerName,
     log: logs.push,
     repeat: (count: number, fn: (index: number) => unknown) => {
       const bounded = Math.min(MAX_REPEAT, Math.max(0, Math.floor(Number(count) || 0)));
@@ -131,6 +134,9 @@ export function buildContext(options: ContextOptions): EvalContext {
 
   if (grants.includes("command")) {
     ctx.cmd = async (command: string) => {
+      if (timerOwner.cancelled || !isCurrentGeneration(options.generation)) {
+        return { ok: false, reason: "CANCELLED" };
+      }
       const trimmed = typeof command === "string" ? command.trim() : "";
       if (!trimmed) return { ok: false, reason: "INVALID_PARAMS" };
       const client = options.client;

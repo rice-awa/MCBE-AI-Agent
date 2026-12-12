@@ -14,6 +14,7 @@ import asyncio
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from uuid import uuid4
 
 #: 默认租约（秒）；与 ``agent.workspace.lock_lease_seconds`` 默认值一致。
 DEFAULT_LEASE_SECONDS = 300.0
@@ -30,6 +31,9 @@ class LockState:
 
     holder: str | None
     expires_in: float | None
+    lease_token: str | None = None
+    generation: int = 0
+    request_id: str | None = None
 
     @property
     def held(self) -> bool:
@@ -61,6 +65,9 @@ class WorkspaceLock:
         self._mutex = asyncio.Lock()
         self._holder: str | None = None
         self._expires_at: float | None = None
+        self._lease_token: str | None = None
+        self._request_id: str | None = None
+        self._generation = 0
 
     @property
     def lease_seconds(self) -> float:
@@ -74,16 +81,29 @@ class WorkspaceLock:
         ):
             self._holder = None
             self._expires_at = None
+            self._lease_token = None
+            self._request_id = None
 
     def _state(self, now: float) -> LockState:
         if self._holder is None or self._expires_at is None:
-            return LockState(holder=None, expires_in=None)
+            return LockState(
+                holder=None, expires_in=None, generation=self._generation
+            )
         return LockState(
             holder=self._holder,
             expires_in=max(0.0, self._expires_at - now),
+            lease_token=self._lease_token,
+            generation=self._generation,
+            request_id=self._request_id,
         )
 
-    async def acquire(self, player: str) -> LockAcquireResult:
+    async def acquire(
+        self,
+        player: str,
+        lease_token: str | None = None,
+        *,
+        request_id: str | None = None,
+    ) -> LockAcquireResult:
         """获取或续期写锁；被其他玩家持有时不等待，直接返回当前持有人。"""
 
         async with self._mutex:
@@ -92,10 +112,17 @@ class WorkspaceLock:
             if self._holder is None:
                 self._holder = player
                 self._expires_at = now + self._lease_seconds
+                self._generation += 1
+                self._lease_token = uuid4().hex
+                self._request_id = request_id
                 return LockAcquireResult(
                     acquired=True, renewed=False, state=self._state(now)
                 )
-            if self._holder == player:
+            if (
+                self._holder == player
+                and lease_token == self._lease_token
+                and request_id == self._request_id
+            ):
                 self._expires_at = now + self._lease_seconds
                 return LockAcquireResult(
                     acquired=True, renewed=True, state=self._state(now)
@@ -104,30 +131,57 @@ class WorkspaceLock:
                 acquired=False, renewed=False, state=self._state(now)
             )
 
-    async def release(self, player: str, *, force: bool = False) -> bool:
-        """释放锁；``force`` 允许管理员释放其他玩家的锁。
-
-        断线与玩家离开使用非强制释放，只释放该玩家自己持有的锁。
-        """
+    async def release(
+        self,
+        player: str,
+        *,
+        lease_token: str | None = None,
+        request_id: str | None = None,
+    ) -> bool:
+        """仅释放玩家与租约凭据都匹配的当前租约。"""
 
         async with self._mutex:
             now = self._clock()
             self._expire(now)
             if self._holder is None:
                 return False
-            if not force and self._holder != player:
+            if (
+                self._holder != player
+                or lease_token is None
+                or lease_token != self._lease_token
+                or request_id != self._request_id
+            ):
                 return False
             self._holder = None
             self._expires_at = None
+            self._lease_token = None
+            self._request_id = None
             return True
 
-    async def held_by(self, player: str) -> bool:
-        """``player`` 当前是否持有未过期的锁。"""
+    async def held_by(self, player: str, lease_token: str | None = None) -> bool:
+        """玩家与运行期租约凭据都匹配时返回真。"""
 
         async with self._mutex:
             now = self._clock()
             self._expire(now)
-            return self._holder == player
+            return (
+                self._holder == player
+                and (lease_token is None or lease_token == self._lease_token)
+            )
+
+    async def release_player(self, player: str) -> bool:
+        """Host 清理指定玩家的租约，用于断线、取消和异常收尾。"""
+
+        async with self._mutex:
+            now = self._clock()
+            self._expire(now)
+            if self._holder != player or self._request_id is not None:
+                return False
+            self._holder = None
+            self._expires_at = None
+            self._lease_token = None
+            self._request_id = None
+            return True
 
     async def status(self) -> LockState:
         async with self._mutex:
@@ -141,6 +195,8 @@ class WorkspaceLock:
         async with self._mutex:
             self._holder = None
             self._expires_at = None
+            self._lease_token = None
+            self._request_id = None
 
 
 __all__ = [

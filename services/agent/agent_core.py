@@ -529,14 +529,30 @@ async def run_agent(
         text_buffer.flush()
         _audit_error("TIMEOUT", "本次运行超时")
         return RunOutcome.failed("TIMEOUT", "本次运行超时", "".join(streamed))
-    except UsageLimitExceeded:
+    except UsageLimitExceeded as exc:
         text_buffer.flush()
-        _audit_error("USAGE_LIMIT", "本轮请求次数或工具调用次数超过限制")
-        return RunOutcome.failed(
-            "USAGE_LIMIT",
-            "本轮请求次数或工具调用次数超过限制",
-            "".join(streamed),
+        detail = str(exc)
+        if "tool_calls_limit" in detail:
+            limit_name = "tool_calls_limit"
+            message = "本轮工具调用次数已达上限，未执行超限工具批次。已完成的操作可能已生效。"
+        elif "request_limit" in detail:
+            limit_name = "request_limit"
+            message = "本轮模型请求次数已达上限。已完成的操作可能已生效。"
+        else:
+            limit_name = "unknown"
+            message = "本轮使用量已达上限。已完成的操作可能已生效。"
+        _audit_emit(
+            audit,
+            "step.error",
+            {
+                "code": "USAGE_LIMIT",
+                "limit": limit_name,
+                "detail": detail,
+                "message": message,
+                "t0": time.time(),
+            },
         )
+        return RunOutcome.failed("USAGE_LIMIT", message, "".join(streamed))
     except Exception as exc:  # noqa: BLE001 - 统一转为脱敏终态
         text_buffer.flush()
         message = sanitize_error(exc)

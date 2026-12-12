@@ -28,8 +28,11 @@ from services.agent.export.templates import (
 )
 
 SCRIPT_ENTRY = "scripts/main.ts"
-_SCRIPT_OUTPUT = "scripts/main.js"
-_REQUIRED_DEV_DEPENDENCIES = ("esbuild", "typescript")
+_REQUIRED_DEV_DEPENDENCIES = (
+    "@minecraft/core-build-tasks",
+    "just-scripts",
+    "typescript",
+)
 
 
 def _project_error(message: str) -> ExportTemplateError:
@@ -47,30 +50,16 @@ def _copy_sources(
     project_root: Path,
     *,
     source_root: Path,
-    entry_path: Path,
     source_files: Sequence[Path],
 ) -> None:
-    """把工作区源文件拷进 ``scripts/``：入口改名为 ``main.ts``，其余保留相对路径。"""
+    """把工作区源码树原样放入 ``scripts/``，确保相对 import 保持有效。"""
 
     scripts = project_root / "scripts"
     scripts.mkdir(parents=True)
-    entry_dir = entry_path.parent
-    used: set[Path] = set()
     for path in sorted(
         source_files, key=lambda item: item.relative_to(source_root).as_posix()
     ):
-        if path == entry_path:
-            target = scripts / "main.ts"
-        else:
-            try:
-                relative = path.relative_to(entry_dir)
-            except ValueError:
-                relative = path.relative_to(source_root)
-            target = scripts / relative
-        if target in used:
-            # 入口目录之外的同名文件才可能撞名；放进 _external/ 保留内容。
-            target = scripts / "_external" / path.relative_to(source_root)
-        used.add(target)
+        target = scripts / path.relative_to(source_root)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(path.read_bytes())
 
@@ -135,15 +124,14 @@ def build_dev_project(
     """
 
     project_root = payload_root / pack_name
-    entry_path = (source_root / entry_rel).resolve()
     _copy_sources(
         project_root,
         source_root=source_root,
-        entry_path=entry_path,
         source_files=source_files,
     )
-    if not (project_root / SCRIPT_ENTRY).is_file():
-        raise _project_error(f"开发工程缺少入口 {SCRIPT_ENTRY}")
+    entry_path = project_root / "scripts" / entry_rel
+    if not entry_path.is_file():
+        raise _project_error(f"开发工程缺少入口 {entry_path.relative_to(project_root)}")
 
     dependencies = {
         item["module_name"]: item["version"]
@@ -160,6 +148,9 @@ def build_dev_project(
     package = templates.rendered_json("dev/package.json.tmpl", package_values)
     _validate_package_json(package)
     _write_json(project_root / "package.json", package)
+    (project_root / ".env").write_text(
+        templates.render("dev/.env.tmpl", package_values), encoding="utf-8"
+    )
     (project_root / "tsconfig.json").write_text(
         templates.text("dev/tsconfig.json"), encoding="utf-8"
     )
@@ -172,10 +163,42 @@ def build_dev_project(
     if not isinstance(tsconfig, dict):
         raise _project_error("tsconfig.json 根节点必须是对象")
     _validate_tsconfig(tsconfig)
-    (project_root / "esbuild.config.mjs").write_text(
-        templates.render("dev/esbuild.config.mjs", {"PACK_NAME": pack_name}),
+    (project_root / "just.config.ts").write_text(
+        templates.render(
+            "dev/just.config.ts",
+            {
+                "PACK_NAME": pack_name,
+                "ENTRY_PATH": f"./scripts/{Path(entry_rel).as_posix()}",
+            },
+        ),
         encoding="utf-8",
     )
+    for relative in (
+        "dev/eslint.config.mjs",
+        "dev/.prettierrc.json",
+        "dev/README.md.tmpl",
+    ):
+        rendered = templates.render(
+            relative,
+            {
+                "PACK_NAME": pack_name,
+                "PACKAGE_NAME": package_name,
+                "ENTRY_PATH": f"scripts/{Path(entry_rel).as_posix()}",
+            },
+        )
+        target_name = Path(relative).name.removesuffix(".tmpl")
+        (project_root / target_name).write_text(rendered, encoding="utf-8")
+    templates.copy_asset("dev/.gitignore", project_root / ".gitignore")
+    templates.copy_asset(
+        "dev/THIRD-PARTY-LICENSES.txt",
+        project_root / "THIRD-PARTY-LICENSES.txt",
+    )
+    for relative in (
+        "dev/.vscode/tasks.json",
+        "dev/.vscode/launch.json",
+        "dev/.vscode/settings.json",
+    ):
+        templates.copy_asset(relative, project_root / relative.removeprefix("dev/"))
 
     behavior_uuid = build_pack_pair(
         project_root,
