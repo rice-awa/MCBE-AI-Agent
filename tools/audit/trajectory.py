@@ -13,7 +13,10 @@
    拼成**一条** ``answer`` 行；system ``text``（request-scoped 系统提示，如
    ``<system_remind>``）→ ``remind`` 行，一条消息一行，不并进 ``user`` 行。
 3. ``chat`` span → ``model`` 行；``execute_tool`` span → ``tool`` 行；
-   ``opentelemetry.instrumentation.httpx`` 子 span → ``sub`` 行。
+   ``opentelemetry.instrumentation.httpx`` 子 span → ``sub`` 行。``sub`` 的父行按三级
+   顺序判定：最近的 ``execute_tool`` / ``chat`` 祖先；祖先解析不到时按时间包含归到
+   包住它的 ``execute_tool`` span（容差 20ms）；仍无归属的 HTTP 请求（MCP 会话 / 握手 /
+   ``tools/list``）按 host 每轮合成一条 ``MCP 会话`` 汇总行，明细不进账本。
 4. 关联键：message part 的 ``tool_call.id`` ↔ ``execute_tool`` span 的
    ``gen_ai.tool.call.id``。有 span 用 span 的 ``start_ns`` / ``end_ns``；没有 span
    的 part 用请求 ``started_at`` 兜底，``t1 = t0``（请求仍在运行时 ``t1`` 为 ``None``）。
@@ -29,6 +32,7 @@
     ${request_id}:user:0 · ${request_id}:answer:0 · ${request_id}:think:${index}
     ${request_id}:remind:${index}
     ${request_id}:tool:${call_id} · ${request_id}:sub:${span_id}
+    ${request_id}:sub:setup:${host}
     ${request_id}:model:${span_id} · ${request_id}:error:0
     ${request_id}:compact:${index}
 
@@ -40,6 +44,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import urlsplit
 
 #: 排序用的 kind 优先级（``t0`` 相同时的次级键）。
 KIND_PRIORITY: dict[str, int] = {
@@ -55,6 +60,10 @@ KIND_PRIORITY: dict[str, int] = {
 }
 
 _HTTP_SCOPE = "opentelemetry.instrumentation.httpx"
+#: 时间包含归属的容差（秒）：fastmcp 的 HTTP span 与 ``tools/call`` 窗口并不严格同界。
+_SUB_CONTAINMENT_TOLERANCE = 0.02
+#: 无归属 HTTP 请求汇总成一条 ``sub`` 行时使用的工具名。
+_SETUP_TOOL = "MCP 会话"
 #: 走 HTTP 的工具（Wiki 检索）；其余只读世界工具经附加包能力执行。
 _HTTP_TOOLS = frozenset({"wiki_search", "wiki_get_page"})
 _ADDON_TOOLS = frozenset(
@@ -155,16 +164,18 @@ def parse_messages(value: Any) -> list[Any] | None:
 
 
 def tool_status(span_status: Any, result: Any) -> Any:
-    """结构化失败优先于 span 状态。
+    """工具结果里的 ``ok`` 布尔是成败权威，span 状态只是兜底。
 
-    Agent 工具刻意不抛异常：世界能力失败时返回 ``ok: false`` / 非 ``ok`` 的
-    ``status``，因此 pydantic-ai 的 ``execute_tool`` span 仍是 ``OK``。轨迹按工具
-    实际返回的结果展示成败，而不是按是否抛异常。
+    Agent 工具刻意不抛异常，因此 pydantic-ai 的 ``execute_tool`` span 通常是 ``OK``。
+    结果 dict 带 ``ok`` 时直接按它判定（``status`` 是工具自定义状态字，如 ``executed`` /
+    ``rejected`` / ``unavailable``，不表达成败）；没有 ``ok`` 的结果（MCP 文本、旧数据）
+    才回落到 ``status != "ok"`` 判失败，最后才用 span 状态。
     """
 
     if isinstance(result, dict):
-        if result.get("ok") is False:
-            return "ERROR"
+        ok = result.get("ok")
+        if isinstance(ok, bool):  # bool 必须先判：True 也是 int
+            return "OK" if ok else "ERROR"
         status = result.get("status")
         if isinstance(status, str) and status and status != "ok":
             return "ERROR"
@@ -172,10 +183,11 @@ def tool_status(span_status: Any, result: Any) -> Any:
 
 
 def tool_channel(name: Any, args: Any, result: Any) -> str | None:
-    """推断工具执行通道：``server`` / ``addon`` / ``http``。
+    """推断工具执行通道：``server`` / ``addon`` / ``http`` / ``mcp``。
 
     ``run_command`` 的 ``executor`` 参数（或结果里的 ``executor``）是权威来源；
-    其余工具按已注册的工具名归类，未知工具返回 ``None``（界面不猜）。
+    其余工具按已注册的工具名归类，MCP 工具统一带 ``mcp_`` 前缀，未知工具返回
+    ``None``（界面不猜）。
     """
 
     for source in (args, result):
@@ -185,6 +197,8 @@ def tool_channel(name: Any, args: Any, result: Any) -> str | None:
         if isinstance(executor, str) and executor in ("server", "addon"):
             return executor
     tool = name if isinstance(name, str) else ""
+    if tool.startswith("mcp_"):
+        return "mcp"
     if tool in _HTTP_TOOLS:
         return "http"
     if tool in _ADDON_TOOLS:
@@ -215,6 +229,60 @@ def _span_status(span: dict[str, Any], *, result: Any = None) -> str:
         return "running"
     raw = tool_status(span.get("status"), result)
     return "error" if str(raw).upper() == "ERROR" else "ok"
+
+
+def _sub_parent(span: dict[str, Any], spans_by_id: dict[str, dict[str, Any]]) -> str | None:
+    """``sub`` 行最近的 ``execute_tool`` / ``chat`` 祖先；解析不到返回 ``None``。"""
+
+    resolved = span.get("parent_id")
+    seen: set[str] = set()
+    while isinstance(resolved, str) and resolved and resolved not in seen:
+        seen.add(resolved)
+        parent = spans_by_id.get(resolved)
+        if parent is None:
+            return None
+        if parent.get("operation") in ("execute_tool", "chat"):
+            return resolved
+        resolved = parent.get("parent_id")
+    return None
+
+
+def _containing_tool_span(
+    span: dict[str, Any], tool_spans: list[dict[str, Any]]
+) -> str | None:
+    """按时间包含归属：包住该 ``sub`` 的最窄 ``execute_tool`` span。
+
+    fastmcp 的 HTTP span 直接挂在根 span 下，没有指向 ``tools/call`` 的父子关系；
+    这里用时间窗口兜底（容差 20ms）。``sub`` 未结束时只比较起点。
+    """
+
+    t0, t1 = _span_time(span)
+    end = t1 if t1 is not None else t0
+    best_width: float | None = None
+    best_id: str | None = None
+    for tool in tool_spans:
+        start, tool_end = _span_time(tool)
+        if tool_end is None:
+            continue
+        if t0 < start - _SUB_CONTAINMENT_TOLERANCE:
+            continue
+        if end > tool_end + _SUB_CONTAINMENT_TOLERANCE:
+            continue
+        width = tool_end - start
+        if best_width is None or width < best_width:
+            best_width = width
+            span_id = tool.get("span_id")
+            best_id = span_id if isinstance(span_id, str) else None
+    return best_id
+
+
+def _http_host(attributes: dict[str, Any]) -> str | None:
+    """``http.url`` 的 host；缺失或无法解析时返回 ``None``。"""
+
+    url = attributes.get("http.url")
+    if not isinstance(url, str) or not url:
+        return None
+    return urlsplit(url).hostname or None
 
 
 def _root_span(spans: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -825,20 +893,19 @@ def build_trajectory(
         )
 
     # ── sub 行：httpx 子 span，挂在最近的 tool / model 祖先上 ────────────
+    # 解析不到祖先的请求不进账本，按 host 汇总成一条 ``MCP 会话`` 行（见模块 docstring）。
+    setup_groups: dict[str, list[tuple[float, float | None, str]]] = {}
     for span in sub_spans:
-        parent_id = span.get("parent_id")
-        resolved = parent_id
-        seen: set[str] = set()
-        while isinstance(resolved, str) and resolved and resolved not in seen:
-            seen.add(resolved)
-            parent = spans_by_id.get(resolved)
-            if parent is None:
-                break
-            if parent.get("operation") in ("execute_tool", "chat"):
-                break
-            resolved = parent.get("parent_id")
         attributes = _attributes(span)
         t0, t1 = _span_time(span)
+        status = _span_status(span)
+        parent_span_id = _sub_parent(span, spans_by_id)
+        if parent_span_id is None:
+            parent_span_id = _containing_tool_span(span, tool_spans)
+        if parent_span_id is None:
+            host = _http_host(attributes) or "unknown"
+            setup_groups.setdefault(host, []).append((t0, t1, status))
+            continue
         steps.append(
             _step(
                 request_id=request_id,
@@ -846,7 +913,7 @@ def build_trajectory(
                 key=str(span.get("span_id") or ""),
                 t0=t0,
                 t1=t1,
-                status=_span_status(span),
+                status=status,
                 tool=span.get("name"),
                 channel="http",
                 args={
@@ -861,7 +928,35 @@ def build_trajectory(
                     else None
                 ),
                 span_id=span.get("span_id"),
-                parent_span_id=resolved if isinstance(resolved, str) else None,
+                parent_span_id=parent_span_id,
+            )
+        )
+
+    for host, group in setup_groups.items():
+        group_t0 = min(item[0] for item in group)
+        ends = [item[1] for item in group]
+        finished = [end for end in ends if end is not None]
+        # 组内有未结束请求：汇总行也保持 ``t1=None``，不伪造结束时间。
+        group_t1 = max(finished) if len(finished) == len(ends) else None
+        statuses = {item[2] for item in group}
+        if "error" in statuses:
+            group_status = "error"
+        elif "running" in statuses:
+            group_status = "running"
+        else:
+            group_status = "ok"
+        steps.append(
+            _step(
+                request_id=request_id,
+                kind="sub",
+                key=f"setup:{host}",
+                t0=group_t0,
+                t1=group_t1,
+                status=group_status,
+                tool=_SETUP_TOOL,
+                channel="http",
+                args={"host": host, "requests": len(group)},
+                result=None,
             )
         )
 

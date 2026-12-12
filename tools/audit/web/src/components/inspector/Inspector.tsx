@@ -45,6 +45,7 @@ const CHANNEL_LABEL: Record<ToolChannel, string> = {
   server: "server（宿主）",
   addon: "addon（脚本）",
   http: "http",
+  mcp: "MCP",
 };
 
 const STEP_STATUS_LABEL: Record<StepStatus, string> = {

@@ -171,7 +171,16 @@
   width: 100%;
 }
 
+/* 内容列是 flex：正文自己省略，右侧「N 个子调用」徽标不被省略号吃掉。 */
 .audit-row__content {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.audit-row__content-main {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -222,9 +231,49 @@
   color: var(--text-3);
 }
 
-/* 子调用：内容额外缩进 */
+/* 子调用：顶层平铺（MCP 握手汇总行）时内容额外缩进 */
 .audit-row--sub .audit-row__content {
   padding-left: 28px;
+}
+
+/* 嵌套到父行下的 sub：整行缩进 + 一条淡色竖线，层级不靠颜色区分 */
+.audit-row--nested {
+  padding-left: 24px;
+}
+
+.audit-row--nested::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 10px;
+  border-left: 1px solid var(--border);
+  pointer-events: none;
+}
+
+/* 层级由缩进表达，嵌套行不再叠加平铺时的内容缩进 */
+.audit-row--nested .audit-row__content {
+  padding-left: 0;
+}
+
+/* 父行右侧的子调用计数徽标：点开 / 收起子行 */
+.audit-row__badge {
+  flex: none;
+  height: 18px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--text-3);
+  font: 10px/1 var(--mono);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.audit-row__badge:hover,
+.audit-row__badge[aria-expanded="true"] {
+  color: var(--text-2);
+  border-color: var(--border-strong);
 }
 
 .audit-row--running .audit-row__metrics {
