@@ -108,13 +108,12 @@ def test_system_prompt_prioritizes_player_outcomes_and_verified_effects() -> Non
 
     for required in (
         "先回答他现在最关心的事",
-        "用本轮提供的 `read_skill` 读取 dynamic-js",
-        "个人功能默认只对提问者生效",
-        "改世界前用一句话说清具体影响",
-        "自己能安全核实的先查",
+        "查世界用只读工具",
+        "只用本轮可用的能力",
+        "当前上下文已有完整指南就直接用",
         "注册了事件就请玩家试，看到效果后再说成功",
         "玩家主动要代码、排障或教学时",
-        "信息已在游戏里显示时，聊天不再复述",
+        "不使用 Markdown 或 emoji",
     ):
         assert required in prompt
 
