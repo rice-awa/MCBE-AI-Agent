@@ -75,6 +75,36 @@ WebSocket 服务。
   只在内存内用 `trim_history` 做一次紧急裁剪，不落盘，不改变本轮终态；关闭压缩时历史
   原样送入模型。
 
+### 长程预算与轮内控制
+
+`services/agent/budgets.py` 的 `RunBudget` 是唯一在轮内同时能看到用量、剩余上下文和工具
+结果的 capability；`run_agent` 以 `capabilities=[budget]` 挂载它。四层预算互相独立：
+
+| 层 | 配置 | 默认 | 落点 |
+|---|---|---|---|
+| 整轮 | `agent.run_timeout`（`null` 关闭） | 3600 秒 | `run_stream_events(timeout=...)` |
+| 单次请求 | `provider.timeout` → `agent.request_timeout` | 300 秒 | `ModelSettings.request_timeout` |
+| 空闲 | `agent.idle_timeout` | 300 秒 | `asyncio.timeout(...)`，由 part 与工具事件重排 |
+| 用量 | `agent.request_limit` / `agent.tool_calls_limit` | 300 / 1000 | 每轮新建 `UsageLimits` |
+
+- 预算提醒只在 `before_model_request` 中追加一条 request-scoped 的
+  `<system_remind>…请优先验证并收尾。</system_remind>`：任一有限预算用到 80%，或同一工具
+  连续 5 次相同失败时触发。它只改本次模型看到的副本，不写历史、不写 JSONL。为什么：预算
+  耗尽的收尾不能依赖"再请求一次模型"，但模型必须提前知道该收尾。违反：写进历史会在后续
+  轮次重复注入；把收尾说明放到终态之后则玩家永远看不到。
+- 轮内压缩也在 `before_model_request` 中做，且要求本轮已经有至少一次请求
+  （`ctx.usage.requests`），阈值与轮前压缩共用 `resolve_threshold` / `compact_request`。
+  为什么：一轮可能跨几十次请求，只在轮前压缩会让长轮撑爆窗口。违反：在工具调用与结果之间
+  裁剪会留下没有配对结果的 `ToolCallPart`。
+- `maintain_lease` 只在本轮确实持有工作区租约（`AgentDeps.workspace_lease_token` 非空）时
+  启动后台续租，周期为 `lease_seconds / 3`，结束、取消或异常时取消该任务；释放仍由
+  `AgentApplication` 的收尾路径按 token 完成。为什么：长轮会超过 300 秒租约，但不持锁的
+  轮次不能替别人续租。违反：无条件续租会把别人的锁一直续下去；漏掉取消会留下后台任务。
+- 终态必须区分 `TIMEOUT` / `IDLE_TIMEOUT` / `REQUEST_TIMEOUT` / `USAGE_LIMIT`；
+  `USAGE_LIMIT` 还要按 `request_limit` / `tool_calls_limit` 给出不同说明，不得合并成
+  `LLM_ERROR`。为什么：三者对玩家意味着不同的可恢复程度。违反：合并后无法判断是模型慢、
+  连接慢还是预算用尽。
+
 ## SDK 适配边界
 
 `mcbe-ws-sdk` 拥有 WebSocket 生命周期、MCBEWS/2 编解码、协商、流分片和 delivery。宿主
@@ -141,6 +171,30 @@ WebSocket 服务。
 `eval_unsubscribe` / `eval_registry`。拒绝路径不产生请求；超时返回 `UNKNOWN`，连接/协商
 失败返回 `UNAVAILABLE`。Addon 的 `ctx.cmd` 走反向方法 `host.command.request`，在
 `HostBusiness` 内复用认证、管理员判定、denylist 与 `WorldGateway`。
+
+### 游戏刻调度
+
+Addon 的 `MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/scheduler.ts` 是不依赖桥与宿主
+全局的通用调度器；`timers.ts` 只负责 owner、generation 与登记生命周期。对模型暴露
+`ctx.every(key, ticks, step)` / `ctx.after(ticks, step)` / `ctx.batch(key, items, step)` /
+`ctx.stop(key)` / `ctx.status(key)`。
+
+- 调度以游戏刻为单位，分别映射 `system.runInterval` / `system.runTimeout` / `system.runJob`；
+  浏览器或 Node 计时器不得进入世界代码。为什么：tick 是宿主执行、独立导出包和实机里都成立
+  的唯一时钟。违反：导出包离开宿主后计时器不存在，或与游戏刻漂移。
+- 同 key 的新版本先注册成功再替换旧版；`step` 抛异常、返回 rejected Promise 或返回
+  `{ok: false}` 都记为 `failed` 并停止，同一回调在前一次未完成时不重入。为什么：失败必须
+  保留旧版或明确停止，不能出现两个循环写同一状态。违反：静默吞掉失败会让"已排程"被误当
+  成"正在运行"。
+- 每个 owner 最多 16 个定时器、全局最多 64 个；`ctx.after` 用内部序号，不占用稳定 key。
+  违反：无界注册会把 tick 预算拖垮。
+- `schedules` 中的 `scheduled` 只表示已排程；`last_success_tick` / `completed` / `total` /
+  `error` 才是运行证据，宿主与模型都必须把注册回执与效果验证分开。
+- 未传 `deployment_id` 的临时作业由 `clearTemporaryTimers` 在本轮结束时清理；传了
+  `deployment_id` 的正式部署经 `publishTimers` 登记，请求结束后继续运行，
+  `disable_js_deployment` 停整个部署。`publishTimers` 在有新排程时先 `stopDeployment` 同玩家
+  同 ID 的旧登记，因此"新版本就绪再替换、失败保留旧版"成立；没有排程的版本不触发替换。
+  工作区导出包用原生 `system` 实现同一套语义，不依赖宿主注入。
 
 参考实现：[`services/gateway/server.py`](../../../services/gateway/server.py)、
 [`services/gateway/business.py`](../../../services/gateway/business.py)、

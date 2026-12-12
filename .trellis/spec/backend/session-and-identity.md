@@ -76,6 +76,37 @@ usage 只出现在完成帧。
   `keep_ratio` 执行，磁盘保留完整记录。
 - 旧 `data/conversations_v2/**/*.json` 不读取、不迁移；`list` 只返回 `.jsonl` 会话。
 
+## 进度检查点与跨轮续做
+
+`services/agent/progress/` 保存"这次任务做到哪了"，它与成功轮次 JSONL、审计开关都不共享
+生命周期。
+
+- 存储是 `<storage.conversations_dir>/progress.sqlite3` 的一张表，主键
+  `(world, player, conversation)`。`world` 来自 Addon 经 `get_world_identity` 返回的 UUIDv4，
+  按 `connection_id` 缓存。没有可信世界标识时不建任务、不恢复、不写入，工具返回
+  `status=blocked`；普通闲聊不显示这条提醒。
+- 一行是一个任务：目标（首轮 prompt 的脱敏摘要）、`revision`、玩家中途补充的
+  `instructions`、`steps`，以及每次有副作用工具的操作记录。操作在下发前写意图
+  （`state=unknown`），返回后按操作 ID 记为 `acknowledged` / `not_sent` / `partial` /
+  `unknown` / `observed_running`。回执只由 `ProgressGuard` 从真实结果推导，不接受模型填写。
+  为什么：模型把步骤标成 `done` 不能覆盖未知的执行结果。违反：把模型的自我报告当证据，会在
+  中断后重放已经生效的写入。
+- 恢复以 `(world, player, conversation)` 为界：跨世界、跨对话、其他玩家都看不到这条任务。
+  `Task.admin` 与本次 bind 的管理员判定不一致时直接 `blocked`（"权限已变化"）。为什么：
+  `dev_mode` 与 `auth.admins` 可能在两次交互之间改变。违反：越权读取或恢复旧任务。
+- 同一 scope 同时只有一个运行能写：`owner` token 在 `bind` 时接管，旧运行的迟到回执返回
+  错误且不覆盖新进展；任务在"成功且无未决、所有步骤 done"时删除整行。查询与闲聊
+  （`做到哪` / `你好` / `暂停` 等）把本轮写成只读，`todo` 更新与有副作用的工具直接拒绝。
+  为什么：问进度是只读意图。违反：一句"怎么样了"就会触发施工。
+- 模型只通过 `todo(read|update)` 接触计划；`update` 需要 `expected_revision`，冲突返回当前
+  版本供合并。`todo` 的调用参数与结果在写入成功历史前被 `_history_messages` 替换为占位内容
+  （`{}` 与"请重新读取当前任务。"），只保留 tool-call / tool-return 配对。为什么：JSONL 会
+  跨世界恢复，任务详情只能在当前作用域内读取。违反：计划与证据会经历史泄露到别的世界或
+  别的对话。
+- 检查点不保存思考原文、凭据或整份源码；`summary()` 会截断敏感行。写入失败时任务被标成
+  `blocked` 并拒绝新的写操作，而不是继续执行。为什么：没有意图记录就无法在崩溃后判断这次
+  写入是否生效。
+
 ## 验证方式
 
 涉及此规则的改动至少覆盖同一连接下两名玩家的隔离测试。现有参考包括
