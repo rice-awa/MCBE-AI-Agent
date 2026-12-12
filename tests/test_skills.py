@@ -20,6 +20,11 @@ from services.agent.skills import (
     skill_catalog_text,
 )
 from services.agent.tools import AgentDeps, read_skill
+from services.agent.tools.dynamic_js import (
+    execute_js,
+    list_js_subscriptions,
+    subscribe_js,
+)
 from services.agent.wiki import UnavailableWikiGateway
 
 SKILL_FILE = REPO_ROOT / "skills/dynamic-js/SKILL.md"
@@ -70,12 +75,43 @@ async def test_skill_body_covers_constraints() -> None:
         "UNKNOWN",
         "playerLeave",
         "sapi-docs",
+        "只查会改变实现的 API 疑点",
+        "不自动重试可能已生效的代码",
+        "没有 `player`、`dimension` 快捷变量或 `ctx.cmd`",
+        "订阅 owner 只决定谁能管理订阅",
+        "延时后执行不能证明",
+        "先征求玩家同意",
     ):
         assert required in body
 
 
+def test_dynamic_js_tool_descriptions_match_skill_contract() -> None:
+    execute_doc = execute_js.__doc__ or ""
+    subscribe_doc = subscribe_js.__doc__ or ""
+    list_doc = list_js_subscriptions.__doc__ or ""
+
+    assert "与当前版本匹配的可靠示例" in execute_doc
+    assert "可直接复用" in execute_doc
+    assert "不确定且会改变实现" in execute_doc
+    assert "owner 只决定谁能管理该订阅" in subscribe_doc
+    assert "自行过滤目标触发玩家" in subscribe_doc
+    assert "hits`` 表示事件派发次数" in list_doc
+    assert "不代表回调成功或业务效果已发生" in list_doc
+
+
 def test_skill_has_at_least_four_examples() -> None:
     assert len(_examples()) >= 4
+
+
+def test_item_use_example_does_not_claim_to_detect_holding() -> None:
+    text = SKILL_FILE.read_text(encoding="utf-8")
+    example = text.split("### 7. 订阅提问玩家的物品使用事件", 1)[1].split(
+        "### 8.", 1
+    )[0]
+
+    assert 'source.name !== "OWNER_NAME"' in example
+    assert "延时后执行不能证明" in example
+    assert "ctx.after(20" not in example
 
 
 @pytest.mark.parametrize("code", _examples())

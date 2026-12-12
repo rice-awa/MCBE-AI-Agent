@@ -34,8 +34,8 @@ async def execute_js(
 ) -> dict[str, object]:
     """执行一段 @minecraft/server JavaScript（仅管理员，一次性执行）。
 
-    写代码前先用 ``read_skill`` 读取 dynamic-js Skill，并用 sapi-docs MCP 核对 API
-    名称与签名；不要凭记忆写 API。Skill 里有可用的 ctx 约束与示例。
+    写代码前先用 ``read_skill`` 读取 dynamic-js Skill。已有与当前版本匹配的可靠示例
+    可直接复用；只对不确定且会改变实现的 API 成员用 sapi-docs MCP 核对名称与签名。
 
     Args:
         code: 函数体代码。可用 ``world`` / ``system`` / ``ItemStack`` 等
@@ -79,7 +79,8 @@ async def subscribe_js(
         code: 事件处理函数体。可用 ``world`` / ``system`` 等
             ``@minecraft/server`` 导出、``ctx`` 与事件对象 ``__ev``；不注入
             ``player`` / ``dimension``，玩家信息从 ``__ev`` 里取。
-            回调异常只会被记录，不会中断事件派发。
+            回调应自行过滤目标触发玩家；owner 只决定谁能管理该订阅。回调异常只会被记录，
+            不会中断事件派发。
 
     订阅归当前玩家所有，模型不能指定其他 owner。
     """
@@ -131,7 +132,8 @@ async def list_js_subscriptions(
     """列出当前玩家自己的事件订阅（仅管理员）。
 
     返回 ``size`` 与 ``entries``（``key`` / ``signal`` / ``owner`` / ``hits``）；
-    不会返回订阅代码，也不包含其他玩家的订阅。
+    ``hits`` 表示事件派发次数，不代表回调成功或业务效果已发生。不会返回订阅代码，
+    也不包含其他玩家的订阅。
     """
 
     outcome = await ctx.deps.dynamic_js.list_subscriptions(

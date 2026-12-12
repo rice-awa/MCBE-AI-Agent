@@ -103,6 +103,22 @@ def test_load_system_prompt_rejects_blank_file(tmp_path: Path) -> None:
         load_system_prompt(prompt_file)
 
 
+def test_system_prompt_prioritizes_player_outcomes_and_verified_effects() -> None:
+    prompt = load_system_prompt(ROOT / "prompts" / "system.md")
+
+    for required in (
+        "先回答他现在最关心的事",
+        "用本轮提供的 `read_skill` 读取 dynamic-js",
+        "个人功能默认只对提问者生效",
+        "改世界前用一句话说清具体影响",
+        "自己能安全核实的先查",
+        "注册了事件就请玩家试，看到效果后再说成功",
+        "玩家主动要代码、排障或教学时",
+        "信息已在游戏里显示时，聊天不再复述",
+    ):
+        assert required in prompt
+
+
 # ---------------------------------------------------------------------------
 # 运行期装配
 # ---------------------------------------------------------------------------

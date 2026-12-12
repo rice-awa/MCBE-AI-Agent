@@ -1,6 +1,6 @@
 ---
 name: dynamic-js
-description: 在管理员启用 agent.dynamic_js 后，用 execute_js 与 subscribe_js 安全地编写、执行和订阅 @minecraft/server 动态脚本；强调先查 SAPI 文档、遵守准入规则与结果上限。
+description: 在管理员启用 agent.dynamic_js 后，用 execute_js 与 subscribe_js 编写、执行和订阅 @minecraft/server 动态脚本；遵守准入、玩家隔离与结果约束，只核对会改变实现的 API 疑点。
 when_to_use: 玩家要求“写个脚本 / 做个小功能 / 监听某个事件 / 长按某物品触发效果”，且当前是管理员并已开启动态 JS；普通世界查询优先用 get_player_snapshot、get_look_block、find_entities 等只读工具。
 ---
 
@@ -19,20 +19,25 @@ when_to_use: 玩家要求“写个脚本 / 做个小功能 / 监听某个事件 
 
 ## 工作顺序
 
-1. **先查 SAPI，不要凭记忆写 API。** 用 sapi-docs MCP 的工具核对当前游戏版本（工具名都带
-   `mcp_` 前缀，以工具列表里的实际名字为准）：
-   - `mcp_resolve_versions` / `mcp_get_versions`：确认当前版本对应的 `@minecraft/server` 文档版本；
-   - `mcp_search_docs`：按关键词找 API 页；`mcp_get_page` 读取页面正文；
-   - `mcp_list_modules` / `mcp_list_symbols` / `mcp_get_symbol`：确认对象、方法、事件字段名与签名；
-   - `mcp_search_by_tag` / `mcp_get_examples`：需要时按标签检索或找官方示例。
-   查不到时明确说“未确认”，用最小、保守的
-   API 写代码，并在结果里注明假设。
-2. 需要一次性结果（读取位置、生成实体、放置方块）用 `execute_js`。
-3. 需要持续行为（玩家加入、使用物品、定时效果）用 `subscribe_js`；订阅不持久化，
-   `/reload` 或重连后失效。
-4. 用 `ctx.log` 记录关键分支，把可读结果 `return` 出来。
-5. 失败时按 `reason` 处理：`GUARD_REJECTED` 改代码，`WORLD_NOT_READY` 稍后再试，
-   `UNKNOWN` 表示可能已执行，**不要自动重试有副作用的代码**。
+1. **选最短的验证路径。** 测执行器时，用一次只读 `execute_js` 返回一个玩家能认出的值。
+   查已有订阅就直接列出；取消时按目标 key 解除并确认结果。目标已完成就停，不顺手测试
+   其它功能。
+2. **只查会改变实现的 API 疑点。** 先复用当前上下文中已核对且版本匹配的签名和示例；不确定
+   的成员再用 sapi-docs MCP 定向核对。其工具名带 `mcp_` 前缀，以本轮工具列表为准：已知名称
+   时直接查符号/成员（如 `mcp_get_symbol`），不知道名称才用 `mcp_search_docs` 搜索；需要时
+   用 `mcp_get_versions` 确认文档版本。信息足够就停；仍无法确认时说明限制，并用最小只读
+   验证或停止，不猜测高影响 API。
+3. **只做一条满足需求的触发路径。** 一次性行为用 `execute_js`，持续行为用 `subscribe_js`。
+   回调只有 `__ev`，没有 `player`、`dimension` 快捷变量或 `ctx.cmd`。从对应事件取触发者，
+   与已确认的提问者比对；订阅 owner 只决定谁能管理订阅，不会自动限制谁能触发回调。若无法
+   确定个人归属，不要注册会对全服生效的写入。先验证核心交互，再做装饰和奖励；不要暗中
+   增加备用触发入口。
+4. **看业务结果再决定是否继续。** 检查工具的 `ok`、`status` 与脚本返回值；工具成功不等于
+   脚本业务成功。只修正明确未执行的参数或语法错误；权限/策略拒绝后停止。执行后抛错、超时
+   或结果未知时，先只读核实；无法确认就停止写入，不自动重试可能已生效的代码。
+5. **只返回玩家需要的事实。** 脚本只返回判断成功和解释结果所需的值。日志、调用标识、版本
+   和信号名留在审计。已经请玩家试用后，若他说“没反应”，先核对旧订阅与实际效果，再决定
+   下一步，不从头重复查文档。
 
 ## execute_js 注入与硬约束
 
@@ -162,20 +167,30 @@ if (!__ev.initialSpawn) {
 joined.sendMessage("欢迎来到这个世界，" + joined.name + "！");
 ```
 
-### 7. 订阅物品使用（先查 SAPI；钻石可能没有使用行为）
+### 7. 订阅提问玩家的物品使用事件
 
 signal：`world.afterEvents.itemUse`
+
+先通过只读玩家快照确认提问者名称，并将下面的 `OWNER_NAME` 替换为该确切名称。该过滤只
+证明哪个玩家触发了已提供的事件，不证明物品支持使用事件，也不检测按住时长。
 
 ```js
 const used = __ev.itemStack;
 const source = __ev.source;
+if (!source || source.name !== "OWNER_NAME") {
+  return;
+}
 if (!used || used.typeId !== "minecraft:diamond") {
   return;
 }
-ctx.after(20, () => {
-  source.dimension.spawnEntity("minecraft:creeper", source.location);
-});
+ctx.log("owner_item_use", used.typeId);
 ```
+
+`itemUse` 触发仅表示一次物品使用事件。原版钻石可能没有可用的使用行为；延时后执行不能证明
+玩家一直按住。玩家要求“长按”时，先核对目标版本是否提供可区分按下、持续和松开的信号。只有
+信号足够时才按玩家分别跟踪状态，并处理提前松开、换物品、离开、达到阈值后只触发一次及取消
+订阅后的清理。信号不足就明确说无法可靠识别，不要伪称通过；若要改成自定义物品等替代交互，
+先征求玩家同意，再用无副作用计数/消息验证条件，最后才实施效果。
 
 ### 8. 给提问玩家弹一个按钮表单
 
@@ -204,7 +219,9 @@ DDUI 的 `CustomForm` 是另一种形态：构造函数取 `(player, title)`，`
 
 ## 失败与回报
 
-- `EXECUTED`：把 `value_preview` 转述给玩家；日志只挑关键一条。
-- `REJECTED`：说明是哪条准入规则，改写后重试；不要绕过 guards。
-- `DISABLED` / `UNAVAILABLE`：说明动态 JS 或世界能力不可用。
-- `UNKNOWN`：可能已经执行；先说明状态，不要自动重跑有副作用的代码。
+- 先看 `ok`、`status`、`reason` 和脚本返回值；只有结果能证明目标效果时才报告完成。
+- 明确未执行的语法/参数错误可做最小修正后重试；`GUARD_REJECTED`、权限或策略拒绝时说明限制并停止，不得绕过。
+- `WORLD_NOT_READY` 只在确认脚本尚未执行、且世界状态允许时再尝试；先检查当前返回契约，不要把所有失败都当成可重试。
+- 执行开始后抛错、取消、超时或 `UNKNOWN` 都可能已有部分副作用。先用只读方式核实；不清楚时停止写入并如实说明，不自动重复。
+- `DISABLED` / `UNAVAILABLE`：说明缺少的开关或世界能力，不改用其它工具绕过权限边界。
+- 告诉玩家已确认的影响与下一步即可。日志、栈、请求号和版本留在审计，除非玩家主动要求排障细节。
