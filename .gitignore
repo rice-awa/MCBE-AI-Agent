@@ -13,6 +13,7 @@ config.json
 .kiro/
 .qoder/
 .vscode/
+!config/templates/addon/dev/.vscode/
 .worktrees/
 .agents/
 
