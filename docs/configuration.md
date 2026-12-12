@@ -1,0 +1,152 @@
+# 配置参考
+
+[快速开始](../README.md#快速开始) · [示例配置](../config.example.json) · [密钥模板](../.env.example) · [动态 JS](dynamic-js.md)
+
+`python cli.py init` 只创建缺失的文件。普通设置写在 `config.json`，密码和密钥写进 `.env`。
+修改后运行 `python cli.py info` 检查实例、工具和压缩设置，然后重启服务。不要提交这两个本地文件。
+
+## 换一个模型
+
+只想换用已有实例？在 `.env` 填好密钥，把 `providers.default` 设为对应的实例名（例如 `gemini`）。
+也可以复制 `providers.main` 并改名，给同一服务配置多个模型。下例只展示 `providers` 部分：
+
+```json
+{
+  "providers": {
+    "default": "main",
+    "main": {
+      "protocol": "openai-chat-completions",
+      "model": "deepseek-v4-flash",
+      "api_key": "${DEEPSEEK_API_KEY}",
+      "base_url": "https://api.deepseek.com",
+      "timeout": 60,
+      "context_window": 128000,
+      "vendor": "deepseek"
+    }
+  }
+}
+```
+
+`${VAR}` 指向的变量缺失或为空时：`api_key` 只让该 provider 实例暂不可用（启动时打印
+`⚠️ 以下 provider 实例缺少 API Key`，其余实例照常工作，服务仍会启动）；其他位置的
+`${VAR}`（`auth.jwt_secret`、`auth.default_password` 等）仍然直接导致启动失败并显示
+JSON 路径和变量名。
+`vendor` 是显式的模型语义开关，目前只支持 `deepseek`，且只能用于 OpenAI 兼容协议；
+它让 pydantic-ai 选择内置 `DeepSeekProvider`（自带思考字段与 `reasoning_content`
+回传规则），而不是手动传 ModelProfile。是否实际产生思考仍取决于模型 ID（例如
+`deepseek-v4-flash` / V4 系列）。`deepseek-chat` 不支持思考，项目不再接受；配置该模型
+会在启动校验阶段直接报错。
+
+系统提示词不在 provider 配置中，而由 `agent.system_prompt_file` 指定（默认
+`prompts/system.md`），启动时读取一次。修改提示词后需要重启服务。
+
+使用其他 OpenAI 兼容端点时，修改 `base_url`、`model` 和密钥引用，并移除 DeepSeek 专用的 `vendor`。
+用 `python cli.py test-provider main` 测试实例，这会发出一次真实请求。
+
+## 配置字段
+
+| 配置路径 | 说明 | 示例配置值 |
+|--------|------|--------|
+| `server.host` / `server.port` | 监听地址 / 端口 | `0.0.0.0` / `8080` |
+| `auth.*` | JWT 密钥、过期时间、默认密码 | 见 `config.example.json` |
+| `providers.default` | 默认 provider 实例名 | `main` |
+| `providers.<name>.protocol` | 四协议之一 | 必填 |
+| `providers.<name>.model` / `.api_key` / `.base_url` / `.timeout` / `.context_window` | 实例参数 | 见示例 |
+| `providers.<name>.vendor` | 指定服务商的模型行为 | `main` 为 `deepseek`，其他实例省略 |
+| `agent.system_prompt_file` | 系统提示词单文件路径，启动时读取一次 | `prompts/system.md` |
+| `agent.thinking` | 统一思考强度：`true` / `false` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | `true` |
+| `agent.show_thinking` | 仅在游戏内以灰色流式输出思考内容，不参与模型请求 | `false` |
+| `agent.thinking_summary` | 显式 `true` 时请求可读思考摘要；`null` 交给 provider 默认 | `null` |
+| `agent.compaction.enabled` | 摘要式上下文压缩开关；关闭时历史原样送入模型 | `true` |
+| `agent.compaction.trigger_tokens` | 绝对 token 触发阈值；与 `trigger_ratio` 互斥 | `null` |
+| `agent.compaction.trigger_ratio` | 触发阈值占模型窗口的比例；与 `trigger_tokens` 互斥 | `null` |
+| `agent.compaction.keep_ratio` | 压缩后保留的逐字尾部占阈值的比例（必须 `< 1`） | `0.5` |
+| `agent.compaction.notify_in_game` | 压缩开始 / 失败时发灰色 tellraw | `true` |
+| `agent.compaction.summary_max_tokens` | 摘要正文 token 上限 | `1200` |
+| `agent.compaction.timeout_seconds` | 摘要调用超时（秒） | `30.0` |
+| `agent.compaction.provider` | 摘要使用的 provider 实例；`null` = 本轮实例 | `null` |
+| `agent.mid_turn.mode` | 回合中途消息语义：`steer` 注入当前 run，`queue` 排在当前轮之后 | `steer` |
+| `agent.mid_turn.notify_in_game` | steer 受理时发一条灰色 tellraw 提示 | `true` |
+| `agent.context_output_reserve_tokens` | 为输出预留的 token | `1024` |
+| `agent.request_limit` / `agent.tool_calls_limit` | 单次运行限制 | `100` / `100` |
+| `agent.run_timeout` / `request_timeout` | 超时（秒） | `180` / `90` |
+| `agent.agent_retries` | Agent 重试次数 | `3` |
+| `agent.max_pending_per_player` | 每玩家排队上限 | `4` |
+| `agent.wiki_base_url` / `agent.wiki_timeout_seconds` | Wiki 服务地址与请求超时 | `https://mcwiki.rice-awa.top` / `10` |
+| `agent.wiki_max_chars` | 单次 `wiki_get_page` 返回字符上限 | `8000` |
+| `agent.mcp.enabled` | MCP 总开关；关闭时零网络请求、不显示 MCP 工具 | `true` |
+| `agent.mcp.servers[]` | 每个 server 的 `name` / `transport`（`http` / `stdio`）/ `enabled` / `timeout_seconds`；`http` 用 `url`，`stdio` 用 `command` / `args` / `env` / `cwd`，字段互斥 | 内置 `sapi_docs` HTTP server |
+| `agent.command_denylist` | 宿主命令 denylist（大小写不敏感，前导 `/` 会被忽略） | 见示例 |
+| `agent.enabled_tools` | 显式启用的工具名列表；存在时以它为准，`disabled_tools` 被忽略 | `null`（全部启用） |
+| `agent.disabled_tools` | 禁用的工具名列表；未知工具名会让启动失败并指出字段 | `[]` |
+| `agent.dynamic_js.enabled` | 管理员动态 JS 执行；关闭时动态 JS 工具强制禁用，优先于 `enabled_tools` | `false` |
+| `agent.dynamic_js.max_code_bytes` / `timeout_ms` / `max_subscriptions` | 代码字节上限、Host 请求截止与订阅上限 | `16384` / `3000` / `32` |
+| `agent.dynamic_js.guards_file` / `audit_file` | 双端共享准入规则与审计路径；网关构造时无条件校验 | 见示例 |
+| `agent.dynamic_js.notify_risk` / `allow_commands` | 首次执行风险提示 / 是否授予 `ctx.cmd` | `true` / `true` |
+| `flow_control.*` | 出站长文本分片与刷新节奏 | 见示例 |
+| `websocket.*` | ping / 队列 / 大小限制 | 见示例 |
+| `minecraft.command_tree` | 层级命令树：稳定节点 ID + `aliases` / `type` / `children` | 见示例 |
+| `minecraft.chat_mentions` | 触发聊天的提及标记（大小写不敏感） | `["@ai", "＠ai"]` |
+| `storage.conversations_dir` | JSONL 对话历史根目录 | `data/conversations_v2` |
+| `storage.tokens_file` | 按玩家持久化的 JWT 文件 | `data/tokens.json` |
+| `storage.broadcast_file` | AI 广播策略文件（原子写入，启动时加载一次） | `data/broadcast.json` |
+| `auth.admins` | 管理员玩家名列表（大小写不敏感，`dev_mode` 下无需配置） | `[]` |
+| `logging.*` | 级别、文件、原始日志开关 | `INFO`；raw log 默认 `false` |
+| `logfire.*` | Logfire 上传与本地审计（`audit_db`）开关 | 启用；本地审计写 `data/audit.sqlite3` |
+| `dev_mode` | 开发模式（跳过登录） | `false` |
+
+`dev_mode` 会跳过登录并将所有玩家视为管理员，仅限隔离的本地调试。
+工作区与导出设置见示例中的 `agent.workspace`，与动态 JS 分开启用。
+旧配置请参阅[升级指南](dev/migration-from-pre-refactor.md)。
+
+## 密钥
+
+`SECRET_KEY` 用于签发 JWT，不能留空或使用示例值：`python cli.py init` 会自动生成，
+手动创建时可用 `python -c "import secrets; print(secrets.token_urlsafe(48))"` 生成。
+更换密钥会让所有已签发的登录令牌失效，玩家需要重新 `#登录`。
+
+只保留敏感变量：`SECRET_KEY`、`WEBSOCKET_PASSWORD`、`DEEPSEEK_API_KEY`、
+`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GOOGLE_API_KEY`、`LOGFIRE_TOKEN`。
+不要提交 `.env`。
+
+## 可观测性（Logfire）
+
+服务启动时自动接入 Pydantic Logfire：Agent 运行、工具调用与 LLM 请求会形成 trace，
+应用日志也会转发到同一项目。
+
+1. 在 [logfire.pydantic.dev](https://logfire.pydantic.dev) 创建项目并生成写 token；
+2. 在 `.env` 填入 `LOGFIRE_TOKEN=...`；
+3. 运行 `python cli.py serve`。
+
+没有 token 时服务照常启动，只是不上传遥测。默认不采集对话内容、工具参数和 HTTP
+正文（`logfire.capture_content` / `logfire.capture_http_bodies` 默认 `false`）；
+开启本地审计时会自动采集正文并只写入本地 SQLite。`websocket.raw` 与 `llm.raw`
+原始日志不会进入 Logfire。需要自托管实例时设置 `logfire.base_url`；完全关闭设置
+`logfire.enabled: false`。
+
+本地审计平台默认开启，不需要 `LOGFIRE_TOKEN`：`logfire.audit_db`（默认
+`data/audit.sqlite3`）会接收每次真实 Agent 运行的 trace、消息、工具调用、token
+与耗时。前端默认以「会话」为主视图，按 `(player, conversation)` 聚合多轮请求，每个会话
+内以轮次时间线展示；「请求」视图保留按单轮 trace 查看。失败轮次也会记录错误码与部分输出。
+Host 和查看器分别运行即可实时刷新：
+
+```bash
+python cli.py serve --audit  # 同时启动审计前端并打开浏览器
+# 或分开运行：
+python cli.py serve          # 真实请求写入 data/audit.sqlite3
+python tools/audit_viewer.py # http://127.0.0.1:8765
+```
+
+把 `logfire.audit_db` 设为 `null` 可关闭本地审计；`MCBE_AUDIT_DB` 可临时覆盖路径。
+详见 [本地审计平台](audit-platform.md)。
+
+## 代码中访问配置
+
+```python
+from config.settings import get_settings
+
+settings = get_settings()
+print(settings.default_provider)
+for name in settings.providers.names():
+    print(name, settings.providers.get(name).protocol)
+```

@@ -1,0 +1,90 @@
+# Dynamic JS: prototype a game mechanic in chat
+
+[简体中文](dynamic-js.md) · [English](dynamic-js.en.md) · [Home](../README_EN.md)
+
+Tell the assistant what should trigger a rule, what should happen, and who it should affect. The assistant writes JavaScript and sends it to the Addon in your world. Refine the rule in chat without repackaging the Addon.
+
+## Enable features in config.json
+
+**Dynamic JS execution, workspace access, and workspace export are all off by default and restricted to admins.** In the service's `config.json`, manually set the flags you need to `true`, save the file, and restart the service. The rainbow bridge challenge only needs the first flag.
+
+| Goal | Flag to enable | Requirements |
+| --- | --- | --- |
+| Run a script, subscribe to events, or save a world rule | `agent.dynamic_js.enabled` | None |
+| Read and edit project files in the workspace | `agent.workspace.enabled` | Running workspace code in-game (`run_workspace`) also requires Dynamic JS |
+| Export the workspace as an Addon or a source project | `agent.workspace.export.enabled` | Workspace access must also be enabled or the service won't start |
+
+Scripts run with the permissions of the behavior pack, without a separate sandbox. Back up your world, follow the [quick start](../README_EN.md#quick-start) with a matching service and Addon, and turn on Beta APIs. The [behavior pack manifest](../MCBE-AI-Agent-addon/behavior_packs/MCBE-AI-Agent/manifest.json) declares `script_eval`.
+
+### Local development: try all three features
+
+Use development mode only in an isolated local test world. `--dev` skips login and gives **every player** admin access, but it doesn't enable features automatically. First update these three flags in the existing `agent` section of `config.json`. Keep your other settings.
+
+```json
+{
+  "agent": {
+    "dynamic_js": { "enabled": true },
+    "workspace": {
+      "enabled": true,
+      "export": { "enabled": true }
+    }
+  }
+}
+```
+
+Save the file, start the service with `python cli.py serve --dev`, and connect your world. You can test immediately without setting up an admin list.
+
+### Standard mode: enable only Dynamic JS
+
+For the rainbow bridge challenge, add your player name (Alex in this example) to the existing `auth.admins` list. Grant access only to trusted admins. Update the fields below and keep your other settings. This example disables the `ctx.cmd` helper; scripts can still change the world through game APIs.
+
+```json
+{
+  "auth": { "admins": ["Alex"] },
+  "agent": {
+    "dynamic_js": { "enabled": true, "allow_commands": false },
+    "workspace": {
+      "enabled": false,
+      "export": { "enabled": false }
+    }
+  }
+}
+```
+
+Save the file, start the service with `python cli.py serve`, connect your world, and log in.
+
+## Test Dynamic JS
+
+Try a read-only check: `@ai Run Dynamic JS once to read my coordinates and dimension. Don't change anything.` Compare the result with your in-game position.
+
+## Try a rainbow bridge challenge
+
+Send one prompt at a time and test each change.
+
+1. **Trigger:** `@ai Create a personal subscription called rainbow. Show me the color whenever I place wool. Ignore other blocks.` Place red wool, then stone. Expect a single red indicator.
+2. **Rules:** `@ai Replace rainbow. Repeat red, yellow, blue. Show progress and the next color. Reset on mistakes. I win after nine correct blocks in a row.` Try red then blue to test the reset. Then repeat red, yellow, blue three times. Each block should count once.
+3. **Debug:** `@ai Check the hits, successes and last error for rainbow. Don't register it again.` A hit means an event was dispatched. Check the visible effect too.
+4. **Stop:** `@ai Unsubscribe me from rainbow and list my subscriptions to confirm.` Place another block and check that the indicator is gone. `#stop` only cancels the current request.
+
+## Choose a lifetime
+
+| Goal | Tools | Lifetime |
+| --- | --- | --- |
+| Run once | `execute_js` | No ongoing listener. World changes aren't rolled back. |
+| Personal rule | `subscribe_js`, `list_js_subscriptions`, `unsubscribe_js` | Reusing your key replaces the rule. Leaving the world or reloading removes it. |
+| World rule | `put_js_deployment`, `list_js_deployments`, `disable_js_deployment`, `delete_js_deployment` | Saves event code under a stable ID and attempts to restore it on world load. Disabling keeps the record; deleting removes it. |
+
+To keep the challenge, remove the personal subscription first. Then ask: `@ai Save the rainbow bridge rules as a world deployment named rainbow_bridge. Track each player separately and show deployment status.`
+Reopen the world, check the status, and test again. Saving a rule doesn't automatically persist scores.
+
+Disable or delete active deployments and verify the result before switching off Dynamic JS on the service. The service setting doesn't erase code saved in the world or undo previous changes.
+
+## Technical notes
+
+[Agent](../services/agent/tools/dynamic_js.py) → [Gateway](../services/gateway/dynamic_code.py) → [Addon](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/)
+
+- The host checks the feature flag, admin rights, and code rules before forwarding the request over MCBEWS/2. A one-off script can access the player and dimension. Event handlers receive `__ev` and support only `world.afterEvents.*` and `system.afterEvents.*`. Personal rules filter by triggering player. World rules must define their own scope.
+- Default limits: 16 KiB of code, 32 subscriptions, and a 3-second host timeout. [World deployments](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts) share a 24 KiB storage budget in world dynamic properties.
+- If tools are missing, check the tool list with `python cli.py info`, then verify the feature flags, versions, Beta APIs, and player name. A custom tool allowlist must include the tools you need, but it can't override a disabled feature.
+- A timeout may follow a successful write. Inspect the world and `data/dynamic_js_audit.jsonl` before retrying.
+- [Example configuration](../config.example.json) · [Script guidelines (Chinese)](../skills/dynamic-js/SKILL.md)

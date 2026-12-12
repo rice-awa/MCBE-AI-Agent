@@ -1,0 +1,90 @@
+# 动态 JS：在游戏里试做新玩法
+
+[简体中文](dynamic-js.md) · [English](dynamic-js.en.md) · [返回首页](../README.md)
+
+把触发条件、效果和适用玩家告诉 AI。它会写出 JavaScript，交给当前世界的 Addon 执行。调整玩法时继续在聊天栏描述变化即可。
+
+## 在 config.json 中启用功能
+
+**动态 JS 执行、工作区和工作区导出默认都关闭，仅限管理员使用。** 在服务端的 `config.json` 中手动将需要的开关设为 `true`，保存后重启服务。试玩下文的彩虹桥只需开启第一项。
+
+| 想做什么 | 需要开启的配置 | 依赖 |
+| --- | --- | --- |
+| 运行一次脚本、订阅事件或保存世界规则 | `agent.dynamic_js.enabled` | 无 |
+| 读写工作区里的项目文件 | `agent.workspace.enabled` | 要在游戏中运行工作区代码（`run_workspace`），还需开启动态 JS |
+| 将工作区导出为 Addon 或源码工程 | `agent.workspace.export.enabled` | 必须同时开启工作区，否则服务无法启动 |
+
+脚本拥有行为包权限，没有独立沙箱。先备份世界，并按[快速开始](../README.md#快速开始)安装同版本的服务和 Addon，开启 Beta API。当前行为包的 [manifest](../MCBE-AI-Agent-addon/behavior_packs/MCBE-AI-Agent/manifest.json) 已声明 `script_eval`。
+
+### 本地开发：快速体验全部三项功能
+
+仅在隔离的本地测试世界使用开发模式。`--dev` 会跳过登录，让**所有玩家**获得管理员权限，但不会自动开启功能。先在 `config.json` 的现有 `agent` 节点中修改这三个开关，保留其他设置：
+
+```json
+{
+  "agent": {
+    "dynamic_js": { "enabled": true },
+    "workspace": {
+      "enabled": true,
+      "export": { "enabled": true }
+    }
+  }
+}
+```
+
+保存后用 `python cli.py serve --dev` 启动服务。连接世界后即可直接试运行，无需配置管理员名单。
+
+### 常规模式：只启用动态 JS
+
+试玩彩虹桥时，将你的游戏名（示例为 Alex）加入已有的 `auth.admins` 列表，只授权可信管理员。按下例修改对应字段，保留其他设置。示例关闭了命令助手 `ctx.cmd`，脚本仍可通过游戏 API 改变世界。
+
+```json
+{
+  "auth": { "admins": ["Alex"] },
+  "agent": {
+    "dynamic_js": { "enabled": true, "allow_commands": false },
+    "workspace": {
+      "enabled": false,
+      "export": { "enabled": false }
+    }
+  }
+}
+```
+
+保存后用 `python cli.py serve` 启动服务，连接世界并登录。
+
+## 试运行动态 JS
+
+先试只读请求：`@ai 用动态 JS 读取我的坐标和维度，只运行一次，不修改世界。` 对照游戏中的位置，确认返回了实际结果。
+
+## 做一座彩虹桥
+
+以下是试玩提示词。每次发送一条，观察结果后再继续。
+
+1. **试触发**：`@ai 给我注册个人订阅 rainbow，每次我放下羊毛就显示颜色。忽略其他方块。` 放一块红羊毛，再放一块石头。应只看到一次红色提示。
+2. **加规则**：`@ai 替换 rainbow，按红黄蓝循环铺羊毛。每次提示进度和下一个颜色，放错就归零，连续对 9 次后显示通关。` 先放红、蓝测试重置，再按红黄蓝重复三次。每次放置应只计一次。
+3. **排查**：`@ai 查看 rainbow 的触发次数、成功次数和最近错误，先不要重复注册。` 事件计数增加不代表代码成功，更不代表玩家看到了提示。
+4. **停用**：`@ai 取消我的 rainbow 订阅，再列出我的订阅确认。` 再放一块羊毛，检查提示是否消失。`#stop` 只取消本轮请求。
+
+## 哪些规则会留下来？
+
+| 用途 | 工具 | 生命周期 |
+| --- | --- | --- |
+| 立刻运行一次 | `execute_js` | 本次调用结束后不再监听；已改动的世界不会自动还原 |
+| 个人事件 | `subscribe_js`、`list_js_subscriptions`、`unsubscribe_js` | 同一玩家的同名订阅会被替换；离开世界或重载后清理 |
+| 世界规则 | `put_js_deployment`、`list_js_deployments`、`disable_js_deployment`、`delete_js_deployment` | 用稳定 ID 保存事件代码，在世界加载时尝试恢复；停用保留记录，删除移除记录 |
+
+要长期保留玩法，先取消个人订阅，再明确要求：`@ai 将彩虹桥规则保存为世界部署 rainbow_bridge。为每个玩家分别计分，列出部署状态。`
+重新进入世界后检查状态并重新测试。保存规则不等于保存分数，跨重启续玩需要另行设计进度存储。
+
+关闭服务端功能前，先让 AI 停用或删除已有的世界部署并确认结果。单独关闭服务端开关不会清除世界中保存的代码，也不会撤销已经发生的变化。
+
+## 技术细节与排错
+
+[Agent](../services/agent/tools/dynamic_js.py) → [Gateway](../services/gateway/dynamic_code.py) → [Addon](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/)
+
+- 宿主检查开关、管理员和代码规则，经 MCBEWS/2 发送到 Addon。一次执行可以读取当前玩家和维度；订阅使用事件对象 `__ev`，只接受 `world.afterEvents.*` 或 `system.afterEvents.*`。个人订阅按触发玩家过滤，世界部署需要自行限定影响范围。
+- 默认单段代码上限 16 KiB，订阅上限 32，宿主等待 3 秒。世界部署记录保存在世界动态属性中，共用 24 KiB 预算。详见[配置参考](configuration.md)和[部署实现](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts)。
+- 工具不可用时，用 `python cli.py info` 检查工具列表，再核对功能开关、版本、Beta API 和玩家名。自定义工具白名单须包含所需工具，但不能替代功能开关。
+- 超时可能发生在写入之后，先检查世界和 `data/dynamic_js_audit.jsonl`，再决定是否重试。
+- [动态脚本编写约束](../skills/dynamic-js/SKILL.md) · [技术设计与早期验证记录](dev/mcbe-dynamic-js-eval.md)
