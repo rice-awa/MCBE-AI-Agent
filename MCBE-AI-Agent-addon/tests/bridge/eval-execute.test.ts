@@ -69,6 +69,23 @@ describe("eval_execute", () => {
     expect(result).toMatchObject({ ok: true, value_preview: "42", value_type: "number" });
   });
 
+  it("injects @minecraft/server-ui exports for UI code", async () => {
+    const result = await handleEvalExecute(
+      { code: "return typeof ActionFormData === 'function' && typeof CustomForm === 'function'" },
+      makeContext()
+    );
+    expect(result).toMatchObject({ ok: true, value_preview: "true", value_type: "boolean" });
+  });
+
+  it("keeps server exports when server-ui shares an identifier", async () => {
+    // server-ui mock 意外导出内部辅助名时不应污染执行上下文。
+    const result = await handleEvalExecute(
+      { code: "return typeof __resetDduiMock" },
+      makeContext()
+    );
+    expect(result).toMatchObject({ ok: true, value_preview: '"undefined"' });
+  });
+
   it("rejects return/await in expression mode", async () => {
     const result = await handleEvalExecute({ code: "return 1", mode: "expr" }, makeContext());
     expect(result).toMatchObject({ ok: false, reason: "SYNTAX_ERROR" });

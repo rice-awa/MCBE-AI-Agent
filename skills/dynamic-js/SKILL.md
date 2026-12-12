@@ -38,6 +38,9 @@ when_to_use: 玩家要求“写个脚本 / 做个小功能 / 监听某个事件 
 可用全局与对象：
 
 - `@minecraft/server` 的全部导出（`world`、`system`、`ItemStack`、`GameMode` 等）；
+- `@minecraft/server-ui` 的全部导出（`ActionFormData`、`ModalFormData`、DDUI 的
+  `CustomForm` / `ObservableString` / `ObservableNumber` / `ObservableBoolean` 等）；
+  同名导出以 `@minecraft/server` 为准；
 - `player`：当前提问玩家，可能为 `undefined`，使用前判空；
 - `dimension`：玩家所在维度，缺省 `overworld`；
 - `ctx.request_id`、`ctx.log(...)`、`ctx.repeat(n, fn)`、`ctx.after(ticks, fn)`、
@@ -172,6 +175,31 @@ ctx.after(20, () => {
   source.dimension.spawnEntity("minecraft:creeper", source.location);
 });
 ```
+
+### 8. 给提问玩家弹一个按钮表单
+
+`@minecraft/server-ui` 已注入，不需要（也不能）写 `import`。`show()` 是 Promise，
+要用 `await`；玩家关闭表单时 `canceled` 为真，不要当成失败。
+
+```js
+if (!player) {
+  return { ok: false, reason: "NO_PLAYER" };
+}
+const form = new ActionFormData()
+  .title("传送")
+  .body("选择目的地")
+  .button("出生点")
+  .button("上个位置");
+const response = await form.show(player);
+if (response.canceled) {
+  return { ok: false, reason: "CANCELLED_BY_PLAYER" };
+}
+return { ok: true, choice: response.selection };
+```
+
+DDUI 的 `CustomForm` 是另一种形态：构造函数取 `(player, title)`，`show()` 返回
+`DataDrivenScreenClosedReason`，组件用 Observable 绑定实时值。需要富表单时先查 SAPI
+确认当前版本的构造签名与 Observable 类，不要凭记忆写。
 
 ## 失败与回报
 

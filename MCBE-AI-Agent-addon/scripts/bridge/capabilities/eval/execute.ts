@@ -173,6 +173,20 @@ export async function handleEvalExecute(
     } catch {
       return unavailable();
     }
+    // server-ui 只取导出对象做解构注入；模块缺失不应让整次执行失败。
+    // server 的导出优先，避免同名标识符互相覆盖。只接受合法标识符，且跳过
+    // 下划线开头的内部/测试导出。
+    try {
+      const ui = moduleOf(await import("@minecraft/server-ui" /* webpackIgnore: true */));
+      const merged: Record<string, unknown> = {};
+      for (const [name, value] of Object.entries(ui)) {
+        if (!/^[A-Za-z$][A-Za-z0-9_$]*$/.test(name)) continue;
+        merged[name] = value;
+      }
+      mc = { ...merged, ...mc };
+    } catch {
+      // 目标引擎没有 server-ui 时保持原样。
+    }
 
     const system = systemOf(mc) ?? UNAVAILABLE_SYSTEM;
     execution.system = system;
