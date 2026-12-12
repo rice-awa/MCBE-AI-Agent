@@ -19,12 +19,13 @@ when_to_use: 玩家要求“写个脚本 / 做个小功能 / 监听某个事件 
 
 ## 工作顺序
 
-1. **先查 SAPI，不要凭记忆写 API。** 用 sapi-docs MCP 的工具核对当前游戏版本：
-   - `resolve_versions` / `get_versions`：确认当前版本对应的 `@minecraft/server` 文档版本；
-   - `search_docs`：按关键词找 API 页；`get_page` 读取页面正文；
-   - `list_modules` / `list_symbols` / `get_symbol`：确认对象、方法、事件字段名与签名；
-   - `search_by_tag` / `get_examples`：需要时按标签检索或找官方示例。
-   以 MCP 实际暴露的工具名为准，先看工具列表。查不到时明确说“未确认”，用最小、保守的
+1. **先查 SAPI，不要凭记忆写 API。** 用 sapi-docs MCP 的工具核对当前游戏版本（工具名都带
+   `mcp_` 前缀，以工具列表里的实际名字为准）：
+   - `mcp_resolve_versions` / `mcp_get_versions`：确认当前版本对应的 `@minecraft/server` 文档版本；
+   - `mcp_search_docs`：按关键词找 API 页；`mcp_get_page` 读取页面正文；
+   - `mcp_list_modules` / `mcp_list_symbols` / `mcp_get_symbol`：确认对象、方法、事件字段名与签名；
+   - `mcp_search_by_tag` / `mcp_get_examples`：需要时按标签检索或找官方示例。
+   查不到时明确说“未确认”，用最小、保守的
    API 写代码，并在结果里注明假设。
 2. 需要一次性结果（读取位置、生成实体、放置方块）用 `execute_js`。
 3. 需要持续行为（玩家加入、使用物品、定时效果）用 `subscribe_js`；订阅不持久化，

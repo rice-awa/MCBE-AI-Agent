@@ -18,7 +18,7 @@ export type StepKind =
   | "compact";
 export type StepStatus = "ok" | "error" | "running";
 export type TurnStatus = "running" | "ok" | "error" | "incomplete";
-export type ToolChannel = "server" | "addon" | "http";
+export type ToolChannel = "server" | "addon" | "http" | "mcp";
 
 export interface TokenUsage {
   in: number;
@@ -250,6 +250,7 @@ export type StripMode = "equal" | "duration" | "actual";
  * 步骤 id 方案（前端按 id 合并 SSE 增量，后端必须一致）：
  * `${request_id}:user:0` · `${request_id}:answer:0` · `${request_id}:think:${index}` ·
  * `${request_id}:tool:${call_id}` · `${request_id}:sub:${span_id}` ·
+ * `${request_id}:sub:setup:${host}` ·
  * `${request_id}:model:${span_id}` · `${request_id}:error:0` · `${request_id}:compact:${index}`
  */
 export type StepId = string;

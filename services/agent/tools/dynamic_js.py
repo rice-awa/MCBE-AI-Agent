@@ -34,8 +34,8 @@ async def execute_js(
 ) -> dict[str, object]:
     """执行一段 @minecraft/server JavaScript（仅管理员，一次性执行）。
 
-    写代码前先加载 dynamic-js Skill，并用 sapi-docs MCP 核对 API 名称与签名；
-    不要凭记忆写 API。Skill 里有可用的 ctx 约束与示例。
+    写代码前先用 ``read_skill`` 读取 dynamic-js Skill，并用 sapi-docs MCP 核对 API
+    名称与签名；不要凭记忆写 API。Skill 里有可用的 ctx 约束与示例。
 
     Args:
         code: 函数体代码。可用 ``world`` / ``system`` / ``ItemStack`` 等

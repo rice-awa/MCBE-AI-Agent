@@ -12,6 +12,13 @@ interface LedgerRowProps {
   /** 仅 think 行有意义：正文是否展开（Ledger 内部管理）。 */
   thinkOpen: boolean;
   onActivate: (step: TrajectoryStep) => void;
+  /** 挂在父行下的 sub 行数；0 / 不传 = 不是父行。 */
+  childCount?: number;
+  /** 子行是否展开（Ledger 内部管理）。 */
+  childrenOpen?: boolean;
+  onToggleChildren?: () => void;
+  /** 作为父行的子行渲染：层级由缩进表达，sub 标签不再重复 host。 */
+  nested?: boolean;
 }
 
 /**
@@ -47,9 +54,13 @@ function resultNode(step: TrajectoryStep, running: boolean): ReactNode {
   );
 }
 
-/** httpx 子调用的 span 名只有 GET / POST；补上 host，行首才看得出打的是谁。 */
-function subLabel(step: TrajectoryStep): string {
+/**
+ * httpx 子调用的 span 名只有 GET / POST。
+ * 平铺时补上 host，行首才看得出打的是谁；挂在父行下时父行已经表明了工具，只留方法。
+ */
+function subLabel(step: TrajectoryStep, nested: boolean): string {
   const method = step.tool ?? "—";
+  if (nested) return method;
   const url = (step.args as { "http.url"?: unknown } | null | undefined)?.["http.url"];
   if (typeof url !== "string") return method;
   try {
@@ -59,7 +70,12 @@ function subLabel(step: TrajectoryStep): string {
   }
 }
 
-function rowContent(step: TrajectoryStep, running: boolean, thinkOpen: boolean): ReactNode {
+function rowContent(
+  step: TrajectoryStep,
+  running: boolean,
+  thinkOpen: boolean,
+  nested: boolean,
+): ReactNode {
   switch (step.kind) {
     case "user":
     case "answer":
@@ -106,7 +122,9 @@ function rowContent(step: TrajectoryStep, running: boolean, thinkOpen: boolean):
     case "sub":
       return (
         <>
-          <span className="audit-row__name">{step.kind === "sub" ? subLabel(step) : (step.tool ?? "—")}</span>
+          <span className="audit-row__name">
+            {step.kind === "sub" ? subLabel(step, nested) : (step.tool ?? "—")}
+          </span>
           <span className="audit-row__args"> {compactJson(step.args ?? {})}</span>
           <span className="audit-row__arrow">→</span>
           {resultNode(step, running)}
@@ -186,9 +204,20 @@ function rowMetrics(step: TrajectoryStep, running: boolean): ReactNode {
  * 账本行：序号 · kind 标签 · 单行截断内容 · 尾部指标。
  * hover / 选行 / 展开都**不做动画**；只有 `.audit-row--fresh` 带进入动效。
  */
-function LedgerRowImpl({ step, selected, fresh, thinkOpen, onActivate }: LedgerRowProps) {
+function LedgerRowImpl({
+  step,
+  selected,
+  fresh,
+  thinkOpen,
+  onActivate,
+  childCount,
+  childrenOpen = false,
+  onToggleChildren,
+  nested = false,
+}: LedgerRowProps) {
   const running = isRunning(step);
   const thinkId = `think-${step.id}`;
+  const hasChildren = childCount !== undefined && childCount > 0;
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Enter" || event.key === " ") {
@@ -201,6 +230,8 @@ function LedgerRowImpl({ step, selected, fresh, thinkOpen, onActivate }: LedgerR
     "audit-row",
     `audit-row--${step.kind}`,
     step.kind === "sub" ? "audit-row--sub" : "",
+    nested ? "audit-row--nested" : "",
+    step.status === "error" ? "audit-row--error" : "",
     running ? "audit-row--running" : "",
     selected ? "audit-row--on" : "",
     fresh ? "audit-row--fresh" : "",
@@ -225,7 +256,25 @@ function LedgerRowImpl({ step, selected, fresh, thinkOpen, onActivate }: LedgerR
         <span className="audit-row__kind">
           <KindTag kind={step.kind} pulsing={running} />
         </span>
-        <span className="audit-row__content">{rowContent(step, running, thinkOpen)}</span>
+        <span className="audit-row__content">
+          <span className="audit-row__content-main">{rowContent(step, running, thinkOpen, nested)}</span>
+          {hasChildren ? (
+            <button
+              type="button"
+              className="audit-row__badge"
+              aria-expanded={childrenOpen}
+              aria-label={`${childrenOpen ? "收起" : "展开"} ${childCount} 个子调用`}
+              onClick={(event) => {
+                // 徽标只切子行，不改变整行的选中
+                event.stopPropagation();
+                onToggleChildren?.();
+              }}
+              onKeyDown={(event) => event.stopPropagation()}
+            >
+              {childCount} 个子调用
+            </button>
+          ) : null}
+        </span>
         <span className="audit-row__metrics">{rowMetrics(step, running)}</span>
       </div>
       {step.kind === "think" && thinkOpen ? <ThinkBlock id={thinkId} text={step.text ?? ""} /> : null}

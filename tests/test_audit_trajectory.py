@@ -428,6 +428,112 @@ def test_httpx_child_spans_become_sub_rows_under_their_tool() -> None:
     assert tools[0]["channel"] == "http"
 
 
+def test_unparented_httpx_span_falls_back_to_time_containment() -> None:
+    """fastmcp 的 HTTP span 挂在根 span 下；时间窗口落在工具调用内就归到该工具。"""
+
+    spans = [
+        _root({}),
+        _span(
+            "tool-span",
+            name="execute_tool wiki_search",
+            operation="execute_tool",
+            start=1.0,
+            end=1.5,
+            attributes={
+                "gen_ai.tool.name": "wiki_search",
+                "gen_ai.tool.call.id": "call_wiki",
+            },
+        ),
+        _span(
+            "http-span",
+            name="POST",
+            operation=None,
+            start=1.1,
+            end=1.4,
+            parent_id="root",
+            scope="opentelemetry.instrumentation.httpx",
+            attributes={
+                "http.method": "POST",
+                "http.url": "https://sapi.dogelake.cn/mcp",
+            },
+        ),
+    ]
+    steps = build_trajectory(_request(), spans, None)
+
+    subs = _by_kind(steps, "sub")
+    assert len(subs) == 1
+    assert subs[0]["id"] == "req-1:sub:http-span"
+    assert subs[0]["parent_span_id"] == "tool-span"
+    assert subs[0]["tool"] == "POST"
+
+
+def test_unattributed_httpx_spans_collapse_into_setup_rows_per_host() -> None:
+    """无归属的 MCP 会话 / 握手请求每轮每 host 合成一条汇总行。"""
+
+    def _http(span_id: str, host: str, start: float, end: float | None, status: str) -> dict:
+        return _span(
+            span_id,
+            name="POST",
+            operation=None,
+            start=start,
+            end=end,
+            parent_id="root",
+            scope="opentelemetry.instrumentation.httpx",
+            status=status,
+            attributes={
+                "http.method": "POST",
+                "http.url": f"https://{host}/mcp",
+            },
+        )
+
+    spans = [
+        _root({}),
+        _http("h1", "sapi.dogelake.cn", 0.5, 0.6, "UNSET"),
+        _http("h2", "sapi.dogelake.cn", 0.7, 0.8, "ERROR"),
+        _http("h3", "sapi.dogelake.cn", 0.9, 0.95, "UNSET"),
+        _http("h4", "wiki.example", 2.0, 2.1, "UNSET"),
+        _http("h5", "wiki.example", 2.2, None, "UNSET"),
+        # 没有 ``http.url``：host 用 ``unknown`` 兜底。
+        _span(
+            "h6",
+            name="POST",
+            operation=None,
+            start=3.0,
+            end=3.1,
+            parent_id="root",
+            scope="opentelemetry.instrumentation.httpx",
+        ),
+    ]
+    steps = build_trajectory(_request(), spans, None)
+
+    subs = {step["id"]: step for step in _by_kind(steps, "sub")}
+    assert set(subs) == {
+        "req-1:sub:setup:sapi.dogelake.cn",
+        "req-1:sub:setup:wiki.example",
+        "req-1:sub:setup:unknown",
+    }
+
+    sapi = subs["req-1:sub:setup:sapi.dogelake.cn"]
+    assert sapi["tool"] == "MCP 会话"
+    assert sapi["args"] == {"host": "sapi.dogelake.cn", "requests": 3}
+    assert sapi["result"] is None
+    assert sapi["status"] == "error"
+    assert sapi["span_id"] is None
+    assert sapi["parent_span_id"] is None
+    assert sapi["t0"] == BASE_NS / 1_000_000_000 + 0.5
+    assert sapi["t1"] == BASE_NS / 1_000_000_000 + 0.95
+
+    wiki = subs["req-1:sub:setup:wiki.example"]
+    assert wiki["args"] == {"host": "wiki.example", "requests": 2}
+    # 组内有未结束请求：``t1`` 为 ``None``，状态取最坏的 ``running``。
+    assert wiki["t1"] is None
+    assert wiki["status"] == "running"
+
+    unknown = subs["req-1:sub:setup:unknown"]
+    assert unknown["args"] == {"host": "unknown", "requests": 1}
+    assert unknown["status"] == "ok"
+
+
 def test_error_row_is_appended_with_code_message_and_stack() -> None:
     spans = [
         _root(
@@ -767,7 +873,11 @@ def test_structured_tool_failure_is_reported_as_error() -> None:
 
 
 def test_tool_status_and_channel_helpers() -> None:
+    # ``ok`` 是成败权威：``status`` 只是工具自定义状态字，不参与判定。
+    assert tool_status("OK", {"ok": True, "status": "executed"}) == "OK"
+    assert tool_status("OK", {"ok": False, "status": "rejected"}) == "ERROR"
     assert tool_status("OK", {"ok": False}) == "ERROR"
+    # 没有 ``ok`` 的旧形状 / 文本结果仍按 ``status`` 兜底。
     assert tool_status("OK", {"status": "failed"}) == "ERROR"
     assert tool_status("OK", {"status": "ok"}) == "OK"
     assert tool_status("ERROR", None) == "ERROR"
@@ -776,6 +886,8 @@ def test_tool_status_and_channel_helpers() -> None:
     assert tool_channel("run_command", None, {"executor": "server"}) == "server"
     assert tool_channel("wiki_get_page", None, None) == "http"
     assert tool_channel("find_entities", None, None) == "addon"
+    assert tool_channel("mcp_search_docs", None, None) == "mcp"
+    assert tool_channel("mcp_get_symbol", None, {"ok": True}) == "mcp"
     assert tool_channel("unknown_tool", None, None) is None
 
 

@@ -21,6 +21,7 @@ from services.agent.tools.manager import (
     ToolManager,
     ToolSpec,
 )
+from services.agent.tools.skills import read_skill
 from services.agent.tools.wiki import wiki_get_page, wiki_search
 from services.agent.tools.workspace import (
     workspace_lock,
@@ -48,6 +49,7 @@ __all__ = [
     "get_look_block",
     "get_player_snapshot",
     "list_js_subscriptions",
+    "read_skill",
     "run_command",
     "subscribe_js",
     "unsubscribe_js",

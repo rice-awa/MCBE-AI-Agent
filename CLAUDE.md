@@ -85,14 +85,15 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 ## Agent 约束
 
 - 工具定义集中在 `services/agent/tools/` 包（`deps.py` / `world.py` / `command.py` /
-  `wiki.py` / `dynamic_js.py` / `workspace.py` / `export.py`），由
+  `wiki.py` / `skills.py` / `dynamic_js.py` / `workspace.py` / `export.py`），由
   `services/agent/tools/manager.py` 的 `ToolManager` 统一注册；
   `agent_core.py` 的 `build_agent` 只从管理器取得工具列表，不再维护硬编码列表。新增工具 =
   在包内加模块 + 在 `TOOL_REGISTRY` 登记一行（工具名必须等于函数名）。当前工具：只读世界
   工具 `get_player_snapshot`、`get_look_block`、`get_inventory_snapshot`、`find_entities`，
   命令工具 `run_command`（`server` / `addon` 两种执行通道），`wiki_search` /
-  `wiki_get_page`，默认关闭的管理员动态 JS 工具 `execute_js` / `subscribe_js` /
-  `unsubscribe_js` / `list_js_subscriptions`，默认关闭的世界级工作区写锁工具
+  `wiki_get_page`，`read_skill`（按需读取 Agent Skill 正文），默认关闭的管理员动态 JS 工具
+  `execute_js` / `subscribe_js` / `unsubscribe_js` / `list_js_subscriptions`，默认关闭的
+  世界级工作区写锁工具
   `workspace_lock` / `workspace_unlock` / `workspace_status`，以及默认关闭的管理员工作区
   导出工具 `export_workspace`（`runtime` 产出可直接放入 `behavior_packs` + `resource_packs`
   的编译包，行为包与资源包互相声明依赖、导入后一起生效；`dev` 产出可继续开发的 ts-starter
@@ -110,12 +111,14 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 - MCP 是只读查询能力，不是聊天主链路：`services/agent/mcp.py` 用 pydantic-ai
   `MCPToolset` 逐 server 构造（HTTP streamable 或 stdio），启动时带超时探测，失败只跳过
   该 server 并记 warning；运行期连接失败降级为本轮无 MCP 工具，`AI 你好` 等聊天不受影响。
-  关闭 `agent.mcp.enabled` 时不构造 client、不发连接、不显示任何 MCP 工具。MCP 工具名与
-  `TOOL_REGISTRY` 冲突时启动失败并指出名称。
+  关闭 `agent.mcp.enabled` 时不构造 client、不发连接、不显示任何 MCP 工具。MCP 工具名统一
+  加 `mcp_` 前缀（`PrefixedToolset`），模型看到的是 `mcp_search_docs` 这类名字，与内置工具
+  一眼可分；前缀让「MCP 与本地工具重名」结构上不可能，两个 server 之间重名仍在启动期报错。
 - Agent Skill 随仓库发布在 `skills/dynamic-js/SKILL.md`，由
-  `pydantic_ai_harness.skills.Skills` 以 deferred capability 接入：系统提示只出现名称与
-  描述，正文按需加载，不常驻上下文。Skill 解析失败（缺 `description`、YAML 非法、目录
-  缺失）在 `serve` 监听前失败；`python cli.py info` 显示已加载的 Skill。
+  `pydantic_ai_harness.skills.Skills` 在启动期解析，模型通过 `read_skill` 工具按需读取正文：
+  系统提示只列名称与描述，正文不常驻上下文。不使用框架的 deferred capability——`load_capability`
+  是 pydantic-ai 保留工具名，框架强制注入且无法改名。Skill 解析失败（缺 `description`、
+  YAML 非法、目录缺失）在 `serve` 监听前失败；`python cli.py info` 显示已加载的 Skill。
 - `agent.enabled_tools` / `agent.disabled_tools` 是配置期开关（改 `config.json` 后重启）：
   `enabled_tools` 存在时以它为准；未知工具名在启动阶段失败并指出字段与工具名；被禁用的
   工具会向系统提示词追加一行"本次未启用"说明，该字符串仍同时用于 Agent 构造与上下文预算。
@@ -202,7 +205,7 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `services/agent/compaction.py` | 摘要式上下文压缩：惰性触发、尾部轮次保留、摘要落盘与失败降级 |
 | `services/agent/reminders.py` | `<system_remind>` 注入通道：去重 / 优先级 / 预算、渲染与持久化前剔除 |
 | `services/agent/error_feedback.py` | 上一轮失败/取消/超时的终态缓存与 `volatile` 提醒渲染 |
-| `services/agent/tools/` | 工具包：`deps.py`（`AgentDeps`）、`world.py`（四个只读世界工具）/ `command.py` / `wiki.py` / `dynamic_js.py` / `workspace.py` / `export.py`（工具实现）、`manager.py`（`ToolSpec` / `TOOL_REGISTRY` / `ToolManager`） |
+| `services/agent/tools/` | 工具包：`deps.py`（`AgentDeps`）、`world.py`（四个只读世界工具）/ `command.py` / `wiki.py` / `skills.py`（`read_skill`）/ `dynamic_js.py` / `workspace.py` / `export.py`（工具实现）、`manager.py`（`ToolSpec` / `TOOL_REGISTRY` / `ToolManager`） |
 | `services/agent/workspace.py` | 工作区：Harness `FileSystem` capability、管理员过滤、写锁门禁与根目录创建 |
 | `services/agent/workspace_lock.py` | 世界级工作区写锁：租约、获取/续期/释放/查询、断线清理 |
 | `services/agent/export/` | 工作区导出：`models.py` 结果/错误码、`compiler.py` esbuild 编译与产物缓存、`templates.py` 模板加载、`runtime_pack.py` / `dev_project.py` 两种产物、`service.py` 门禁与原子落盘、`audit.py` 审计 |
@@ -211,7 +214,7 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | `services/agent/command_policy.py` | 宿主命令 denylist 解析与检查 |
 | `services/agent/wiki.py` | Wiki HTTP 客户端与不可用占位实现 |
 | `services/agent/mcp.py` | MCPToolset 构造、有界启动探测、运行期降级与工具名冲突检查 |
-| `services/agent/skills.py` | `Skills` 接入：仓库内 `skills/`、仓库根 workspace 与启动解析 |
+| `services/agent/skills.py` | `Skills` 启动期解析：仓库内 `skills/`、仓库根 workspace、技能目录文本 |
 | `skills/dynamic-js/SKILL.md` | 动态 JS Agent Skill：SAPI 查询顺序、硬约束与 guards 示例 |
 | `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表/历史读取 |
 | `services/agent/contracts.py` | `SnapshotGateway` / `WorldGateway` / `DynamicCodeGateway` 协议与对应晚绑定 Binding |

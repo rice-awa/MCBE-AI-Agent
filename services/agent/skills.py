@@ -1,7 +1,8 @@
-"""Agent Skills 接入：把仓库内 ``skills/`` 作为延迟加载能力。
+"""Agent Skills 解析：启动期读取仓库内 ``skills/``，供系统提示与 ``read_skill`` 使用。
 
-只使用 ``pydantic_ai_harness.skills.Skills``：每个含 ``SKILL.md`` 的目录成为一条
-deferred capability，系统提示里只出现名称与描述，正文由模型按需加载，不常驻上下文。
+只做启动期解析，不把 Skill 挂成延迟加载能力：``Skills`` 在这里仅用于解析 ``SKILL.md``
+（frontmatter、重复名、缺失目录），解析结果由宿主渲染成系统提示里的技能目录，正文
+在模型调用 ``read_skill`` 时按需返回，不常驻上下文。
 
 Skill 目录随仓库发布，路径锚定在仓库根目录而不是进程 cwd，避免从其他目录启动
 ``serve`` 时静默丢失技能。
@@ -12,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from pydantic_ai.workspaces import LocalWorkspaceBackend
-from pydantic_ai_harness.skills import SkillCatalog, Skills
+from pydantic_ai_harness.skills import SkillCatalog, SkillDefinition, Skills
 
 #: ``services/agent/skills.py`` → 仓库根目录。
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -24,7 +25,7 @@ class SkillConfigurationError(ValueError):
 
 
 def build_skills(root: Path | None = None) -> Skills:
-    """构造 ``Skills`` 能力；不做 I/O，解析失败在 :func:`load_skill_catalog` 暴露。"""
+    """构造解析器；不做 I/O，解析失败在 :func:`load_skill_catalog` 暴露。"""
 
     repo_root = (root or REPO_ROOT).resolve()
     directory = repo_root / SKILLS_DIRECTORY
@@ -60,10 +61,42 @@ async def load_skill_catalog(skills: Skills) -> SkillCatalog:
     return catalog
 
 
+def model_skills(catalog: SkillCatalog) -> dict[str, str]:
+    """模型可读的 Skill 正文：名称 → 已渲染文本；``disable-model-invocation`` 的不在其中。"""
+
+    return {
+        skill.name: skill.render()
+        for skill in catalog.skills
+        if skill.model_invocable
+    }
+
+
+def skill_catalog_text(catalog: SkillCatalog) -> str:
+    """系统提示里的技能目录段（名称 + 描述）；没有模型可读的 Skill 时为空串。"""
+
+    entries = [
+        f"- {skill.name}：{_catalog_summary(skill)}"
+        for skill in catalog.skills
+        if skill.model_invocable
+    ]
+    if not entries:
+        return ""
+    header = "可用 Skill（需要时用 read_skill 读取正文，按其中约束执行）："
+    return "\n".join([header, *entries])
+
+
+def _catalog_summary(skill: SkillDefinition) -> str:
+    if skill.when_to_use is None:
+        return skill.description
+    return f"{skill.description} {skill.when_to_use}"
+
+
 __all__ = [
     "REPO_ROOT",
     "SKILLS_DIRECTORY",
     "SkillConfigurationError",
     "build_skills",
     "load_skill_catalog",
+    "model_skills",
+    "skill_catalog_text",
 ]

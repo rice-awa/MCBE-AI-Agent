@@ -60,7 +60,12 @@ from services.agent.mcp import McpRuntime, McpServerStatus, start_mcp
 from services.agent.prompts import load_system_prompt
 from services.agent.providers import ModelRegistry
 from services.agent.reminders import Reminder, build_reminder_text
-from services.agent.skills import build_skills, load_skill_catalog
+from services.agent.skills import (
+    build_skills,
+    load_skill_catalog,
+    model_skills,
+    skill_catalog_text,
+)
 from services.agent.steering import SteerInbox
 from services.agent.tools import TOOL_REGISTRY, AgentDeps, ToolManager
 from services.agent.wiki import UnavailableWikiGateway
@@ -119,7 +124,11 @@ class AgentApplication:
         # 启动时加载一次；Agent 构造与上下文裁剪必须使用同一份文本。
         instructions = load_system_prompt(settings.agent.system_prompt_file)
         note = self._tools.disabled_prompt_note()
-        self._instructions = f"{instructions}\n\n{note}" if note else instructions
+        # Skill 目录在 start() 解析后追加到这里；两处读的是同一个字段。
+        self._base_instructions = (
+            f"{instructions}\n\n{note}" if note else instructions
+        )
+        self._instructions = self._base_instructions
         # 工作区关闭时返回 None：不建目录、不构造 FileSystem、也不挂 workspace。
         self._workspace: WorkspaceRuntime | None = build_workspace(settings)
         # 导出关闭或工作区缺失时不构造；模板不可用会在构造期抛
@@ -133,10 +142,12 @@ class AgentApplication:
                 self._workspace.capabilities() if self._workspace else ()
             ),
         )
-        # MCP 与 Skills 在 start() 中探测/解析后重建 Agent；__init__ 的 Agent 保持
-        # 纯本地工具，离线测试与未 start 的构造路径不会发起任何网络请求。
+        # MCP 在 start() 中探测后重建 Agent；__init__ 的 Agent 保持纯本地工具，
+        # 离线测试与未 start 的构造路径不会发起任何网络请求。
         self._mcp = McpRuntime()
         self._skill_names: tuple[str, ...] = ()
+        # 已渲染的 Skill 正文，由 read_skill 按需返回；start() 之前为空。
+        self._skills: dict[str, str] = {}
 
         self._locks: dict[PlayerKey, asyncio.Lock] = {}
         self._session_locks: dict[PlayerKey, asyncio.Lock] = {}
@@ -171,13 +182,18 @@ class AgentApplication:
         skills = build_skills()
         catalog = await load_skill_catalog(skills)
         self._skill_names = tuple(skill.name for skill in catalog.skills)
+        self._skills = model_skills(catalog)
+        catalog_text = skill_catalog_text(catalog)
+        self._instructions = (
+            f"{self._base_instructions}\n\n{catalog_text}"
+            if catalog_text
+            else self._base_instructions
+        )
         self._mcp = await start_mcp(
             self._settings.agent.mcp,
             local_tool_names={spec.name for spec in TOOL_REGISTRY},
         )
-        capabilities = [skills]
-        if self._workspace is not None:
-            capabilities.extend(self._workspace.capabilities())
+        capabilities = list(self._workspace.capabilities()) if self._workspace else []
         self._agent = build_agent(
             self._settings,
             instructions=self._instructions,
@@ -516,6 +532,7 @@ class AgentApplication:
                             self._workspace.lock if self._workspace else None
                         ),
                         export_service=self._export,
+                        skills=self._skills,
                     ),
                     settings=self._settings,
                     sink=capture_sink,

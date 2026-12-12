@@ -119,21 +119,27 @@ SQLite 三张表（`tools/audit/store.py`）：
 | `user` | 本轮 user 文本 part | 玩家消息 |
 | `think` | `thinking` part | 没有 block 级时钟：`t1 == t0`，不伪造耗时 |
 | `model` | `chat` span | TTFT、token、费用、finish、response id、决定调用的工具，以及真实请求/响应属性 |
-| `tool` | `tool_call` part ↔ `execute_tool` span（按 `gen_ai.tool.call.id` 关联） | 参数、结果、通道（`server` / `addon` / `http`） |
-| `sub` | `opentelemetry.instrumentation.httpx` span | 挂在最近的 tool / model 祖先上 |
+| `tool` | `tool_call` part ↔ `execute_tool` span（按 `gen_ai.tool.call.id` 关联） | 参数、结果、通道（`server` / `addon` / `http` / `mcp`）；成败以结果里的 `ok` 布尔为准 |
+| `sub` | `opentelemetry.instrumentation.httpx` span | 挂在最近的 tool / model 祖先上；无祖先时按时间包含归到覆盖它的 `execute_tool` 窗口（容差 20ms）；仍无归属的按 host 合成一条 `MCP 会话` 汇总行 |
 | `answer` | 本轮 assistant 文本 part | 最终回答 |
 | `compact` | 该请求的 `step.compaction_*` 事件 | 摘要式上下文压缩：`text` 为摘要正文，`status` 取 `ok` / `error` / `running`，失败带 `code` / `message` |
 | `error` | 终态为 error | `code` / `message`，`stack` 取根 span 的异常堆栈 |
 
 - 步骤 id 在会话内稳定唯一：`${request_id}:user:0` · `:answer:0` · `:think:${index}` ·
-  `:tool:${call_id}` · `:sub:${span_id}` · `:model:${span_id}` · `:compact:0` ·
-  `:error:0`。前端按 id 合并 SSE 增量，所以后端必须用同一方案。
+  `:tool:${call_id}` · `:sub:${span_id}` · `:sub:setup:${host}` · `:model:${span_id}` ·
+  `:compact:0` · `:error:0`。前端按 id 合并 SSE 增量，所以后端必须用同一方案。
 - 时间戳一律由后端给（epoch 秒）。运行中的步骤 `t1` 为 `null`，界面不得为它伪造递增耗时；
   需要「此刻」时用响应里的 `server_time` 或 SSE 帧的 `created_at`，不用浏览器时钟。
 - model 步骤额外带 `tools` / `request_params` / `input_messages` / `output_messages` /
   `system_instructions`（对应 span 属性，缺失即省略）。限长按**字段**做：字符串 >4000 字符
   变成 `{"__truncated__", "size", "preview"}`，数组 >50 项保留前 50 项并追加
   `{"__truncated__", "omitted"}`；不切序列化后的 JSON，保证仍可解析。
+- 工具成败判定：结果 dict 里的 `ok` 是布尔时以它为准（`execute_js` 成功返回
+  `{"ok": true, "status": "executed"}`，`status` 是工具自定义状态字，不是成功判据）；
+  没有 `ok` 的结果（MCP 文本、旧数据）才回落到 `status` 与 span 状态。
+- 账本里 `sub` 行按 `parent_span_id` 缩进挂在父行下，默认折叠，父行显示子调用数；
+  无归属的握手请求（MCP 会话建立、`tools/list`）合成每轮每 host 一条，单条明细仍在
+  `/api/requests/{id}/spans`。
 - 排序：`t0` → kind 优先级（`user < think < model < tool < sub < answer < error <
   compact`）→ 产生顺序。
 
