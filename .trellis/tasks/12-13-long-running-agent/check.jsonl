@@ -1,0 +1,5 @@
+{"file":".trellis/spec/backend/session-and-identity.md","reason":"玩家、会话与恢复隔离"}
+{"file":".trellis/spec/backend/configuration-and-secrets.md","reason":"默认预算与配置兼容"}
+{"file":".trellis/spec/addon/state-testing-and-build.md","reason":"调度生命周期和 Addon 测试"}
+{"file":".trellis/spec/guides/cross-layer-thinking-guide.md","reason":"宿主与 Addon 结果契约"}
+{"file":".trellis/tasks/12-13-long-running-agent/research/sapi.md","reason":"SAPI 2.8.0 调度依据"}
