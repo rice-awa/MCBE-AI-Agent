@@ -189,6 +189,7 @@ export type AuditEventType =
   | "step.think_started"
   | "step.think_finished"
   | "step.error"
+  | "step.error_feedback"
   | "step.compaction_started"
   | "step.compaction_finished"
   | "step.compaction_failed";

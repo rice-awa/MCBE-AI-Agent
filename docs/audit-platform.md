@@ -119,8 +119,8 @@ SQLite 三张表（`tools/audit/store.py`）：
 | `user` | 本轮 user 文本 part | 玩家消息 |
 | `think` | `thinking` part | 没有 block 级时钟：`t1 == t0`，不伪造耗时 |
 | `model` | `chat` span | TTFT、token、费用、finish、response id、决定调用的工具，以及真实请求/响应属性 |
-| `tool` | `tool_call` part ↔ `execute_tool` span（按 `gen_ai.tool.call.id` 关联） | 参数、结果、通道（`server` / `addon` / `http` / `mcp`）；成败以结果里的 `ok` 布尔为准 |
-| `sub` | `opentelemetry.instrumentation.httpx` span | 挂在最近的 tool / model 祖先上；无祖先时按时间包含归到覆盖它的 `execute_tool` 窗口（容差 20ms）；仍无归属的按 host 合成一条 `MCP 会话` 汇总行 |
+| `tool` | 按调用 ID 关联 `tool_call`、`execute_tool` 和 `step.tool_*` 事件 | 以结果里的 `ok` 布尔为准；缺失 span 时用事件补全，轮次已结束但没有返回的调用标为中断（`error`） |
+| `sub` | `opentelemetry.instrumentation.httpx` span | 挂到最近的工具或模型祖先；仅对 MCP 请求匹配唯一的 MCP 调用窗口（容差 20ms）。父调用尚未入库或归属不明确时保留 HTTP 明细 |
 | `answer` | 本轮 assistant 文本 part | 最终回答 |
 | `compact` | 该请求的 `step.compaction_*` 事件 | 摘要式上下文压缩：`text` 为摘要正文，`status` 取 `ok` / `error` / `running`，失败带 `code` / `message` |
 | `error` | 终态为 error | `code` / `message`，`stack` 取根 span 的异常堆栈 |
@@ -138,7 +138,7 @@ SQLite 三张表（`tools/audit/store.py`）：
   `{"ok": true, "status": "executed"}`，`status` 是工具自定义状态字，不是成功判据）；
   没有 `ok` 的结果（MCP 文本、旧数据）才回落到 `status` 与 span 状态。
 - 账本里 `sub` 行按 `parent_span_id` 缩进挂在父行下，默认折叠，父行显示子调用数；
-  无归属的握手请求（MCP 会话建立、`tools/list`）合成每轮每 host 一条，单条明细仍在
+  首次模型调用前的独立 `/mcp` 握手请求按 host 汇总为「MCP 会话」，单条明细仍在
   `/api/requests/{id}/spans`。
 - 排序：`t0` → kind 优先级（`user < think < model < tool < sub < answer < error <
   compact`）→ 产生顺序。

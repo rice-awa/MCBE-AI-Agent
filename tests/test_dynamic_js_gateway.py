@@ -176,6 +176,7 @@ async def test_successful_execute_forwards_grants_and_audits(tmp_path: Path) -> 
     outcome = await gateway.execute(connection_id, "Admin", code=code, mode="function")
 
     assert outcome.status is DynamicCodeStatus.EXECUTED
+    assert outcome.message == ""
     assert outcome.value_preview == "3"
     assert outcome.value_type == "number"
     assert outcome.logs == ("a",)
@@ -301,6 +302,30 @@ async def test_frame_too_large_is_rejected(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [("CANCELLED", DynamicCodeStatus.CANCELLED), ("HANDLER_FAILED", DynamicCodeStatus.FAILED)],
+)
+async def test_execute_preserves_addon_error_after_start(
+    tmp_path: Path, code: str, expected: DynamicCodeStatus
+) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {"result": {
+            "ok": False, "phase": "running",
+            "error": {"code": code, "message": "stopped"},
+        }}
+
+    bridge.handler = handler
+    outcome = await _gateway(bridge, tmp_path).execute(
+        uuid4(), "Admin", code="return 1", mode="function"
+    )
+    assert outcome.status is expected
+    assert outcome.message == "stopped"
+
+
+@pytest.mark.asyncio
 async def test_envelope_failures_are_classified(tmp_path: Path) -> None:
     cases = {
         "WORLD_NOT_READY": DynamicCodeStatus.UNAVAILABLE,
@@ -330,6 +355,7 @@ async def test_envelope_failures_are_classified(tmp_path: Path) -> None:
             uuid4(), "Admin", code="return 1", mode="function"
         )
         assert outcome.status is expected, reason
+        assert outcome.message == "boom"
         assert outcome.reason == reason
         assert outcome.frames == ("at <input>:2",)
         assert outcome.logs == ("partial",)

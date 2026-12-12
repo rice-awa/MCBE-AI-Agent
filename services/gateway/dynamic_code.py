@@ -189,19 +189,12 @@ class V2DynamicCodeGateway:
         if result is None:
             return outcome
         return DynamicCodeOutcome(
-            status=(
-                DynamicCodeStatus.EXECUTED
-                if result.get("ok") is True
-                else DynamicCodeStatus.CANCELLED
-                if result.get("reason") == "CANCELLED"
-                else DynamicCodeStatus.FAILED
-            ),
+            status=outcome.status,
             value_preview=_string(result.get("value_preview")),
             value_type=_string(result.get("value_type")),
             logs=_string_tuple(result.get("logs")),
             frames=_string_tuple(result.get("frames")),
             reason=_string(result.get("reason")),
-            message=addon_error_message(result, "动态 JS 执行失败。"),
             execution_phase=_string(result.get("phase")) or "completed",
             side_effects=_string(result.get("side_effects")) or "possible",
         )

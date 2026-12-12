@@ -207,14 +207,15 @@ function patchTurn(turn: TrajectoryTurn, row: RequestRecord): TrajectoryTurn {
 /** 工具结果里的 `ok` 布尔；没有就返回 null（与后端 `trajectory.tool_status` 同一判据）。 */
 function resultOk(result: unknown): boolean | null {
   if (result && typeof result === "object") {
-    const ok = (result as { ok?: unknown }).ok;
+    const { ok, status } = result as { ok?: unknown; status?: unknown };
     if (typeof ok === "boolean") return ok;
+    if (typeof status === "string" && status && status !== "ok") return false;
   }
   return null;
 }
 
-function applyStepEvent(turn: TrajectoryTurn, payload: StepEventPayload, createdAt: number): TrajectoryTurn {
-  if (payload.code || payload.message) {
+function applyStepEvent(turn: TrajectoryTurn, payload: StepEventPayload, event: AuditEventType, createdAt: number): TrajectoryTurn {
+  if (event === "step.error") {
     const t0 = payload.t0 ?? createdAt;
     const step: TrajectoryStep = {
       id: `${turn.request_id}:error:0`,
@@ -234,10 +235,10 @@ function applyStepEvent(turn: TrajectoryTurn, payload: StepEventPayload, created
       error_message: payload.message ?? turn.error_message,
     };
   }
-  if (!payload.call_id) return turn;
+  if (!payload.call_id || (event !== "step.tool_started" && event !== "step.tool_finished")) return turn;
   const id = `${turn.request_id}:tool:${payload.call_id}`;
   const existing = turn.steps.find((s) => s.id === id);
-  const finished = payload.t1 !== undefined;
+  const finished = event === "step.tool_finished";
   // `outcome` 只说明工具函数有没有抛异常：业务失败（`ok: false`）也算 success。
   const ok = resultOk(payload.result);
   const status = ok === null ? (payload.outcome === "failed" ? "error" : "ok") : ok ? "ok" : "error";
@@ -248,7 +249,7 @@ function applyStepEvent(turn: TrajectoryTurn, payload: StepEventPayload, created
     turn: 1,
     status: finished ? status : "running",
     t0: payload.t0 ?? existing?.t0 ?? createdAt,
-    t1: finished ? (payload.t1 as number) : null,
+    t1: finished ? (payload.t1 ?? createdAt) : null,
     tool: payload.tool ?? existing?.tool ?? null,
     channel: payload.channel ?? existing?.channel ?? null,
     call_id: payload.call_id,
@@ -311,9 +312,8 @@ function applySpan(turn: TrajectoryTurn, span: SpanDelta): TrajectoryTurn {
   if (index < 0) {
     // think 行与它的 model 行共用同一个 chat span_id（think 没有自己的时钟）。
     // 按 span_id 找会先命中 think，把 span 终点写到 think 上，model 行永远收不到。
-    const bySpan = turn.steps.filter((s) => s.span_id === span.span_id);
-    index = bySpan.findIndex((s) => s.kind === "model");
-    if (index < 0 && bySpan.length) index = turn.steps.indexOf(bySpan[0]);
+    index = turn.steps.findIndex((s) => s.span_id === span.span_id &&
+      (s.kind === "model" || s.kind === "tool" || s.kind === "sub"));
   }
   if (index < 0) return turn;
   const step = turn.steps[index];
@@ -375,14 +375,12 @@ function applyFrame(state: AuditState, frame: AuditEventFrame): AuditState {
   if (!turn) return state;
 
   if (row) turn = patchTurn(turn, row);
-  // 压缩事件不是工具步骤：`step.compaction_failed` 也带 code / message，若走
-  // applyStepEvent 会被当成 `step.error` 把整轮标成失败。compact 行由终态重取的
-  // trajectory 提供（见 tools/audit/trajectory.py）。
-  if (frame.step && !frame.event.startsWith("step.compaction_")) {
+  // 按事件类型区分本轮失败、上一轮反馈和压缩失败，不能仅凭 code / message 判错。
+  if (frame.step) {
     turn =
       frame.event === "step.think_started" || frame.event === "step.think_finished"
         ? applyThinkEvent(turn, frame.step, frame.event, frame.created_at)
-        : applyStepEvent(turn, frame.step, frame.created_at);
+        : applyStepEvent(turn, frame.step, frame.event, frame.created_at);
   }
   if (frame.delta) turn = applyTextDelta(turn, frame.delta, frame.created_at);
   if (frame.span) turn = applySpan(turn, frame.span);
@@ -405,10 +403,10 @@ function mergeAuthoritativeSteps(
   incoming: TrajectoryStep[],
   terminal: boolean,
 ): TrajectoryTurn {
-  const byId = new Map(incoming.map((s) => [s.id, s]));
-  const kept = terminal
-    ? turn.steps.filter((s) => !byId.has(s.id) && s.status === "running")
-    : turn.steps.filter((s) => !byId.has(s.id));
+  if (terminal) return { ...turn, steps: sortSteps(incoming) };
+  const byId = new Set(incoming.map((s) => s.id));
+  // HTTP 子行来自后端，归属变化时不能继续保留旧的会话汇总。
+  const kept = turn.steps.filter((s) => s.kind !== "sub" && !byId.has(s.id));
   if (!kept.length) return { ...turn, steps: sortSteps(incoming) };
   return { ...turn, steps: sortSteps([...incoming, ...kept]) };
 }
@@ -689,10 +687,11 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
   const scheduleListRefresh = useCallback(() => {
     window.clearTimeout(listTimer.current);
     listTimer.current = window.setTimeout(() => {
+      void loadStats();
       void loadSessions();
       if (stateRef.current.view === "requests") void loadRequests();
     }, LIST_DEBOUNCE_MS);
-  }, [loadRequests, loadSessions]);
+  }, [loadRequests, loadSessions, loadStats]);
 
   const handleFrame = useCallback(
     (frame: AuditEventFrame) => {
@@ -763,6 +762,7 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
       dispatch({ type: "live", status: "live" });
       if (!first) {
         // 断线重连：Last-Event-ID 只覆盖本浏览器收过的事件，整取一次对齐。
+        void loadStats();
         void loadSessions();
         void loadRequests();
         const { target } = stateRef.current;
@@ -780,7 +780,7 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
       handleFrame(frame);
     };
     return () => source.close();
-  }, [handleFrame, loadRequests, loadSession, loadSessions]);
+  }, [handleFrame, loadRequests, loadSession, loadSessions, loadStats]);
 
   // URL 深链
   useEffect(() => {
@@ -814,6 +814,7 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
       setCollapsed: (requestIds) => dispatch({ type: "setCollapsed", requestIds }),
       loadMoreSessions: () => void loadSessions(true),
       refresh: () => {
+        void loadStats();
         void loadSessions();
         void loadRequests();
         const { target } = stateRef.current;
@@ -821,7 +822,7 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
       },
       dismissError: () => dispatch({ type: "error", message: null }),
     }),
-    [loadRequests, loadSession, loadSessions],
+    [loadRequests, loadSession, loadSessions, loadStats],
   );
 
   return { state, actions };
