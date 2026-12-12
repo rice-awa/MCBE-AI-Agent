@@ -65,7 +65,7 @@
       "mode": "steer",
       "notify_in_game": true
     },
-    "request_limit": 20,
+    "request_limit": 100,
     "tool_calls_limit": 100,
     "run_timeout": 180.0,
     "request_timeout": 90.0,
