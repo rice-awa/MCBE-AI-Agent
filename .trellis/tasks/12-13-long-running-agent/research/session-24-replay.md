@@ -102,11 +102,17 @@
 
 - **时长维度**：没有任何测试让一轮真正跨过 180 秒或 3600 秒。`test_run_timeout_emits_timeout_failure`
   只用 0.05 秒验证 `TIMEOUT` / `IDLE_TIMEOUT` / `REQUEST_TIMEOUT` 三种归因可区分，
-  `test_inherited_timeout_and_small_window` 只验证显式旧值与 provider 覆盖的取值。
-- **请求 / 工具上限耗尽**：无行为测试。现有证据只到 80% 提醒（`test_repeated_failure_and_budget_warning_are_request_only`
-  断言「工具调用 5/6」「模型请求 5/6」）与审计里的 `USAGE_LIMIT` 字段。
-- **轮内压缩**：`RunBudget.before_model_request` 的 `compact_request` 分支没有测试直接触发。
-- **写锁租约自动续期**：`maintain_lease` 的后台续租没有测试；现有测试只直接验证 `WorkspaceLock`。
+  `test_inherited_timeout_and_small_window` 只验证显式旧值与 provider 覆盖的取值，
+  `test_continuous_progress_survives_idle_timeout` 用 0.5 秒 / 0.2 秒空闲预算证明「有进展时
+  空闲计时被顺延」。默认预算不再在 180 秒处截断，由「默认 3600 秒 + 逐事件顺延」共同证明，
+  不是真实 180 秒运行的实测。
+- **请求 / 工具上限耗尽**：已有行为测试（`tests/test_agent_budget.py`，上限 1～2 次），
+  归因、玩家文案、审计 `limit` 与不写历史都被断言；真实 300 / 1000 次上限与真实 provider
+  下的表现仍未验证。
+- **轮内压缩**：已有行为测试（超阈值压缩、未超阈值原样、`enabled=false` 不压）；真实长轮
+  中由真实 provider 的上下文规模触发的压缩未验证。
+- **写锁租约自动续期**：已有行为测试（0.12 秒租约下后台续期、退出后无残留 task、旧 token
+  不能续租新租约）。
 - **真实世界效果**：球场是否成型、游戏循环是否真的在跑、球拍输入与计分，全部未实机验证。
 - **64 KiB**：仍保留 16 KiB（`agent.dynamic_js.max_code_bytes` 与 Addon `MAX_CODE_BYTES`），
   没有双端传输、分片与实机证据。

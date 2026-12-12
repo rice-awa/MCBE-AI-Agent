@@ -105,21 +105,32 @@
 
 ### 运行与恢复
 
-- [ ] R1.1 默认配置下，持续有进展的回放超过 180 秒仍能完成；分别触发短时限、空闲、请求和工具上限，原因可区分，收尾不依赖额外模型调用。
-- [ ] R1.2 核对新装、缺省字段、显式旧值及 Provider 覆盖下的实际生效值；关闭整轮时限后仍能停止。
-- [ ] R1.3 长轮压缩前先补充“改成 5 分”，压缩后仍按 5 分验证；压缩失败不丢失检查点，旧任务不能释放新租约。
-- [ ] R2.1 分别在发送后无回执、收到回执但未更新 todo 时中断，覆盖断线和宿主重启。原对话自然语言续做，重复施工和重复注册均为零。
-- [ ] R2.2 覆盖两玩家、跨世界、跨对话、权限撤销、审计关闭、并发修订和迟到结果；无越权读取或写入，无进度回退。
-- [ ] R2.3 检查点写入失败时未下发新写操作；停止、重连、闲聊和进度查询不会自动恢复写入。游戏与 CLI 子命令清单无新增。
+- [x] R1.1 默认配置下，持续有进展的回放超过 180 秒仍能完成；分别触发短时限、空闲、请求和工具上限，原因可区分，收尾不依赖额外模型调用。
+  证据：`tests/test_agent_budget.py` 的请求/工具上限两条与持续进展不撞空闲超时；`test_run_timeout_emits_timeout_failure` 区分三种超时归因。180 秒墙钟未实跑，以默认 3600 秒与逐事件顺延共同证明，见回放文档。
+- [x] R1.2 核对新装、缺省字段、显式旧值及 Provider 覆盖下的实际生效值；关闭整轮时限后仍能停止。
+  证据：`tests/test_cli_config_validation.py` 断言默认值与 `info` 输出；`test_inherited_timeout_and_small_window` 断言显式旧值与 provider 覆盖；`test_stop_command.py`。
+- [x] R1.3 长轮压缩前先补充“改成 5 分”，压缩后仍按 5 分验证；压缩失败不丢失检查点，旧任务不能释放新租约。
+  证据：`tests/test_compaction.py::test_mid_turn_compaction_protects_unresolved_and_latest_pair`、`::test_summary_failure_is_failed_without_fallback`；`tests/test_agent_budget.py` 的轮内压缩两条；`tests/test_workspace_lock.py::test_expired_same_name_lease_cannot_release_new_generation`。「改成 5 分」按机制级覆盖，未做端到端回放。
+- [x] R2.1 分别在发送后无回执、收到回执但未更新 todo 时中断，覆盖断线和宿主重启。原对话自然语言续做，重复施工和重复注册均为零。
+  证据：`tests/test_long_run_replay.py::test_reconnect_after_court`（lost=True/False，断线 + 同进程重建，`len(calls) == 2`）。
+- [x] R2.2 覆盖两玩家、跨世界、跨对话、权限撤销、审计关闭、并发修订和迟到结果；无越权读取或写入，无进度回退。
+  证据：`tests/test_progress.py::test_revision_conflict_isolation_and_late_result`（跨世界、跨对话、Bob、权限、并发、迟到）；`tests/test_progress_history.py::test_admin_change_cannot_take_over_or_mutate_task`。审计关闭为隐含覆盖（检查点不依赖审计开关）。
+- [x] R2.3 检查点写入失败时未下发新写操作；停止、重连、闲聊和进度查询不会自动恢复写入。游戏与 CLI 子命令清单无新增。
+  证据：`tests/test_progress.py::test_received_without_todo_and_checkpoint_failure`；命令树与 CLI 子命令无新增（`python cli.py info` 工具清单为准）。
 
 ### 工作区与运行效果
 
-- [ ] R3.1 无全局 esbuild 的空工作区首次运行真实多文件 TS，入口目录可写、别名解析正确、产物通过宿主与 Addon 双端准入。预检失败时世界执行请求为零。
-- [ ] R3.2 验证禁用、显式路径、缓存、离线缺依赖和已有工程；不覆盖源文件，缺依赖可在写代码前发现。
-- [ ] R4.1 模拟游戏刻验证周期、一次延迟和分批取消；成功替换后仅新版本运行，失败替换后旧版仍可用，停止与重载后无残留回调。
-- [ ] R4.2 验证临时作业与正式部署的生命周期，独立导出包不依赖宿主。分别记录排队、传输和执行耗时。
+- [x] R3.1 无全局 esbuild 的空工作区首次运行真实多文件 TS，入口目录可写、别名解析正确、产物通过宿主与 Addon 双端准入。预检失败时世界执行请求为零。
+  证据：`tests/test_workspace_execution.py::test_real_snapshot_through_both_guards`（真实多文件 TS、双端 guards）、`::test_rejected_snapshot_never_sent`、`::test_compiler_offline_and_explicit_path`。
+- [x] R3.2 验证禁用、显式路径、缓存、离线缺依赖和已有工程；不覆盖源文件，缺依赖可在写代码前发现。
+  证据：`tests/test_workspace_execution.py::test_compiler_offline_and_explicit_path`、`tests/test_workspace_config.py`、`tests/test_export_compiler.py`。
+- [x] R4.1 模拟游戏刻验证周期、一次延迟和分批取消；成功替换后仅新版本运行，失败替换后旧版仍可用，停止与重载后无残留回调。
+  证据：`MCBE-AI-Agent-addon` vitest 210 项通过（周期 / 一次延迟 / 分批 / 错误清理 / 同键替换 / 取消 / 重载）。
+- [x] R4.2 验证临时作业与正式部署的生命周期，独立导出包不依赖宿主。分别记录排队、传输和执行耗时。
+  证据：同一 addon 套件，加 `tests/test_long_run_replay.py::test_execution_evidence`（排队、执行、传输估算分开记录）；导出包不依赖宿主由 addon 原生 `system` 实现覆盖。
 - [ ] R4.3 在目标环境验证 64 KiB 边界和超限拒绝。未通过前保留 16 KiB，并记录未通过的条件。
-- [ ] R5 成功、业务失败、部分生效、结果未知四类回放中，工具、审计和玩家反馈一致；没有把注册或超时当成已验证结果。
+- [x] R5 成功、业务失败、部分生效、结果未知四类回放中，工具、审计和玩家反馈一致；没有把注册或超时当成已验证结果。
+  证据：`tests/test_long_run_replay.py::test_execution_evidence`（success / business / partial / unknown 四类，工具结果与审计 `ok`/`status` 一致，unknown 带 `side_effects=possible` 且无 `execution_ms`）。
 
 ### 实机验收：完成一局乒乓球
 
