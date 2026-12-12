@@ -49,8 +49,8 @@ FILE_TOOL_NAMES = {
     "file_info",
 }
 LOCK_TOOL_NAMES = {"workspace_lock", "workspace_unlock", "workspace_status"}
-# Skills capability 在 operator 权限下暴露的按需加载工具。
-SKILL_TOOL_NAMES = {"load_capability"}
+# 按需加载 Skill 正文的常开工具。
+SKILL_TOOL_NAMES = {"read_skill"}
 BASE_TOOL_NAMES = [
     "get_player_snapshot",
     "get_look_block",

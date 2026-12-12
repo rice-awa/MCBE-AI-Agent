@@ -19,22 +19,24 @@ from typing import Any
 from pydantic_ai.exceptions import ModelRetry, ToolFailed
 from pydantic_ai.mcp import MCPToolset, StdioTransport
 from pydantic_ai.tools import RunContext
-from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
+from pydantic_ai.toolsets import (
+    AbstractToolset,
+    PrefixedToolset,
+    ToolsetTool,
+)
 
 from config.logging import get_logger
 from config.settings import McpConfig, McpServerConfig
 
 logger = get_logger(__name__)
 
+#: 模型可见的 MCP 工具名前缀；调用时去掉前缀再透传给 server。
+MCP_TOOL_PREFIX = "mcp"
+
 #: ``probe(toolset) -> 工具名列表``；测试注入假实现，生产走 ``list_tools``。
 ProbeFunc = Callable[[MCPToolset[Any]], Awaitable[Sequence[str]]]
 
 _DETAIL_MAX_CHARS = 200
-
-#: Tools the harness adds itself; an MCP server must not shadow them.
-_FRAMEWORK_TOOL_NAMES = frozenset(
-    {"load_capability", "list_skills", "load_skill", "read_skill_file"}
-)
 
 
 class McpToolNameConflict(ValueError):
@@ -174,6 +176,21 @@ class DegradableToolset(AbstractToolset[Any]):
         return await self._inner.call_tool(name, tool_args, ctx, tool)
 
 
+@dataclass
+class McpToolset(PrefixedToolset[Any]):
+    """给 MCP 工具加 ``mcp_`` 前缀，同时保留 server 名作为 ``id``。
+
+    ``WrapperToolset.id`` 默认返回 ``None``，而 MCP telemetry 依赖 toolset id 归因，
+    所以这里把 server 名留住。调用时 ``PrefixedToolset`` 会去掉前缀再透传给 server。
+    """
+
+    server_id: str
+
+    @property
+    def id(self) -> str | None:
+        return self.server_id
+
+
 def build_toolset(server: McpServerConfig) -> MCPToolset[Any]:
     """按 server 配置构造一个 ``MCPToolset``；不在这里发起连接。"""
 
@@ -240,7 +257,7 @@ async def start_mcp(
         return runtime
 
     probe_func = probe or probe_mcp_server
-    local_names = set(local_tool_names) | _FRAMEWORK_TOOL_NAMES
+    local_names = set(local_tool_names)
     seen_tools: dict[str, str] = {}
 
     for server in config.servers:
@@ -284,7 +301,9 @@ async def start_mcp(
             )
             continue
 
-        conflicts = sorted(set(names) & local_names)
+        # 模型看到的是前缀名，冲突检查按前缀名比对；server 之间仍按原始名去重。
+        exposed = tuple(f"{MCP_TOOL_PREFIX}_{name}" for name in names)
+        conflicts = sorted(set(exposed) & local_names)
         if conflicts:
             raise McpToolNameConflict(
                 f"MCP server {server.name!r} 的工具名与本地工具冲突："
@@ -299,13 +318,19 @@ async def start_mcp(
             )
         seen_tools.update(dict.fromkeys(names, server.name))
 
-        runtime.toolsets.append(DegradableToolset(toolset))
+        runtime.toolsets.append(
+            McpToolset(
+                DegradableToolset(toolset),
+                prefix=MCP_TOOL_PREFIX,
+                server_id=server.name,
+            )
+        )
         runtime.statuses.append(
             McpServerStatus(
                 server.name,
                 server.transport,
                 "ready",
-                tool_names=names,
+                tool_names=exposed,
                 address=address,
             )
         )
@@ -314,10 +339,12 @@ async def start_mcp(
 
 
 __all__ = [
+    "MCP_TOOL_PREFIX",
     "DegradableToolset",
     "McpRuntime",
     "McpServerStatus",
     "McpToolNameConflict",
+    "McpToolset",
     "ProbeFunc",
     "build_toolset",
     "probe_mcp_server",

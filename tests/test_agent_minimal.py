@@ -419,6 +419,7 @@ TOOL_ORDER = [
     "run_command",
     "wiki_search",
     "wiki_get_page",
+    "read_skill",
     "execute_js",
     "subscribe_js",
     "unsubscribe_js",
@@ -429,8 +430,8 @@ TOOL_ORDER = [
 ]
 # ``agent.dynamic_js.enabled`` / ``agent.workspace.enabled`` default to false, so
 # these tools are registered but never offered to the model.
-DEFAULT_TOOL_ORDER = TOOL_ORDER[:7]
-DYNAMIC_JS_TOOLS = TOOL_ORDER[7:11]
+DEFAULT_TOOL_ORDER = TOOL_ORDER[:8]
+DYNAMIC_JS_TOOLS = TOOL_ORDER[8:12]
 
 
 async def _run_once(
@@ -1249,8 +1250,9 @@ async def test_application_compacts_and_persists_summary(tmp_path: Path) -> None
                     "protocol": "openai-chat-completions",
                     "model": "test-model",
                     # 预算必须小于历史、大于 instructions（默认提示词 + 未启用工具说明）。
-                    # 工具集增长会拉长未启用说明，这里留足 instructions 的余量。
-                    "context_window": 760,
+                    # 工具集增长会拉长未启用说明，提示词本身也会变长，这里留足 instructions
+                    # 的余量，同时让摘要 + 一轮原文仍然放得下。
+                    "context_window": 800,
                 },
             },
             "agent": {

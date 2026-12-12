@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -51,6 +52,8 @@ class AgentDeps:
     workspace_lock: WorkspaceLock | None = None
     # 工作区导出服务；开关关闭时为 None（工具也已强制禁用，fail closed）。
     export_service: WorkspaceExporter | None = None
+    # 启动期解析出的 Skill 正文（名称 → 已渲染文本）；read_skill 只读这里。
+    skills: Mapping[str, str] = field(default_factory=dict)
 
     def take_reminder(self) -> str | None:
         """取走本轮的提醒文本：第一次调用返回内容，之后一律 ``None``。"""

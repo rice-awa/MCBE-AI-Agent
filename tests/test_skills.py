@@ -4,16 +4,23 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
+from services.agent.contracts import SnapshotBinding
 from services.agent.dynamic_js.guards import check_code, load_guard_rules
 from services.agent.skills import (
     REPO_ROOT,
     SkillConfigurationError,
     build_skills,
     load_skill_catalog,
+    model_skills,
+    skill_catalog_text,
 )
+from services.agent.tools import AgentDeps, read_skill
+from services.agent.wiki import UnavailableWikiGateway
 
 SKILL_FILE = REPO_ROOT / "skills/dynamic-js/SKILL.md"
 RULES_FILE = (
@@ -107,3 +114,77 @@ async def test_empty_skill_directory_is_a_deployment_error(tmp_path: Path) -> No
     skills = build_skills(root=tmp_path)
     with pytest.raises(SkillConfigurationError, match="no Agent Skill"):
         await load_skill_catalog(skills)
+
+
+# ---------------------------------------------------------------------------
+# 目录文本与 read_skill
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_catalog_text_lists_names_and_descriptions_only() -> None:
+    catalog = await load_skill_catalog(build_skills())
+
+    text = skill_catalog_text(catalog)
+
+    assert "read_skill" in text
+    assert "- dynamic-js：" in text
+    assert catalog.skills[0].description in text
+    # 目录只给摘要，正文不进入系统提示。
+    assert "ctx.repeat(n, fn)" not in text
+
+
+@pytest.mark.asyncio
+async def test_model_skills_returns_rendered_body() -> None:
+    catalog = await load_skill_catalog(build_skills())
+
+    bodies = model_skills(catalog)
+
+    assert set(bodies) == {"dynamic-js"}
+    assert "ctx.repeat(n, fn)" in bodies["dynamic-js"]
+
+
+def _tool_ctx(skills: dict[str, str]) -> SimpleNamespace:
+    deps = AgentDeps(
+        connection_id=uuid4(),
+        player_name="Alex",
+        snapshots=SnapshotBinding(),
+        world=SnapshotBinding(),  # type: ignore[arg-type]
+        wiki=UnavailableWikiGateway(),
+        skills=skills,
+    )
+    return SimpleNamespace(deps=deps)
+
+
+@pytest.mark.asyncio
+async def test_read_skill_returns_body_for_known_skill() -> None:
+    ctx = _tool_ctx({"dynamic-js": "# Skill: dynamic-js\n正文"})
+
+    result = await read_skill(ctx, " dynamic-js ")
+
+    assert result == {
+        "ok": True,
+        "status": "loaded",
+        "name": "dynamic-js",
+        "instructions": "# Skill: dynamic-js\n正文",
+    }
+
+
+@pytest.mark.asyncio
+async def test_read_skill_rejects_unknown_name_and_lists_available() -> None:
+    ctx = _tool_ctx({"dynamic-js": "正文", "other": "其它"})
+
+    result = await read_skill(ctx, "missing")
+
+    assert result["ok"] is False
+    assert result["reason"] == "UNKNOWN_SKILL"
+    assert "missing" in str(result["message"])
+    assert result["available"] == ["dynamic-js", "other"]
+
+
+@pytest.mark.asyncio
+async def test_read_skill_with_no_skills_available() -> None:
+    result = await read_skill(_tool_ctx({}), "dynamic-js")
+
+    assert result["ok"] is False
+    assert result["available"] == []

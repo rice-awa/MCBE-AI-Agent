@@ -21,6 +21,7 @@ from services.agent.tools.dynamic_js import (
     unsubscribe_js,
 )
 from services.agent.tools.export import export_workspace
+from services.agent.tools.skills import read_skill
 from services.agent.tools.wiki import wiki_get_page, wiki_search
 from services.agent.tools.workspace import (
     workspace_lock,
@@ -75,6 +76,7 @@ TOOL_REGISTRY: tuple[ToolSpec, ...] = _build_registry(
     run_command,
     wiki_search,
     wiki_get_page,
+    read_skill,
     execute_js,
     subscribe_js,
     unsubscribe_js,

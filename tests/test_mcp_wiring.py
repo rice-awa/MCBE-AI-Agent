@@ -9,7 +9,7 @@ import pytest
 from pydantic_ai import AgentRunResult
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.mcp import StdioTransport
-from pydantic_ai.messages import ModelResponse, TextPart
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 
@@ -17,13 +17,19 @@ from config.settings import McpConfig, McpServerConfig, Settings
 from services.agent.agent_core import build_agent
 from services.agent.contracts import SnapshotBinding, WorldBinding
 from services.agent.mcp import (
+    MCP_TOOL_PREFIX,
     DegradableToolset,
     McpToolNameConflict,
+    McpToolset,
     _process_tool_call,
     build_toolset,
     start_mcp,
 )
-from services.agent.skills import build_skills
+from services.agent.skills import (
+    build_skills,
+    load_skill_catalog,
+    skill_catalog_text,
+)
 from services.agent.tools import AgentDeps, ToolManager
 from services.agent.wiki import UnavailableWikiGateway
 
@@ -147,17 +153,23 @@ async def test_disabled_server_is_skipped_without_probe() -> None:
 
 
 @pytest.mark.asyncio
-async def test_probe_success_wraps_toolset_and_lists_tools() -> None:
+async def test_probe_success_wraps_toolset_and_lists_prefixed_tools() -> None:
     async def probe(_toolset: Any) -> tuple[str, ...]:
         return ("resolve_versions", "search_docs")
 
     runtime = await start_mcp(McpConfig(servers=[_server()]), probe=probe)
 
     assert len(runtime.toolsets) == 1
-    assert isinstance(runtime.toolsets[0], DegradableToolset)
+    toolset = runtime.toolsets[0]
+    assert isinstance(toolset, McpToolset)
+    assert toolset.prefix == MCP_TOOL_PREFIX
+    # server 名仍是 toolset id，MCP telemetry 靠它归因。
+    assert toolset.id == "sapi_docs"
+    assert isinstance(toolset.wrapped, DegradableToolset)
     status = runtime.statuses[0]
     assert status.state == "ready"
-    assert status.tool_names == ("resolve_versions", "search_docs")
+    # 状态里是模型实际看到的前缀名，cli.py info 直接展示它。
+    assert status.tool_names == ("mcp_resolve_versions", "mcp_search_docs")
 
 
 @pytest.mark.asyncio
@@ -201,10 +213,11 @@ async def test_local_tool_name_conflict_is_rejected() -> None:
     async def probe(_toolset: Any) -> tuple[str, ...]:
         return ("execute_js",)
 
-    with pytest.raises(McpToolNameConflict, match="execute_js"):
+    # 模型看到的是前缀名，所以冲突检查按 mcp_execute_js 比对。
+    with pytest.raises(McpToolNameConflict, match="mcp_execute_js"):
         await start_mcp(
             McpConfig(servers=[_server()]),
-            local_tool_names={"execute_js"},
+            local_tool_names={"mcp_execute_js"},
             probe=probe,
         )
 
@@ -309,25 +322,65 @@ async def test_build_agent_wires_mcp_toolsets(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_build_agent_wires_skills_capability(tmp_path: Path) -> None:
+async def test_build_agent_offers_read_skill_and_catalog_only(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     captured: dict[str, Any] = {}
+    catalog = await load_skill_catalog(build_skills())
+    instructions = f"base\n\n{skill_catalog_text(catalog)}"
 
     agent = build_agent(
         settings,
-        instructions="base",
+        instructions=instructions,
         tools=ToolManager.from_settings(settings.agent),
-        capabilities=[build_skills()],
     )
     result = await agent.run(
         "hi", model=_function_model(captured), deps=_deps()
     )
 
     assert result.output == "ok"
-    assert "load_capability" in captured["tools"]
+    assert "read_skill" in captured["tools"]
+    # Skills 只做启动期解析，框架不再注入 deferred capability 加载工具。
+    assert "load_capability" not in captured["tools"]
     assert "dynamic-js" in captured["instructions"]
-    # Skill 正文是延迟加载的，不随系统提示常驻。
+    # 系统提示只有技能目录，正文由 read_skill 按需返回。
     assert "ctx.repeat(n, fn)" not in captured["instructions"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_toolset_prefixes_names_and_passes_through(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    captured: dict[str, Any] = {}
+    calls: list[str] = []
+
+    async def echo() -> str:
+        calls.append("echo")
+        return "pong"
+
+    toolset = McpToolset(
+        FunctionToolset([echo], id="fake_mcp"),
+        prefix=MCP_TOOL_PREFIX,
+        server_id="fake_mcp",
+    )
+
+    def run(_messages: Any, info: AgentInfo) -> ModelResponse:
+        captured["tools"] = [tool.name for tool in info.function_tools]
+        if not calls:
+            return ModelResponse(parts=[ToolCallPart("mcp_echo", {})])
+        return ModelResponse(parts=[TextPart("ok")])
+
+    agent = build_agent(
+        settings,
+        instructions="base",
+        tools=ToolManager.from_settings(settings.agent),
+        toolsets=[toolset],
+    )
+    result = await agent.run("hi", model=FunctionModel(run), deps=_deps())
+
+    assert isinstance(result, AgentRunResult)
+    assert "mcp_echo" in captured["tools"]
+    assert "echo" not in captured["tools"]
+    # 调用透传到原工具名。
+    assert calls == ["echo"]
 
 
 @pytest.mark.asyncio
