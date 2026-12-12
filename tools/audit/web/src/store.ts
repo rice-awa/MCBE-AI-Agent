@@ -204,6 +204,15 @@ function patchTurn(turn: TrajectoryTurn, row: RequestRecord): TrajectoryTurn {
   return same ? turn : next;
 }
 
+/** 工具结果里的 `ok` 布尔；没有就返回 null（与后端 `trajectory.tool_status` 同一判据）。 */
+function resultOk(result: unknown): boolean | null {
+  if (result && typeof result === "object") {
+    const ok = (result as { ok?: unknown }).ok;
+    if (typeof ok === "boolean") return ok;
+  }
+  return null;
+}
+
 function applyStepEvent(turn: TrajectoryTurn, payload: StepEventPayload, createdAt: number): TrajectoryTurn {
   if (payload.code || payload.message) {
     const t0 = payload.t0 ?? createdAt;
@@ -229,12 +238,15 @@ function applyStepEvent(turn: TrajectoryTurn, payload: StepEventPayload, created
   const id = `${turn.request_id}:tool:${payload.call_id}`;
   const existing = turn.steps.find((s) => s.id === id);
   const finished = payload.t1 !== undefined;
+  // `outcome` 只说明工具函数有没有抛异常：业务失败（`ok: false`）也算 success。
+  const ok = resultOk(payload.result);
+  const status = ok === null ? (payload.outcome === "failed" ? "error" : "ok") : ok ? "ok" : "error";
   const step: TrajectoryStep = {
     id,
     n: 0,
     kind: "tool",
     turn: 1,
-    status: finished ? (payload.outcome === "failed" ? "error" : "ok") : "running",
+    status: finished ? status : "running",
     t0: payload.t0 ?? existing?.t0 ?? createdAt,
     t1: finished ? (payload.t1 as number) : null,
     tool: payload.tool ?? existing?.tool ?? null,
@@ -309,7 +321,8 @@ function applySpan(turn: TrajectoryTurn, span: SpanDelta): TrajectoryTurn {
     ...step,
     span_id: step.span_id ?? span.span_id,
     t1: span.end_ns / 1e9,
-    status: span.status === "ERROR" ? "error" : "ok",
+    // `execute_tool` span 的状态是 UNSET（工具不抛异常），不能把已判定的失败改回成功。
+    status: step.status === "error" || span.status === "ERROR" ? "error" : "ok",
   };
   const steps = turn.steps.slice();
   steps[index] = next;

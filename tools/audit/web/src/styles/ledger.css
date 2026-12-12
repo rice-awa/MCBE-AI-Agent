@@ -216,6 +216,16 @@
   color: var(--error);
 }
 
+/* 失败行：左侧红条 + 名字变红。行内正文是单行省略，长参数会把结果挤出可视区，
+   所以失败不能只靠结果文字的颜色表达。 */
+.audit-row--error {
+  box-shadow: inset 2px 0 0 var(--error);
+}
+
+.audit-row--error .audit-row__name {
+  color: var(--error);
+}
+
 .audit-row__metrics {
   min-width: 0;
   overflow: hidden;

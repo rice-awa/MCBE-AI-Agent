@@ -231,6 +231,7 @@ function LedgerRowImpl({
     `audit-row--${step.kind}`,
     step.kind === "sub" ? "audit-row--sub" : "",
     nested ? "audit-row--nested" : "",
+    step.status === "error" ? "audit-row--error" : "",
     running ? "audit-row--running" : "",
     selected ? "audit-row--on" : "",
     fresh ? "audit-row--fresh" : "",
