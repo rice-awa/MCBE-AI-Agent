@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import subprocess
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
-from services.agent.export.compiler import compile_workspace
+from services.agent.export.compiler import compile_workspace, scan_workspace_imports
+from services.agent.workspace_compiler import VERSION
 
 
 def _calls(log: Path) -> list[dict[str, object]]:
@@ -26,6 +29,36 @@ def _calls(log: Path) -> list[dict[str, object]]:
         for line in log.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+
+
+@pytest.mark.asyncio
+async def test_export_bundles_scheduler_with_only_native_system(workspace_root: Path) -> None:
+    addon = Path(__file__).resolve().parents[1] / "MCBE-AI-Agent-addon"
+    modules = addon / "node_modules" / ".pnpm" / f"esbuild@{VERSION}" / "node_modules"
+    binary = next((modules / "@esbuild").glob("*/bin/esbuild"), None)
+    node = shutil.which("node")
+    if binary is None or not node:
+        pytest.skip("需要 Addon 的本地 esbuild 和 node")
+    (workspace_root / "src/main.ts").write_text(
+        'import { ctx } from "@minecraft/agent";\n'
+        'ctx.every("ball", 1, () => console.log("tick"));',
+        encoding="utf-8",
+    )
+    assert "@minecraft/agent" not in scan_workspace_imports(workspace_root).minecraft_modules
+    artifact = await compile_workspace(
+        workspace_root, "src/main.ts", esbuild_path=str(binary.resolve()), timeout_seconds=10
+    )
+    bundle = artifact.js.decode()
+    assert "@minecraft/agent" not in bundle and "__ctx" not in bundle
+    simulation = bundle.replace(
+        'import { system } from "@minecraft/server";',
+        "let tick; const system = {runInterval(fn) {tick = fn; return 1;}};",
+    )
+    result = subprocess.run(
+        [node, "--input-type=module"], input=simulation + "\ntick();", text=True,
+        capture_output=True, timeout=10, check=True,
+    )
+    assert result.stdout.strip() == "tick"
 
 
 @pytest.mark.asyncio

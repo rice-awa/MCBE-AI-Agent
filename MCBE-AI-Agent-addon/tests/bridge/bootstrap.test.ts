@@ -73,6 +73,7 @@ describe("product bootstrap", () => {
         "eval_unsubscribe",
         "find_entities",
         "get_look_block",
+        "get_world_identity",
         "host.ready",
         "run_world_command",
       ].sort()
@@ -83,6 +84,10 @@ describe("product bootstrap", () => {
     expect(mocks.registrations.get("run_world_command")?.options?.replace).toBe(true);
     expect(mocks.registrations.get("get_look_block")?.options?.replace).toBe(true);
     expect(mocks.registrations.get("find_entities")?.options?.replace).toBe(true);
+    const identity = mocks.registrations.get("get_world_identity")!.handler;
+    const firstId = identity("get_world_identity", {}, {});
+    expect(firstId).toMatchObject({ ok: true, world_id: expect.stringMatching(/^.{14}4.{21}$/) });
+    expect(identity("get_world_identity", { world_id: "other" }, {})).toEqual(firstId);
 
     const command = mocks.registrations.get("run_world_command")?.handler(
       "run_world_command",

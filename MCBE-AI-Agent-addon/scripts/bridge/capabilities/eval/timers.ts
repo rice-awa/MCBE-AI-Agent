@@ -1,18 +1,11 @@
-import { isCurrentGeneration } from "./lifecycle";
-
-export const MAX_TIMERS_PER_OWNER = 16;
-export const MAX_TIMERS_GLOBAL = 64;
-
-export type SystemLike = {
-  runTimeout: (callback: () => void, ticks: number) => number;
-  clearRun: (id: number) => void;
-  currentTick?: number;
-};
+import { isCurrentGeneration, onWorldReload } from "./lifecycle";
+import { Scheduler, clearAll, type SystemLike } from "./scheduler";
+export { MAX_TIMERS_GLOBAL, MAX_TIMERS_PER_OWNER, type SystemLike } from "./scheduler";
 
 export type TimerOwner = {
   cancelled: boolean;
   generation: number;
-  timers: Set<number>;
+  scheduler: Scheduler;
   cancelWaiters: Set<() => void>;
 };
 
@@ -24,10 +17,14 @@ export const UNAVAILABLE_SYSTEM: SystemLike = {
   clearRun: () => {},
 };
 
-let globalTimers = 0;
-
 export function createTimerOwner(generation: number): TimerOwner {
-  return { cancelled: false, generation, timers: new Set(), cancelWaiters: new Set() };
+  const owner: TimerOwner = {
+    generation,
+    cancelled: false,
+    scheduler: new Scheduler(() => !owner.cancelled && isCurrentGeneration(generation)),
+    cancelWaiters: new Set(),
+  };
+  return owner;
 }
 
 export function waitForCancellation(owner: TimerOwner): Promise<void> {
@@ -49,45 +46,94 @@ export function cancelTimerOwner(owner: TimerOwner, system?: SystemLike): void {
   clearTimers(owner, system);
 }
 
-/**
- * Map ticks onto `system.runTimeout`. Timers outlive their execution on
- * purpose (`ctx.after`), so ownership and the global count are tracked here.
- */
 export function scheduleAfter(owner: TimerOwner, system: SystemLike, ticks: number, callback: () => void): number {
-  if (owner.cancelled) throw new Error("cancelled");
-  if (owner.timers.size >= MAX_TIMERS_PER_OWNER) throw new Error("per-execution timer limit reached");
-  if (globalTimers >= MAX_TIMERS_GLOBAL) throw new Error("global timer limit reached");
-
-  const delay = Math.max(1, Math.floor(Number.isFinite(ticks) ? ticks : 1));
-  let handle = 0;
-  handle = system.runTimeout(() => {
-    owner.timers.delete(handle);
-    globalTimers = Math.max(0, globalTimers - 1);
-    if (owner.cancelled || !isCurrentGeneration(owner.generation)) return;
-    try {
-      callback();
-    } catch {
-      // Deferred user callbacks must never break the tick loop.
-    }
-  }, delay);
-  owner.timers.add(handle);
-  globalTimers += 1;
-  return handle;
+  return owner.scheduler.context(system).after(ticks, callback);
 }
 
-export function clearTimers(owner: TimerOwner, system?: SystemLike): void {
-  for (const handle of owner.timers) {
-    try {
-      system?.clearRun(handle);
-    } catch {
-      // A timer that already fired is not an error.
+export function clearTimers(owner: TimerOwner, _system?: SystemLike): void {
+  owner.scheduler.clear();
+}
+
+type Registration = {
+  owner: string;
+  deployment_id: string;
+  request_id: string;
+  turn_id: string;
+  timerOwner: TimerOwner;
+};
+const registry = new Set<Registration>();
+const closedTurns = new Set<string>();
+
+export function turnClosed(owner: string, turnId: string): boolean {
+  return closedTurns.has(JSON.stringify([owner, turnId]));
+}
+
+export function schedules(player: unknown) {
+  if (typeof player !== "string" || !player) return [];
+  return [...registry].filter((entry) => entry.owner === "player:" + player)
+    .flatMap(({ timerOwner, ...ids }) => timerOwner.scheduler.snapshot().map((progress) => ({
+      ...ids, generation: timerOwner.generation, ...progress,
+    })));
+}
+
+export function stopDeployment(player: unknown, id: string): boolean {
+  if (!id || typeof player !== "string") return false;
+  for (const entry of registry) {
+    if (entry.owner === "player:" + player && entry.deployment_id === id) {
+      cancelTimerOwner(entry.timerOwner);
+      registry.delete(entry);
+      return true;
     }
-    globalTimers = Math.max(0, globalTimers - 1);
   }
-  owner.timers.clear();
+  return false;
 }
 
-/** @internal Reset the global counter between tests. */
-export function resetTimersForTests(): void {
-  globalTimers = 0;
+export function clearTemporaryTimers(requestId: string, owner?: string): number {
+  let removed = 0;
+  if (owner) {
+    closedTurns.add(JSON.stringify([owner, requestId]));
+    if (closedTurns.size > 256) closedTurns.delete(closedTurns.values().next().value as string);
+  }
+  for (const entry of registry) {
+    const matches = owner
+      ? entry.turn_id === requestId && entry.owner === owner
+      : entry.request_id === requestId;
+    if (!entry.deployment_id && matches) {
+      cancelTimerOwner(entry.timerOwner);
+      registry.delete(entry);
+      removed++;
+    }
+  }
+  return removed;
 }
+
+export function publishTimers(
+  player: string, deploymentId: string, requestId: string, turnId: string, timerOwner: TimerOwner
+) {
+  const progress = timerOwner.scheduler.snapshot();
+  if (!progress.length) return [];
+  stopDeployment(player, deploymentId);
+  timerOwner.scheduler.ready = true;
+  registry.add({
+    owner: "player:" + player, deployment_id: deploymentId, request_id: requestId, turn_id: turnId, timerOwner,
+  });
+  // Retain bounded completion evidence without evicting live deployments.
+  for (const item of registry) {
+    if (registry.size <= 64) break;
+    if (!item.timerOwner.scheduler.size) {
+      cancelTimerOwner(item.timerOwner);
+      registry.delete(item);
+    }
+  }
+  return progress;
+}
+
+function resetTimers(): void {
+  for (const item of registry) cancelTimerOwner(item.timerOwner);
+  registry.clear();
+  closedTurns.clear();
+  clearAll();
+}
+
+onWorldReload(resetTimers);
+export const resetTimersForTests = resetTimers;

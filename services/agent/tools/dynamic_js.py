@@ -31,6 +31,7 @@ async def execute_js(
     ctx: RunContext[AgentDeps],
     code: str,
     mode: str = "function",
+    deployment_id: str | None = None,
 ) -> dict[str, object]:
     """执行一段 @minecraft/server JavaScript（仅管理员，一次性执行）。
 
@@ -44,6 +45,8 @@ async def execute_js(
             ``eval`` / ``Function``、``while`` / ``do`` 与 C 风格 ``for``，循环请用
             ``ctx.repeat(n, fn)``，延时请用 ``ctx.after(ticks, fn)``。
         mode: ``function``（默认，支持 return / await）或 ``expr``（表达式求值）。
+        deployment_id: 需要跨轮运行时使用稳定的部署名。省略时调度只在本轮有效。
+            注册后用 list_js_subscriptions 核实最近成功 tick，再验证实际效果。
 
     结果包含 ``status``、``value_preview``、可选 ``logs`` / ``frames`` 与失败
     ``message``；``status`` 不是 ``executed`` 时不要声称执行成功。
@@ -60,6 +63,8 @@ async def execute_js(
         ctx.deps.player_name,
         code=code,
         mode=normalized_mode,
+        deployment_id=deployment_id,
+        turn_id=ctx.deps.request_id,
     )
     return _result(outcome)
 
@@ -135,7 +140,7 @@ async def list_js_subscriptions(
 
     返回 ``size`` 与 ``entries``（``key`` / ``signal`` / ``owner`` / ``hits``）；
     ``hits`` 表示事件派发次数，不代表回调成功或业务效果已发生。不会返回订阅代码，
-    也不包含其他玩家的订阅。
+    也不包含其他玩家的订阅。schedules 给出游戏调度的进度和最近成功 tick。
     """
 
     outcome = await ctx.deps.dynamic_js.list_subscriptions(

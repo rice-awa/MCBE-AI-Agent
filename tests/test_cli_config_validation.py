@@ -92,8 +92,10 @@ def test_info_command_shows_compaction_threshold(
 
     assert result.exit_code == 0
     assert "触发阈值" in result.output
-    assert "默认预算" in result.output
-    assert "保留比例" in result.output
+    assert "触发阈值=窗口的 0.75" in result.output
+    assert "保留比例=0.6" in result.output
+    assert "单次请求=30s (provider.timeout)" in result.output
+    assert "整轮=3600s / 空闲=300s / 请求=300 / 工具=1000" in result.output
     assert "max_history_turns" not in result.output
 
 
@@ -206,8 +208,8 @@ def test_compaction_threshold_defaults() -> None:
     settings = Settings()
 
     assert settings.agent.compaction.trigger_tokens is None
-    assert settings.agent.compaction.trigger_ratio is None
-    assert settings.agent.compaction.keep_ratio == 0.5
+    assert settings.agent.compaction.trigger_ratio == 0.75
+    assert settings.agent.compaction.keep_ratio == 0.6
 
 
 @pytest.mark.parametrize("keep_ratio", [0, 1, 1.5, -0.1])

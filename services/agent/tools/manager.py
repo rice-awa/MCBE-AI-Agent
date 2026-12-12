@@ -27,6 +27,7 @@ from services.agent.tools.dynamic_js import (
 from services.agent.tools.export import export_workspace
 from services.agent.tools.run_workspace import run_workspace
 from services.agent.tools.skills import read_skill
+from services.agent.tools.todo import todo
 from services.agent.tools.wiki import wiki_get_page, wiki_search
 from services.agent.tools.workspace import (
     workspace_lock,
@@ -82,6 +83,7 @@ TOOL_REGISTRY: tuple[ToolSpec, ...] = _build_registry(
     wiki_search,
     wiki_get_page,
     read_skill,
+    todo,
     execute_js,
     subscribe_js,
     unsubscribe_js,

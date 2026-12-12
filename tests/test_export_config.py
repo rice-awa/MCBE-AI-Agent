@@ -22,7 +22,7 @@ EXPECTED_EXAMPLE = {
     "server_id": "default",
     "entry": "src/main.ts",
     "esbuild_path": "esbuild",
-    "compile_timeout_seconds": 30,
+    "compile_timeout_seconds": 60,
     "max_export_bytes": 8388608,
     "keep_exports": 5,
     "include_pack_icon": True,
@@ -41,7 +41,7 @@ def test_defaults_are_disabled_and_bounded() -> None:
     assert config.server_id == "default"
     assert config.entry == "src/main.ts"
     assert config.esbuild_path == "esbuild"
-    assert config.compile_timeout_seconds == 30.0
+    assert config.compile_timeout_seconds == 60.0
     assert config.max_export_bytes == 8_388_608
     assert config.keep_exports == 5
     assert config.include_pack_icon is True

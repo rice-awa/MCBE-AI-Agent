@@ -7,6 +7,7 @@ import { markWorldReady } from "./bridge/capabilities/eval/lifecycle";
 import { registerPlayerLeaveCleanup } from "./bridge/capabilities/eval/subscriptions";
 import { handleFindEntities, type FindEntitiesRequest } from "./bridge/capabilities/findEntities";
 import { handleGetLookBlock, type GetLookBlockRequest } from "./bridge/capabilities/getLookBlock";
+import { getWorldIdentity } from "./bridge/capabilities/worldIdentity";
 import { registerUiEntry } from "./ui/entry";
 
 /** Register a product capability that takes only a payload. */
@@ -28,6 +29,7 @@ function registerPayloadCapability<T>(
  */
 export function configureProduct(): void {
   registerUiEntry();
+  registerPayloadCapability("get_world_identity", getWorldIdentity);
 
   registerCapability(
     "host.ready",

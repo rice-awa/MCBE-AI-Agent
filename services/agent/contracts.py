@@ -227,6 +227,8 @@ class DynamicCodeGateway(Protocol):
         *,
         code: str,
         mode: str,
+        deployment_id: str | None = None,
+        turn_id: str = "",
     ) -> DynamicCodeOutcome: ...
 
     async def subscribe(
@@ -302,12 +304,15 @@ class DynamicCodeBinding:
         *,
         code: str,
         mode: str,
+        deployment_id: str | None = None,
+        turn_id: str = "",
     ) -> DynamicCodeOutcome:
         gateway = self._gateway
         if gateway is None:
             return self._unavailable()
         return await gateway.execute(
-            connection_id, player_name, code=code, mode=mode
+            connection_id, player_name, code=code, mode=mode,
+            deployment_id=deployment_id, turn_id=turn_id,
         )
 
     async def subscribe(
@@ -506,6 +511,10 @@ class SnapshotBinding:
 
     def bind(self, gateway: SnapshotGateway) -> None:
         self._gateway = gateway
+
+    async def world_identity(self, connection_id: UUID) -> str | None:
+        resolve = getattr(self._gateway, "world_identity", None)
+        return await resolve(connection_id) if resolve is not None else None
 
     async def fetch_player_snapshot(
         self, connection_id: UUID, player_name: str

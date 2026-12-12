@@ -85,7 +85,7 @@ def test_example_config_declares_workspace() -> None:
             "server_id": "default",
             "entry": "src/main.ts",
             "esbuild_path": "esbuild",
-            "compile_timeout_seconds": 30,
+            "compile_timeout_seconds": 60,
             "max_export_bytes": 8388608,
             "keep_exports": 5,
             "include_pack_icon": True,

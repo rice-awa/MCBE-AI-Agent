@@ -92,7 +92,7 @@ class ModelRegistry:
             config.protocol,
             config.model,
             config.base_url or "",
-            config.timeout,
+            self._settings.request_timeout_for(name),
             config.vendor or "",
             _credential_fingerprint(config.api_key),
         )
@@ -109,7 +109,7 @@ class ModelRegistry:
             return cached.model
 
         config = self.provider_config(name)
-        client = httpx2.AsyncClient(timeout=config.timeout)
+        client = httpx2.AsyncClient(timeout=self._settings.request_timeout_for(name))
         try:
             model = self._build_model(config, client)
         except Exception:
@@ -156,7 +156,7 @@ class ModelRegistry:
 
         config = self.provider_config(provider_name)
         settings: dict[str, Any] = {
-            "request_timeout": config.timeout,
+            "request_timeout": self._settings.request_timeout_for(provider_name),
             # 统一抽象：布尔值交给 provider 默认强度，字符串指定强度。
             "thinking": self._settings.agent.thinking,
         }

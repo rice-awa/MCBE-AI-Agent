@@ -56,12 +56,33 @@ when_to_use: 玩家要求“写个脚本 / 做个小功能 / 监听某个事件 
 
 - 禁止 `import` / `export`、`eval` / `Function`、`globalThis`、`process`、`require`、
   裸 `runCommand`、`while`、`do` 与 C 风格 `for`。
-- 循环用 `ctx.repeat(n, fn)`（`n` 最多 256），延时用 `ctx.after(ticks, fn)`；
+- 同步有限重复用 `ctx.repeat(n, fn)`（`n` 最多 256），延时用 `ctx.after(ticks, fn)`；
   `for (const x of ...)` 允许。
 - 结果 `value_preview` 最多 2048 B、整条结果最多 4096 B；日志最多 20 条 × 200 字符；
   栈最多 8 帧。返回大对象前先裁剪。
-- 工具调用超时由宿主截止；阻塞代码可能卡死托管客户端，没有可调 watchdog。
+- 脚本执行最多 3000 ms，传输等待另计；无法抢占阻塞的同步代码。
 - 写世界前先说明会影响哪些玩家或方块；不要清空背包、循环填区块或做无界操作。
+
+## 调度游戏
+
+一次调用只注册本功能需要的任务。需要在回复后继续运行时给 `execute_js` 传固定
+`deployment_id`（如 `pong-main`）；同玩家同 ID 成功注册后整体替换旧版。不要与持久
+事件部署重名。未传 ID 的作业是临时的，本轮结束就清理。重载世界后先核实状态。
+
+```js
+let elapsed = 0;
+ctx.every("clock", 20, () => {
+  elapsed++;
+  if (elapsed === 60) ctx.stop("clock");
+});
+return ctx.status("clock");
+```
+
+周期用 `ctx.every(key, ticks, step)`；一次延迟用 `ctx.after(ticks, step)`；施工用
+`ctx.batch("court", blocks, (block, index) => place(block))`。单项工作要短，每刻可能处理多项。
+只注册后返回，不等待已部署任务跑完。用 `list_js_subscriptions` 查看 `schedules`：
+`scheduled` 只代表排程，检查 `last_success_tick`、`completed`、`total`、`error` 和实际效果。
+脚本内可按键 `ctx.stop(key)`；外部用 `disable_js_deployment` 停整个部署。
 
 ## 多玩家
 
@@ -173,6 +194,8 @@ signal：`world.afterEvents.itemUse`
 
 先通过只读玩家快照确认提问者名称，并将下面的 `OWNER_NAME` 替换为该确切名称。该过滤只
 证明哪个玩家触发了已提供的事件，不证明物品支持使用事件，也不检测按住时长。
+延时后执行不能证明玩家一直按住物品。需要验证长按时，先核实目标物品是否支持使用开始、
+停止事件；若无法检测，改成点击或更换触发物品前先征求玩家同意。
 
 ```js
 const used = __ev.itemStack;

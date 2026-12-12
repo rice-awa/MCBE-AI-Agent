@@ -18,6 +18,7 @@ import asyncio
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -57,6 +58,7 @@ from services.agent.events import (
 from services.agent.export.service import build_exporter
 from services.agent.history import ConversationStore
 from services.agent.mcp import McpRuntime, McpServerStatus, start_mcp
+from services.agent.progress import ProgressCapability, ProgressRun, ProgressStore
 from services.agent.prompts import load_system_prompt
 from services.agent.providers import ModelRegistry
 from services.agent.reminders import Reminder, build_reminder_text
@@ -109,6 +111,11 @@ class AgentApplication:
             dynamic_code if dynamic_code is not None else DynamicCodeBinding()
         )
         self._store = ConversationStore(settings.storage.conversations_dir)
+        self._progress = ProgressStore(
+            Path(settings.storage.conversations_dir) / "progress.sqlite3"
+        )
+        self._world_ids: dict[UUID, str] = {}
+        self._active_progress: dict[PlayerKey, ProgressRun] = {}
         self._model_factory = model_factory
         self._registry = None if model_factory is not None else ModelRegistry(settings)
         # 启动时解析一次工具集合；未知工具名在这里（监听之前）失败。
@@ -139,9 +146,10 @@ class AgentApplication:
             settings,
             instructions=self._instructions,
             tools=self._tools,
-            capabilities=(
-                self._workspace.capabilities() if self._workspace else ()
-            ),
+            capabilities=[
+                ProgressCapability(),
+                *(self._workspace.capabilities() if self._workspace else ()),
+            ],
         )
         # MCP 在 start() 中探测后重建 Agent；__init__ 的 Agent 保持纯本地工具，
         # 离线测试与未 start 的构造路径不会发起任何网络请求。
@@ -192,6 +200,7 @@ class AgentApplication:
             local_tool_names={spec.name for spec in TOOL_REGISTRY},
         )
         capabilities = list(self._workspace.capabilities()) if self._workspace else []
+        capabilities.insert(0, ProgressCapability())
         self._agent = build_agent(
             self._settings,
             instructions=self._instructions,
@@ -273,6 +282,9 @@ class AgentApplication:
                     >= self._settings.agent.max_pending_per_player
                 ):
                     return SubmitResult.busy()
+                progress = self._active_progress.get(player_key)
+                if progress is not None and not progress.steer(prompt):
+                    return SubmitResult.rejected("CHECKPOINT_UNAVAILABLE")
                 if not steer_inbox.push(prompt):
                     return SubmitResult.busy()
                 self._notify_steered(player_key, sink)
@@ -382,6 +394,7 @@ class AgentApplication:
         terminal_sent = False
         # 本轮进入历史后才算成功；在此之前的所有退出路径都记成非 ok 终态。
         recorded_outcome = False
+        succeeded = False
 
         # ---- 内部函数 ----
 
@@ -405,6 +418,25 @@ class AgentApplication:
         steer_inbox: SteerInbox | None = None
         discard_steer = False
         run_deps: AgentDeps | None = None
+        progress: ProgressRun | None = None
+        announced: set[str] = set()
+
+        async def notify_progress(stage: str) -> None:
+            messages = {
+                "writing": "准备修改当前世界。已完成的改动不会随停止自动撤销。",
+                "scheduled": "已登记游戏回调，还需确认它实际运行。",
+                "failed": "脚本返回失败，正在核对执行结果。",
+                "partial": "部分操作可能已生效，需要先核实现场。",
+                "unknown": "尚未收到确切结果，先核实现场再决定是否继续。",
+            }
+            key = stage if stage in messages else "writing"
+            if key in announced or self._is_stale(player_key, generation):
+                return
+            announced.add(key)
+            await self._emit(sink, Notice(
+                player_name=player_name, conversation_id=conversation,
+                response_id=response_id, text=messages[key],
+            ))
 
         async def capture_sink(event: Any) -> None:
             if isinstance(event, TextDelta) and event.text:
@@ -461,6 +493,18 @@ class AgentApplication:
                 reminder_items: list[Reminder] = [*durable_reminders]
                 available_tools = {spec.name for spec in self._tools.enabled}
                 run_is_admin = is_admin(self._settings, player_name)
+                world_id = self._world_ids.get(connection_id)
+                resolve_id = getattr(self._snapshots, "world_identity", None)
+                if world_id is None and resolve_id is not None:
+                    world_id = await resolve_id(connection_id)
+                    if world_id:
+                        self._world_ids[connection_id] = world_id
+                progress = await self._progress.bind(
+                    world_id=world_id, player_name=player_name,
+                    conversation_id=conversation, is_admin=run_is_admin, prompt=text,
+                )
+                if checkpoint := progress.reminder():
+                    reminder_items.append(checkpoint)
                 if self._skill_catalog is not None:
                     catalog_text = skill_catalog_text(
                         self._skill_catalog,
@@ -516,7 +560,7 @@ class AgentApplication:
                     history = trim_history(
                         history,
                         context_window=config.context_window,
-                        output_reserve=agent_cfg.context_output_reserve_tokens,
+                        output_reserve=agent_cfg.output_reserve_for(config.context_window),
                         instructions=self._instructions,
                         reserve_text=reminder_text or "",
                     )
@@ -525,6 +569,7 @@ class AgentApplication:
                     capacity=self._settings.agent.max_pending_per_player
                 )
                 self._steer_inboxes[player_key] = steer_inbox
+                self._active_progress[player_key] = progress
                 self._active_responses[player_key] = response_id
 
                 run_deps = AgentDeps(
@@ -540,6 +585,8 @@ class AgentApplication:
                     ),
                     reminder_text=reminder_text,
                     steering=steer_inbox,
+                    progress=progress,
+                    before_world_write=notify_progress,
                     is_admin=run_is_admin,
                     workspace_lock=(
                         self._workspace.lock if self._workspace else None
@@ -550,6 +597,7 @@ class AgentApplication:
                 )
                 outcome: RunOutcome = await run_agent(
                     self._agent,
+                    instructions=self._instructions,
                     model=model,
                     model_settings=model_settings,
                     prompt=text,
@@ -691,6 +739,7 @@ class AgentApplication:
                 audit_finished = True
                 recorded_outcome = True
                 _record_outcome(LastOutcome.ok())
+                succeeded = True
                 turn_run_id = None
                 await self._emit(
                     sink,
@@ -772,6 +821,8 @@ class AgentApplication:
                     ),
                 )
         finally:
+            if self._active_progress.get(player_key) is progress:
+                self._active_progress.pop(player_key, None)
             if (
                 self._workspace is not None
                 and run_deps is not None
@@ -799,6 +850,16 @@ class AgentApplication:
                     request_id=response_id,
                     exc_info=True,
                 )
+            if progress is not None:
+                try:
+                    note = await progress.finish(success=succeeded)
+                    if note and not self._is_stale(player_key, generation):
+                        await self._emit(sink, Notice(
+                            player_name=player_name, conversation_id=conversation,
+                            response_id=response_id, text=note,
+                        ))
+                except Exception as exc:
+                    logger.warning("checkpoint_finish_failed", error_type=type(exc).__name__)
             if not recorded_outcome and player_key in self._locks:
                 # 兜底：任何没走到已知终态的退出（例如任务在拿到锁之前就被取消）
                 # 都记成失败，下一轮据此告诉模型上一轮没有完成。运行时已被清理时
@@ -849,7 +910,7 @@ class AgentApplication:
             history,
             config=compaction,
             context_window=config.context_window,
-            output_reserve=agent_cfg.context_output_reserve_tokens,
+            output_reserve=agent_cfg.output_reserve_for(config.context_window),
             instructions=self._instructions,
         )
         if plan is None:
@@ -1289,9 +1350,10 @@ class AgentApplication:
 
         for key in player_keys:
             self._purge_player(key)
-        if self._workspace is not None:
-            for key in player_keys:
+            if self._workspace is not None:
+                # release_player only covers legacy leases without a request id.
                 await self._workspace.lock.release_player(key[1])
+        self._world_ids.pop(connection_id, None)
 
     async def cancel_player(self, connection_id: UUID, player_name: str) -> None:
         player = (player_name or "").strip()

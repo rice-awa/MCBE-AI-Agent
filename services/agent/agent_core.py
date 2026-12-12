@@ -12,7 +12,7 @@ import json
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from pydantic_ai import (
@@ -32,8 +32,23 @@ from pydantic_ai import (
     UsageLimits,
 )
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.exceptions import AgentRunError, ModelHTTPError, UsageLimitExceeded
-from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, UserPromptPart
+from pydantic_ai.exceptions import (
+    AgentRunError,
+    ModelHTTPError,
+    ModelRequestTimeout,
+    ModelTimeoutError,
+    UsageLimitExceeded,
+)
+from pydantic_ai.messages import (
+    EnqueuedMessagesEvent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RetryPromptPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset
@@ -41,6 +56,7 @@ from pydantic_ai.workspaces import WorkspaceBackend
 from pydantic_ai_harness.system_reminders import SystemReminders
 
 from config.settings import Settings
+from services.agent.budgets import RunBudget, maintain_lease
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
 from services.agent.reminders import strip_reminder_parts
 from services.agent.steering import SteeringCapability
@@ -56,6 +72,27 @@ STEP_TEXT_FLUSH_SECONDS = 0.15
 
 #: 单调时钟；测试里可以替换成假时钟验证合并窗口。
 _monotonic = time.monotonic
+
+
+def _history_messages(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """对话可跨世界恢复；保留调用配对，任务详情仅在当前作用域内读取。"""
+    history = strip_reminder_parts(messages)
+    for index, message in enumerate(history):
+        if not any(getattr(part, "tool_name", None) == "todo" for part in message.parts):
+            continue
+        if isinstance(message, ModelResponse):
+            history[index] = replace(message, parts=[
+                replace(part, args={})
+                if isinstance(part, ToolCallPart) and part.tool_name == "todo" else part
+                for part in message.parts
+            ])
+        elif isinstance(message, ModelRequest):
+            history[index] = replace(message, parts=[
+                replace(part, content="请重新读取当前任务。")
+                if isinstance(part, (ToolReturnPart, RetryPromptPart)) and part.tool_name == "todo"
+                else part for part in message.parts
+            ])
+    return history
 
 
 @dataclass(slots=True)
@@ -283,6 +320,7 @@ async def run_agent(
     conversation_id: str = "",
     response_id: str = "",
     provider_name: str = "",
+    instructions: str = "",
     audit: AuditStepSink | None = None,
     workspace: WorkspaceBackend | None = None,
 ) -> RunOutcome:
@@ -347,13 +385,21 @@ async def run_agent(
             audit, "step.error", {"code": code, "message": message, "t0": time.time()}
         )
 
+    provider = settings.provider(provider_name or None)
+    budget = RunBudget(settings.agent, provider.context_window, instructions)
+    request_settings: ModelSettings = {
+        "request_timeout": settings.request_timeout_for(provider_name or None),
+        **(model_settings or {}),
+    }
+    idle = asyncio.timeout(settings.agent.idle_timeout)
     try:
-        async with agent.run_stream_events(
+        async with maintain_lease(deps), idle, agent.run_stream_events(
             prompt,
             message_history=list(history),
             deps=deps,
             model=model,
-            model_settings=model_settings,
+            model_settings=request_settings,
+            capabilities=[budget],
             # 让 Logfire 的 trace 与宿主 response_id / 会话一一对应，便于审计。
             run_id=response_id or None,
             conversation_id=conversation_id or None,
@@ -366,6 +412,8 @@ async def run_agent(
             workspace=workspace,
         ) as events:
             async for event in events:
+                if isinstance(event, (PartStartEvent, PartDeltaEvent, FunctionToolCallEvent, FunctionToolResultEvent)):
+                    idle.reschedule(asyncio.get_running_loop().time() + settings.agent.idle_timeout)
                 if isinstance(event, PartStartEvent):
                     part = getattr(event, "part", None)
                     if isinstance(part, ThinkingPart):
@@ -525,8 +573,15 @@ async def run_agent(
         text_buffer.flush()
         _audit_error("CANCELLED", "本次请求已取消")
         raise
+    except (ModelRequestTimeout, ModelTimeoutError):
+        text_buffer.flush()
+        _audit_error("REQUEST_TIMEOUT", "单次模型请求超时")
+        return RunOutcome.failed("REQUEST_TIMEOUT", "单次模型请求超时", "".join(streamed))
     except TimeoutError:
         text_buffer.flush()
+        if idle.expired():
+            _audit_error("IDLE_TIMEOUT", "本轮长时间无有效进展")
+            return RunOutcome.failed("IDLE_TIMEOUT", "本轮长时间无有效进展", "".join(streamed))
         _audit_error("TIMEOUT", "本次运行超时")
         return RunOutcome.failed("TIMEOUT", "本次运行超时", "".join(streamed))
     except UsageLimitExceeded as exc:
@@ -579,7 +634,7 @@ async def run_agent(
         },
         # ReminderPart 是 request-scoped 的 harness part；剔除后再交给调用方落库，
         # 保证提醒不会混进 JSONL 的 messages。
-        messages=strip_reminder_parts(final.new_messages()),
+        messages=_history_messages(final.new_messages()),
         partial_text="".join(streamed),
     )
 

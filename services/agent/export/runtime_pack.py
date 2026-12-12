@@ -169,9 +169,7 @@ def _manifest_values(
     versions: Mapping[str, str] | None,
     pack_dependencies: Iterable[dict[str, object]] = (),
 ) -> dict[str, object]:
-    dependencies: list[dict[str, object]] = list(
-        templates.dependencies(modules, versions)
-    )
+    dependencies: list[Mapping[str, object]] = list(templates.dependencies(modules, versions))
     dependencies.extend(pack_dependencies)
     return {
         "PACK_NAME": pack_name,

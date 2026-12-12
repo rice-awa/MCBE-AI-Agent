@@ -109,7 +109,7 @@ async def workspace_unlock(ctx: RunContext[AgentDeps]) -> dict[str, object]:
 
 
 async def workspace_status(ctx: RunContext[AgentDeps]) -> dict[str, object]:
-    """查看世界级工作区写锁状态（仅管理员）。
+    """开发前查看工作区入口、编译器准备情况和写锁状态（仅管理员）。
 
     返回是否被持有、持有人、剩余租约，以及当前玩家是否就是持有人。
     """
@@ -119,7 +119,12 @@ async def workspace_status(ctx: RunContext[AgentDeps]) -> dict[str, object]:
         return error
     assert lock is not None
     state = await lock.status()
+    runtime = ctx.deps.workspace_runtime
     return {
+        "entry": runtime.entry if runtime else None,
+        "compiler_available": bool(runtime and runtime.compiler.path),
+        "compiler_version": runtime.compiler.version if runtime else None,
+        "compiler_error": runtime.compiler.error if runtime else None,
         "ok": True,
         "status": "held" if state.held else "free",
         "held": state.held,

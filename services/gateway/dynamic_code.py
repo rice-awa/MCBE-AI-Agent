@@ -2,8 +2,8 @@
 
 Every call passes the host-side gate first: feature flag, administrator
 identity, UTF-8 code size and the shared admission guards.  Rejected calls
-never reach ``V2Bridge.request``.  Requests are bounded by
-``agent.dynamic_js.timeout_ms`` plus one second; when the deadline expires the
+never reach ``V2Bridge.request``. The transport deadline is independent of the
+Addon's execution budget; when the deadline expires the
 tool returns ``UNKNOWN`` immediately.  Execution requests carry a host-generated
 ``request_id`` that the addon uses as its active-execution key, so a cancelled
 tool run (``#stop`` / disconnect) can send ``eval_cancel`` right away and a
@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -150,6 +152,8 @@ class V2DynamicCodeGateway:
         *,
         code: str,
         mode: str,
+        deployment_id: str | None = None,
+        turn_id: str = "",
     ) -> DynamicCodeOutcome:
         grants = self._grants()
         rejection = await self._authorize(
@@ -161,6 +165,14 @@ class V2DynamicCodeGateway:
         )
         if rejection is not None:
             return rejection
+
+        if deployment_id is not None and (
+            not deployment_id.strip() or len(deployment_id) > 128
+        ):
+            return DynamicCodeOutcome(
+                status=DynamicCodeStatus.REJECTED, reason="INVALID_DEPLOYMENT_ID",
+                message="deployment_id 必须是 1 到 128 个字符。",
+            )
 
         # The Addon keys active executions by this id, so a cancel does not have
         # to wait for the SDK's wire id (which only the timeout exception
@@ -175,6 +187,13 @@ class V2DynamicCodeGateway:
             "notify_risk": self._config.notify_risk,
             "request_id": execution_id,
         }
+        if deployment_id is not None:
+            params["deployment_id"] = deployment_id
+        if turn_id:
+            params["turn_id"] = turn_id
+            if deployment_id is None:
+                self._temporary_requests[(player_name, turn_id)] = connection_id
+        started = time.monotonic()
         result, outcome = await self._call(
             connection_id,
             player_name,
@@ -185,9 +204,49 @@ class V2DynamicCodeGateway:
             mode=mode,
             grants=grants,
             execution_id=execution_id,
+            audit=False,
+        )
+        elapsed = round((time.monotonic() - started) * 1000, 2)
+        receipt = result or outcome.data or {}
+        timing: dict[str, float] = {"round_trip_ms": elapsed}
+        for field in ("queue_ms", "execution_ms"):
+            value = receipt.get(field)
+            if isinstance(value, (float, int)) and not isinstance(value, bool) and value >= 0:
+                timing[field] = value
+        if "queue_ms" in timing and "execution_ms" in timing:
+            timing["transport_estimate_ms"] = max(
+                0.0, round(elapsed - timing["queue_ms"] - timing["execution_ms"], 2)
+            )
+        schedules = receipt.get("schedules")
+        schedule_count = _integer(receipt.get("scheduled_count"))
+        if result is not None and result.get("business_ok") is False:
+            outcome = DynamicCodeOutcome(
+                status=DynamicCodeStatus.FAILED, reason="BUSINESS_FAILED",
+                message="脚本已执行，但业务返回失败；请核实可能已生效的改动。",
+                execution_phase="completed", side_effects="possible",
+                value_preview=_string(result.get("value_preview")),
+                logs=_string_tuple(result.get("logs")),
+            )
+            result = None
+        details = dict(outcome.data or {})
+        details.update(timing)
+        details["execution_id"] = execution_id
+        if deployment_id:
+            details["deployment_id"] = deployment_id
+        if isinstance(schedules, list) and schedules:
+            details["schedules"] = schedules
+        if schedule_count:
+            details["scheduled_count"] = schedule_count
+        await self._audit(
+            "execute", connection_id, player_name, code=code, mode=mode, grants=grants,
+            ok=result is not None, reason=outcome.reason, ticks=_integer(receipt.get("ticks")),
+            frames=len(_string_tuple(receipt.get("frames"))), timing=timing,
+            execution_id=execution_id, status=outcome.status.value,
         )
         if result is None:
-            return outcome
+            if outcome.status is DynamicCodeStatus.UNKNOWN:
+                outcome = replace(outcome, execution_phase="unknown", side_effects="possible")
+            return replace(outcome, data=details)
         return DynamicCodeOutcome(
             status=outcome.status,
             value_preview=_string(result.get("value_preview")),
@@ -195,7 +254,8 @@ class V2DynamicCodeGateway:
             logs=_string_tuple(result.get("logs")),
             frames=_string_tuple(result.get("frames")),
             reason=_string(result.get("reason")),
-            execution_phase=_string(result.get("phase")) or "completed",
+            execution_phase="registered" if schedules or schedule_count else _string(result.get("phase")) or "completed",
+            data=details,
             side_effects=_string(result.get("side_effects")) or "possible",
         )
 
@@ -397,7 +457,7 @@ class V2DynamicCodeGateway:
             connection_id,
             player_name,
             method=method,
-            params={"deployment_id": deployment_id},
+            params={"deployment_id": deployment_id, "player": player_name},
             kind=method.removeprefix("eval_"),
             code="",
             mode="",
@@ -511,7 +571,7 @@ class V2DynamicCodeGateway:
             connection_id,
             player_name,
             method=_REGISTRY_METHOD,
-            params={},
+            params={"player": player_name},
             kind="registry",
             code="",
             mode="",
@@ -528,10 +588,15 @@ class V2DynamicCodeGateway:
             for entry in raw_entries
             if isinstance(entry, dict) and entry.get("owner") == owner
         ] if isinstance(raw_entries, list) else []
+        registry: dict[str, object] = {"size": len(entries), "entries": entries}
+        schedules = result.get("schedules")
+        if isinstance(schedules, list):
+            registry["schedules"] = [
+                item for item in schedules
+                if isinstance(item, dict) and item.get("owner") == owner
+            ]
         return DynamicCodeOutcome(
-            status=DynamicCodeStatus.EXECUTED,
-            value_type="subscriptions",
-            data={"size": len(entries), "entries": entries},
+            status=DynamicCodeStatus.EXECUTED, value_type="subscriptions", data=registry
         )
 
     # -- admission ------------------------------------------------------------
@@ -641,7 +706,7 @@ class V2DynamicCodeGateway:
     # -- transport ------------------------------------------------------------
 
     def _deadline_seconds(self) -> float:
-        return self._config.timeout_ms / 1000.0 + 1.0
+        return 15.0
 
     async def _call(
         self,
@@ -1140,6 +1205,9 @@ class V2DynamicCodeGateway:
         ticks: int = 0,
         frames: int = 0,
         byte_count: int | None = None,
+        timing: dict[str, float] | None = None,
+        execution_id: str = "",
+        status: str = "",
     ) -> None:
         bytes_used = (
             len(code.encode("utf-8")) if byte_count is None else byte_count
@@ -1162,6 +1230,8 @@ class V2DynamicCodeGateway:
             "bytes": bytes_used,
             "frames": frames,
         }
+        if timing is not None:
+            payload.update(timing, execution_id=execution_id, status=status)
         try:
             await asyncio.to_thread(self._append_audit_line, payload)
         except Exception as exc:  # noqa: BLE001 - audit never changes the result

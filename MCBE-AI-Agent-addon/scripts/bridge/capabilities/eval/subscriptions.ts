@@ -5,7 +5,7 @@ import { checkCode } from "./guards";
 import { assertWorldReady, currentGeneration, isCurrentGeneration } from "./lifecycle";
 import { isEvalAvailable } from "./probe";
 import { MAX_CODE_BYTES, buildContext, createLogCollector, type EvalContext } from "./runtime";
-import { UNAVAILABLE_SYSTEM, clearTimers, createTimerOwner, type SystemLike, type TimerOwner } from "./timers";
+import { UNAVAILABLE_SYSTEM, cancelTimerOwner, createTimerOwner, type SystemLike, type TimerOwner } from "./timers";
 
 export const MAX_SUBSCRIPTIONS = 32;
 export const MAX_SUBSCRIPTIONS_CAP = 256;
@@ -348,7 +348,7 @@ export async function handleEvalSubscribe(
     } catch {
       // A closed request must not leave its late registration active.
     }
-    clearTimers(timerOwner, system);
+    cancelTimerOwner(timerOwner, system);
     return {
       ok: false,
       reason: "REQUEST_CLOSED",
@@ -363,7 +363,7 @@ export async function handleEvalSubscribe(
     } catch {
       // Already removed by the engine, for example after /reload.
     }
-    clearTimers(entry.timerOwner, entry.system);
+    cancelTimerOwner(entry.timerOwner, entry.system);
   };
 
   removeEntry(composite);

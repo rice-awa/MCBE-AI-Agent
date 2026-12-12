@@ -938,8 +938,8 @@ async def test_deployment_capabilities_use_addon_contract_and_admin_gate(tmp_pat
         "code": "ctx.log(__ev)",
     }
     assert bridge.calls[1][2] == {}
-    assert bridge.calls[2][2] == {"deployment_id": "build_gate"}
-    assert bridge.calls[3][2] == {"deployment_id": "build_gate"}
+    assert bridge.calls[2][2] == {"deployment_id": "build_gate", "player": "Admin"}
+    assert bridge.calls[3][2] == {"deployment_id": "build_gate", "player": "Admin"}
     assert listed.execution_phase == "persisted"
     assert disabled.side_effects == "deployment_state"
     assert deleted.status is DynamicCodeStatus.EXECUTED

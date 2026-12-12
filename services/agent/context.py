@@ -21,6 +21,7 @@ from typing import Any
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
+    ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -50,6 +51,10 @@ def estimate_text_tokens(text: str) -> int:
 
 
 def _part_text(part: Any) -> str:
+    if isinstance(part, ToolReturnPart):
+        return str(part.content)
+    if isinstance(part, ToolCallPart):
+        return str(part.args or "")
     content = getattr(part, "content", None)
     if isinstance(content, str):
         return content

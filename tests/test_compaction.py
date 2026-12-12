@@ -25,6 +25,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from config.settings import CompactionConfig
 from services.agent.compaction import (
     CompactionPlan,
+    compact_request,
     compaction_plan,
     maybe_compact,
     resolve_keep_tokens,
@@ -111,11 +112,33 @@ def _has_compaction(messages: list[ModelMessage]) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_threshold_defaults_to_budget() -> None:
+def test_mid_turn_compaction_protects_unresolved_and_latest_pair() -> None:
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart("做游戏")])]
+    for key, status in (("a", "ok"), ("b", "unknown"), ("c", "ok")):
+        messages.append(ModelResponse(parts=[
+            ToolCallPart("run_workspace", {"data": key * 600}, tool_call_id=key)
+        ]))
+        messages.append(ModelRequest(parts=[
+            ToolReturnPart("run_workspace", {"status": status, "data": key * 5000}, tool_call_id=key),
+        ]))
+    messages[-1].parts.append(UserPromptPart("改成五分制"))
+    result = compact_request(messages, 1000, _config())
+    assert _user_texts(result) == ["做游戏", "改成五分制"]
+    assert result[3:] == messages[3:]
+    assert estimate_tokens(result) < estimate_tokens(messages)
+    assert "原结果 a" in str(result[2].parts)
+    assert "原结果" not in str(messages[2].parts)
+
+
+def test_resolve_threshold_defaults_to_three_quarters() -> None:
     threshold = resolve_threshold(
         config=_config(), context_window=100_000, output_reserve=0, instructions=""
     )
-    assert threshold == 100_000
+    assert threshold == 75_000
+    assert resolve_threshold(
+        config=_config(trigger_ratio=None), context_window=100_000,
+        output_reserve=0, instructions="",
+    ) == 100_000
 
 
 def test_resolve_threshold_uses_trigger_tokens() -> None:

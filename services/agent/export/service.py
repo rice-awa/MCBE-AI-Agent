@@ -14,7 +14,7 @@ import secrets
 import shutil
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -127,11 +127,13 @@ class WorkspaceExporter:
         lock: WorkspaceLock,
         audit_file: Path | str,
         snapshot: Callable[[], AbstractContextManager[Path]] | None = None,
+        compiler_path: Callable[[], str | None] | None = None,
     ) -> None:
         self._config = config
         self._root = _resolve_path(root)
         self._lock = lock
         self._snapshot_factory = snapshot
+        self._compiler_path = compiler_path
         self._audit_file = Path(audit_file)
         try:
             self._templates: AddonTemplates = load_templates(config.template_dir)
@@ -357,7 +359,7 @@ class WorkspaceExporter:
         )
 
     @contextmanager
-    def _snapshot(self):
+    def _snapshot(self) -> Iterator[Path]:
         """提供一次导出期间稳定的源码树。"""
 
         if self._snapshot_factory is not None:
@@ -407,7 +409,8 @@ class WorkspaceExporter:
                     + "、".join(scan.third_party),
                 )
 
-            esbuild = find_esbuild(config.esbuild_path)
+            path = self._compiler_path() if self._compiler_path else None
+            esbuild = find_esbuild(path or config.esbuild_path)
             artifact = None
             if esbuild is None:
                 if mode is ExportMode.RUNTIME:
@@ -424,7 +427,7 @@ class WorkspaceExporter:
                 artifact = await compile_workspace(
                     source_root,
                     entry_rel,
-                    esbuild_path=config.esbuild_path,
+                    esbuild_path=esbuild,
                     timeout_seconds=config.compile_timeout_seconds,
                     cache_root=self._root,
                 )
@@ -688,6 +691,7 @@ def build_exporter(
         lock=workspace.lock,
         audit_file=settings.agent.dynamic_js.audit_file,
         snapshot=getattr(workspace, "snapshot", None),
+        compiler_path=lambda: workspace.compiler.path,
     )
 
 

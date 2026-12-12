@@ -214,7 +214,7 @@ class ProviderConfig(BaseModel):
     # Never include credentials in ``repr`` / debug dumps.
     api_key: str | None = Field(default=None, repr=False)
     base_url: str | None = None
-    timeout: float = Field(default=60.0, gt=0)
+    timeout: float | None = Field(default=None, gt=0)
     context_window: int = Field(default=128_000, gt=0)
     vendor: ProviderVendor | None = None
 
@@ -360,10 +360,12 @@ class CompactionConfig(BaseModel):
     provider: str | None = None
     trigger_tokens: int | None = Field(default=None, ge=1)
     trigger_ratio: float | None = Field(default=None, gt=0, le=1)
-    keep_ratio: float = Field(default=0.5, gt=0, lt=1)
+    keep_ratio: float = Field(default=0.6, gt=0, lt=1)
 
     @model_validator(mode="after")
     def _exclusive_trigger(self) -> CompactionConfig:
+        if self.trigger_tokens is None and "trigger_ratio" not in self.model_fields_set:
+            self.trigger_ratio = 0.75
         if self.trigger_tokens is not None and self.trigger_ratio is not None:
             raise ValueError("trigger_tokens 与 trigger_ratio 互斥，只能配置一个")
         return self
@@ -628,7 +630,7 @@ class ExportConfig(BaseModel):
     server_id: str = "default"
     entry: str = "src/main.ts"
     esbuild_path: str = "esbuild"
-    compile_timeout_seconds: float = Field(default=30.0, gt=0)
+    compile_timeout_seconds: float = Field(default=60.0, gt=0)
     max_export_bytes: int = Field(default=8_388_608, ge=1)
     keep_exports: int = Field(default=5, ge=1)
     include_pack_icon: bool = True
@@ -740,16 +742,17 @@ class AgentConfig(BaseModel):
     show_thinking: bool = False
     # 模型请求开关：向 provider 请求思考摘要/原文；None 表示不写入该字段。
     thinking_summary: bool | None = None
-    context_output_reserve_tokens: int = Field(default=1024, ge=0)
+    context_output_reserve_tokens: int = Field(default=16_384, ge=0)
     # 每轮注入的 <system_remind> 文本预算（token，与裁剪同一估算口径）。
-    reminder_max_tokens: int = Field(default=400, ge=1)
+    reminder_max_tokens: int = Field(default=1500, ge=1)
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
     mid_turn: MidTurnConfig = Field(default_factory=MidTurnConfig)
-    request_limit: int = Field(default=8, ge=1)
-    tool_calls_limit: int = Field(default=4, ge=1)
-    run_timeout: float = Field(default=180.0, gt=0)
-    request_timeout: float = Field(default=90.0, gt=0)
-    agent_retries: int = Field(default=3, ge=0)
+    request_limit: int = Field(default=300, ge=1)
+    tool_calls_limit: int = Field(default=1000, ge=1)
+    run_timeout: float | None = Field(default=3600.0, gt=0)
+    request_timeout: float = Field(default=300.0, gt=0)
+    idle_timeout: float = Field(default=300.0, gt=0)
+    agent_retries: int = Field(default=5, ge=0)
     max_pending_per_player: int = Field(default=4, ge=1)
     wiki_base_url: str = "https://mcwiki.rice-awa.top"
     wiki_timeout_seconds: float = Field(default=10.0, gt=0)
@@ -764,6 +767,10 @@ class AgentConfig(BaseModel):
     # disabled_tools 被忽略。工具名是否存在于注册表由工具管理器在启动边界判断。
     enabled_tools: list[str] | None = None
     disabled_tools: list[str] = Field(default_factory=list)
+
+    def output_reserve_for(self, context_window: int) -> int:
+        """小窗口至少留出四分之三给输入。"""
+        return min(self.context_output_reserve_tokens, context_window // 4)
 
     @field_validator("wiki_base_url")
     @classmethod
@@ -1214,6 +1221,9 @@ class Settings(BaseModel):
 
     def provider(self, name: str | None = None) -> ProviderConfig:
         return self.providers.get(name)
+
+    def request_timeout_for(self, name: str | None = None) -> float:
+        return self.provider(name).timeout or self.agent.request_timeout
 
     def provider_label(self, name: str | None = None) -> tuple[str, str]:
         key = name or self.providers.default

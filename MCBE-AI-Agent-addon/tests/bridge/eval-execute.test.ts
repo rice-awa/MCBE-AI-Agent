@@ -6,6 +6,7 @@ import { utf8ByteLength } from "../../../mcbe-ws-sdk/addon/scripts/bridge/chunki
 
 import {
   activeExecutions,
+  cleanupTurn,
   handleEvalCancel,
   handleEvalExecute,
   resetExecuteStateForTests,
@@ -13,7 +14,7 @@ import {
 import { markWorldReady, resetLifecycleForTests } from "../../scripts/bridge/capabilities/eval/lifecycle";
 import { resetProbeForTests } from "../../scripts/bridge/capabilities/eval/probe";
 import { mapStack } from "../../scripts/bridge/capabilities/eval/stack";
-import { resetTimersForTests } from "../../scripts/bridge/capabilities/eval/timers";
+import { resetTimersForTests, schedules, stopDeployment } from "../../scripts/bridge/capabilities/eval/timers";
 import type { CapabilityContext } from "../../scripts/bridge/sdk";
 
 function makeContext(request: ReturnType<typeof vi.fn> = vi.fn()): CapabilityContext {
@@ -49,12 +50,93 @@ describe("eval_execute", () => {
   });
 
   afterEach(() => {
+    resetTimersForTests();
+    vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  it("publishes only successful deployments and replaces the full previous generation", async () => {
+    vi.useFakeTimers();
+    const run = (request_id: string, code: string) => handleEvalExecute(
+      { request_id, player: "Alice", deployment_id: "pong", turn_id: "turn", code }, makeContext()
+    );
+    const old = 'ctx.every("ball", 2, () => system.currentTick++); ctx.after(10, () => system.currentTick += 50)';
+    const next = 'ctx.every("ball", 1, () => system.currentTick += 10);';
+    system.currentTick = 0;
+    expect(await run("v1", old)).toMatchObject({ ok: true, schedules: [{ status: "scheduled" }, { status: "scheduled" }] });
+    vi.advanceTimersByTime(2);
+    expect(schedules("Alice")[0]).toMatchObject({ last_success_tick: 1, completed: 1 });
+    expect(schedules("Bob")).toEqual([]);
+    expect(await run("failed", next + 'throw new Error("fail")')).toMatchObject({ ok: false });
+    expect(await run("denied", next + 'ctx.repeat(20, () => ctx.log("x".repeat(200))); return {ok:false}'))
+      .toMatchObject({ business_ok: false });
+    vi.advanceTimersByTime(2);
+    expect(system.currentTick).toBe(2);
+    expect(await run("v2", next)).toMatchObject({ ok: true });
+    expect(cleanupTurn("player:Alice", "turn")).toBe(0);
+    expect(stopDeployment("Bob", "pong")).toBe(false);
+    vi.advanceTimersByTime(8);
+    expect(system.currentTick).toBe(82);
+    expect(stopDeployment("Alice", "pong")).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("tracks job progress and clears every temporary request of one turn on cleanup", async () => {
+    vi.useFakeTimers();
+    const run = (request_id: string) => handleEvalExecute({
+      request_id, player: "Alice", turn_id: "turn",
+      code: 'ctx.batch("court", [1,2,3], () => {}); ctx.after(5, () => {});',
+    }, makeContext());
+    await run("req1");
+    await run("req2");
+    vi.advanceTimersByTime(1);
+    expect(schedules("Alice")[0]).toMatchObject({ completed: 1, total: 3, status: "running" });
+    expect(handleEvalCancel({ request_id: "req1" })).toEqual({ ok: true, cancelled: true });
+    expect(cleanupTurn("player:Bob", "turn")).toBe(0);
+    expect(cleanupTurn("player:Alice", "turn")).toBe(1);
+    expect(await run("late")).toMatchObject({ ok: false, reason: "REQUEST_CLOSED" });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("records completion and errors, prevents reentry, and releases native handles on reload", async () => {
+    vi.useFakeTimers();
+    system.currentTick = 0;
+    await handleEvalExecute({
+      player: "Alice", deployment_id: "pong",
+      code: `ctx.every("waiting", 1, () => { system.currentTick++; return new Promise(() => {}); });
+        ctx.batch("build", [1,2], () => {});
+        ctx.every("broken", 1, () => { throw new Error("boom"); });
+        ctx.after(1, () => {});`,
+    }, makeContext());
+    vi.advanceTimersByTime(5);
+    expect(system.currentTick).toBe(1);
+    expect(schedules("Alice")).toMatchObject([
+      { status: "running", completed: 0 },
+      { status: "completed", completed: 2 },
+      { status: "failed", error: "Error: boom" },
+      { status: "completed", completed: 1 },
+    ]);
+    markWorldReady();
+    expect(schedules("Alice")).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("reports execution timeout separately from queue time", async () => {
+    vi.useFakeTimers();
+    const pending = handleEvalExecute({
+      player: "Alice", timeout_ms: 100, code: "await new Promise(() => {});",
+    }, makeContext());
+    await vi.advanceTimersByTimeAsync(105);
+    expect(await pending).toMatchObject({
+      ok: false, reason: "EXECUTION_TIMEOUT", execution_ms: expect.any(Number), queue_ms: expect.any(Number),
+    });
   });
 
   it("runs a function body and returns its value", async () => {
     const result = await handleEvalExecute({ code: "return 1 + 1" }, makeContext());
     expect(result).toEqual({
+      execution_ms: expect.any(Number),
+      queue_ms: expect.any(Number),
       ok: true,
       phase: "completed",
       side_effects: "possible",

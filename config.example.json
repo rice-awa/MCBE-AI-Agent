@@ -17,7 +17,6 @@
       "model": "deepseek-v4-flash",
       "api_key": "${DEEPSEEK_API_KEY}",
       "base_url": "https://api.deepseek.com",
-      "timeout": 60,
       "context_window": 128000,
       "vendor": "deepseek"
     },
@@ -26,7 +25,6 @@
       "model": "gpt-5.6",
       "api_key": "${OPENAI_API_KEY}",
       "base_url": null,
-      "timeout": 60,
       "context_window": 128000
     },
     "anthropic": {
@@ -34,7 +32,6 @@
       "model": "claude-sonnet-5",
       "api_key": "${ANTHROPIC_API_KEY}",
       "base_url": null,
-      "timeout": 60,
       "context_window": 200000
     },
     "gemini": {
@@ -42,7 +39,6 @@
       "model": "gemini-3.8-flash",
       "api_key": "${GOOGLE_API_KEY}",
       "base_url": null,
-      "timeout": 60,
       "context_window": 1000000
     }
   },
@@ -51,8 +47,8 @@
     "thinking": true,
     "thinking_summary": null,
     "show_thinking": false,
-    "context_output_reserve_tokens": 1024,
-    "reminder_max_tokens": 400,
+    "context_output_reserve_tokens": 16384,
+    "reminder_max_tokens": 1500,
     "compaction": {
       "enabled": true,
       "notify_in_game": true,
@@ -60,18 +56,19 @@
       "timeout_seconds": 30.0,
       "provider": null,
       "trigger_tokens": null,
-      "trigger_ratio": null,
-      "keep_ratio": 0.5
+      "trigger_ratio": 0.75,
+      "keep_ratio": 0.6
     },
     "mid_turn": {
       "mode": "steer",
       "notify_in_game": true
     },
-    "request_limit": 100,
-    "tool_calls_limit": 100,
-    "run_timeout": 180.0,
-    "request_timeout": 90.0,
-    "agent_retries": 3,
+    "request_limit": 300,
+    "tool_calls_limit": 1000,
+    "run_timeout": 3600.0,
+    "request_timeout": 300.0,
+    "idle_timeout": 300.0,
+    "agent_retries": 5,
     "max_pending_per_player": 4,
     "wiki_base_url": "https://mcwiki.rice-awa.top",
     "wiki_timeout_seconds": 10.0,
@@ -113,7 +110,7 @@
         "server_id": "default",
         "entry": "src/main.ts",
         "esbuild_path": "esbuild",
-        "compile_timeout_seconds": 30,
+        "compile_timeout_seconds": 60,
         "max_export_bytes": 8388608,
         "keep_exports": 5,
         "include_pack_icon": true,

@@ -8,6 +8,7 @@ from __future__ import annotations
 import shutil
 import sys
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,14 @@ from services.agent.workspace_lock import WorkspaceLock
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / "config" / "templates" / "addon"
 EXPORT_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "export"
+
+
+@pytest.fixture(autouse=True)
+def offline_workspace_compiler(monkeypatch: pytest.MonkeyPatch) -> None:
+    def offline(folder: Path) -> Path:
+        raise RuntimeError("离线测试禁止 npm 联网")
+
+    monkeypatch.setattr("services.agent.workspace_compiler._install", offline)
 
 
 def _copy_workspace(source: Path, target: Path) -> Path:
@@ -89,7 +98,7 @@ def make_exporter(
         audit_file: Path | None = None,
         template_dir: Path | None = None,
         esbuild_path: str | None = None,
-        snapshot=None,
+        snapshot: Callable[[], AbstractContextManager[Path]] | None = None,
         **overrides: object,
     ) -> WorkspaceExporter:
         values: dict[str, object] = {

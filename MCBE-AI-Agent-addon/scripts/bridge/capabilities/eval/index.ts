@@ -1,6 +1,7 @@
 import type { CapabilityHandler, RegisterCapabilityOptions } from "../../sdk";
 
-import { handleEvalCancel, handleEvalExecute } from "./execute";
+import { cleanupTurn, handleEvalCancel, handleEvalExecute } from "./execute";
+import { schedules, stopDeployment } from "./timers";
 import { handleEvalPing } from "./probe";
 import { registerWorldDeploymentRecovery } from "./deployments";
 import {
@@ -47,14 +48,17 @@ export function registerEvalCapabilities(register: RegisterFn): void {
     },
   });
 
-  register("eval_registry", () => handleEvalRegistry(), { replace: true });
+  register("eval_registry", (_capability, payload) => ({
+    ...handleEvalRegistry(),
+    schedules: schedules(payload.player),
+  }), { replace: true });
   register(
     "eval_cleanup",
     (_capability, payload) => ({
       ok: true,
       owner: payload.owner as string,
       request_id: payload.request_id as string,
-      removed: clearTemporarySubscriptions(
+      removed: cleanupTurn(payload.owner as string, payload.request_id as string) + clearTemporarySubscriptions(
         payload.owner as string,
         payload.request_id as string,
         typeof payload.version === "number" ? payload.version : undefined
@@ -99,7 +103,9 @@ export function registerEvalCapabilities(register: RegisterFn): void {
   register("eval_deployment_list", () => listWorldDeployments(), { replace: true });
   register(
     "eval_deployment_disable",
-    (_capability, payload) => setWorldDeploymentEnabled(String(payload.deployment_id ?? ""), false),
+    (_capability, payload) => stopDeployment(payload.player, String(payload.deployment_id ?? ""))
+      ? { ok: true, deployment_id: payload.deployment_id, enabled: false }
+      : setWorldDeploymentEnabled(String(payload.deployment_id ?? ""), false),
     {
       replace: true,
       validate: (payload) =>
@@ -108,7 +114,9 @@ export function registerEvalCapabilities(register: RegisterFn): void {
   );
   register(
     "eval_deployment_delete",
-    (_capability, payload) => removeWorldDeployment(String(payload.deployment_id ?? "")),
+    (_capability, payload) => stopDeployment(payload.player, String(payload.deployment_id ?? ""))
+      ? { ok: true, deployment_id: payload.deployment_id, removed: true }
+      : removeWorldDeployment(String(payload.deployment_id ?? "")),
     {
       replace: true,
       validate: (payload) =>

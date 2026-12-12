@@ -42,7 +42,8 @@ class FakeDynamicCode:
         )
 
     async def execute(
-        self, connection_id: UUID, player_name: str, *, code: str, mode: str
+        self, connection_id: UUID, player_name: str, *, code: str, mode: str,
+        deployment_id: str | None = None, turn_id: str = "",
     ) -> DynamicCodeOutcome:
         self.calls.append(
             (
@@ -165,7 +166,7 @@ def test_tool_names_match_functions() -> None:
 def test_execute_schema_has_no_identity_or_grant_parameters() -> None:
     schema = Tool(execute_js).function_schema.json_schema
 
-    assert set(schema["properties"]) == {"code", "mode"}
+    assert set(schema["properties"]) == {"code", "mode", "deployment_id"}
     assert schema["required"] == ["code"]
     assert schema["properties"]["mode"]["default"] == "function"
 

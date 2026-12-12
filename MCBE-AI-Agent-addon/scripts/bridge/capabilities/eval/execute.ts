@@ -2,7 +2,7 @@ import type { CapabilityContext } from "../../sdk";
 import { utf8ByteLength } from "../../../../../mcbe-ws-sdk/addon/scripts/bridge/chunking";
 
 import { checkCode } from "./guards";
-import { assertWorldReady, currentGeneration } from "./lifecycle";
+import { assertWorldReady, currentGeneration, onWorldReload } from "./lifecycle";
 import { isEvalAvailable } from "./probe";
 import { clearTemporarySubscriptions } from "./subscriptions";
 import {
@@ -19,6 +19,9 @@ import {
   UNAVAILABLE_SYSTEM,
   cancelTimerOwner,
   createTimerOwner,
+  clearTemporaryTimers,
+  publishTimers,
+  turnClosed,
   waitForCancellation,
   type SystemLike,
   type TimerOwner,
@@ -37,10 +40,16 @@ type WorldLike = {
 
 type Execution = {
   timerOwner: TimerOwner;
+  owner: string;
+  turnId: string;
+  deploymentId: string;
   system: SystemLike | null;
 };
 
 export const activeExecutions = new Map<string, Execution>();
+onWorldReload(() => {
+  for (const execution of activeExecutions.values()) cancelTimerOwner(execution.timerOwner);
+});
 const riskNotified = new Set<string>();
 let running = false;
 let idSeed = 0;
@@ -125,6 +134,22 @@ export async function handleEvalExecute(
   payload: Record<string, unknown>,
   context: CapabilityContext
 ): Promise<Record<string, unknown>> {
+  const received = Date.now();
+  let started: number | undefined;
+  const result = await execute(payload, context, () => (started = Date.now()));
+  const finished = Date.now();
+  return finalizeResult({
+    ...result,
+    queue_ms: Math.max(0, (started ?? finished) - received),
+    execution_ms: started === undefined ? 0 : Math.max(0, finished - started),
+  });
+}
+
+async function execute(
+  payload: Record<string, unknown>,
+  context: CapabilityContext,
+  begin: () => number
+): Promise<Record<string, unknown>> {
   if (!isEvalAvailable()) return unavailable();
   if (!(await assertWorldReady())) return worldNotReady();
 
@@ -151,10 +176,21 @@ export async function handleEvalExecute(
     ? payload.grants.filter((grant): grant is string => typeof grant === "string")
     : [];
   const playerName = typeof payload.player === "string" ? payload.player : undefined;
+  const deploymentId = typeof payload.deployment_id === "string" ? payload.deployment_id.trim() : "";
+  if (payload.deployment_id !== undefined && (!playerName || !deploymentId || deploymentId.length > 128)) {
+    return { ok: false, reason: "INVALID_PARAMS" };
+  }
   const requestId = resolveRequestId(payload);
+  const turnId = typeof payload.turn_id === "string" && payload.turn_id ? payload.turn_id : requestId;
+  const owner = "player:" + (playerName ?? "");
+  if (!deploymentId && turnClosed(owner, turnId)) return { ok: false, reason: "REQUEST_CLOSED" };
   const generation = currentGeneration();
   const timerOwner = createTimerOwner(generation);
-  const execution: Execution = { timerOwner, system: null };
+  timerOwner.scheduler.ready = !deploymentId;
+  let committed = false;
+  let watchdog: number | undefined;
+  let expired = false;
+  const execution: Execution = { timerOwner, system: null, owner, turnId, deploymentId };
 
   running = true;
   activeExecutions.set(requestId, execution);
@@ -199,6 +235,20 @@ export async function handleEvalExecute(
 
     const system = systemOf(mc) ?? UNAVAILABLE_SYSTEM;
     execution.system = system;
+    if (timerOwner.cancelled) return { ok: false, reason: "CANCELLED" };
+    const started = begin();
+    const timeout = typeof payload.timeout_ms === "number" && payload.timeout_ms > 0
+      ? Math.min(3000, payload.timeout_ms) : 3000;
+    const monitor = () => {
+      const remaining = timeout - (Date.now() - started);
+      if (remaining > 0) {
+        watchdog = system.runTimeout(monitor, Math.max(1, Math.ceil(remaining / 50)));
+        return;
+      }
+      expired = true;
+      cancelTimerOwner(timerOwner);
+    };
+    if (system !== UNAVAILABLE_SYSTEM) monitor();
 
     const player = resolvePlayer(mc, playerName);
     const dimension = resolveDimension(mc, player);
@@ -242,6 +292,7 @@ export async function handleEvalExecute(
         }),
       ]);
       const ticks = elapsedTicks(mc, startTick);
+      if (Date.now() - started >= timeout || expired) throw new Error("execution timeout");
       if (timerOwner.cancelled) {
         return finalizeResult({
           ok: false,
@@ -255,7 +306,12 @@ export async function handleEvalExecute(
       }
 
       const preview = describeValue(value);
+      const businessFailure = isRecord(value) && value.ok === false;
+      const schedules = businessFailure ? [] : publishTimers(playerName ?? "", deploymentId, requestId, turnId, timerOwner);
+      committed = schedules.length > 0;
       const result: Record<string, unknown> = {
+        ...(businessFailure ? { business_ok: false } : {}),
+        ...(committed ? { schedules } : {}),
         ok: true,
         phase: "completed",
         side_effects: "possible",
@@ -270,6 +326,10 @@ export async function handleEvalExecute(
     } catch (error) {
       const ticks = elapsedTicks(mc, startTick);
       const details = describeFailure(error, timerOwner.cancelled, mode);
+      if (expired || Date.now() - started >= timeout) {
+        details.reason = "EXECUTION_TIMEOUT";
+        details.message = "execution timeout";
+      }
       const result: Record<string, unknown> = {
         ok: false,
         error: { code: details.reason, message: details.message },
@@ -283,6 +343,8 @@ export async function handleEvalExecute(
       return finalizeResult(result);
     }
   } finally {
+    if (!expired && watchdog !== undefined) execution.system?.clearRun(watchdog);
+    if (!committed) cancelTimerOwner(timerOwner);
     unregisterCancellation?.();
     if (playerName) clearTemporarySubscriptions(`player:${playerName}`, requestId);
     running = false;
@@ -301,10 +363,19 @@ export function handleEvalCancel(payload: Record<string, unknown>): Record<strin
   const correlation = typeof payload.request_id === "string" ? payload.request_id.trim() : "";
   const target =
     (id ? activeExecutions.get(id) : undefined) ?? (correlation ? activeExecutions.get(correlation) : undefined);
-  if (!target) return { ok: true, cancelled: false };
+  if (!target) return { ok: true, cancelled: clearTemporaryTimers(correlation || id) > 0 };
 
   cancelTimerOwner(target.timerOwner, target.system ?? undefined);
   return { ok: true, cancelled: true };
+}
+
+export function cleanupTurn(owner: string, turnId: string): number {
+  for (const execution of activeExecutions.values()) {
+    if (!execution.deploymentId && execution.owner === owner && execution.turnId === turnId) {
+      cancelTimerOwner(execution.timerOwner);
+    }
+  }
+  return clearTemporaryTimers(turnId, owner);
 }
 
 /** @internal Clear per-connection risk notices when a fresh endpoint binds. */

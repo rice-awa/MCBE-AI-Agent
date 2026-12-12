@@ -16,13 +16,17 @@ import asyncio
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic_ai import ModelSettings
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
     ModelRequest,
+    ModelResponse,
+    ThinkingPart,
+    ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import Model
@@ -211,6 +215,60 @@ def _truncate_text_to_tokens(text: str, token_budget: int) -> str:
             break
         kept.append(char)
     return "".join(kept) + "…"
+
+
+def compact_request(
+    messages: list[ModelMessage], threshold: int, config: CompactionConfig
+) -> list[ModelMessage]:
+    """轮内只压缩请求副本，不调用第二个模型，也不改变历史分界。
+
+    优先保留玩家输入、决策文本、未决写入和最后一组工具原文。老工具的
+    调用与结果仍成对存在，按调用 ID 引用原文；只要达到目标就停止折叠。
+    """
+    used = estimate_tokens(messages)
+    if used < threshold:
+        return messages
+    target = max(1, int(threshold * config.keep_ratio))
+    result = list(messages)
+    protected = {
+        part.tool_call_id
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and (
+            message is messages[-1]
+            or part.tool_name == "todo"
+            or (isinstance(part.content, dict) and part.content.get("status") in (
+                "unknown", "partial", "pending", "in_progress"
+            ))
+        )
+    }
+    for index, message in enumerate(messages):
+        if used <= target:
+            break
+        if isinstance(message, ModelRequest):
+            parts = list(message.parts)
+            for i, part in enumerate(parts):
+                if type(part) is ToolReturnPart and part.tool_call_id not in protected:
+                    preview = _truncate_text_to_tokens(str(part.content), 80)
+                    if preview.endswith("…"):
+                        parts[i] = replace(
+                            cast(ToolReturnPart, part),
+                            content=f"{preview} [原结果 {part.tool_call_id}]",
+                        )
+            result[index] = replace(message, parts=parts)
+        elif isinstance(message, ModelResponse):
+            response_parts = list(message.parts)
+            for j, item in enumerate(response_parts):
+                if type(item) is ToolCallPart and item.tool_call_id not in protected:
+                    if estimate_text_tokens(str(item.args)) > 80:
+                        response_parts[j] = replace(
+                            cast(ToolCallPart, item), args={"原参数引用": item.tool_call_id}
+                        )
+                elif isinstance(item, ThinkingPart) and not item.signature:
+                    response_parts[j] = replace(item, content=_truncate_text_to_tokens(item.content, 40))
+            result[index] = replace(message, parts=response_parts)
+        used -= estimate_tokens([message]) - estimate_tokens([result[index]])
+    return result
 
 
 def truncate_summary(

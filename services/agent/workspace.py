@@ -21,7 +21,7 @@ import shutil
 import tempfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -33,12 +33,13 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FileSystem
 
 from config.settings import Settings
+from services.agent.dynamic_js.guards import GuardRules, check_code, load_guard_rules
 from services.agent.export.compiler import (
-    find_esbuild,
     parse_diagnostics,
     scan_workspace_imports,
 )
 from services.agent.tools.deps import AgentDeps
+from services.agent.workspace_compiler import WorkspaceCompiler
 from services.agent.workspace_lock import WORKSPACE_LOCK_TOOL_NAMES, WorkspaceLock
 
 #: Harness 默认注册的八个文件工具。
@@ -86,7 +87,7 @@ _SAPI_IMPORT = re.compile(
     r"import\s*\{([^}]+)\}\s*from\s*['\"](@minecraft/[^'\"]+)['\"]",
     re.MULTILINE,
 )
-_SAPI_MODULE = re.compile(r"@minecraft/[A-Za-z0-9_-]+\Z")
+_SAPI_MODULES = {"@minecraft/server", "@minecraft/server-ui", "@minecraft/agent"}
 
 
 def _workspace_digest(root: Path) -> str:
@@ -239,9 +240,11 @@ class WorkspaceRuntime:
     backend: LocalWorkspaceBackend
     filesystem: WorkspaceFileSystem
     lock: WorkspaceLock
+    rules: GuardRules
+    compiler: WorkspaceCompiler = field(default_factory=WorkspaceCompiler)
     entry: str = "src/main.ts"
     esbuild_path: str = "esbuild"
-    compile_timeout_seconds: float = 30.0
+    compile_timeout_seconds: float = 60.0
     max_execution_bytes: int = 16384
 
     def snapshot(self) -> Any:
@@ -258,9 +261,12 @@ class WorkspaceRuntime:
         entry = Path(self.entry)
         if entry.is_absolute() or ".." in entry.parts:
             return WorkspaceCompileResult(None, reason="INVALID_ENTRY")
-        esbuild = find_esbuild(self.esbuild_path)
+        esbuild = self.compiler.path
         if esbuild is None:
-            return WorkspaceCompileResult(None, reason="ESBUILD_MISSING")
+            return WorkspaceCompileResult(
+                None, reason="ESBUILD_MISSING",
+                diagnostics=({"file": self.entry, "message": self.compiler.error},),
+            )
 
         try:
             with self.snapshot() as snapshot_root:
@@ -307,7 +313,7 @@ class WorkspaceRuntime:
                     source = source_path.read_text(encoding="utf-8")
                     for match in _SAPI_IMPORT.finditer(source):
                         module = match.group(2)
-                        if not _SAPI_MODULE.fullmatch(module):
+                        if module not in _SAPI_MODULES:
                             return WorkspaceCompileResult(
                                 None,
                                 reason="UNSUPPORTED_SAPI_MODULE",
@@ -322,7 +328,9 @@ class WorkspaceRuntime:
                             )
                         names = []
                         for item in match.group(1).split(","):
-                            imported_name = item.strip().split(" as ", 1)[0].strip()
+                            if not item.strip() or item.strip().startswith("type "):
+                                continue
+                            imported_name = re.split(r"\s+as\s+", item.strip(), maxsplit=1)[0]
                             if not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", imported_name):
                                 return WorkspaceCompileResult(
                                     None,
@@ -341,29 +349,30 @@ class WorkspaceRuntime:
                             continue
                         api_exports.setdefault(module, set()).update(names)
                 aliases: dict[str, Path] = {}
-                for module, names in api_exports.items():
+                for module, exports in api_exports.items():
                     shim = (
                         snapshot_root
                         / ".mcbe-sapi"
                         / f"{module.rsplit('/', 1)[-1]}.js"
                     )
                     shim.parent.mkdir(parents=True, exist_ok=True)
-                    shim.write_text(
-                        "\n".join(
-                            f"export const {name} = globalThis.{name};"
-                            for name in sorted(names)
+                    bindings = (
+                        "export const ctx = __ctx;"
+                        if module == "@minecraft/agent"
+                        else "\n".join(
+                            f"export const {name} = __mc.{name};"
+                            for name in sorted(exports)
                         )
-                        + "\n",
-                        encoding="utf-8",
                     )
+                    shim.write_text(bindings + "\n", encoding="utf-8")
                     aliases[module] = shim
                 alias_args = [
-                    f"--alias:{module}={shim.relative_to(snapshot_root).as_posix()}"
+                    f"--alias:{module}=./{shim.relative_to(snapshot_root).as_posix()}"
                     for module, shim in sorted(aliases.items())
                 ]
                 process = await asyncio.create_subprocess_exec(
                     esbuild,
-                    entry.as_posix(),
+                    "./" + entry.as_posix(),
                     "--bundle",
                     "--format=iife",
                     "--platform=neutral",
@@ -382,10 +391,13 @@ class WorkspaceRuntime:
                     stdout, stderr = await asyncio.wait_for(
                         process.communicate(), self.compile_timeout_seconds
                     )
-                except TimeoutError:
-                    process.kill()
+                except (TimeoutError, asyncio.CancelledError) as exc:
+                    with contextlib.suppress(ProcessLookupError):
+                        process.kill()
                     with contextlib.suppress(Exception):
                         await process.wait()
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
                     return WorkspaceCompileResult(None, reason="COMPILE_TIMEOUT")
                 if process.returncode:
                     diagnostic = (stdout + b"\n" + stderr).decode(
@@ -423,17 +435,18 @@ class WorkspaceRuntime:
                             },
                         ),
                     )
-                imported_names = sorted(
-                    {
-                        name
-                        for names in api_exports.values()
-                        for name in names
-                    }
-                )
-                bindings = ", ".join(imported_names)
-                return WorkspaceCompileResult(
-                    f"const globalThis = __mc;\nconst {{ {bindings} }} = __mc;\n{code}"
-                )
+                violation = check_code(code, self.rules)
+                if violation:
+                    culprit = self.entry
+                    for path in snapshot_root.rglob("*.ts"):
+                        if check_code(path.read_text(encoding="utf-8"), self.rules) == violation:
+                            culprit = path.relative_to(snapshot_root).as_posix()
+                            break
+                    return WorkspaceCompileResult(
+                        None, reason=violation.reason,
+                        diagnostics=({"file": culprit, "message": violation.detail},),
+                    )
+                return WorkspaceCompileResult(code)
         except WorkspaceSnapshotConflict as exc:
             return WorkspaceCompileResult(
                 None,
@@ -469,14 +482,17 @@ class WorkspaceRuntime:
 
         try:
             self.root.mkdir(parents=True, exist_ok=True)
+            parent = (self.root / self.entry).parent
+            if not parent.resolve().is_relative_to(self.root) or ".." in Path(self.entry).parts:
+                raise WorkspaceConfigurationError("工作区入口目录越界")
+            parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise WorkspaceConfigurationError(
                 f"无法创建工作区目录 {self.root}: {exc}"
             ) from exc
         if not self.root.is_dir():
-            raise WorkspaceConfigurationError(
-                f"工作区路径不是目录: {self.root}"
-            )
+            raise WorkspaceConfigurationError(f"工作区路径不是目录: {self.root}")
+        self.compiler.prepare(self.esbuild_path, self.root)
 
 
 def build_workspace(settings: Settings) -> WorkspaceRuntime | None:
@@ -501,6 +517,7 @@ def build_workspace(settings: Settings) -> WorkspaceRuntime | None:
         backend=LocalWorkspaceBackend(root),
         filesystem=filesystem,
         lock=WorkspaceLock(config.lock_lease_seconds),
+        rules=load_guard_rules(settings.agent.dynamic_js.guards_file),
         entry=config.export.entry,
         esbuild_path=config.export.esbuild_path,
         compile_timeout_seconds=config.export.compile_timeout_seconds,

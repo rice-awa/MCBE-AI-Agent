@@ -97,6 +97,23 @@ class V2SnapshotGateway:
     def __init__(self, bridge: V2Bridge) -> None:
         self._bridge = bridge
 
+    async def world_identity(self, connection_id: UUID) -> str | None:
+        """Bind recovery only to an identity returned by the negotiated Addon."""
+        try:
+            response = await self._bridge.request(connection_id, "get_world_identity", {})
+            result = response.get("result")
+            if isinstance(result, dict) and result.get("ok") is True:
+                value = result.get("world_id")
+                if isinstance(value, str) and UUID(value).version == 4:
+                    return str(UUID(value))
+        except Exception as exc:
+            logger.warning(
+                "world_identity_unavailable",
+                connection_id=str(connection_id),
+                error_type=type(exc).__name__,
+            )
+        return None
+
     async def fetch_player_snapshot(
         self, connection_id: UUID, player_name: str
     ) -> PlayerSnapshotOutcome:

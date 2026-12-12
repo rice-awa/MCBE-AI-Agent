@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -23,6 +23,7 @@ from services.agent.workspace_lock import WorkspaceLock
 
 if TYPE_CHECKING:
     from services.agent.export.service import WorkspaceExporter
+    from services.agent.progress import ProgressRun
     from services.agent.steering import SteerInbox
     from services.agent.workspace import WorkspaceRuntime
 
@@ -59,6 +60,8 @@ class AgentDeps:
     export_service: WorkspaceExporter | None = None
     # 启动期解析出的 Skill 正文（名称 → 已渲染文本）；read_skill 只读这里。
     skills: Mapping[str, str] = field(default_factory=dict)
+    progress: ProgressRun | None = None
+    before_world_write: Callable[[str], Awaitable[None]] | None = None
 
     def take_reminder(self) -> str | None:
         """取走本轮的提醒文本：第一次调用返回内容，之后一律 ``None``。"""

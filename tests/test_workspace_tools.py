@@ -59,6 +59,7 @@ BASE_TOOL_NAMES = [
     "run_command",
     "wiki_search",
     "wiki_get_page",
+    "todo",
 ]
 
 
@@ -68,6 +69,9 @@ BASE_TOOL_NAMES = [
 
 
 class _Snapshots:
+    async def world_identity(self, connection_id: UUID) -> str:
+        return "workspace-test"
+
     async def fetch_player_snapshot(
         self, connection_id: UUID, player_name: str
     ) -> PlayerSnapshotOutcome:

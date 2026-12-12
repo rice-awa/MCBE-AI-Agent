@@ -277,10 +277,7 @@ def _collect_mcp_runtime(settings: Settings) -> McpRuntime:
 def _collect_skill_catalog() -> tuple[str, ...]:
     """解析随仓库发布的 Skill；失败时抛出 :class:`SkillConfigurationError`。"""
 
-    async def _run():
-        return await load_skill_catalog(build_skills())
-
-    catalog = asyncio.run(_run())
+    catalog = asyncio.run(load_skill_catalog(build_skills()))
     return tuple(skill.name for skill in catalog.skills)
 
 
@@ -444,6 +441,14 @@ def info() -> None:
     click.echo(f"版本: {__version__}")
     click.echo(f"服务器地址: {settings.host}:{settings.port}")
     click.echo(f"默认 provider: {settings.default_provider}")
+    agent = settings.agent
+    run_limit = f"{agent.run_timeout:g}s" if agent.run_timeout is not None else "不限"
+    click.echo(
+        f"单轮预算: 整轮={run_limit} / 空闲={agent.idle_timeout:g}s"
+        f" / 请求={agent.request_limit} / 工具={agent.tool_calls_limit}"
+        f" / 重试={agent.agent_retries} / 编译={agent.workspace.export.compile_timeout_seconds:g}s"
+        f" / 租约={agent.workspace.lock_lease_seconds:g}s"
+    )
     click.echo("可用 provider 实例:")
     missing_keys = settings.providers.missing_api_keys()
     for name in settings.providers.names():
@@ -456,6 +461,9 @@ def info() -> None:
         click.echo(
             f"  - {name}: {provider.protocol} / {provider.model}"
             f" / base_url={provider.base_url or '<default>'}{key_state}"
+            f" / 单次请求={settings.request_timeout_for(name):g}s"
+            f" ({'provider.timeout' if provider.timeout is not None else 'agent.request_timeout'})"
+            f" / 输出预留={agent.output_reserve_for(provider.context_window)} tokens"
         )
     if missing_keys:
         click.echo(

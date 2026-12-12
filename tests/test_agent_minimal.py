@@ -48,8 +48,28 @@ from services.agent.contracts import (
 from services.agent.events import Notice, RunCompleted, RunFailed, ToolStatus
 from services.agent.history import ConversationStore
 from services.agent.providers import ModelRegistry
+from services.agent.workspace_lock import WorkspaceLock
 
 SNAPSHOT_DATA = {"position": "100, 64, 200", "dimension": "主世界", "health": 20}
+
+
+@pytest.mark.asyncio
+async def test_lease_renewal_never_reacquires_or_extends_a_new_generation() -> None:
+    now = 0.0
+    lock = WorkspaceLock(10, clock=lambda: now)
+    first = (await lock.acquire("Alice", request_id="a")).state.lease_token
+    assert first
+    now = 8
+    assert await lock.renew("Alice", first, "a")
+    now = 12
+    assert await lock.held_by("Alice", first)
+    now = 20
+    assert not await lock.renew("Alice", first, "a")
+    second = (await lock.acquire("Alice", request_id="b")).state.lease_token
+    assert second and second != first
+    assert not await lock.renew("Alice", first, "a")
+    assert not await lock.release("Alice", lease_token=first, request_id="a")
+    assert await lock.held_by("Alice", second)
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +438,7 @@ TOOL_ORDER = [
     "wiki_search",
     "wiki_get_page",
     "read_skill",
+    "todo",
     "execute_js",
     "subscribe_js",
     "unsubscribe_js",
@@ -428,8 +449,8 @@ TOOL_ORDER = [
 ]
 # ``agent.dynamic_js.enabled`` / ``agent.workspace.enabled`` default to false, so
 # these tools are registered but never offered to the model.
-DEFAULT_TOOL_ORDER = TOOL_ORDER[:8]
-DYNAMIC_JS_TOOLS = TOOL_ORDER[8:12]
+DEFAULT_TOOL_ORDER = TOOL_ORDER[:9]
+DYNAMIC_JS_TOOLS = TOOL_ORDER[9:13]
 
 
 async def _run_once(
@@ -657,6 +678,51 @@ async def test_four_protocol_models_are_constructed_explicitly() -> None:
         registry.get_model("chat")
 
 
+def test_inherited_timeout_and_small_window(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, request_timeout=211, run_timeout=180)
+    assert settings.agent.run_timeout == 180
+    assert settings.agent.output_reserve_for(8192) == 2048
+    assert ModelRegistry(settings).model_settings()["request_timeout"] == 211
+    settings.provider().timeout = 60
+    assert ModelRegistry(settings).model_settings()["request_timeout"] == 60
+
+
+@pytest.mark.asyncio
+async def test_repeated_failure_and_budget_warning_are_request_only(tmp_path: Path) -> None:
+    received: list[list[str]] = []
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        received.append(_user_texts(messages))
+        if len(received) <= 5:
+            yield {0: DeltaToolCall(
+                name="get_player_snapshot", json_args="{}", tool_call_id=f"call-{len(received)}"
+            )}
+        else:
+            yield "改用其他方式。"
+
+    gateway = FakeSnapshotGateway(PlayerSnapshotOutcome(
+        status=SnapshotStatus.UNAVAILABLE, target="", message="暂不可用"
+    ))
+    settings = _settings(tmp_path, request_limit=6, tool_calls_limit=6)
+    app = AgentApplication(settings, gateway, model_factory=_model_factory(stream))
+    collector = Collector()
+    try:
+        app.submit(connection_id=uuid4(), player_name="Alice", conversation_id=None,
+                   text="查位置", sink=collector)
+        await collector.wait_terminal(1)
+        assert isinstance(collector.terminals()[0], RunCompleted)
+        assert len(gateway.calls) == 5
+        warning = "".join(received[-1])
+        assert "连续五次相同失败" in warning
+        assert "工具调用 5/6" in warning and "模型请求 5/6" in warning
+        for path in settings.storage.conversations_dir.rglob("*.jsonl"):
+            assert "连续五次相同失败" not in path.read_text(encoding="utf-8")
+    finally:
+        await app.shutdown()
+
+
 def test_provider_cache_key_covers_endpoint_timeout_and_credentials() -> None:
     base = {
         "protocol": "openai-chat-completions",
@@ -713,14 +779,24 @@ async def test_deepseek_vendor_uses_deepseek_provider() -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_timeout_emits_timeout_failure(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("overrides", "code"),
+    [
+        ({"run_timeout": 0.05}, "TIMEOUT"),
+        ({"run_timeout": None, "idle_timeout": 0.05}, "IDLE_TIMEOUT"),
+        ({"run_timeout": None, "request_timeout": 0.05}, "REQUEST_TIMEOUT"),
+    ],
+)
+async def test_run_timeout_emits_timeout_failure(
+    tmp_path: Path, overrides: dict[str, Any], code: str
+) -> None:
     async def stream(
         messages: list[ModelMessage], info: AgentInfo
     ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
         await asyncio.sleep(0.5)
         yield "太晚了"
 
-    settings = _settings(tmp_path, run_timeout=0.05)
+    settings = _settings(tmp_path, **overrides)
     app = AgentApplication(
         settings,
         FakeSnapshotGateway(),
@@ -737,7 +813,7 @@ async def test_run_timeout_emits_timeout_failure(tmp_path: Path) -> None:
     await collector.wait_terminal(1, timeout=3)
     failed = collector.terminals()[0]
     assert isinstance(failed, RunFailed)
-    assert failed.code == "TIMEOUT"
+    assert failed.code == code
     # 超时不是成功：会话头存在但没有任何 turn 行。
     store = ConversationStore(settings.storage.conversations_dir)
     entries = store.list("Alice")
