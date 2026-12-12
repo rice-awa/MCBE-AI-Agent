@@ -34,6 +34,7 @@ from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 from config.settings import Settings
 from services.agent.agent_core import _tool_args_detail
 from services.agent.application import AgentApplication
+from services.agent.compaction import CompactionOutcome
 from services.agent.context import (
     estimate_tokens,
     split_turns,
@@ -1153,6 +1154,7 @@ async def test_compaction_enabled_does_not_hard_cap_turns(tmp_path: Path) -> Non
     assert seen[-1] == ["A1", "A2", "A3"]
     await app.shutdown()
 
+
 @pytest.mark.asyncio
 async def test_application_compacts_and_persists_summary(tmp_path: Path) -> None:
     """端到端：超预算触发压缩 → 落 summary 行 → 下一轮 load 复用它（不重复压缩）。"""
@@ -1481,6 +1483,66 @@ async def test_compaction_failure_emergency_trims_without_persisting(
         json.loads(line).get("user") for line in lines if '"kind": "turn"' in line
     ]
     assert turn_users == prompts
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_compaction_skipped_closes_audit_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """策略原样返回时记为 skipped：不写 summary 行、不记失败，审计周期仍以 finished 收尾。"""
+
+    steps: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        "services.agent.application.record_step_event",
+        lambda request_id, event_type, payload: steps.append(
+            (event_type, dict(payload))
+        ),
+    )
+
+    async def skipped(history: Any, **kwargs: Any) -> CompactionOutcome:
+        return CompactionOutcome(history=list(history), status="skipped")
+
+    monkeypatch.setattr("services.agent.application.maybe_compact", skipped)
+
+    settings = _compaction_settings(
+        tmp_path,
+        context_window=200,
+        trigger_tokens=10,
+        system_prompt_file=_short_prompt(tmp_path),
+    )
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str]:
+        yield "ok"
+
+    app = AgentApplication(
+        settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
+    )
+    history = [message for index in range(4) for message in _turn(index)]
+    result, emergency = await app._maybe_compact_history(
+        history=history,
+        model=app._model_for(settings.provider("main"), "main"),
+        model_settings=None,
+        config=settings.provider("main"),
+        provider_label="main",
+        conversation="c1",
+        response_id="r1",
+        sink=Collector(),
+        player_name="Alice",
+    )
+
+    # 原历史返回，不触发紧急裁剪。
+    assert result == history
+    assert emergency is False
+    names = [name for name, _ in steps]
+    assert "step.compaction_failed" not in names
+    assert names.count("step.compaction_started") == 1
+    finished = [payload for name, payload in steps if name == "step.compaction_finished"]
+    assert len(finished) == 1
+    assert finished[0]["skipped"] is True
+    assert finished[0]["t1"] >= finished[0]["t0"]
     await app.shutdown()
 
 

@@ -772,7 +772,8 @@ class AgentApplication:
         成功时落一条 ``summary`` 行（``turn`` 行不改）并返回
         ``(压缩后的历史, False)``；失败/超时返回 ``(原历史, True)``，由调用方在提醒组装
         之后按硬预算做一次内存内紧急裁剪；没有可折叠内容时返回 ``(原历史, False)``，
-        不提示也不记失败审计。
+        不提示也不记失败审计，只补一条带 ``skipped`` 的 ``compaction_finished`` 让轨迹
+        正常收尾。
         """
 
         agent_cfg = self._settings.agent
@@ -878,7 +879,23 @@ class AgentApplication:
             return outcome.history, False
 
         if outcome.status == "skipped":
-            # 没有可折叠内容不是失败：不提示、不写 summary 行、不改变历史。
+            # 没有可折叠内容不是失败：不提示、不写 summary 行、不改变历史。仍要收尾
+            # 这个压缩周期（记 finished + skipped），否则轨迹里的 compact 步骤会一直
+            # 停在 running。
+            record_step_event(
+                response_id,
+                "step.compaction_finished",
+                {
+                    "t0": t0,
+                    "t1": t1,
+                    "duration_ms": max(0.0, (t1 - t0) * 1_000),
+                    "threshold": plan.threshold,
+                    "keep_tokens": plan.keep_tokens,
+                    "from_turns": from_turns,
+                    "skipped": True,
+                    "ok": True,
+                },
+            )
             return history, False
 
         # 失败 / 超时（取消不走到这里）：审计 + 游戏内提示，由调用方做紧急裁剪。

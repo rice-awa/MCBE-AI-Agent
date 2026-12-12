@@ -165,7 +165,7 @@ SSE 每 150ms 轮询 `events` 表，心跳 10 秒；事件帧带自增 `id`，�
 | `request.started` / `request.finished` / `request.failed` | 精简请求行（不含 `input_messages_json` / `attributes_json` / `system_prompt`，单帧可达数百 KB） |
 | `request.updated` | 精简请求行 + span 增量（`scope` / `call_id` 用于把 span 并回已有步骤） |
 | `step.tool_started` / `step.tool_finished` / `step.error` | `{request_id, t0, t1?, tool?, call_id?, channel?, args?, outcome?, duration_ms?, result?, code?, message?}` |
-| `step.compaction_started` / `step.compaction_finished` / `step.compaction_failed` | `{request_id, t0, t1?, kept_turns?, from_turns?, kept_messages?, covered_turns?, provider?, model?, duration_ms?, summary_chars?, usage?, ok?, code?, message?, fallback?}`；失败降级时 `fallback: "trim"` |
+| `step.compaction_started` / `step.compaction_finished` / `step.compaction_failed` | `{request_id, t0, t1?, threshold?, keep_tokens?, kept_turns?, from_turns?, kept_messages?, covered_turns?, provider?, model?, duration_ms?, summary_chars?, usage?, ok?, skipped?, code?, message?, fallback?}`；`started` 报阈值口径 `threshold` / `keep_tokens`，`finished` 带 `kept_turns` / `kept_messages`（`skipped` 表示没有可折叠内容）；失败紧急裁剪时 `fallback: "emergency_trim"` |
 | `step.text` | 思考/正文增量 `{request_id, kind, index, delta, seq}`，后端按 ~150ms 合并 |
 
 `step.*` 事件经 `config/observability.py` 的 `record_step_event` 写入：工具调用与正文增量
