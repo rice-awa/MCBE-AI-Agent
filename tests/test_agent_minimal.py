@@ -1187,6 +1187,7 @@ async def test_application_compacts_and_persists_summary(tmp_path: Path) -> None
                 },
             },
             "agent": {
+                "system_prompt_file": _short_prompt(tmp_path),
                 "context_output_reserve_tokens": 0,
                 "compaction": {
                     "enabled": True,
