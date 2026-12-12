@@ -463,7 +463,7 @@ def _compaction_step(
         text=_compaction_text(merged, status),
         provider=_string(started.get("provider")),
         model=_string(started.get("model")),
-        kept_turns=_int(started.get("kept_turns")),
+        kept_turns=_int(merged.get("kept_turns")),
         from_turns=_int(started.get("from_turns")),
         summary_chars=_int(merged.get("summary_chars")),
         kept_messages=_int(merged.get("kept_messages")),

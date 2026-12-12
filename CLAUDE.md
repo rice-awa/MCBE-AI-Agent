@@ -125,15 +125,17 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   启动时读取一次；文件缺失、不是文件或空白时 `serve` 在监听前退出。Agent 构造与上下文
   预算必须共用同一份文本，不热重载。
 - 上下文管理：预算 = `context_window - context_output_reserve_tokens - instructions`。载入
-  历史超出预算时，先做摘要式压缩（`agent.compaction.enabled`，默认开启）：保留最近
-  `max_history_turns` 轮原文，更早的轮次折叠成一条摘要；摘要失败 / 超时 / 返回空时降级为
-  确定性整轮裁剪（`trim_history_with_model`），本轮照常运行，不会变成 `LLM_ERROR` /
-  `TIMEOUT`。未超预算时零额外 LLM 调用，行为与旧版一致。无论是否压缩，最终裁剪都保留
-  tool-call/result 配对，至少保留最新一轮。
+  历史超过压缩阈值时做摘要式压缩（`agent.compaction.enabled`，默认开启）：阈值取
+  `trigger_tokens` / `floor(context_window × trigger_ratio)` / 预算三者之一，并与预算取
+  `min`；压缩后按 `keep_tokens = floor(threshold × keep_ratio) - summary_max_tokens`
+  保留逐字尾部，更早的轮次折叠成一条摘要。未超阈值时零额外 LLM 调用。摘要失败 / 超时时
+  本轮在内存内按硬预算（含提醒文本）做一次紧急裁剪，不写 JSONL、不改变终态；策略没有
+  可折叠内容时记为 `skipped`，不提示也不审计为失败；取消原样传播。`enabled=false` 时
+  历史原样送入模型，不做任何裁剪。
 - 压缩结果以 `{"kind":"summary",...}` 行追加到同一 JSONL，**不改写、不删除**已有 `turn`
   行；`load()` 应用最后一条 summary 行 = 摘要前缀 + `turn` 消息流中 `covered_messages`
   之后的原文（绝对边界，追加轮次后不会丢尾）。`AI 对话 list` 的轮次计数不变。`agent.compaction.notify_in_game=true` 时，压缩
-  开始与失败降级各发一条灰色 tellraw（不进入答案流）。审计产生
+  开始与失败各发一条灰色 tellraw（不进入答案流）。审计产生
   `step.compaction_started` / `step.compaction_finished` / `step.compaction_failed` 与轨迹
   `compact` 步骤；审计关闭时 no-op。
 - 上下文注入：`services/agent/reminders.py` 是唯一入口，把若干 `Reminder` 条目合并成一段
@@ -279,19 +281,22 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
 
 - `agent.system_prompt_file`：系统提示词单文件，默认 `prompts/system.md`；文件缺失、不是
   文件或为空白时 `serve` 在监听前退出。旧 `agent.instructions` / `agent.prompt_dir` 不再接受。
-- `agent.max_history_turns`：默认 `20`；语义为**压缩时保留原文的尾部轮数**，不再作为未超
-  预算时的硬截断。
 - `agent.reminder_max_tokens`：每轮 `<system_remind>` 注入文本的 token 预算，默认 `400`，
   必须 ≥ 1；与上下文裁剪共用 `estimate_text_tokens` 估算口径。
 - `agent.compaction`：摘要式上下文压缩，默认
   `{"enabled": true, "notify_in_game": true, "summary_max_tokens": 1200,
-  "timeout_seconds": 30.0, "provider": null}`。触发是**惰性**的：仅当载入历史（含已有摘要）
-  估算 token 超过预算时才调用摘要模型，未超预算时零额外 LLM 调用。`provider` 为 `null`
-  时使用本轮 provider 实例，否则必须是已配置的实例名（启动时校验）。摘要失败 / 超时 / 返回
-  空时降级为确定性裁剪，本轮照常运行；`#stop` 或断线取消会中断压缩，不写摘要行、不改变
-  历史。`enabled=false` 时完全走旧路径（`bound_turns` + 裁剪），但 `load()` 仍应用已有
-  summary 行。摘要以新行类型 `{"kind":"summary",...}` 追加到同一 JSONL，不改写 `turn` 行；
-  `python cli.py info` 会打印压缩开关与生效的 provider。
+  "timeout_seconds": 30.0, "provider": null, "trigger_tokens": null,
+  "trigger_ratio": null, "keep_ratio": 0.5}`。`trigger_tokens`（绝对 token）与
+  `trigger_ratio`（占模型窗口比例）互斥，同时配置会让启动校验失败；两者都为 `null` 时
+  使用真实预算。阈值始终与真实预算取 `min`，只允许提前压缩。`keep_ratio` 必须 `< 1`，
+  决定压缩后保留的逐字尾部占阈值的比例。触发是**惰性**的：仅当载入历史（含已有摘要）
+  估算 token 超过阈值时才调用摘要模型，未超阈值时零额外 LLM 调用。`provider` 为 `null`
+  时使用本轮 provider 实例，否则必须是已配置的实例名（启动时校验）。摘要失败 / 超时只在
+  内存内做一次紧急裁剪，本轮照常运行；策略没有可折叠内容时记为 `skipped`；`#stop` 或
+  断线取消会中断压缩，不写摘要行、不改变历史。`enabled=false` 时历史原样送入模型，但
+  `load()` 仍应用已有 summary 行。摘要以新行类型 `{"kind":"summary",...}` 追加到同一
+  JSONL，不改写 `turn` 行；`python cli.py info` 会打印阈值口径、`keep_ratio` 与生效的
+  provider。旧 `agent.max_history_turns` 不再接受。
 - `agent.mid_turn`：回合中途消息语义，默认 `{"mode": "steer", "notify_in_game": true}`。
   `steer` 时玩家在活跃 run 期间再发一条消息会注入当前 run 的下一次 model request（不创建
   新 task、不改变 `response_id`、不递增 generation）；`queue` 时作为独立的一轮排在当前轮

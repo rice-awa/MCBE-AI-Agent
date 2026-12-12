@@ -181,34 +181,38 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 
 ## 上下文压缩（摘要式 compaction）
 
-长会话不再直接丢弃最旧的历史：超出 prompt 预算时，先用 LLM 把最旧的整轮摘要成一条紧凑
-记录，保留最近若干轮原文。实现位于 `services/agent/compaction.py`，只使用
-`pydantic_ai_harness.compaction` 的公开导出（`SummarizingCompaction` /
-`SlidingWindowCompaction` / `FallbackCompaction` / `compact_now`），摘要载体是 core 的
-`CompactionPart`，不新增自定义消息类型。
+长会话不再直接丢弃最旧的历史：超出压缩阈值时，用 LLM 把最旧的整轮摘要成一条紧凑记录，
+并按比例保留一段逐字尾部。实现位于 `services/agent/compaction.py`，只使用
+`pydantic_ai_harness.compaction` 的公开导出（`SummarizingCompaction` / `compact_now`），
+摘要载体是 core 的 `CompactionPart`，不新增自定义消息类型。
 
 配置（`config.json` → `agent`）：
 
 ```jsonc
-"max_history_turns": 20,          // 压缩时保留原文的尾部轮数
 "compaction": {
-  "enabled": true,                 // 默认开启；关闭时走旧路径(bound_turns + 裁剪)
-  "notify_in_game": true,          // 开始 / 失败降级时游戏内灰色 tellraw
+  "enabled": true,                 // 默认开启；关闭时历史原样送入模型
+  "notify_in_game": true,          // 开始 / 失败时游戏内灰色 tellraw
   "summary_max_tokens": 1200,      // 摘要正文上限（estimate_text_tokens 口径）
   "timeout_seconds": 30.0,         // 摘要调用超时
-  "provider": null                 // null = 本轮 provider 实例；可填任意已配置实例名
+  "provider": null,                // null = 本轮 provider 实例；可填任意已配置实例名
+  "trigger_tokens": null,          // 绝对 token 阈值；与 trigger_ratio 互斥
+  "trigger_ratio": null,           // 阈值占 context_window 的比例；与 trigger_tokens 互斥
+  "keep_ratio": 0.5                // 压缩后保留的逐字尾部占阈值的比例，必须 < 1
 }
 ```
 
-- **惰性触发**：仅当载入历史（含已有摘要）估算 token 超过
-  `context_window - context_output_reserve_tokens - instructions` 时才压缩；未超预算时
-  零额外 LLM 调用，行为与旧版一致。
-- **保留尾部**：压缩时保留最近 `max_history_turns` 轮原文，更早的整轮进入摘要；若摘要 +
-  尾部仍超预算，继续丢弃尾部最旧的整轮（至少保留最新一轮）。整轮边界、工具调用/结果配对
-  与“不以孤立 `ToolReturnPart` 开头”三条保证不变。
-- **失败降级**：摘要失败 / 超时 / 返回空时降级为确定性裁剪
-  （`trim_history_with_model`），本轮照常运行，不会变成 `LLM_ERROR` / `TIMEOUT`；游戏内
-  提示「会话压缩失败，本轮已回退为普通裁剪」。开始压缩时提示「会话已自动开始压缩」。
+- **阈值**：`threshold = min(配置值, budget)`，配置值是 `trigger_tokens`、
+  `floor(context_window × trigger_ratio)` 或 `budget`（两者都为 `null` 时）。与预算取
+  `min` 是硬约束：只允许提前压缩，不允许越过真实窗口。
+- **惰性触发**：仅当载入历史（含已有摘要）估算 token 超过阈值时才压缩；未超阈值时零额外
+  LLM 调用。
+- **保留尾部**：`keep_tokens = max(1, floor(threshold × keep_ratio) - summary_max_tokens)`，
+  压缩后总量约为 `threshold × keep_ratio`，严格小于阈值，保证下一轮不会立刻再次触发。
+  harness 的 `find_token_cutoff` 保证工具调用/结果配对完整；尾部可以从中途消息开始，
+  不强制对齐用户轮次。
+- **失败处理**：摘要失败 / 超时时本轮在内存内按硬预算（含提醒文本）做一次紧急裁剪，
+  本轮照常运行，不会变成 `LLM_ERROR` / `TIMEOUT`；游戏内提示「会话压缩失败，本轮已回退为
+  紧急裁剪」。策略原样返回（没有可折叠内容）记为 `skipped`，不提示、不审计为失败。
   `#stop` 或断线取消会中断压缩，不写摘要行、不改变历史，按现有取消语义终止本轮。
 - **增量摘要**：已有摘要 + 本次新折叠的轮次生成新摘要；摘要正文超过
   `summary_max_tokens` 时截断，但保留 part 元数据，避免退化为全量摘要。
@@ -242,8 +246,9 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   渲染后的 `<system_remind>` 文本、`ReminderPart` / `GeneratedReminderPart` 都不进入
   JSONL 的 `messages`；`run_agent` 在返回 `RunOutcome.messages` 前调用
   `strip_reminder_parts()` 兜底。
-- **预算**：提醒文本通过 `trim_history_with_model(reserve_text=...)` 计入裁剪预算，
-  使用与 `token_budget()` 相同的 `estimate_text_tokens` 口径，不引入 tokenizer 依赖。
+- **预算**：提醒文本通过紧急裁剪的 `reserve_text=...` 计入硬预算（压缩阈值口径不含
+  提醒），使用与 `token_budget()` 相同的 `estimate_text_tokens` 口径，不引入 tokenizer
+  依赖。
 - **审计**：每次组装记录 `step.reminder`（`keys` / `chars` / `injected` / `preview`）；
   审计关闭时 no-op。
 - **未实机验证**：`<system_remind>` 在四个真实 provider 协议上的渲染与接受度、真实 MCBE

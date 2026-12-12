@@ -8,9 +8,8 @@
 * 预算 = ``context_window - output_reserve - estimate(instructions) - estimate(reserve_text)``；
 * 预算不足时至少保留最新一轮。
 
-``trim_history`` 是纯函数；``trim_history_with_model`` 在模型实现了
-``count_tokens`` 时做一次尽力而为的校准，任何异常都退回字符估算，不额外发起
-摘要 LLM 调用。
+``trim_history`` 是纯函数，只在压缩失败时作为内存内的紧急兜底：不落盘、不改写
+JSONL，下一轮仍从全量历史重新尝试压缩。
 """
 
 from __future__ import annotations
@@ -19,14 +18,12 @@ import math
 from collections.abc import Sequence
 from typing import Any
 
-from pydantic_ai import ModelSettings
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelRequestParameters
 
 _MESSAGE_OVERHEAD_TOKENS = 4
 _ASCII_CHARS_PER_TOKEN = 4
@@ -189,98 +186,3 @@ def trim_history(
     )
     return _flatten(_keep_within_budget(turns, budget))
 
-
-def bound_turns(
-    messages: Sequence[ModelMessage], *, max_turns: int
-) -> list[ModelMessage]:
-    """只保留最近 ``max_turns`` 整轮，用于内存中的 prompt 轮数上限。
-
-    磁盘 JSONL 保留完整记录；本函数只裁剪送入模型的上下文。
-    """
-
-    if max_turns <= 0:
-        return []
-    turns = split_turns(messages)
-    if not turns:
-        return []
-    return _flatten(turns[-max_turns:])
-
-
-# ---------------------------------------------------------------------------
-# 模型 tokenizer（尽力而为）
-# ---------------------------------------------------------------------------
-
-
-def _supports_count_tokens(model: Model | None) -> bool:
-    if model is None:
-        return False
-    return type(model).count_tokens is not Model.count_tokens
-
-
-async def _count_tokens(
-    model: Model,
-    messages: Sequence[ModelMessage],
-    model_settings: ModelSettings | None,
-) -> int | None:
-    try:
-        usage = await model.count_tokens(
-            list(messages), model_settings, ModelRequestParameters()
-        )
-    except Exception:
-        # 网络 tokenizer 不可用（或实现抛错）时静默退回估算。
-        return None
-    total = getattr(usage, "total_tokens", None)
-    return int(total) if isinstance(total, int) else None
-
-
-async def trim_history_with_model(
-    messages: Sequence[ModelMessage],
-    *,
-    model: Model | None = None,
-    model_settings: ModelSettings | None = None,
-    context_window: int,
-    output_reserve: int,
-    instructions: str = "",
-    reserve_text: str = "",
-) -> list[ModelMessage]:
-    """先按估算裁剪；模型支持 ``count_tokens`` 时再校准一次。"""
-
-    trimmed = trim_history(
-        messages,
-        context_window=context_window,
-        output_reserve=output_reserve,
-        instructions=instructions,
-        reserve_text=reserve_text,
-    )
-    if not trimmed or model is None or not _supports_count_tokens(model):
-        return trimmed
-
-    budget = token_budget(
-        context_window=context_window,
-        output_reserve=output_reserve,
-        instructions=instructions,
-        reserve_text=reserve_text,
-    )
-    if budget <= 0:
-        return trimmed
-
-    turns = split_turns(trimmed)
-    if len(turns) <= 1:
-        # 最新一轮不可再裁；不必为了一个注定超限的请求调用 tokenizer。
-        return trimmed
-
-    total = await _count_tokens(model, trimmed, model_settings)
-    if total is None or total <= budget:
-        return trimmed
-
-    kept = list(turns)
-    while len(kept) > 1:
-        kept.pop(0)
-        candidate = _flatten(kept)
-        total = await _count_tokens(model, candidate, model_settings)
-        if total is None:
-            # tokenizer 中途失败：回到纯估算结果。
-            return trimmed
-        if total <= budget:
-            return candidate
-    return _flatten(kept)

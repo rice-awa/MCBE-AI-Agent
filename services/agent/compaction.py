@@ -1,8 +1,9 @@
 """摘要式上下文自动压缩（compaction）。
 
-当载入的历史估算 token 超过预算时，用 harness 的 ``compact_now`` 把最旧的整轮摘要成
-一条 ``CompactionPart`` 消息，保留最近 ``max_history_turns`` 轮原文；更早的内容折叠进
-增量摘要。摘要失败 / 超时 / 返回空时降级为确定性裁剪，绝不把一轮变成失败。
+当载入的历史估算 token 超过阈值时，用 harness 的 ``compact_now`` 把最旧的整轮摘要成
+一条 ``CompactionPart`` 消息，并按 ``keep_tokens`` 保留逐字尾部；更早的内容折叠进增量
+摘要。阈值由 ``trigger_tokens`` / ``trigger_ratio`` / 真实预算三者之一决定，并与真实预算
+取 ``min``。摘要失败 / 超时 / 没有可折叠内容时策略原样返回，由调用方决定紧急兜底。
 
 本模块只做纯计算与一次摘要模型调用，**不碰磁盘**：成功时返回压缩后的历史与元数据，
 由 :class:`services.agent.application.AgentApplication` 决定是否落 ``summary`` 行。
@@ -18,7 +19,6 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from pydantic_ai import ModelSettings
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -29,23 +29,25 @@ from pydantic_ai.models import Model
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.compaction import (
     CompactionStrategy,
-    FallbackCompaction,
-    SlidingWindowCompaction,
     SummarizingCompaction,
     compact_now,
 )
 
 from config.logging import get_logger
 from config.settings import CompactionConfig
-from services.agent.context import estimate_text_tokens, estimate_tokens, split_turns, token_budget
+from services.agent.context import estimate_text_tokens, estimate_tokens, token_budget
 
 logger = get_logger(__name__)
 
 CompactionStatus = Literal["skipped", "summarized", "failed"]
 
-#: 摘要模型失败时退化到滑动窗口（仍无 CompactionPart，最终按“失败降级”处理）。
-#: ``BaseException``（含 ``CancelledError``）不会被这里捕获，取消语义原样向上传播。
-_FALLBACK_ON: tuple[type[Exception], ...] = (ModelAPIError, UnexpectedModelBehavior, Exception)
+
+@dataclass(frozen=True, slots=True)
+class CompactionPlan:
+    """一次压缩的预算分解；``threshold`` 已与真实预算取 ``min``。"""
+
+    threshold: int
+    keep_tokens: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,12 +67,53 @@ class CompactionOutcome:
 
 
 # ---------------------------------------------------------------------------
-# 轮次与保留后缀
+# 阈值与保留量
 # ---------------------------------------------------------------------------
 
 
-def _flatten(turns: Sequence[Sequence[ModelMessage]]) -> list[ModelMessage]:
-    return [message for turn in turns for message in turn]
+def resolve_threshold(
+    *,
+    config: CompactionConfig,
+    context_window: int,
+    output_reserve: int,
+    instructions: str,
+) -> int | None:
+    """本次压缩的触发阈值；``None`` 表示没有可用预算，不触发。
+
+    配置值只允许提前压缩：最终阈值始终与 ``token_budget(...)`` 取 ``min``，不会越过
+    真实窗口。
+    """
+
+    budget = token_budget(
+        context_window=context_window,
+        output_reserve=output_reserve,
+        instructions=instructions,
+    )
+    if budget <= 0:
+        return None
+    if config.trigger_tokens is not None:
+        requested = config.trigger_tokens
+    elif config.trigger_ratio is not None:
+        requested = max(1, math.floor(context_window * config.trigger_ratio))
+    else:
+        return budget
+    return min(requested, budget)
+
+
+def resolve_keep_tokens(*, threshold: int, config: CompactionConfig) -> int:
+    """压缩后保留的逐字尾部内容 token 下限（harness ``keep_tokens`` 口径）。
+
+    压缩后总量 ≈ ``summary_max_tokens + keep_tokens ≈ threshold × keep_ratio``，严格小于
+    阈值，保证下一轮不会立刻再次触发。
+    """
+
+    target = math.floor(threshold * config.keep_ratio)
+    return max(1, target - config.summary_max_tokens)
+
+
+# ---------------------------------------------------------------------------
+# 轮次计数
+# ---------------------------------------------------------------------------
 
 
 def count_user_turns(messages: Sequence[ModelMessage]) -> int:
@@ -88,35 +131,6 @@ def count_user_turns(messages: Sequence[ModelMessage]) -> int:
     )
 
 
-def plan_keep_messages(
-    history: Sequence[ModelMessage],
-    *,
-    max_history_turns: int,
-    budget: int,
-    summary_max_tokens: int,
-) -> int:
-    """选择保留为原文的尾部消息条数（按整轮），至少保留最新一轮。
-
-    尾部自身估算超过 ``budget - summary_max_tokens`` 时，从最旧开始丢弃整轮，给摘要
-    留出空间。返回的是消息条数，供 ``SummarizingCompaction.keep_messages`` 使用。
-    """
-
-    turns = split_turns(history)
-    if not turns:
-        return 0
-    tail: list[list[ModelMessage]] = (
-        [list(turn) for turn in turns[-max_history_turns:]]
-        if max_history_turns > 0
-        else [list(turns[-1])]
-    )
-    if not tail:
-        tail = [list(turns[-1])]
-    allowance = max(0, budget - summary_max_tokens)
-    while len(tail) > 1 and estimate_tokens(_flatten(tail)) > allowance:
-        tail.pop(0)
-    return sum(len(turn) for turn in tail)
-
-
 # ---------------------------------------------------------------------------
 # 策略构造
 # ---------------------------------------------------------------------------
@@ -124,34 +138,30 @@ def plan_keep_messages(
 
 def build_strategy(
     *,
-    budget: int,
-    keep_messages: int,
+    threshold: int,
+    keep_tokens: int,
     summary_model: Model | None,
     summary_settings: ModelSettings | None,
 ) -> CompactionStrategy[Any]:
-    """摘要优先、滑动窗口兜底的压缩策略。
+    """纯摘要策略：把阈值之前的整轮折叠成一条摘要，尾部按 ``keep_tokens`` 保留原文。
 
+    ``max_tokens`` 是策略自述的触发口径（``require_trigger`` 与 ``before_model_request``
+    使用）；``compact_now`` 不读它，触发完全由 :func:`compaction_plan` 决定。
     ``preserve_first_user_message=False`` 等开关保证压缩结果恒为「摘要 + 后缀」，
     这样落盘只存摘要前缀 + ``kept_messages`` 即可精确重建。
     """
 
-    return FallbackCompaction(
-        fallback_chain=[
-            SummarizingCompaction(
-                max_tokens=budget,
-                keep_messages=keep_messages,
-                model=summary_model,
-                model_settings=summary_settings,
-                incremental=True,
-                preserve_first_user_message=False,
-                keep_user_messages=False,
-                receipts=False,
-                bridge_prefix=False,
-                tool_return_max_chars=500,
-            ),
-            SlidingWindowCompaction(max_tokens=budget, keep_messages=keep_messages),
-        ],
-        fallback_on=_FALLBACK_ON,
+    return SummarizingCompaction(
+        max_tokens=threshold,
+        keep_tokens=keep_tokens,
+        model=summary_model,
+        model_settings=summary_settings,
+        incremental=True,
+        preserve_first_user_message=False,
+        keep_user_messages=False,
+        receipts=False,
+        bridge_prefix=False,
+        tool_return_max_chars=500,
     )
 
 
@@ -235,7 +245,7 @@ def truncate_summary(
         if not has_compaction:
             rebuilt.append(message)
             continue
-        new_parts = []
+        new_parts: list[Any] = []
         for part in message.parts:
             if isinstance(part, CompactionPart) and isinstance(part.content, str):
                 remaining = max(0, remaining)
@@ -262,88 +272,67 @@ def _sanitize(exc: BaseException) -> str:
 def compaction_plan(
     history: Sequence[ModelMessage],
     *,
-    enabled: bool,
+    config: CompactionConfig,
     context_window: int,
     output_reserve: int,
     instructions: str,
-    max_history_turns: int,
-    summary_max_tokens: int,
-) -> int | None:
-    """返回本次压缩要保留的尾部消息数；不该压缩时返回 ``None``。
+) -> CompactionPlan | None:
+    """返回本次压缩的阈值与尾部保留量；不该压缩时返回 ``None``。
 
-    触发条件（全部满足）：开关开启、历史非空、估算超过预算、且确实存在可折叠的更早
-    轮次（保留后缀严格短于全量）。是 :func:`maybe_compact` 与调用方的唯一触发源。
+    触发条件（全部满足）：开关开启、历史非空、估算超过阈值、且尾部目标严格短于全量
+    历史（否则策略只会原样返回）。是 :func:`maybe_compact` 与调用方的唯一触发源。
     """
 
-    if not enabled or not history:
+    if not config.enabled or not history:
         return None
-    budget = token_budget(
+    threshold = resolve_threshold(
+        config=config,
         context_window=context_window,
         output_reserve=output_reserve,
         instructions=instructions,
     )
-    if budget <= 0:
-        # 没有可用的历史预算（窗口极小 / 输出预留过大）：压缩也无处安放，交给最终裁剪。
+    if threshold is None:
         return None
-    if estimate_tokens(history) <= budget:
+    tokens = estimate_tokens(history)
+    if tokens <= threshold:
         return None
-    keep = plan_keep_messages(
-        history,
-        max_history_turns=max_history_turns,
-        budget=budget,
-        summary_max_tokens=summary_max_tokens,
+    keep_tokens = resolve_keep_tokens(threshold=threshold, config=config)
+    if keep_tokens >= tokens:
+        return None
+    return CompactionPlan(threshold=threshold, keep_tokens=keep_tokens)
+
+
+def _unchanged(result: Sequence[ModelMessage], history: Sequence[ModelMessage]) -> bool:
+    """策略是否原样返回了输入（没有可折叠内容）。"""
+
+    return len(result) == len(history) and all(
+        left is right for left, right in zip(result, history, strict=True)
     )
-    if keep <= 0 or keep >= len(history):
-        return None
-    return keep
 
 
 async def maybe_compact(
     history: Sequence[ModelMessage],
     *,
+    plan: CompactionPlan,
     model: Model,
     model_settings: ModelSettings | None,
     config: CompactionConfig,
-    context_window: int,
-    output_reserve: int,
-    instructions: str,
-    max_history_turns: int,
     conversation_id: str,
     summary_model: Model | None = None,
     summary_settings: ModelSettings | None = None,
     previous_covered_turns: int = 0,
 ) -> CompactionOutcome:
-    """惰性压缩：仅当历史估算超过预算时才调用摘要模型。
+    """按 ``plan`` 执行一次压缩：调用摘要模型，返回摘要前缀 + 尾部原文。
 
-    成功返回 ``status="summarized"`` 的历史（摘要前缀 + 尾部原文）；未触发返回
-    ``status="skipped"`` 与原历史；失败 / 超时返回 ``status="failed"`` 与原历史。
+    成功返回 ``status="summarized"``；策略原样返回（没有可折叠内容）时
+    ``status="skipped"`` 并返回原历史；摘要异常 / 超时返回 ``status="failed"`` 与原历史。
     ``CancelledError`` 原样向上抛出（不写摘要、不改历史）。
     """
 
     history = list(history)
-    budget = token_budget(
-        context_window=context_window,
-        output_reserve=output_reserve,
-        instructions=instructions,
-    )
-    keep_messages = compaction_plan(
-        history,
-        enabled=config.enabled,
-        context_window=context_window,
-        output_reserve=output_reserve,
-        instructions=instructions,
-        max_history_turns=max_history_turns,
-        summary_max_tokens=config.summary_max_tokens,
-    )
-    if keep_messages is None:
-        return CompactionOutcome(history=history, status="skipped")
-
-    # 预算 = context_window - 输出预留 - 指令；极小窗口或大输出预留时可能 ≤ 0。
-    # harness 要求 max_tokens 为正，这里用非负预算构造策略（触发已被 keep_messages==None
-    # 提前拦下，走到这里预算通常充裕；此处仅防御构造参数）。
     strategy = build_strategy(
-        budget=max(1, budget),
-        keep_messages=keep_messages,
+        threshold=plan.threshold,
+        keep_tokens=plan.keep_tokens,
         summary_model=summary_model,
         summary_settings=summary_settings,
     )
@@ -386,14 +375,9 @@ async def maybe_compact(
         )
 
     index = _find_summary_index(result)
-    if index is None:
-        logger.warning("compaction_no_summary", conversation_id=conversation_id)
-        return CompactionOutcome(
-            history=history,
-            status="failed",
-            code="NO_SUMMARY",
-            message="摘要模型未返回摘要",
-        )
+    if index is None or _unchanged(result, history):
+        # 没有可折叠内容不是失败：不提示、不写 summary 行、不改变历史。
+        return CompactionOutcome(history=history, status="skipped")
 
     prefix = truncate_summary(list(result[: index + 1]), max_tokens=config.summary_max_tokens)
     tail = list(result[index + 1 :])
@@ -414,11 +398,13 @@ async def maybe_compact(
 
 __all__ = [
     "CompactionOutcome",
+    "CompactionPlan",
     "CompactionStatus",
     "build_strategy",
     "compaction_plan",
     "count_user_turns",
     "maybe_compact",
-    "plan_keep_messages",
+    "resolve_keep_tokens",
+    "resolve_threshold",
     "truncate_summary",
 ]

@@ -559,10 +559,17 @@ def info() -> None:
         "  导出工具: " + ("、".join(export_enabled) if export_enabled else "未启用")
     )
     compaction = settings.agent.compaction
+    if compaction.trigger_tokens is not None:
+        trigger = f"{compaction.trigger_tokens} tokens"
+    elif compaction.trigger_ratio is not None:
+        trigger = f"窗口的 {compaction.trigger_ratio:g}"
+    else:
+        trigger = "默认预算"
     click.echo(
         f"上下文压缩: {'开启' if compaction.enabled else '关闭'}"
         f" / provider={compaction.provider or '本轮实例'}"
-        f" / 保留尾部轮数={settings.agent.max_history_turns}"
+        f" / 触发阈值={trigger}"
+        f" / 保留比例={compaction.keep_ratio:g}"
         f" / 摘要上限={compaction.summary_max_tokens} tokens"
     )
     click.echo(f"提醒注入预算: {settings.agent.reminder_max_tokens} tokens")

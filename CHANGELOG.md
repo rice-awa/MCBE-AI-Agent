@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+### 🧠 上下文压缩
+
+- 上下文收敛改为**只有 LLM 摘要压缩一层**：删除确定性的整轮裁剪作为常规路径，
+  `services/agent/context.py` 的 `trim_history` 只在压缩失败时作为内存内的紧急兜底。
+- `agent.compaction` 新增 `trigger_tokens`（绝对 token）与 `trigger_ratio`（占模型窗口
+  比例）两个互斥的触发阈值，以及 `keep_ratio`（压缩后保留的逐字尾部占阈值的比例，默认
+  `0.5`，必须 `< 1`）。阈值始终与真实预算取 `min`，只允许提前压缩。
+- 压缩策略收敛为 `SummarizingCompaction(keep_tokens=...)`：删除
+  `SlidingWindowCompaction` 兜底与 `FallbackCompaction` 包装；策略没有可折叠内容时记为
+  `skipped`，不提示也不审计为失败。
+- 摘要失败 / 超时时本轮在内存内按硬预算（含提醒文本）做一次紧急裁剪，不写 JSONL；
+  审计 `step.compaction_failed` 的 `fallback` 改为 `"emergency_trim"`。
+- **破坏性配置变更**：删除 `agent.max_history_turns`；旧 `config.json` 残留该字段会在
+  启动校验阶段失败（`extra="forbid"`），需要删除或改用 `trigger_ratio` / `keep_ratio`。
+
 ### ⚙️ 配置
 
 - provider 的 `api_key` 引用到空值（`.env` 变量缺失或为空）时不再阻塞启动：该实例的

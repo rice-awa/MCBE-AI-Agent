@@ -16,7 +16,6 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from pydantic_ai import RequestUsage
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -36,11 +35,9 @@ from config.settings import Settings
 from services.agent.agent_core import _tool_args_detail
 from services.agent.application import AgentApplication
 from services.agent.context import (
-    bound_turns,
     estimate_tokens,
     split_turns,
     trim_history,
-    trim_history_with_model,
 )
 from services.agent.contracts import (
     PlayerSnapshotOutcome,
@@ -583,68 +580,6 @@ def test_trim_history_drops_oldest_turns_when_oversized() -> None:
     assert _last_user_text(limited) == "问题2"
 
 
-def test_bound_turns_keeps_recent_whole_turns() -> None:
-    messages = [
-        message for index in range(5) for message in _turn(index)
-    ]
-    bounded = bound_turns(messages, max_turns=2)
-    assert len(bounded) == 8
-    assert _user_texts(bounded) == ["问题3", "问题4"]
-
-
-class _CountingModel:
-    """只实现 count_tokens，用来验证模型 tokenizer 分支。"""
-
-    def __init__(self, total: int, *, fail: bool = False) -> None:
-        self.total = total
-        self.fail = fail
-        self.calls = 0
-
-    async def count_tokens(
-        self, messages: list[ModelMessage], settings: Any, params: Any
-    ) -> RequestUsage:
-        self.calls += 1
-        if self.fail:
-            raise RuntimeError("tokenizer unavailable")
-        return RequestUsage(input_tokens=self.total, output_tokens=0)
-
-
-@pytest.mark.asyncio
-async def test_trim_history_uses_model_count_tokens_when_supported() -> None:
-    messages = [message for index in range(3) for message in _turn(index)]
-    model = _CountingModel(total=10_000)
-
-    trimmed = await trim_history_with_model(
-        messages,
-        model=model,  # type: ignore[arg-type]
-        model_settings=None,
-        context_window=50,
-        output_reserve=0,
-        instructions="",
-    )
-    assert len(trimmed) == 4
-    assert model.calls >= 1
-    assert _user_texts(trimmed) == ["问题2"]
-
-
-@pytest.mark.asyncio
-async def test_trim_history_falls_back_when_count_tokens_fails() -> None:
-    messages = [message for index in range(3) for message in _turn(index)]
-    model = _CountingModel(total=10_000, fail=True)
-
-    trimmed = await trim_history_with_model(
-        messages,
-        model=model,  # type: ignore[arg-type]
-        model_settings=None,
-        context_window=50,
-        output_reserve=0,
-        instructions="",
-    )
-    # 校准失败时保留纯估算结果（两轮）。
-    assert len(trimmed) == 8
-    assert _user_texts(trimmed) == ["问题1", "问题2"]
-
-
 # ---------------------------------------------------------------------------
 # Provider 构造与缓存
 # ---------------------------------------------------------------------------
@@ -1155,7 +1090,6 @@ async def test_jsonl_keeps_full_history(tmp_path: Path) -> None:
 
     settings = _settings(
         tmp_path,
-        max_history_turns=1,
         compaction={"enabled": False},
     )
     app = AgentApplication(
@@ -1176,17 +1110,16 @@ async def test_jsonl_keeps_full_history(tmp_path: Path) -> None:
     conversation = app.active_conversation(connection_id, "Alice")
     assert conversation
     store = ConversationStore(settings.storage.conversations_dir)
-    # JSONL 保留完整轮次；max_history_turns 只在 prompt 预算里生效。
+    # JSONL 保留完整轮次；压缩关闭时历史原样送入模型，不做任何裁剪。
     assert [entry["message_count"] for entry in store.list("Alice")] == [3]
     assert _user_texts(store.load("Alice", conversation)) == ["A1", "A2", "A3"]
-    # 送入模型的 prompt 只保留最近一轮历史（上一轮 + 本轮）。
-    assert seen[-1] == ["A2", "A3"]
+    assert seen[-1] == ["A1", "A2", "A3"]
     await app.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_compaction_enabled_does_not_hard_cap_turns(tmp_path: Path) -> None:
-    """启用压缩时 ``max_history_turns`` 不再硬截断未超预算的历史（D5）。"""
+    """启用压缩时未超阈值的历史不被截断：没有轮数硬上限。"""
 
     seen: list[list[str]] = []
 
@@ -1198,7 +1131,6 @@ async def test_compaction_enabled_does_not_hard_cap_turns(tmp_path: Path) -> Non
 
     settings = _settings(
         tmp_path,
-        max_history_turns=1,
         compaction={"enabled": True},
     )
     app = AgentApplication(
@@ -1220,7 +1152,6 @@ async def test_compaction_enabled_does_not_hard_cap_turns(tmp_path: Path) -> Non
     # 第三轮能看到全部历史 A1/A2/A3。
     assert seen[-1] == ["A1", "A2", "A3"]
     await app.shutdown()
-
 
 @pytest.mark.asyncio
 async def test_application_compacts_and_persists_summary(tmp_path: Path) -> None:
@@ -1248,22 +1179,27 @@ async def test_application_compacts_and_persists_summary(tmp_path: Path) -> None
                 "main": {
                     "protocol": "openai-chat-completions",
                     "model": "test-model",
-                    # 预算必须小于历史、大于 instructions（默认提示词 + 未启用工具说明）。
-                    # 工具集增长会拉长未启用说明，这里留足 instructions 的余量。
-                    "context_window": 760,
+                    # 预算 = context_window - instructions，必须为正；阈值由
+                    # trigger_tokens 提前，避免依赖具体的提示词长度。
+                    "context_window": 1200,
                 },
             },
             "agent": {
-                "max_history_turns": 1,
                 "context_output_reserve_tokens": 0,
-                "compaction": {"enabled": True, "notify_in_game": False, "summary_max_tokens": 100},
+                "compaction": {
+                    "enabled": True,
+                    "notify_in_game": False,
+                    "summary_max_tokens": 100,
+                    "trigger_tokens": 250,
+                    "keep_ratio": 0.5,
+                },
             },
             "storage": {"conversations_dir": str(tmp_path / "conversations")},
         }
     )
     app = AgentApplication(settings, FakeSnapshotGateway(), model_factory=factory)
     connection_id = uuid4()
-    prompts = [f"A{i}-" + "x" * 80 for i in range(1, 8)]
+    prompts = [f"A{i}-" + "x" * 80 for i in range(1, 11)]
     for prompt in prompts:
         collector = Collector()
         app.submit(
@@ -1296,7 +1232,9 @@ async def test_application_compacts_and_persists_summary(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_runtime_context_trimming_keeps_recent_turns(tmp_path: Path) -> None:
+async def test_compaction_disabled_passes_history_unchanged(tmp_path: Path) -> None:
+    """压缩关闭时即使窗口很小也不裁剪：历史原样送入模型。"""
+
     seen: list[list[str]] = []
 
     async def stream(
@@ -1337,8 +1275,212 @@ async def test_runtime_context_trimming_keeps_recent_turns(tmp_path: Path) -> No
         )
         await collector.wait_terminal(1)
 
-    # 每轮预算只够最新一轮历史，因此模型只看到上一轮 + 本轮。
-    assert seen[-1] == ["A3", "A4"]
+    # 关闭压缩后没有第二层裁剪：模型看到全部历史。
+    assert seen[-1] == ["A1", "A2", "A3", "A4"]
+    await app.shutdown()
+
+
+def _short_prompt(tmp_path: Path) -> str:
+    """极短系统提示词，让小 context_window 也有正的压缩预算。"""
+
+    path = tmp_path / "system.md"
+    path.write_text("sys", encoding="utf-8")
+    return str(path)
+
+
+def _compaction_settings(
+    tmp_path: Path,
+    *,
+    context_window: int,
+    trigger_tokens: int,
+    system_prompt_file: str,
+) -> Settings:
+    return Settings.model_validate(
+        {
+            "providers": {
+                "default": "main",
+                "main": {
+                    "protocol": "openai-chat-completions",
+                    "model": "test-model",
+                    "context_window": context_window,
+                },
+            },
+            "agent": {
+                "system_prompt_file": system_prompt_file,
+                "context_output_reserve_tokens": 0,
+                "compaction": {
+                    "enabled": True,
+                    "notify_in_game": False,
+                    "summary_max_tokens": 100,
+                    "trigger_tokens": trigger_tokens,
+                    "keep_ratio": 0.5,
+                },
+            },
+            "storage": {"conversations_dir": str(tmp_path / "conversations")},
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_compaction_under_threshold_makes_no_llm_call(tmp_path: Path) -> None:
+    """AC3：未超阈值时压缩模型一次都不调用，历史原样送入。"""
+
+    summary_calls: list[Any] = []
+    seen: list[list[str]] = []
+
+    def nonstream(messages: Any, info: Any) -> ModelResponse:
+        summary_calls.append(messages)
+        return ModelResponse(parts=[TextPart(content="SUMMARY")])
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str]:
+        seen.append(_user_texts(messages))
+        yield "ok"
+
+    def factory(config: Any) -> FunctionModel:
+        return FunctionModel(
+            function=nonstream, stream_function=stream, model_name=config.model
+        )
+
+    app = AgentApplication(
+        _settings(tmp_path), FakeSnapshotGateway(), model_factory=factory
+    )
+    connection_id = uuid4()
+    for prompt in ("A1", "A2", "A3"):
+        collector = Collector()
+        app.submit(
+            connection_id=connection_id,
+            player_name="Alice",
+            conversation_id=None,
+            text=prompt,
+            sink=collector,
+        )
+        await collector.wait_terminal(1)
+
+    assert summary_calls == []
+    assert seen[-1] == ["A1", "A2", "A3"]
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_compaction_does_not_retrigger_after_success(tmp_path: Path) -> None:
+    """AC5：压缩成功后总量回落到阈值以下，连续两轮不会再次触发。"""
+
+    summary_calls: list[Any] = []
+
+    def nonstream(messages: Any, info: Any) -> ModelResponse:
+        summary_calls.append(messages)
+        return ModelResponse(parts=[TextPart(content="SUMMARY-OF-EARLY-TURNS")])
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str]:
+        yield "ok"
+
+    def factory(config: Any) -> FunctionModel:
+        return FunctionModel(
+            function=nonstream, stream_function=stream, model_name=config.model
+        )
+
+    settings = _compaction_settings(
+        tmp_path,
+        context_window=500,
+        trigger_tokens=300,
+        system_prompt_file=_short_prompt(tmp_path),
+    )
+    app = AgentApplication(settings, FakeSnapshotGateway(), model_factory=factory)
+    connection_id = uuid4()
+    # 每轮约 30 token：第 10 轮左右越过 300，之后两轮仍在阈值以下。
+    for i in range(1, 13):
+        collector = Collector()
+        app.submit(
+            connection_id=connection_id,
+            player_name="Alice",
+            conversation_id=None,
+            text=f"A{i}-" + "x" * 80,
+            sink=collector,
+        )
+        await collector.wait_terminal(1)
+
+    assert len(summary_calls) == 1
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_compaction_failure_emergency_trims_without_persisting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC6：摘要模型抛错时本轮仍运行，历史裁到硬预算，审计 emergency_trim，无 summary 行。"""
+
+    steps: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        "services.agent.application.record_step_event",
+        lambda request_id, event_type, payload: steps.append(
+            (event_type, dict(payload))
+        ),
+    )
+    seen: list[list[str]] = []
+
+    def nonstream(messages: Any, info: Any) -> ModelResponse:
+        raise RuntimeError("summary provider down")
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str]:
+        seen.append(_user_texts(messages))
+        yield "ok"
+
+    def factory(config: Any) -> FunctionModel:
+        return FunctionModel(
+            function=nonstream, stream_function=stream, model_name=config.model
+        )
+
+    settings = _compaction_settings(
+        tmp_path,
+        context_window=200,
+        trigger_tokens=60,
+        system_prompt_file=_short_prompt(tmp_path),
+    )
+    app = AgentApplication(settings, FakeSnapshotGateway(), model_factory=factory)
+    connection_id = uuid4()
+    prompts = [f"A{i}-" + "x" * 80 for i in range(1, 13)]
+    for prompt in prompts:
+        collector = Collector()
+        app.submit(
+            connection_id=connection_id,
+            player_name="Alice",
+            conversation_id=None,
+            text=prompt,
+            sink=collector,
+        )
+        await collector.wait_terminal(1)
+        # 压缩失败不改变本轮终态。
+        assert isinstance(collector.terminals()[-1], RunCompleted)
+
+    # 紧急裁剪把历史压到硬预算内：没有看到全部 12 轮。
+    assert 0 < len(seen[-1]) < len(prompts)
+    assert seen[-1][-1] == prompts[-1]
+
+    failed = [payload for name, payload in steps if name == "step.compaction_failed"]
+    assert failed
+    assert all(payload["fallback"] == "emergency_trim" for payload in failed)
+    started = [payload for name, payload in steps if name == "step.compaction_started"]
+    assert started
+    assert all("threshold" in payload and "keep_tokens" in payload for payload in started)
+
+    # 失败不写 summary 行，也不改写已有 turn 行。
+    conversation = app.active_conversation(connection_id, "Alice")
+    assert conversation
+    path = ConversationStore(settings.storage.conversations_dir)._conversation_path(
+        "Alice", conversation
+    )
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert not any('"kind": "summary"' in line for line in lines)
+    turn_users = [
+        json.loads(line).get("user") for line in lines if '"kind": "turn"' in line
+    ]
+    assert turn_users == prompts
     await app.shutdown()
 
 
@@ -1816,24 +1958,6 @@ def test_jsonl_store_numbers_turns_and_ignores_old_json(
         assert root in path.parents
     assert not (root.parent / "target.jsonl").exists()
     assert escaped["conversation_id"] == "../target"
-
-
-@pytest.mark.asyncio
-async def test_trim_history_count_tokens_accepts_fitting_history() -> None:
-    messages = [message for index in range(3) for message in _turn(index)]
-    model = _CountingModel(total=5)
-
-    trimmed = await trim_history_with_model(
-        messages,
-        model=model,  # type: ignore[arg-type]
-        model_settings=None,
-        context_window=50,
-        output_reserve=0,
-        instructions="",
-    )
-    # 估算裁剪保留两轮；tokenizer 确认未超预算，不再继续删。
-    assert len(trimmed) == 8
-    assert model.calls == 1
 
 
 @pytest.mark.asyncio

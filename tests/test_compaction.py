@@ -24,12 +24,14 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from config.settings import CompactionConfig
 from services.agent.compaction import (
+    CompactionPlan,
     compaction_plan,
     maybe_compact,
-    plan_keep_messages,
+    resolve_keep_tokens,
+    resolve_threshold,
     truncate_summary,
 )
-from services.agent.context import estimate_tokens, split_turns
+from services.agent.context import estimate_tokens
 from services.agent.history import ConversationStore
 
 # ---------------------------------------------------------------------------
@@ -60,17 +62,24 @@ def _summary_model(text: str = "SUMMARY", *, recorder: list | None = None) -> Fu
     return FunctionModel(fn)
 
 
-def _params(**overrides):
+def _config(**overrides) -> CompactionConfig:
+    base = {"enabled": True, "notify_in_game": False, "summary_max_tokens": 100}
+    base.update(overrides)
+    return CompactionConfig(**base)
+
+
+def _plan(*, threshold: int = 1_000, keep_tokens: int = 30) -> CompactionPlan:
+    """直接构造 plan：``maybe_compact`` 只按 plan 执行，不再自行判断触发。"""
+
+    return CompactionPlan(threshold=threshold, keep_tokens=keep_tokens)
+
+
+def _params(plan: CompactionPlan, **overrides):
     base = {
+        "plan": plan,
         "model": None,
         "model_settings": None,
-        "config": CompactionConfig(
-            enabled=True, notify_in_game=False, summary_max_tokens=100
-        ),
-        "context_window": 100_000,
-        "output_reserve": 0,
-        "instructions": "",
-        "max_history_turns": 2,
+        "config": _config(),
         "conversation_id": "conv",
     }
     base.update(overrides)
@@ -98,57 +107,94 @@ def _has_compaction(messages: list[ModelMessage]) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# plan_keep_messages / compaction_plan
+# resolve_threshold / resolve_keep_tokens / compaction_plan
 # ---------------------------------------------------------------------------
 
 
-def test_plan_keep_messages_respects_tail_turns() -> None:
-    history = _history(6)
-    keep = plan_keep_messages(
-        history, max_history_turns=2, budget=100_000, summary_max_tokens=100
+def test_resolve_threshold_defaults_to_budget() -> None:
+    threshold = resolve_threshold(
+        config=_config(), context_window=100_000, output_reserve=0, instructions=""
     )
-    # 6 轮，每轮 2 条消息；保留最后 2 轮 = 4 条。
-    assert keep == 4
+    assert threshold == 100_000
 
 
-def test_plan_reduces_tail_when_budget_is_tight() -> None:
-    history = _history(6, size=2000)
-    budget = estimate_tokens(_turn(0, size=2000)) * 2 + 50  # 只够大约一轮多
-    keep = plan_keep_messages(
-        history, max_history_turns=6, budget=budget, summary_max_tokens=100
+def test_resolve_threshold_uses_trigger_tokens() -> None:
+    threshold = resolve_threshold(
+        config=_config(trigger_tokens=5_000),
+        context_window=100_000,
+        output_reserve=0,
+        instructions="",
     )
-    assert len(split_turns(history[-keep:])) >= 1
-    assert keep < len(history)
+    assert threshold == 5_000
 
 
-def test_compaction_plan_none_when_under_budget() -> None:
+def test_resolve_threshold_uses_trigger_ratio() -> None:
+    threshold = resolve_threshold(
+        config=_config(trigger_ratio=0.5),
+        context_window=100_000,
+        output_reserve=0,
+        instructions="",
+    )
+    assert threshold == 50_000
+
+
+def test_resolve_threshold_caps_at_real_budget() -> None:
+    # 配置只允许提前压缩：50k 的配置值遇到更小的真实预算时取预算。
+    threshold = resolve_threshold(
+        config=_config(trigger_tokens=50_000),
+        context_window=10_000,
+        output_reserve=0,
+        instructions="",
+    )
+    assert threshold == 10_000
+
+
+def test_resolve_threshold_none_when_budget_non_positive() -> None:
+    assert (
+        resolve_threshold(
+            config=_config(),
+            context_window=500,
+            output_reserve=1024,
+            instructions="",
+        )
+        is None
+    )
+
+
+def test_resolve_keep_tokens_leaves_headroom() -> None:
+    config = _config(summary_max_tokens=1_200, keep_ratio=0.5)
+    assert resolve_keep_tokens(threshold=50_000, config=config) == 23_800
+
+
+def test_resolve_keep_tokens_floor_is_one() -> None:
+    config = _config(summary_max_tokens=1_200, keep_ratio=0.5)
+    assert resolve_keep_tokens(threshold=100, config=config) == 1
+
+
+def test_compaction_plan_none_when_under_threshold() -> None:
     history = _history(2)
     assert (
         compaction_plan(
             history,
-            enabled=True,
+            config=_config(),
             context_window=100_000,
             output_reserve=0,
             instructions="",
-            max_history_turns=2,
-            summary_max_tokens=100,
         )
         is None
     )
 
 
 def test_compaction_plan_none_when_budget_non_positive() -> None:
-    """极小窗口 + 大输出预留使预算 ≤ 0 时不触发（否则 harness 会因 max_tokens 非正报错）。"""
+    """极小窗口 + 大输出预留使预算 ≤ 0 时不触发（阈值没有可用空间）。"""
     history = _history(6)
     assert (
         compaction_plan(
             history,
-            enabled=True,
+            config=_config(),
             context_window=500,
             output_reserve=1024,  # 预算 = 500 - 1024 - 0 < 0
             instructions="",
-            max_history_turns=2,
-            summary_max_tokens=100,
         )
         is None
     )
@@ -159,15 +205,27 @@ def test_compaction_plan_none_when_disabled() -> None:
     assert (
         compaction_plan(
             history,
-            enabled=False,
+            config=_config(enabled=False),
             context_window=10,
             output_reserve=0,
             instructions="",
-            max_history_turns=2,
-            summary_max_tokens=100,
         )
         is None
     )
+
+
+def test_compaction_plan_carries_threshold_and_keep_tokens() -> None:
+    history = _history(6)
+    plan = compaction_plan(
+        history,
+        config=_config(trigger_tokens=150, keep_ratio=0.5),
+        context_window=100_000,
+        output_reserve=0,
+        instructions="",
+    )
+    assert plan is not None
+    assert plan.threshold == 150
+    assert plan.keep_tokens == max(1, 150 // 2 - 100)
 
 
 # ---------------------------------------------------------------------------
@@ -176,12 +234,17 @@ def test_compaction_plan_none_when_disabled() -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_llm_call_when_under_budget() -> None:
-    history = _history(2)
+async def test_strategy_returning_history_unchanged_is_skipped() -> None:
+    """尾部目标覆盖全部历史时策略原样返回：记为 skipped，不调用摘要模型。"""
+
+    history = _history(3)
     recorder: list = []
     summary_model = _summary_model(recorder=recorder)
-    outcome = await maybe_compact(history, **_params(model=summary_model))
+    outcome = await maybe_compact(
+        history, **_params(_plan(keep_tokens=10_000), model=summary_model)
+    )
     assert outcome.status == "skipped"
+    assert outcome.code is None
     assert recorder == []
     assert outcome.history == history
 
@@ -192,17 +255,38 @@ async def test_compaction_summarizes_old_turns_keeps_tail() -> None:
     recorder: list = []
     summary_model = _summary_model("KEY-FACTS", recorder=recorder)
     outcome = await maybe_compact(
-        history, **_params(model=summary_model, context_window=estimate_tokens(history) - 10)
+        history, **_params(_plan(keep_tokens=30), model=summary_model)
     )
     assert outcome.status == "summarized"
     assert len(recorder) == 1
     assert _has_compaction(outcome.history)
-    # 摘要前缀 + 末 2 轮（4 条）。
-    assert outcome.kept_messages == 4
-    assert _user_texts(outcome.history) == ["user-4", "user-5"]
+    # 摘要前缀 + 满足 keep_tokens 的尾部：harness 按内容 token 取最短后缀，
+    # 尾部可以是「上一条回答 + 最后一轮」，不强制对齐用户轮次。
+    assert outcome.kept_messages == 3
+    assert _user_texts(outcome.history) == ["user-5"]
     # 摘要消息在首位。
     assert isinstance(outcome.history[0], ModelRequest)
     assert isinstance(outcome.history[0].parts[0], CompactionPart)
+
+
+@pytest.mark.asyncio
+async def test_compaction_tail_meets_keep_tokens_and_total_stays_below_threshold() -> None:
+    """AC4：尾部原文满足 keep_tokens，压缩后总量严格小于阈值。"""
+
+    history = _history(8)
+    threshold, keep_tokens = 120, 40
+    outcome = await maybe_compact(
+        history,
+        **_params(
+            _plan(threshold=threshold, keep_tokens=keep_tokens),
+            model=_summary_model("S"),
+        ),
+    )
+    assert outcome.status == "summarized"
+    tail = outcome.history[len(outcome.history) - outcome.kept_messages :]
+    # 估算含消息开销，因此它是内容 token 的下界。
+    assert estimate_tokens(tail) >= keep_tokens
+    assert estimate_tokens(outcome.history) < threshold
 
 
 @pytest.mark.asyncio
@@ -236,7 +320,7 @@ async def test_compaction_keeps_tool_call_pairs_intact() -> None:
 
     summary_model = _summary_model("S")
     outcome = await maybe_compact(
-        history, **_params(model=summary_model, context_window=estimate_tokens(history) - 10)
+        history, **_params(_plan(keep_tokens=30), model=summary_model)
     )
     assert outcome.status == "summarized"
     # 结果不以孤立的 ToolReturnPart 开头。
@@ -265,25 +349,23 @@ async def test_compaction_keeps_tool_call_pairs_intact() -> None:
 
 
 @pytest.mark.asyncio
-async def test_summary_failure_falls_back() -> None:
+async def test_summary_failure_is_failed_without_fallback() -> None:
     history = _history(6)
 
     def boom(messages, info):
         raise ModelAPIError(model_name="m", message="fail")
 
     model = FunctionModel(boom)
-    outcome = await maybe_compact(
-        history, **_params(model=model, context_window=estimate_tokens(history) - 10)
-    )
+    outcome = await maybe_compact(history, **_params(_plan(), model=model))
     assert outcome.status == "failed"
-    # FallbackCompaction 兜到滑动窗口（无摘要），降级原因记为 NO_SUMMARY。
-    assert outcome.code == "NO_SUMMARY"
-    # 降级为原历史。
+    # 只有摘要一层：不再退化为滑动窗口。
+    assert outcome.code == "LLM_ERROR"
+    # 失败返回原历史，由调用方决定紧急裁剪。
     assert outcome.history == history
 
 
 @pytest.mark.asyncio
-async def test_summary_timeout_falls_back() -> None:
+async def test_summary_timeout_is_failed() -> None:
     history = _history(6)
 
     async def hang(messages, info):
@@ -294,9 +376,9 @@ async def test_summary_timeout_falls_back() -> None:
     outcome = await maybe_compact(
         history,
         **_params(
+            _plan(),
             model=model,
-            context_window=estimate_tokens(history) - 10,
-            config=CompactionConfig(enabled=True, notify_in_game=False, timeout_seconds=0.05),
+            config=_config(timeout_seconds=0.05),
         ),
     )
     assert outcome.status == "failed"
@@ -314,9 +396,7 @@ async def test_cancellation_propagates() -> None:
 
     model = FunctionModel(hang)
     task = asyncio.create_task(
-        maybe_compact(
-            history, **_params(model=model, context_window=estimate_tokens(history) - 10)
-        )
+        maybe_compact(history, **_params(_plan(), model=model))
     )
     await asyncio.sleep(0.05)
     task.cancel()
@@ -330,8 +410,7 @@ async def test_second_compaction_is_incremental() -> None:
     history = _history(6)
     first_model = _summary_model("SUMMARY-1")
     first = await maybe_compact(
-        history,
-        **_params(model=first_model, context_window=estimate_tokens(history) - 10),
+        history, **_params(_plan(keep_tokens=30), model=first_model)
     )
     assert first.status == "summarized"
 
@@ -342,8 +421,8 @@ async def test_second_compaction_is_incremental() -> None:
     second = await maybe_compact(
         longer,
         **_params(
+            _plan(keep_tokens=30),
             model=second_model,
-            context_window=estimate_tokens(longer) - 10,
             previous_covered_turns=first.covered_turns,
         ),
     )
@@ -526,19 +605,17 @@ async def test_repeated_compaction_keeps_absolute_boundary(tmp_path: Path) -> No
     async def compact_once(history: list[ModelMessage], text: str):
         return await maybe_compact(
             history,
+            plan=_plan(keep_tokens=30),
             model=_summary_model(text),
             model_settings=None,
             config=cfg,
-            context_window=estimate_tokens(history) - 5,  # 略超预算
-            output_reserve=0,
-            instructions="",
-            max_history_turns=1,
             conversation_id=conv,
         )
 
     first = await compact_once(store.load(player, conv), "S1")
     assert first.status == "summarized"
-    assert first.kept_messages == 2
+    # 尾部从 turn1 的回答开始：harness 按内容 token 取最短后缀，不强制对齐轮次。
+    assert first.kept_messages == 3
     store.append_summary(
         player,
         conv,
@@ -566,7 +643,7 @@ async def test_repeated_compaction_keeps_absolute_boundary(tmp_path: Path) -> No
 
     second = await compact_once(loaded, "S2")
     assert second.status == "summarized"
-    assert second.kept_messages == 2
+    assert second.kept_messages == 3
     store.append_summary(
         player,
         conv,
@@ -580,8 +657,8 @@ async def test_repeated_compaction_keeps_absolute_boundary(tmp_path: Path) -> No
     )
 
     final = store.load(player, conv)
-    # 落盘 turn 流共 10 条，绝对边界 = 10 - 2 = 8，尾部只剩 turn4。
-    assert len(final) == 1 + 2
+    # 落盘 turn 流共 10 条，绝对边界 = 10 - 3 = 7，尾部为 turn3 的回答 + turn4。
+    assert len(final) == 1 + 3
     assert isinstance(final[0], ModelRequest)
     assert isinstance(final[0].parts[0], CompactionPart)
     assert _user_texts(final) == ["user-4"]
