@@ -185,16 +185,37 @@ async def test_workspace_module_version_overrides_compat(
         mode="dev",
     )
 
+    runtime_payload = Path(runtime.export_dir) / "payload"
+    runtime_behavior = (
+        runtime_payload
+        / "behavior_packs"
+        / _meta(runtime)["pack_name"]
+        / "manifest.json"
+    )
+    runtime_resource = (
+        runtime_payload
+        / "resource_packs"
+        / _meta(runtime)["pack_name"]
+        / "manifest.json"
+    )
     runtime_manifest = json.loads(
-        (
-            Path(runtime.export_dir)
-            / "payload"
-            / _meta(runtime)["pack_name"]
-            / "manifest.json"
-        ).read_text(encoding="utf-8")
+        runtime_behavior.read_text(encoding="utf-8")
+    )
+    runtime_resource_manifest = json.loads(
+        runtime_resource.read_text(encoding="utf-8")
     )
     assert runtime_manifest["dependencies"] == [
-        {"module_name": "@minecraft/server", "version": "2.9.1"}
+        {"module_name": "@minecraft/server", "version": "2.9.1"},
+        {
+            "uuid": runtime_resource_manifest["header"]["uuid"],
+            "version": runtime_resource_manifest["header"]["version"],
+        },
+    ]
+    assert runtime_resource_manifest["dependencies"] == [
+        {
+            "uuid": runtime_manifest["header"]["uuid"],
+            "version": runtime_manifest["header"]["version"],
+        }
     ]
 
     project = _project_root(dev)
@@ -210,6 +231,24 @@ async def test_workspace_module_version_overrides_compat(
             / "manifest.json"
         ).read_text(encoding="utf-8")
     )
+    resource_manifest = json.loads(
+        (
+            project
+            / "resource_packs"
+            / _meta(dev)["pack_name"]
+            / "manifest.json"
+        ).read_text(encoding="utf-8")
+    )
     assert behavior_manifest["dependencies"] == [
-        {"module_name": "@minecraft/server", "version": "2.9.1"}
+        {"module_name": "@minecraft/server", "version": "2.9.1"},
+        {
+            "uuid": resource_manifest["header"]["uuid"],
+            "version": resource_manifest["header"]["version"],
+        },
+    ]
+    assert resource_manifest["dependencies"] == [
+        {
+            "uuid": behavior_manifest["header"]["uuid"],
+            "version": behavior_manifest["header"]["version"],
+        }
     ]

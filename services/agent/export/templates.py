@@ -20,7 +20,11 @@ from services.agent.export.models import ExportErrorCode
 
 PLACEHOLDER = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
 
-RUNTIME_FILES: tuple[str, ...] = ("manifest.json.tmpl", "pack_icon.png")
+RUNTIME_FILES: tuple[str, ...] = (
+    "behavior_packs/manifest.json.tmpl",
+    "resource_packs/manifest.json.tmpl",
+    "pack_icon.png",
+)
 DEV_FILES: tuple[str, ...] = (
     "package.json.tmpl",
     "tsconfig.json",

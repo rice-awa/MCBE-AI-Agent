@@ -51,10 +51,10 @@ async def test_runtime_export_has_loadable_behavior_pack(
     assert meta["pack_name"].startswith("mcbe-ai-export-")
     assert meta["compile"]["status"] == "ok"
     assert meta["compile"]["hash"] == outcome.compile_hash
-    assert meta["file_count"] == outcome.file_count == 3
+    assert meta["file_count"] == outcome.file_count == 5
     assert meta["bytes"] == outcome.bytes
 
-    pack_root = export_dir / "payload" / meta["pack_name"]
+    pack_root = export_dir / "payload" / "behavior_packs" / meta["pack_name"]
     script = pack_root / "scripts" / "main.js"
     assert script.is_file()
     assert meta["compile"]["bytes"] == script.stat().st_size
@@ -80,10 +80,35 @@ async def test_runtime_export_has_loadable_behavior_pack(
     assert is_v4_uuid(module["uuid"])
     assert module["uuid"] != manifest["header"]["uuid"]
     assert (pack_root / module["entry"]).is_file()
-    assert manifest["dependencies"] == [
-        {"module_name": "@minecraft/server", "version": "2.8.0"}
-    ]
     assert "capabilities" not in manifest
+
+    # 资源包与行为包互指依赖：BP 依赖 RP，RP 也依赖 BP。
+    resource_root = (
+        export_dir / "payload" / "resource_packs" / meta["pack_name"]
+    )
+    resource_manifest = json.loads(
+        (resource_root / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert resource_manifest["header"]["min_engine_version"] == [1, 26, 30]
+    assert is_v4_uuid(resource_manifest["header"]["uuid"])
+    assert resource_manifest["header"]["uuid"] != manifest["header"]["uuid"]
+    [resource_module] = resource_manifest["modules"]
+    assert resource_module["type"] == "resources"
+    assert resource_module["uuid"] != resource_manifest["header"]["uuid"]
+
+    assert resource_manifest["dependencies"] == [
+        {
+            "uuid": manifest["header"]["uuid"],
+            "version": manifest["header"]["version"],
+        }
+    ]
+    assert manifest["dependencies"] == [
+        {"module_name": "@minecraft/server", "version": "2.8.0"},
+        {
+            "uuid": resource_manifest["header"]["uuid"],
+            "version": resource_manifest["header"]["version"],
+        },
+    ]
 
 
 @pytest.mark.asyncio
@@ -99,6 +124,7 @@ async def test_each_export_gets_fresh_uuids(make_exporter) -> None:
             (
                 Path(outcome.export_dir)
                 / "payload"
+                / "behavior_packs"
                 / _meta(Path(outcome.export_dir))["pack_name"]
                 / "manifest.json"
             ).read_text(encoding="utf-8")
@@ -121,6 +147,7 @@ async def test_script_eval_is_opt_in(make_exporter) -> None:
         (
             export_dir
             / "payload"
+            / "behavior_packs"
             / _meta(export_dir)["pack_name"]
             / "manifest.json"
         ).read_text(encoding="utf-8")
@@ -135,9 +162,13 @@ async def test_pack_icon_can_be_omitted(make_exporter) -> None:
     outcome = await _export(exporter)
 
     export_dir = Path(outcome.export_dir)
-    pack_root = export_dir / "payload" / _meta(export_dir)["pack_name"]
-    assert not (pack_root / "pack_icon.png").exists()
-    assert outcome.file_count == 2
+    resource_root = (
+        export_dir / "payload" / "resource_packs"
+        / _meta(export_dir)["pack_name"]
+    )
+    assert not (resource_root / "pack_icon.png").exists()
+    # BP/RP 各一个 manifest，加上行为包的 main.js。
+    assert outcome.file_count == 3
 
 
 @pytest.mark.asyncio
@@ -156,6 +187,7 @@ async def test_name_and_description_reach_the_manifest(make_exporter) -> None:
         (
             export_dir
             / "payload"
+            / "behavior_packs"
             / _meta(export_dir)["pack_name"]
             / "manifest.json"
         ).read_text(encoding="utf-8")
@@ -177,7 +209,7 @@ async def test_blank_name_and_description_use_defaults(make_exporter) -> None:
     export_dir = Path(outcome.export_dir)
     meta = _meta(export_dir)
     manifest = json.loads(
-        (export_dir / "payload" / meta["pack_name"] / "manifest.json").read_text(
+        (export_dir / "payload" / "behavior_packs" / meta["pack_name"] / "manifest.json").read_text(
             encoding="utf-8"
         )
     )
@@ -206,3 +238,49 @@ async def test_overlong_name_or_description_is_rejected(make_exporter) -> None:
     assert "200" in too_long_description.message
 
     assert list(exporter.output_root.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_server_ui_import_becomes_a_module_dependency(
+    make_exporter, workspace_root: Path
+) -> None:
+    (workspace_root / "src" / "main.ts").write_text(
+        'import { world } from "@minecraft/server";\n'
+        'import { ActionFormData } from "@minecraft/server-ui";\n\n'
+        "export function main(): void {\n"
+        '  new ActionFormData().title("hi").show(world.getAllPlayers()[0]);\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    exporter = make_exporter()
+
+    outcome = await _export(exporter)
+
+    assert outcome.ok is True
+    export_dir = Path(outcome.export_dir)
+    pack_root = (
+        export_dir / "payload" / "behavior_packs" / _meta(export_dir)["pack_name"]
+    )
+    manifest = json.loads(
+        (pack_root / "manifest.json").read_text(encoding="utf-8")
+    )
+    modules = {
+        item["module_name"]: item["version"]
+        for item in manifest["dependencies"]
+        if "module_name" in item
+    }
+    assert modules == {
+        "@minecraft/server": "2.8.0",
+        "@minecraft/server-ui": "2.1.0",
+    }
+    # 资源包同样只依赖行为包，不带脚本模块依赖。
+    resource_manifest = json.loads(
+        (
+            export_dir
+            / "payload"
+            / "resource_packs"
+            / _meta(export_dir)["pack_name"]
+            / "manifest.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert "module_name" not in json.dumps(resource_manifest)

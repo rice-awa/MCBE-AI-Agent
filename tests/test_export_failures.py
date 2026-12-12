@@ -198,7 +198,7 @@ async def test_invalid_manifest_removes_staging(
     make_exporter, templates_copy: Path
 ) -> None:
     manifest_template = (
-        templates_copy / "runtime" / "manifest.json.tmpl"
+        templates_copy / "runtime" / "behavior_packs" / "manifest.json.tmpl"
     )
     text = manifest_template.read_text(encoding="utf-8")
     manifest_template.write_text(

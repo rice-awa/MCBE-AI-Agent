@@ -4,6 +4,9 @@
 与双包骨架全部来自仓库内的 ``config/templates/addon/dev/``。工作区源文件按入口
 所在目录的相对路径拷进 ``scripts/``，入口文件固定改名为 ``scripts/main.ts``，
 相对 import 因此在导出工程里仍然成立。
+
+``behavior_packs/<pack_name>/`` 与 ``resource_packs/<pack_name>/`` 的 manifest
+互相声明依赖，导入后两包一起生效；两者都使用与纯使用模式相同的 PACK_VERSION。
 """
 
 from __future__ import annotations
@@ -13,12 +16,15 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from services.agent.export.models import ExportErrorCode
-from services.agent.export.runtime_pack import PACK_VERSION, validate_pack_manifest
+from services.agent.export.runtime_pack import (
+    BEHAVIOR_DIR,
+    RESOURCE_DIR,
+    build_pack_pair,
+)
 from services.agent.export.templates import (
     DEFAULT_DEV_DESCRIPTION,
     AddonTemplates,
     ExportTemplateError,
-    new_uuid,
 )
 
 SCRIPT_ENTRY = "scripts/main.ts"
@@ -171,56 +177,26 @@ def build_dev_project(
         encoding="utf-8",
     )
 
-    common_values = {
-        "PACK_NAME": pack_name,
-        "PACK_TITLE": display_name or pack_name,
-        "PACK_DESCRIPTION": description or DEFAULT_DEV_DESCRIPTION,
-        "MODULE_NAME": pack_name,
-        "VERSION": json.dumps(list(PACK_VERSION)),
-        "MIN_ENGINE": json.dumps(list(templates.min_engine_version)),
-        "DEPENDENCIES": json.dumps(
-            templates.dependencies(modules, versions), ensure_ascii=False
-        ),
-    }
-    behavior_root = project_root / "behavior_packs" / pack_name
-    behavior_uuid = new_uuid()
-    behavior_manifest = templates.rendered_json(
-        "dev/behavior_packs/manifest.json.tmpl",
-        {
-            **common_values,
-            "UUID": behavior_uuid,
-            "MODULE_UUID": new_uuid(),
-        },
-    )
-    _write_json(behavior_root / "manifest.json", behavior_manifest)
-    validate_pack_manifest(
-        behavior_manifest,
-        behavior_root,
+    behavior_uuid = build_pack_pair(
+        project_root,
+        templates,
+        pack_name=pack_name,
+        display_name=display_name or pack_name,
+        description=description or DEFAULT_DEV_DESCRIPTION,
+        modules=modules,
+        versions=versions,
+        behavior_files="dev/behavior_packs",
+        resource_template="dev/resource_packs/manifest.json.tmpl",
+        script_eval=False,
+        # scripts/main.js 由用户本地构建产出，此刻还不存在。
         require_entry=False,
     )
-
-    resource_root = project_root / "resource_packs" / pack_name
-    resource_manifest = templates.rendered_json(
-        "dev/resource_packs/manifest.json.tmpl",
-        {
-            "PACK_NAME": pack_name,
-            "PACK_TITLE": common_values["PACK_TITLE"],
-            "PACK_DESCRIPTION": common_values["PACK_DESCRIPTION"],
-            "MODULE_NAME": pack_name,
-            "VERSION": common_values["VERSION"],
-            "MIN_ENGINE": common_values["MIN_ENGINE"],
-            "RESOURCE_UUID": new_uuid(),
-            "RESOURCE_MODULE_UUID": new_uuid(),
-        },
-    )
-    _write_json(resource_root / "manifest.json", resource_manifest)
     if include_pack_icon:
-        templates.copy_asset(
-            "dev/pack_icon.png", behavior_root / "pack_icon.png"
-        )
-        templates.copy_asset(
-            "dev/pack_icon.png", resource_root / "pack_icon.png"
-        )
+        for relative in (
+            Path(BEHAVIOR_DIR) / pack_name / "pack_icon.png",
+            Path(RESOURCE_DIR) / pack_name / "pack_icon.png",
+        ):
+            templates.copy_asset("dev/pack_icon.png", project_root / relative)
     return behavior_uuid
 
 

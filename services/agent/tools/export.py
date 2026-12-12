@@ -35,10 +35,12 @@ async def export_workspace(
     （入口与相关 ``.ts``），再根据代码的真实功能生成 ``name`` 与 ``description``。
 
     Args:
-        mode: ``runtime``（默认）产出可直接放进 ``behavior_packs`` 的编译包；
-            ``dev`` 产出可继续本地开发的 ts-starter 工程（含 package.json /
-            tsconfig.json / 双包骨架与源码）。``dev`` 在 host 未安装 esbuild 时
-            仍会成功，但 ``warnings`` 会说明未做编译校验。
+        mode: ``runtime``（默认）产出可直接放进 ``behavior_packs`` 与
+            ``resource_packs`` 的编译包（两个包互相依赖，一起生效）；工作区可用
+            ``@minecraft/server`` 与 ``@minecraft/server-ui`` 写 UI。``dev`` 产出
+            可继续本地开发的 ts-starter 工程（含 package.json / tsconfig.json /
+            双包骨架与源码）。``dev`` 在 host 未安装 esbuild 时仍会成功，但
+            ``warnings`` 会说明未做编译校验。
         name: 导出包的显示名。应基于工作区代码的真实功能，简洁具体；不要用
             “My Addon”“导出包”这类泛化名称。建议不超过 48 字符，留空则使用
             默认包名。

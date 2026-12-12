@@ -229,3 +229,39 @@ def test_info_shows_enabled_export(
     assert "保留 2 份" in result.output
     assert "/opt/esbuild/bin/esbuild" in result.output
     assert "导出工具: export_workspace" in result.output
+
+
+def test_compat_matches_product_addon_engine_baseline() -> None:
+    """导出模板与产品 addon 必须声明同一个引擎基线和模块版本。"""
+
+    compat = json.loads(
+        (TEMPLATES / "compat.json").read_text(encoding="utf-8")
+    )
+    addon_dir = ROOT / "MCBE-AI-Agent-addon"
+    behavior = json.loads(
+        (
+            addon_dir
+            / "behavior_packs"
+            / "MCBE-AI-Agent"
+            / "manifest.json"
+        ).read_text(encoding="utf-8")
+    )
+    package = json.loads(
+        (addon_dir / "package.json").read_text(encoding="utf-8")
+    )
+
+    assert compat["min_engine_version"] == behavior["header"]["min_engine_version"]
+
+    product_modules = {
+        item["module_name"]: item["version"]
+        for item in behavior["dependencies"]
+        if "module_name" in item
+    }
+    export_modules = compat["minecraft_modules"]
+    for name, version in product_modules.items():
+        assert export_modules.get(name) == version, name
+
+    # stable 模块的 npm 版本与 manifest 模块版本一致；gametest 走 preview
+    # 版本号（1.0.0-beta.1.26.20-preview.28），两套体系不同，只比 manifest。
+    for name in ("@minecraft/server", "@minecraft/server-ui"):
+        assert package["dependencies"].get(name) == product_modules[name], name

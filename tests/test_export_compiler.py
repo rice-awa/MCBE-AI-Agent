@@ -96,6 +96,7 @@ async def test_runtime_export_ships_the_cached_compile_artifact(
     exported = (
         Path(outcome.export_dir)
         / "payload"
+        / "behavior_packs"
         / meta["pack_name"]
         / "scripts"
         / "main.js"

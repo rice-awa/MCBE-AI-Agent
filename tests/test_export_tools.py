@@ -174,7 +174,7 @@ async def test_admin_export_returns_structured_tool_result(
     assert result["status"] == "exported"
     assert result["mode"] == "runtime"
     assert result["reason"] == ""
-    assert result["file_count"] == 3
+    assert result["file_count"] == 5
     assert result["bytes"] > 0
     assert result["compile_hash"]
     assert result["warnings"] == []
@@ -206,6 +206,7 @@ async def test_tool_passes_name_and_description_to_manifest(
         (
             Path(str(result["export_dir"]))
             / "payload"
+            / "behavior_packs"
             / json.loads(
                 (
                     Path(str(result["export_dir"])) / "export_meta.json"

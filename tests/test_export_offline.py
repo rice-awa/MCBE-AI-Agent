@@ -51,6 +51,7 @@ async def test_runtime_export_needs_no_network(
     assert (
         Path(outcome.export_dir)
         / "payload"
+        / "behavior_packs"
         / meta["pack_name"]
         / "manifest.json"
     ).is_file()
