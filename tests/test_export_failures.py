@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import errno
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
+from services.agent.export import service as export_service
+from services.agent.export.compiler import compile_workspace
 from services.agent.export.models import ExportErrorCode
 from services.agent.export.service import (
     ExportConfigurationError,
     WorkspaceExporter,
 )
+from services.agent.workspace_lock import WorkspaceLock
 
 
 async def _export(exporter: WorkspaceExporter):
@@ -89,6 +93,39 @@ async def test_size_limit_removes_staged_payload(make_exporter) -> None:
     _assert_no_partial_output(exporter)
 
 
+@pytest.mark.asyncio
+async def test_size_limit_removes_fresh_compile_cache(
+    make_exporter, workspace_root: Path
+) -> None:
+    exporter = make_exporter(max_export_bytes=1)
+
+    outcome = await _export(exporter)
+
+    assert outcome.reason is ExportErrorCode.SIZE_EXCEEDED
+    build = workspace_root / "build"
+    assert not build.exists() or list(build.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_size_limit_keeps_existing_compile_cache(
+    make_exporter, workspace_root: Path, fake_esbuild: str
+) -> None:
+    artifact = await compile_workspace(
+        workspace_root,
+        "src/main.ts",
+        esbuild_path=fake_esbuild,
+        timeout_seconds=5,
+    )
+    exporter = make_exporter(max_export_bytes=1)
+
+    outcome = await _export(exporter)
+
+    assert outcome.reason is ExportErrorCode.SIZE_EXCEEDED
+    assert (
+        workspace_root / "build" / artifact.compile_hash / "main.js"
+    ).is_file()
+
+
 def test_incomplete_templates_fail_before_serving(
     make_exporter, templates_copy: Path
 ) -> None:
@@ -115,3 +152,78 @@ async def test_missing_entry_is_rejected_without_touching_output(
     assert outcome.reason is ExportErrorCode.INVALID_PARAMS
     # 参数错误在 ensure_output_root 之前返回，连产物根目录都不创建。
     assert not exporter.output_root.exists()
+
+
+@pytest.mark.asyncio
+async def test_dest_exists_keeps_the_existing_directory(
+    make_exporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exporter = make_exporter()
+    exporter.ensure_output_root()
+    fixed = "20260101-000000-abcd"
+    monkeypatch.setattr(
+        WorkspaceExporter, "_new_export_id", lambda self: fixed
+    )
+    existing = exporter.output_root / fixed
+    existing.mkdir()
+
+    outcome = await _export(exporter)
+
+    assert outcome.reason is ExportErrorCode.DEST_EXISTS
+    assert existing.is_dir()
+    assert list(exporter.output_root.glob(".tmp-*")) == []
+
+
+@pytest.mark.asyncio
+async def test_disk_full_removes_staging(
+    make_exporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exporter = make_exporter()
+
+    def _raise_enospc(*args: object, **kwargs: object) -> str:
+        raise OSError(errno.ENOSPC, "no space left on device")
+
+    monkeypatch.setattr(
+        export_service, "build_runtime_payload", _raise_enospc
+    )
+
+    outcome = await _export(exporter)
+
+    assert outcome.reason is ExportErrorCode.DISK_FULL
+    _assert_no_partial_output(exporter)
+
+
+@pytest.mark.asyncio
+async def test_invalid_manifest_removes_staging(
+    make_exporter, templates_copy: Path
+) -> None:
+    manifest_template = (
+        templates_copy / "runtime" / "manifest.json.tmpl"
+    )
+    text = manifest_template.read_text(encoding="utf-8")
+    manifest_template.write_text(
+        text.replace('    "uuid": "{{UUID}}",\n', ""),
+        encoding="utf-8",
+    )
+    exporter = make_exporter(template_dir=templates_copy)
+
+    outcome = await _export(exporter)
+
+    assert outcome.reason is ExportErrorCode.MANIFEST_INVALID
+    _assert_no_partial_output(exporter)
+
+
+@pytest.mark.asyncio
+async def test_busy_when_lock_is_held_by_another_player(
+    make_exporter,
+) -> None:
+    lock = WorkspaceLock(300)
+    await lock.acquire("Other")
+    exporter = make_exporter(lock=lock)
+    try:
+        outcome = await _export(exporter)
+    finally:
+        await lock.release("Other")
+
+    assert outcome.reason is ExportErrorCode.BUSY
+    _assert_no_partial_output(exporter)

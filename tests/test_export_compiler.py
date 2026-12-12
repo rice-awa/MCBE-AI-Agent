@@ -1,8 +1,9 @@
-"""编译缓存与「导出和运行时共用同一产物」的断言。
+"""编译缓存与导出复用缓存的断言。
 
-运行时链路与导出都调用 ``services.agent.export.compiler.compile_workspace``，
-产物固定落在 ``<workspace>/build/<compile_hash>/main.js``；导出的 ``main.js``
-必须与它字节相同，第二次导出命中缓存、不再启动 esbuild。
+导出调用 ``services.agent.export.compiler.compile_workspace``，产物固定落在
+``<workspace>/build/<compile_hash>/main.js``；导出的 ``main.js`` 必须与它字节
+相同，第二次导出命中缓存、不再启动 esbuild。运行时 ``eval_execute`` 直接执行
+JS，不经过这份编译缓存。
 """
 
 from __future__ import annotations
@@ -50,7 +51,10 @@ async def test_compile_workspace_reuses_cached_artifact(
     assert second.compile_hash == first.compile_hash
     assert len(first.compile_hash) == 16
     assert first.compile_hash == hashlib.sha256(first.js).hexdigest()[:16]
-    assert len(_calls(esbuild_log)) == 1
+    calls = _calls(esbuild_log)
+    assert len(calls) == 1
+    # 入口以工作区相对路径传给 esbuild，产物里的路径注释不会泄露主机路径。
+    assert calls[0]["argv"][0] == "src/main.ts"
 
     cached = workspace_root / "build" / first.compile_hash / "main.js"
     assert cached.read_bytes() == first.js

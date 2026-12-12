@@ -2,7 +2,8 @@
 
 目录结构固定为 ``payload/<pack_name>/{manifest.json,pack_icon.png,scripts/main.js}``。
 manifest 由内置模板渲染，每次导出生成两个独立的 v4 uuid（header 与 script module），
-``min_engine_version`` 与 ``@minecraft/*`` 版本来自模板目录的 ``compat.json``。
+``min_engine_version`` 来自模板目录的 ``compat.json``；``@minecraft/*`` 版本优先取
+工作区声明（``package.json`` / ``node_modules``），否则回落到 ``compat.json``。
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from pathlib import Path
 
 from services.agent.export.models import ExportErrorCode
 from services.agent.export.templates import (
+    DEFAULT_RUNTIME_DESCRIPTION,
     AddonTemplates,
     ExportTemplateError,
     is_v4_uuid,
@@ -103,19 +105,24 @@ def _manifest_values(
     templates: AddonTemplates,
     *,
     pack_name: str,
+    display_name: str,
+    description: str,
     uuid: str,
     module_uuid: str,
     modules: Iterable[str],
+    versions: Mapping[str, str] | None,
 ) -> dict[str, object]:
     return {
         "PACK_NAME": pack_name,
+        "PACK_TITLE": display_name,
+        "PACK_DESCRIPTION": description,
         "UUID": uuid,
         "MODULE_UUID": module_uuid,
         "MODULE_NAME": pack_name,
         "VERSION": json.dumps(list(PACK_VERSION)),
         "MIN_ENGINE": json.dumps(list(templates.min_engine_version)),
         "DEPENDENCIES": json.dumps(
-            templates.dependencies(modules), ensure_ascii=False
+            templates.dependencies(modules, versions), ensure_ascii=False
         ),
     }
 
@@ -129,8 +136,15 @@ def build_runtime_payload(
     modules: Iterable[str] = (),
     script_eval: bool = False,
     include_pack_icon: bool = True,
+    display_name: str | None = None,
+    description: str | None = None,
+    versions: Mapping[str, str] | None = None,
 ) -> str:
-    """组装纯使用模式产物，返回 header uuid。"""
+    """组装纯使用模式产物，返回 header uuid。
+
+    ``display_name`` / ``description`` 只影响 manifest 的展示字段；目录名与
+    模块名仍用 ``pack_name``。``versions`` 是工作区声明的模块版本覆盖表。
+    """
 
     pack_root = payload_root / pack_name
     scripts = pack_root / "scripts"
@@ -141,9 +155,12 @@ def build_runtime_payload(
     values = _manifest_values(
         templates,
         pack_name=pack_name,
+        display_name=display_name or pack_name,
+        description=description or DEFAULT_RUNTIME_DESCRIPTION,
         uuid=header_uuid,
         module_uuid=new_uuid(),
         modules=modules,
+        versions=versions,
     )
     manifest = templates.rendered_json("runtime/manifest.json.tmpl", values)
     if script_eval:

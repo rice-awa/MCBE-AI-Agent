@@ -13,7 +13,7 @@ from services.agent.export.templates import is_v4_uuid
 
 
 async def _export(
-    exporter: WorkspaceExporter, mode: str = "runtime"
+    exporter: WorkspaceExporter, mode: str = "runtime", **kwargs: object
 ):
     exporter.ensure_output_root()
     return await exporter.export(
@@ -21,6 +21,7 @@ async def _export(
         player_name="Admin",
         is_admin=True,
         mode=mode,
+        **kwargs,
     )
 
 
@@ -64,6 +65,10 @@ async def test_runtime_export_has_loadable_behavior_pack(
     )
     assert manifest["format_version"] == 2
     assert manifest["header"]["name"] == meta["pack_name"]
+    assert (
+        manifest["header"]["description"]
+        == "Exported from MCBE AI Agent workspace"
+    )
     assert manifest["header"]["version"] == [1, 0, 0]
     assert manifest["header"]["min_engine_version"] == [1, 26, 30]
     assert is_v4_uuid(manifest["header"]["uuid"])
@@ -133,3 +138,71 @@ async def test_pack_icon_can_be_omitted(make_exporter) -> None:
     pack_root = export_dir / "payload" / _meta(export_dir)["pack_name"]
     assert not (pack_root / "pack_icon.png").exists()
     assert outcome.file_count == 2
+
+
+@pytest.mark.asyncio
+async def test_name_and_description_reach_the_manifest(make_exporter) -> None:
+    exporter = make_exporter()
+
+    outcome = await _export(
+        exporter,
+        name="  Clock   Tower\nController  ",
+        description="Adds a\tcommand-driven clock tower.",
+    )
+
+    assert outcome.ok is True
+    export_dir = Path(outcome.export_dir)
+    manifest = json.loads(
+        (
+            export_dir
+            / "payload"
+            / _meta(export_dir)["pack_name"]
+            / "manifest.json"
+        ).read_text(encoding="utf-8")
+    )
+    # 换行 / 制表折叠为空格，连续空白压缩。
+    assert manifest["header"]["name"] == "Clock Tower Controller"
+    assert (
+        manifest["header"]["description"]
+        == "Adds a command-driven clock tower."
+    )
+
+
+@pytest.mark.asyncio
+async def test_blank_name_and_description_use_defaults(make_exporter) -> None:
+    exporter = make_exporter()
+
+    outcome = await _export(exporter, name="   ", description="\n\t ")
+
+    export_dir = Path(outcome.export_dir)
+    meta = _meta(export_dir)
+    manifest = json.loads(
+        (export_dir / "payload" / meta["pack_name"] / "manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert manifest["header"]["name"] == meta["pack_name"]
+    assert (
+        manifest["header"]["description"]
+        == "Exported from MCBE AI Agent workspace"
+    )
+
+
+@pytest.mark.asyncio
+async def test_overlong_name_or_description_is_rejected(make_exporter) -> None:
+    exporter = make_exporter()
+    exporter.ensure_output_root()
+
+    too_long_name = await _export(exporter, name="x" * 49)
+    assert too_long_name.status == "rejected"
+    assert too_long_name.reason == "INVALID_PARAMS"
+    assert "48" in too_long_name.message
+
+    too_long_description = await _export(
+        exporter, description="x" * 201
+    )
+    assert too_long_description.status == "rejected"
+    assert too_long_description.reason == "INVALID_PARAMS"
+    assert "200" in too_long_description.message
+
+    assert list(exporter.output_root.iterdir()) == []

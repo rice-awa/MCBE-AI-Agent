@@ -97,10 +97,17 @@ async def test_tool_reports_disabled_without_a_service() -> None:
 
 
 @pytest.mark.asyncio
-async def test_non_admin_is_rejected_without_output_or_source_leak(
-    make_exporter, tmp_path: Path
+async def test_non_admin_is_rejected_before_the_service(
+    make_exporter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     exporter = make_exporter()
+    calls: list[object] = []
+
+    async def _record(**kwargs: object):
+        calls.append(kwargs)
+        raise AssertionError("非管理员不应调用导出 service")
+
+    monkeypatch.setattr(exporter, "export", _record)
 
     result = await export_workspace(_deps(exporter, admin=False))
 
@@ -108,8 +115,25 @@ async def test_non_admin_is_rejected_without_output_or_source_leak(
     assert result["status"] == "rejected"
     assert result["reason"] == "NOT_ADMIN"
     assert result["export_dir"] == ""
+    assert calls == []
     assert not exporter.output_root.exists()
+    assert not (tmp_path / "export_audit.jsonl").exists()
 
+
+@pytest.mark.asyncio
+async def test_service_audits_non_admin_direct_calls(
+    make_exporter, tmp_path: Path
+) -> None:
+    exporter = make_exporter()
+
+    outcome = await exporter.export(
+        connection_id=uuid4(),
+        player_name="Bob",
+        is_admin=False,
+        mode="runtime",
+    )
+
+    assert outcome.reason == "NOT_ADMIN"
     [line] = (
         (tmp_path / "export_audit.jsonl")
         .read_text(encoding="utf-8")
@@ -162,3 +186,36 @@ async def test_admin_export_returns_structured_tool_result(
     )
     assert audit["ok"] is True
     assert audit["compile_hash"] == result["compile_hash"]
+
+
+@pytest.mark.asyncio
+async def test_tool_passes_name_and_description_to_manifest(
+    make_exporter,
+) -> None:
+    exporter = make_exporter()
+    exporter.ensure_output_root()
+
+    result = await export_workspace(
+        _deps(exporter, admin=True),
+        name="Clock Tower Controller",
+        description="Adds a command-driven clock tower.",
+    )
+
+    assert result["ok"] is True
+    manifest = json.loads(
+        (
+            Path(str(result["export_dir"]))
+            / "payload"
+            / json.loads(
+                (
+                    Path(str(result["export_dir"])) / "export_meta.json"
+                ).read_text(encoding="utf-8")
+            )["pack_name"]
+            / "manifest.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert manifest["header"]["name"] == "Clock Tower Controller"
+    assert (
+        manifest["header"]["description"]
+        == "Adds a command-driven clock tower."
+    )

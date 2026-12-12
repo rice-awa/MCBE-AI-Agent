@@ -2,8 +2,10 @@
 
 编译是导出的输入而不是新的运行时依赖：找不到 esbuild 时只有 TS 导出的
 ``runtime`` 模式失败（``ESBUILD_MISSING``），JS 执行与其他功能完全不受影响。
-成功产物落在 ``<workspace>/build/<compile_hash>/main.js``，导出与运行时共用同一份
-字节；同一份源码再次导出直接复用缓存，不再调用 esbuild。
+成功产物落在 ``<workspace>/build/<compile_hash>/main.js``；同一工作区的
+``runtime`` / ``dev`` 导出复用这份缓存，第二次导出不再调用 esbuild。运行时执行
+通道（``eval_execute``）直接执行 JS，不读取该缓存。编译以工作区为 cwd、入口用
+相对路径，产物里的模块注释只含工作区相对路径。
 """
 
 from __future__ import annotations
@@ -314,11 +316,11 @@ def _relative_display(root: Path, value: str) -> str:
 
 
 def _command(
-    esbuild: str, entry: Path, outfile: Path
+    esbuild: str, entry_rel: str, outfile: Path
 ) -> list[str]:
     return [
         esbuild,
-        str(entry),
+        entry_rel,
         "--bundle",
         "--format=esm",
         "--platform=neutral",
@@ -346,7 +348,6 @@ async def compile_workspace(
             ExportErrorCode.ESBUILD_MISSING,
             f"host 未找到 esbuild（{esbuild_path}），无法编译 TypeScript。",
         )
-    entry = root / entry_rel
     files = source_files(root)
     digest = source_digest(root, files)
     cached = _load_cached_by_source(root, digest)
@@ -357,7 +358,8 @@ async def compile_workspace(
         outfile = Path(tmp) / "main.js"
         try:
             process = await asyncio.create_subprocess_exec(
-                *_command(esbuild, entry, outfile),
+                *_command(esbuild, entry_rel, outfile),
+                cwd=str(root),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,

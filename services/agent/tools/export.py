@@ -26,16 +26,24 @@ def _rejected(reason: ExportErrorCode, message: str) -> dict[str, object]:
 async def export_workspace(
     ctx: RunContext[AgentDeps],
     mode: str = "runtime",
+    name: str = "",
+    description: str = "",
 ) -> dict[str, object]:
     """把当前世界工作区导出为独立 addon（仅管理员）。
 
-    输入固定是当前工作区根目录，不能指定其他路径。
+    输入固定是当前工作区根目录，不能指定其他路径。调用前先阅读工作区的实际代码
+    （入口与相关 ``.ts``），再根据代码的真实功能生成 ``name`` 与 ``description``。
 
     Args:
         mode: ``runtime``（默认）产出可直接放进 ``behavior_packs`` 的编译包；
             ``dev`` 产出可继续本地开发的 ts-starter 工程（含 package.json /
             tsconfig.json / 双包骨架与源码）。``dev`` 在 host 未安装 esbuild 时
             仍会成功，但 ``warnings`` 会说明未做编译校验。
+        name: 导出包的显示名。应基于工作区代码的真实功能，简洁具体；不要用
+            “My Addon”“导出包”这类泛化名称。建议不超过 48 字符，留空则使用
+            默认包名。
+        description: 一句话描述，同样应基于代码的真实功能。建议不超过 200
+            字符，留空则使用默认描述。
 
     结果包含 ``ok``、``status``、``reason``、``export_dir``、``file_count``、
     ``bytes``、``compile_hash`` 与 ``warnings``；编译失败时附带 ``diagnostics``。
@@ -50,6 +58,11 @@ async def export_workspace(
             message="工作区导出未启用。",
         ).as_tool_result()
 
+    if not ctx.deps.is_admin:
+        return _rejected(
+            ExportErrorCode.NOT_ADMIN, "工作区导出仅管理员可用。"
+        )
+
     normalized = mode.strip().lower() if isinstance(mode, str) else ""
     if normalized not in _MODES:
         return _rejected(
@@ -61,6 +74,8 @@ async def export_workspace(
         player_name=ctx.deps.player_name,
         is_admin=ctx.deps.is_admin,
         mode=normalized,
+        name=name,
+        description=description,
     )
     return outcome.as_tool_result()
 

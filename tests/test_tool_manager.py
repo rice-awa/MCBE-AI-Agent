@@ -97,10 +97,13 @@ def test_disabled_tools_removes_named_tools() -> None:
     assert manager.disabled_prompt_note() == (
         "本次未启用以下工具：run_command、execute_js、subscribe_js、"
         "unsubscribe_js、list_js_subscriptions、workspace_lock、"
-        "workspace_unlock、workspace_status、export_workspace。"
+        "workspace_unlock、workspace_status。"
         "不要尝试调用，也不要声称已经调用；"
         "需要它们才能回答时，直接说明这些工具未启用。"
     )
+    # 导出开关关闭是部署选择，提示词不提及，但 info / 审计仍能看到。
+    assert "export_workspace" in manager.disabled_names()
+    assert "export_workspace" not in manager.disabled_prompt_note()
 
 
 def test_enabled_tools_takes_precedence_over_disabled_tools() -> None:
@@ -190,8 +193,28 @@ def test_disabled_prompt_note_lists_every_disabled_tool() -> None:
     assert (
         "本次未启用以下工具：run_command、wiki_get_page、execute_js、"
         "subscribe_js、unsubscribe_js、list_js_subscriptions、workspace_lock、"
-        "workspace_unlock、workspace_status、export_workspace。"
+        "workspace_unlock、workspace_status。"
     ) in manager.disabled_prompt_note()
+    assert "export_workspace" in manager.disabled_names()
+    assert "export_workspace" not in manager.disabled_prompt_note()
+
+
+def test_export_note_is_listed_when_only_unselected() -> None:
+    manager = _manager(
+        enabled_tools=["wiki_search"],
+        workspace={
+            "enabled": True,
+            "export": {
+                "enabled": True,
+                "template_dir": str(
+                    ROOT / "config" / "templates" / "addon"
+                ),
+            },
+        },
+    )
+
+    assert "export_workspace" in manager.disabled_names()
+    assert "export_workspace" in manager.disabled_prompt_note()
 
 
 def test_dynamic_js_disabled_forces_tools_off_even_when_enabled_tools_lists_them() -> None:

@@ -122,10 +122,15 @@ def _validate_names(
 
 @dataclass(frozen=True, slots=True)
 class ToolManager:
-    """一次启动解析出的工具集合：按注册表顺序的启用项与禁用项。"""
+    """一次启动解析出的工具集合：按注册表顺序的启用项与禁用项。
+
+    ``hidden_note_names`` 是仅在提示词说明里隐去的禁用项；``disabled_names()``
+    仍返回它们，供 ``info`` 与审计使用。
+    """
 
     enabled: tuple[ToolSpec, ...]
     disabled: tuple[ToolSpec, ...]
+    hidden_note_names: frozenset[str] = frozenset()
 
     @classmethod
     def from_settings(cls, config: AgentConfig) -> ToolManager:
@@ -139,12 +144,16 @@ class ToolManager:
             "enabled_tools", config.enabled_tools, available
         )
         forced_disabled: set[str] = set()
+        hidden_note_names: set[str] = set()
         if not config.dynamic_js.enabled:
             forced_disabled |= _DYNAMIC_JS_TOOL_NAMES
         if not config.workspace.enabled:
             forced_disabled |= _WORKSPACE_TOOL_NAMES
         if not config.workspace.export.enabled:
             forced_disabled |= _EXPORT_TOOL_NAMES
+            # 导出开关关闭是部署选择，不是模型需要知道的能力缺口；提示词
+            # 不提及，避免诱导模型尝试一个永远不可用的工具。
+            hidden_note_names |= _EXPORT_TOOL_NAMES
         if config.enabled_tools is not None:
             if disabled_names:
                 logger.warning(
@@ -197,6 +206,7 @@ class ToolManager:
             disabled=tuple(
                 spec for spec in TOOL_REGISTRY if spec.name not in selected
             ),
+            hidden_note_names=frozenset(hidden_note_names),
         )
 
     def functions(self) -> list[ToolFunc]:
@@ -208,11 +218,16 @@ class ToolManager:
         return tuple(spec.name for spec in self.disabled)
 
     def disabled_prompt_note(self) -> str:
-        """追加到系统提示词的未启用说明；没有禁用工具时为空串。"""
+        """追加到系统提示词的未启用说明；没有需要说明的禁用工具时为空串。"""
 
-        if not self.disabled:
+        names = [
+            name
+            for name in self.disabled_names()
+            if name not in self.hidden_note_names
+        ]
+        if not names:
             return ""
-        return _DISABLED_NOTE.format(names="、".join(self.disabled_names()))
+        return _DISABLED_NOTE.format(names="、".join(names))
 
 
 __all__ = [

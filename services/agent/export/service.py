@@ -23,6 +23,7 @@ from config.logging import get_logger
 from services.agent.export.audit import append_export_audit
 from services.agent.export.compiler import (
     CompileError,
+    artifact_dir,
     compile_workspace,
     find_esbuild,
     scan_workspace_imports,
@@ -30,6 +31,7 @@ from services.agent.export.compiler import (
 )
 from services.agent.export.dev_project import build_dev_project
 from services.agent.export.models import (
+    CompileArtifact,
     CompileDiagnostic,
     ExportCompileMeta,
     ExportErrorCode,
@@ -41,9 +43,12 @@ from services.agent.export.models import (
 )
 from services.agent.export.runtime_pack import build_runtime_payload
 from services.agent.export.templates import (
+    DEFAULT_DEV_DESCRIPTION,
+    DEFAULT_RUNTIME_DESCRIPTION,
     AddonTemplates,
     ExportTemplateError,
     load_templates,
+    workspace_module_versions,
 )
 
 if TYPE_CHECKING:
@@ -56,6 +61,17 @@ logger = get_logger(__name__)
 EXPORT_ID_PATTERN = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{4}$")
 _MAX_ID_ATTEMPTS = 3
 _SUPPORTED_MODES = frozenset({"runtime", "dev"})
+MAX_DISPLAY_NAME_CHARS = 48
+MAX_DESCRIPTION_CHARS = 200
+_WHITESPACE_PATTERN = re.compile(r"[\s\x00-\x1f\x7f]+")
+
+
+def _normalize_text(value: object) -> str:
+    """把换行 / 制表 / 控制字符折叠为空格并压缩连续空白。"""
+
+    if not isinstance(value, str):
+        return ""
+    return _WHITESPACE_PATTERN.sub(" ", value).strip()
 
 
 class ExportConfigurationError(RuntimeError):
@@ -152,6 +168,8 @@ class WorkspaceExporter:
         player_name: str,
         is_admin: bool,
         mode: str = ExportMode.RUNTIME.value,
+        name: str = "",
+        description: str = "",
     ) -> ExportOutcome:
         """执行一次导出；门禁与参数错误不触碰文件系统。"""
 
@@ -182,6 +200,30 @@ class WorkspaceExporter:
                 ExportOutcome.rejected(
                     ExportErrorCode.INVALID_PARAMS,
                     "mode 只接受 runtime 或 dev。",
+                    mode=normalized,
+                ),
+            )
+        display_name = _normalize_text(name)
+        if len(display_name) > MAX_DISPLAY_NAME_CHARS:
+            return await self._audit(
+                connection_id,
+                player_name,
+                normalized,
+                ExportOutcome.rejected(
+                    ExportErrorCode.INVALID_PARAMS,
+                    f"name 最多 {MAX_DISPLAY_NAME_CHARS} 字符。",
+                    mode=normalized,
+                ),
+            )
+        display_description = _normalize_text(description)
+        if len(display_description) > MAX_DESCRIPTION_CHARS:
+            return await self._audit(
+                connection_id,
+                player_name,
+                normalized,
+                ExportOutcome.rejected(
+                    ExportErrorCode.INVALID_PARAMS,
+                    f"description 最多 {MAX_DESCRIPTION_CHARS} 字符。",
                     mode=normalized,
                 ),
             )
@@ -217,6 +259,8 @@ class WorkspaceExporter:
                 entry_rel=entry_rel,
                 mode=ExportMode(normalized),
                 player_name=player_name,
+                display_name=display_name,
+                description=display_description,
             )
         finally:
             if newly_acquired:
@@ -259,6 +303,8 @@ class WorkspaceExporter:
         entry_rel: str,
         mode: ExportMode,
         player_name: str,
+        display_name: str,
+        description: str,
     ) -> ExportOutcome:
         config = self._config
         staging: Path | None = None
@@ -297,6 +343,13 @@ class WorkspaceExporter:
             pack_name = f"{config.pack_name_prefix}-{export_id}"
             if mode is ExportMode.DEV:
                 pack_name = f"{pack_name}-dev"
+            pack_title = display_name or pack_name
+            pack_description = description or (
+                DEFAULT_RUNTIME_DESCRIPTION
+                if mode is ExportMode.RUNTIME
+                else DEFAULT_DEV_DESCRIPTION
+            )
+            versions = workspace_module_versions(self._root)
             staging = Path(
                 tempfile.mkdtemp(
                     prefix=f".tmp-{export_id}-", dir=str(self._output_root)
@@ -319,6 +372,9 @@ class WorkspaceExporter:
                     modules=scan.minecraft_modules,
                     script_eval=config.script_eval,
                     include_pack_icon=config.include_pack_icon,
+                    display_name=pack_title,
+                    description=pack_description,
+                    versions=versions,
                 )
             else:
                 header_uuid = build_dev_project(
@@ -330,10 +386,14 @@ class WorkspaceExporter:
                     source_files=source_files(self._root),
                     modules=scan.minecraft_modules,
                     include_pack_icon=config.include_pack_icon,
+                    display_name=pack_title,
+                    description=pack_description,
+                    versions=versions,
                 )
 
             file_count, byte_count = _directory_stats(payload)
             if byte_count > config.max_export_bytes:
+                self._discard_new_compile_cache(artifact)
                 raise _ExportFailure(
                     ExportErrorCode.SIZE_EXCEEDED,
                     f"导出体积 {byte_count} 字节超过上限 "
@@ -449,6 +509,17 @@ class WorkspaceExporter:
         if staging is None:
             return
         shutil.rmtree(staging, ignore_errors=True)
+
+    def _discard_new_compile_cache(
+        self, artifact: CompileArtifact | None
+    ) -> None:
+        """导出失败时清掉本次新写的编译缓存；命中既有缓存则保留。"""
+
+        if artifact is None or artifact.cached:
+            return
+        shutil.rmtree(
+            artifact_dir(self._root, artifact.compile_hash), ignore_errors=True
+        )
 
     def _prune(self) -> None:
         """只清理匹配导出 id 的旧目录，按名称保留最新 ``keep_exports`` 份。"""

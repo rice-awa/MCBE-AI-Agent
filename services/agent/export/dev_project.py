@@ -15,6 +15,7 @@ from pathlib import Path
 from services.agent.export.models import ExportErrorCode
 from services.agent.export.runtime_pack import PACK_VERSION, validate_pack_manifest
 from services.agent.export.templates import (
+    DEFAULT_DEV_DESCRIPTION,
     AddonTemplates,
     ExportTemplateError,
     new_uuid,
@@ -116,8 +117,16 @@ def build_dev_project(
     source_files: Sequence[Path],
     modules: Iterable[str] = (),
     include_pack_icon: bool = True,
+    display_name: str | None = None,
+    description: str | None = None,
+    versions: Mapping[str, str] | None = None,
 ) -> str:
-    """组装开发模式工程，返回 behavior pack 的 header uuid。"""
+    """组装开发模式工程，返回 behavior pack 的 header uuid。
+
+    ``display_name`` / ``description`` 只影响双包 manifest 的展示字段；
+    ``versions`` 是工作区声明的模块版本覆盖表，同时用于 manifest 与
+    ``package.json`` 的 dependencies。
+    """
 
     project_root = payload_root / pack_name
     entry_path = (source_root / entry_rel).resolve()
@@ -132,7 +141,7 @@ def build_dev_project(
 
     dependencies = {
         item["module_name"]: item["version"]
-        for item in templates.dependencies(modules)
+        for item in templates.dependencies(modules, versions)
     }
     package_name = _package_name(pack_name)
     package_values = {
@@ -164,11 +173,13 @@ def build_dev_project(
 
     common_values = {
         "PACK_NAME": pack_name,
+        "PACK_TITLE": display_name or pack_name,
+        "PACK_DESCRIPTION": description or DEFAULT_DEV_DESCRIPTION,
         "MODULE_NAME": pack_name,
         "VERSION": json.dumps(list(PACK_VERSION)),
         "MIN_ENGINE": json.dumps(list(templates.min_engine_version)),
         "DEPENDENCIES": json.dumps(
-            templates.dependencies(modules), ensure_ascii=False
+            templates.dependencies(modules, versions), ensure_ascii=False
         ),
     }
     behavior_root = project_root / "behavior_packs" / pack_name
@@ -193,6 +204,8 @@ def build_dev_project(
         "dev/resource_packs/manifest.json.tmpl",
         {
             "PACK_NAME": pack_name,
+            "PACK_TITLE": common_values["PACK_TITLE"],
+            "PACK_DESCRIPTION": common_values["PACK_DESCRIPTION"],
             "MODULE_NAME": pack_name,
             "VERSION": common_values["VERSION"],
             "MIN_ENGINE": common_values["MIN_ENGINE"],

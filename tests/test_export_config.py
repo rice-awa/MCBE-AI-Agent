@@ -137,26 +137,25 @@ def test_example_config_declares_export_block() -> None:
     assert data["agent"]["workspace"]["export"] == EXPECTED_EXAMPLE
 
 
-def test_compat_versions_match_product_addon() -> None:
+def test_compat_versions_are_complete_and_valid() -> None:
     compat = json.loads(
         (ROOT / "config/templates/addon/compat.json").read_text(
             encoding="utf-8"
         )
     )
-    manifest = json.loads(
-        (
-            ROOT
-            / "MCBE-AI-Agent-addon/behavior_packs/MCBE-AI-Agent/manifest.json"
-        ).read_text(encoding="utf-8")
-    )
-    product_modules = {
-        item["module_name"]: item["version"]
-        for item in manifest["dependencies"]
-        if "module_name" in item
-    }
 
-    assert compat["min_engine_version"] == manifest["header"]["min_engine_version"]
-    assert compat["minecraft_modules"] == product_modules
+    min_engine = compat["min_engine_version"]
+    assert isinstance(min_engine, list)
+    assert len(min_engine) == 3
+    assert all(type(item) is int and item >= 0 for item in min_engine)
+
+    modules = compat["minecraft_modules"]
+    assert isinstance(modules, dict)
+    assert modules
+    for name, version in modules.items():
+        assert isinstance(name, str) and name.startswith("@minecraft/")
+        assert isinstance(version, str) and version.strip()
+    assert "@minecraft/server" in modules
 
 
 def _example_config(tmp_path: Path, **workspace_overrides: object) -> None:

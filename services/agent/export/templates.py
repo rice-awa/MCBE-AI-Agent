@@ -2,7 +2,8 @@
 
 模板是仓库资产（``config/templates/addon/``），导出过程只读本地文件，不发起任何
 网络请求。``compat.json`` 是导出工具链自己的版本源：``min_engine_version`` 与
-``@minecraft/*`` 模块版本都从这里取，不写死产品 addon 的版本。
+``@minecraft/*`` 模块版本都从这里取，不写死产品 addon 的版本；工作区自己的
+``package.json`` / ``node_modules`` 声明了版本时优先使用工作区版本。
 """
 
 from __future__ import annotations
@@ -31,6 +32,15 @@ DEV_FILES: tuple[str, ...] = (
 
 #: 导出包恒有的脚本模块；工作区不 import 也要声明。
 BASE_MODULE = "@minecraft/server"
+
+#: 模型没有提供显示描述时的默认文本。
+DEFAULT_RUNTIME_DESCRIPTION = "Exported from MCBE AI Agent workspace"
+DEFAULT_DEV_DESCRIPTION = (
+    "Exported from MCBE AI Agent workspace (development project)"
+)
+
+_VERSION_PREFIX = re.compile(r"^[\s^~=<>v]+")
+_VERSION_PATTERN = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 
 
 class ExportTemplateError(Exception):
@@ -118,30 +128,89 @@ class AddonTemplates:
         shutil.copyfile(source, target)
 
     def dependencies(
-        self, modules: Iterable[str] = ()
+        self,
+        modules: Iterable[str] = (),
+        versions: Mapping[str, str] | None = None,
     ) -> list[dict[str, str]]:
         """按实际 import 的 ``@minecraft/*`` 生成 manifest dependencies。
 
-        ``@minecraft/server`` 恒有；其余模块必须已在 ``compat.json`` 声明版本，
-        否则在导出阶段明确失败，而不是写一个加载时才发现错误的包。
+        ``@minecraft/server`` 恒有；``versions`` 是工作区声明的版本覆盖表，优先于
+        ``compat.json``。两者都没有声明版本的模块在导出阶段明确失败，而不是写一个
+        加载时才发现错误的包。
         """
 
         names: list[str] = [BASE_MODULE]
         for name in modules:
             if name not in names:
                 names.append(name)
-        missing = [
-            name for name in names if name not in self.minecraft_modules
-        ]
+        effective = dict(self.minecraft_modules)
+        if versions:
+            effective.update(versions)
+        missing = [name for name in names if name not in effective]
         if missing:
             raise ExportTemplateError(
-                "config/templates/addon/compat.json 未声明以下模块版本："
+                "compat.json 与工作区均未声明以下模块版本："
                 + "、".join(missing)
             )
         return [
-            {"module_name": name, "version": self.minecraft_modules[name]}
+            {"module_name": name, "version": effective[name]}
             for name in names
         ]
+
+
+def _normalize_module_version(value: object) -> str | None:
+    """去掉 ``^`` / ``~`` / ``>=`` 等前缀；不是合法版本时返回 ``None``。"""
+
+    if not isinstance(value, str):
+        return None
+    candidate = _VERSION_PREFIX.sub("", value.strip())
+    return candidate if _VERSION_PATTERN.fullmatch(candidate) else None
+
+
+def _installed_version(path: Path) -> str | None:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    return _normalize_module_version(raw.get("version"))
+
+
+def workspace_module_versions(root: Path | str) -> dict[str, str]:
+    """解析工作区声明的 ``@minecraft/*`` 版本，已安装版本优先。
+
+    先读 ``root/package.json`` 的 ``dependencies``，再去掉 ``^`` / ``~`` / ``>=``
+    等前缀；随后用 ``root/node_modules/<module>/package.json`` 的 ``version``
+    覆盖。无法解析或非法值直接忽略，交给 ``compat.json`` 兜底。
+    """
+
+    root_path = Path(root)
+    versions: dict[str, str] = {}
+    try:
+        raw = json.loads(
+            (root_path / "package.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        raw = None
+    if isinstance(raw, dict):
+        dependencies = raw.get("dependencies")
+        if isinstance(dependencies, dict):
+            for name, value in dependencies.items():
+                if not isinstance(name, str) or not name.startswith(
+                    "@minecraft/"
+                ):
+                    continue
+                normalized = _normalize_module_version(value)
+                if normalized is not None:
+                    versions[name] = normalized
+    for name in list(versions):
+        installed = _installed_version(
+            root_path / "node_modules" / name / "package.json"
+        )
+        if installed is not None:
+            versions[name] = installed
+    return versions
 
 
 def _min_engine(value: object) -> tuple[int, int, int]:
@@ -217,6 +286,8 @@ def is_v4_uuid(value: str) -> bool:
 
 __all__ = [
     "BASE_MODULE",
+    "DEFAULT_DEV_DESCRIPTION",
+    "DEFAULT_RUNTIME_DESCRIPTION",
     "DEV_FILES",
     "RUNTIME_FILES",
     "AddonTemplates",
@@ -224,4 +295,5 @@ __all__ = [
     "is_v4_uuid",
     "load_templates",
     "new_uuid",
+    "workspace_module_versions",
 ]

@@ -11,13 +11,14 @@ import pytest
 from services.agent.export.service import WorkspaceExporter
 
 
-async def _export(exporter: WorkspaceExporter):
+async def _export(exporter: WorkspaceExporter, **kwargs: object):
     exporter.ensure_output_root()
     return await exporter.export(
         connection_id=uuid4(),
         player_name="Admin",
         is_admin=True,
         mode="dev",
+        **kwargs,
     )
 
 
@@ -88,6 +89,11 @@ async def test_dev_export_contains_buildable_project(
     )
     assert behavior_manifest["modules"][0]["type"] == "script"
     assert behavior_manifest["modules"][0]["entry"] == "scripts/main.js"
+    assert behavior_manifest["header"]["name"] == pack_name
+    assert (
+        behavior_manifest["header"]["description"]
+        == "Exported from MCBE AI Agent workspace (development project)"
+    )
     assert (
         project / "behavior_packs" / pack_name / "pack_icon.png"
     ).is_file()
@@ -98,6 +104,11 @@ async def test_dev_export_contains_buildable_project(
         ).read_text(encoding="utf-8")
     )
     assert resource_manifest["modules"][0]["type"] == "resources"
+    assert resource_manifest["header"]["name"] == pack_name
+    assert (
+        resource_manifest["header"]["description"]
+        == "Exported from MCBE AI Agent workspace (development project)"
+    )
     assert (
         project / "resource_packs" / pack_name / "pack_icon.png"
     ).is_file()
@@ -122,3 +133,83 @@ async def test_dev_export_succeeds_without_esbuild(make_exporter) -> None:
     assert meta["compile"] == {"status": "unavailable", "hash": None, "bytes": 0}
     assert meta["compile_hash"] is None
     assert (_project_root(outcome) / "scripts" / "main.ts").is_file()
+
+
+@pytest.mark.asyncio
+async def test_name_and_description_reach_both_manifests(make_exporter) -> None:
+    exporter = make_exporter()
+
+    outcome = await _export(
+        exporter,
+        name="Clock Tower Controller",
+        description="Adds a command-driven clock tower.",
+    )
+
+    pack_name = _meta(outcome)["pack_name"]
+    project = _project_root(outcome)
+    for relative in (
+        f"behavior_packs/{pack_name}/manifest.json",
+        f"resource_packs/{pack_name}/manifest.json",
+    ):
+        manifest = json.loads(
+            (project / relative).read_text(encoding="utf-8")
+        )
+        assert manifest["header"]["name"] == "Clock Tower Controller"
+        assert (
+            manifest["header"]["description"]
+            == "Adds a command-driven clock tower."
+        )
+
+
+@pytest.mark.asyncio
+async def test_workspace_module_version_overrides_compat(
+    make_exporter, workspace_root: Path
+) -> None:
+    (workspace_root / "package.json").write_text(
+        json.dumps({"dependencies": {"@minecraft/server": "^2.9.1"}}),
+        encoding="utf-8",
+    )
+    exporter = make_exporter()
+    exporter.ensure_output_root()
+
+    runtime = await exporter.export(
+        connection_id=uuid4(),
+        player_name="Admin",
+        is_admin=True,
+        mode="runtime",
+    )
+    dev = await exporter.export(
+        connection_id=uuid4(),
+        player_name="Admin",
+        is_admin=True,
+        mode="dev",
+    )
+
+    runtime_manifest = json.loads(
+        (
+            Path(runtime.export_dir)
+            / "payload"
+            / _meta(runtime)["pack_name"]
+            / "manifest.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert runtime_manifest["dependencies"] == [
+        {"module_name": "@minecraft/server", "version": "2.9.1"}
+    ]
+
+    project = _project_root(dev)
+    package = json.loads(
+        (project / "package.json").read_text(encoding="utf-8")
+    )
+    assert package["dependencies"] == {"@minecraft/server": "2.9.1"}
+    behavior_manifest = json.loads(
+        (
+            project
+            / "behavior_packs"
+            / _meta(dev)["pack_name"]
+            / "manifest.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert behavior_manifest["dependencies"] == [
+        {"module_name": "@minecraft/server", "version": "2.9.1"}
+    ]
