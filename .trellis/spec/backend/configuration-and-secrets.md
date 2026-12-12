@@ -133,8 +133,10 @@
   不校验 `template_dir`。`enabled=true` 要求 `agent.workspace.enabled=true`，否则 Settings
   校验期失败。
 - `template_dir` 默认 `config/templates/addon`，必须含 `compat.json`、`runtime/` 与 `dev/`
-  全套资产；缺失让 `serve` 在监听前退出。`compat.json` 是导出自己的版本源
-  （`min_engine_version` 与 `@minecraft/*` 版本），不读产品 addon 的 manifest。
+  全套资产；缺失让 `serve` 在监听前退出。`compat.json` 提供 `min_engine_version` 与
+  `@minecraft/*` 兜底版本；工作区 `package.json` 的 `dependencies` 声明了版本时优先使用
+  工作区版本（去掉 `^` / `~` / `>=` 等前缀），再由 `node_modules/<module>/package.json`
+  的 `version` 覆盖，非法值忽略。`min_engine_version` 始终来自 `compat.json`。
 - `output_dir` 默认 `data/exports`，产物落在
   `<output_dir>/<server_id>/<yyyymmdd-hhmmss>-<4hex>/`（`server_id` 默认 `default`）；启动时
   创建，失败即退出。`keep_exports` 只清理匹配导出 id 的旧目录，其他文件不动。
@@ -143,9 +145,22 @@
 - `compile_timeout_seconds` 默认 `30`；`max_export_bytes` 默认 8388608（payload 字节总和）；
   `include_pack_icon`、`script_eval`（仅显式为真时写 `capabilities: ["script_eval"]`）、
   `pack_name_prefix` 控制产物内容。
+- 工具可传 `name` / `description`，只影响 manifest 展示字段（目录名与 `pack_name` 不变）。
+  两者先规范化：去首尾空白，把换行 / 制表 / 控制字符折叠为空格并压缩连续空白。`name`
+  规范化后超过 48 字符、`description` 超过 200 字符返回 `INVALID_PARAMS`，不静默截断；
+  留空分别使用包名与默认描述（runtime 为 `Exported from MCBE AI Agent workspace`，dev 追加
+  `(development project)`）。`name` 与 `description` 应由模型先阅读工作区实际代码后生成，
+  避免泛化名称。
 - 失败语义固定：除 `DEST_EXISTS` 外任何失败都删除临时目录且不写 `export_meta.json`；导出全程
-  持有工作区写锁，锁被其他玩家持有时立即返回 `BUSY`。审计复用
+  持有工作区写锁，锁被其他玩家持有时立即返回 `BUSY`。`SIZE_EXCEEDED` 时若本次是新编译，
+  同时删除 `<workspace>/build/<compile_hash>/`；命中既有缓存时保留。审计复用
   `agent.dynamic_js.audit_file`，一行 `kind: "export"`，不写源码或密钥。
+- 编译缓存：`<workspace>/build/<compile_hash>/main.js` 由导出的编译步骤写入，同一工作区的
+  `runtime` / `dev` 导出复用；运行时执行通道（`eval_execute`）直接执行 JS，不读取该缓存。
+  编译以工作区为 cwd、入口用相对路径传给 esbuild，导出 JS 中的模块注释只含工作区相对路径，
+  不泄露主机绝对路径。
+  关闭导出时 `export_workspace` 不出现在系统提示词的未启用工具说明里，但 `info` 与审计仍
+  能看到它被禁用。
 
 ## 游戏内命令树与聊天触发
 

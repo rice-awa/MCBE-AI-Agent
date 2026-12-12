@@ -25,7 +25,8 @@
 
 - 产出可直接放入 `behavior_packs` 的目录结构：`manifest.json` + `scripts/`（编译后的单文件 JS 入口）+ `pack_icon.png`（可选）+ 依赖声明。
 - manifest 的 `uuid` 必须每次新生成，避免与产品 addon 或其他导出包撞。
-- `min_engine_version` 与依赖版本取自工作区编译时的实际情况，不写死产品 addon 的 2.7.0。
+- `min_engine_version` 来自导出工具链的 `compat.json`；`@minecraft/*` 版本优先取工作区 `package.json`（去掉 `^` / `~` / `>=` 等前缀），再由 `node_modules/<module>/package.json` 覆盖，缺失时回落到 `compat.json`。不写死产品 addon 的 2.7.0。
+- 工具可传 `name` / `description` 写入 manifest 展示字段：模型先阅读工作区实际代码，再生成简洁具体的名称（≤48 字符）与一句话描述（≤200 字符）；留空用默认值，超长返回 `INVALID_PARAMS`。
 - 可选是否带 `capabilities: ["script_eval"]`（只在导出产物自己需要 eval 时才有意义，默认不带）。
 
 ### R3 开发模式
@@ -34,9 +35,10 @@
 - 结构对齐 Mojang `ts-starter`，但不联网拉取，模板固定在仓库里。
 - 生成后本地 `pnpm install && pnpm build` 应能直接出包（离线校验脚本至少检查 package.json 与 tsconfig 字段齐全）。
 
-### R4 共用同一份编译产物
+### R4 复用编译缓存（运行时独立执行）
 
-- 导出前重跑一次编译校验，产物与运行时 `eval_execute` 用的是同一份编译结果，避免"能跑但导出失败"。
+- 导出前重跑一次编译校验，产物落在 `<workspace>/build/<compile_hash>/`；同一工作区的 `runtime` / `dev` 导出复用这份缓存，避免"能跑但导出失败"。
+- 运行时 `eval_execute` 直接执行 JS，不读取该缓存；不承诺"导出与运行时共用同一份编译产物"。
 - 编译失败返回结构化错误（文件、行号、列、消息），不产出半成品目录。
 
 ### R5 全离线
@@ -46,7 +48,7 @@
 ### R6 配置与降级
 
 - 新增 `agent.dynamic_js.export`（或 `agent.workspace.export`）配置块：`enabled`、模板目录、产物根目录、单次导出体积上限、保留份数。
-- 关闭时工具不出现在 Agent 工具列表，提示词不诱导模型尝试；与现有 workspace、dynamic_js 开关互不牵连。
+- 关闭时工具不出现在 Agent 工具列表，提示词不提及；与现有 workspace、dynamic_js 开关互不牵连。
 
 ### R7 失败路径
 
@@ -65,7 +67,7 @@
 
 - [ ] 纯使用模式导出的目录放入 `behavior_packs` 后结构合法（manifest 字段、模块 entry 存在、版本合法），pytest 断言通过。
 - [ ] 开发模式导出的工程字段齐全（`package.json` scripts、`tsconfig.json`、scripts 目录），并有离线校验测试。
-- [ ] 导出与运行时使用同一编译产物：编译 hash 一致，测试中断言。
+- [ ] 导出复用编译缓存：同一工作区 runtime / dev 的编译 hash 一致，第二次导出不再调用 esbuild；运行时执行通道不读取该缓存。
 - [ ] 编译失败时返回结构化错误，且不留下导出目录。
 - [ ] 导出全流程无网络请求（测试里用 monkeypatch 断网断言）。
 - [ ] 非管理员调用被 Host 侧拒绝，且不产生协议请求。

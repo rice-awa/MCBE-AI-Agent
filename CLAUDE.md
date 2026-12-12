@@ -95,8 +95,10 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   `unsubscribe_js` / `list_js_subscriptions`，默认关闭的世界级工作区写锁工具
   `workspace_lock` / `workspace_unlock` / `workspace_status`，以及默认关闭的管理员工作区
   导出工具 `export_workspace`（`runtime` 产出可直接放入 `behavior_packs` 的编译包，`dev`
-  产出可继续开发的 ts-starter 工程；受 `agent.workspace.export.enabled` 控制且要求工作区
-  开启）。新增只读能力直接扩展；写入、Shell、SubAgent、Code Mode 等有副作用或高权限能力
+  产出可继续开发的 ts-starter 工程；可传 `name` / `description` 作为 manifest 展示字段，
+  要求模型先阅读工作区实际代码再生成简洁具体的名称与一句话描述，留空用默认值；受
+  `agent.workspace.export.enabled` 控制且要求工作区开启）。新增只读能力直接扩展；写入、
+  Shell、SubAgent、Code Mode 等有副作用或高权限能力
   必须先设计审批、超时与失败语义，不能作为普通工具直接暴露。动态 JS 与工作区导出是例外：
   默认关闭、仅管理员可用、不设逐次审批；动态 JS 靠管理员门禁 + 准入 guards +
   `host.command.request` 的 denylist 控制，导出读取工作区快照、写独立产物目录（编译缓存
@@ -339,10 +341,16 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
   `esbuild_path`（默认按 PATH 查找）、`compile_timeout_seconds`、`max_export_bytes`、
   `keep_exports`、`include_pack_icon`、`script_eval`、`pack_name_prefix` 控制导出。`runtime`
   模式找不到 esbuild 返回 `ESBUILD_MISSING` 且不产出目录；`dev` 模式照常导出源码，并在
-  `export_meta.json` 写 `compile.status="unavailable"` 与 warning。导出全程持有工作区写锁，
-  失败不留下半成品目录；编译产物落在 `<workspace>/build/<compile_hash>/main.js`，导出直接
-  复制同一份字节，同一工作区再次导出命中缓存；审计复用 `agent.dynamic_js.audit_file`，
-  只记录路径、体积与 compile hash。
+  `export_meta.json` 写 `compile.status="unavailable"` 与 warning。工具可传 `name` /
+  `description`：规范化（去首尾空白、折叠换行/制表/控制字符与连续空白）后写入 manifest
+  展示字段，`name` 上限 48 字符、`description` 上限 200 字符，超长返回 `INVALID_PARAMS`，
+  留空分别回落到包名与默认描述；目录名与 `pack_name` 不变。`@minecraft/*` 版本优先取工作区
+  `package.json`（去 `^` / `~` / `>=` 前缀）并由 `node_modules/<module>/package.json` 覆盖，
+  否则回落到 `compat.json`；`min_engine_version` 始终来自 `compat.json`。导出全程持有工作区
+  写锁，失败不留下半成品目录；编译产物落在 `<workspace>/build/<compile_hash>/main.js`，
+  同一工作区的 `runtime` / `dev` 导出复用该缓存，运行时执行通道不读取它。`SIZE_EXCEEDED`
+  时若本次是新编译会删除刚写的缓存，命中既有缓存则保留；审计复用
+  `agent.dynamic_js.audit_file`，只记录路径、体积与 compile hash。
 - `providers.<name>.vendor`：仅 `deepseek`，且只能用于 OpenAI 兼容协议。
 - `minecraft.command_tree`：层级命令树，节点 key 是稳定 ID，匹配只用 `aliases`；节点可带
   `type` / `children`。支持的 `type` 由 `config/settings.py` 的 `SUPPORTED_COMMAND_TYPES`

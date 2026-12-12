@@ -59,9 +59,11 @@ config/templates/addon/dev/resource_packs/manifest.json.tmpl
 config/templates/addon/dev/pack_icon.png
 ```
 
-`compat.json`：`min_engine_version`、`minecraft_modules`（`@minecraft/server` 等版本）。
+`compat.json`：`min_engine_version`、`minecraft_modules`（`@minecraft/server` 等兜底版本）。
+导出时另读工作区 `package.json` 的 `@minecraft/*` 版本（去 `^` / `~` / `>=` 前缀），再用
+`node_modules/<module>/package.json` 覆盖；`min_engine_version` 仍只用 `compat.json`。
 新文件 `services/agent/export/templates.py`：目录完整性检查、`{{NAME}}` 渲染（渲染后残留
-`{{` 即 `TEMPLATE_INCOMPLETE`）、`compat.json` 读取、uuid4。
+`{{` 即 `TEMPLATE_INCOMPLETE`）、`compat.json` 读取、工作区版本解析、uuid4。
 
 验证：
 
@@ -93,7 +95,8 @@ $PY -m pytest tests/test_export_compiler.py tests/test_export_esbuild_missing.py
 
 新文件 `services/agent/export/runtime_pack.py`：manifest 渲染与字段校验
 （`format_version`、两个独立 uuid、`modules[0].entry` 存在、`min_engine_version` 为三元数组、
-依赖去重）、`scripts/main.js` 字节写入、`pack_icon.png` 可选。
+依赖去重）、`scripts/main.js` 字节写入、`pack_icon.png` 可选；`display_name` /
+`description` 写入 header，`versions` 覆盖依赖版本。
 
 新文件 `tests/test_export_runtime.py`。
 
@@ -102,7 +105,8 @@ $PY -m pytest tests/test_export_compiler.py tests/test_export_esbuild_missing.py
 ## 7. 开发模式组装 **[可并行，与 6]**
 
 新文件 `services/agent/export/dev_project.py`：源码拷贝（保留相对路径）、入口重命名成
-`scripts/main.ts`、双包骨架、`package.json` / `tsconfig.json` 字段校验。
+`scripts/main.ts`、双包骨架、`package.json` / `tsconfig.json` 字段校验；双包 header 使用
+`display_name` / `description`，`package.json` dependencies 使用 `versions`。
 
 新文件 `tests/test_export_dev.py`。
 
@@ -116,7 +120,8 @@ $PY -m pytest tests/test_export_compiler.py tests/test_export_esbuild_missing.py
 `player/connection_id/mode/export_id/ok/reason/files/bytes/compile_hash`）。
 
 新文件 `tests/test_export_failures.py`（`DEST_EXISTS`、`SIZE_EXCEEDED`、ENOSPC monkeypatch、
-`TEMPLATE_INCOMPLETE`、失败无残留）、`tests/test_export_offline.py`（`socket.socket` 抛错）。
+`MANIFEST_INVALID`、`BUSY`、`TEMPLATE_INCOMPLETE`、失败无残留、新编译缓存在
+`SIZE_EXCEEDED` 时被清理而既有缓存保留）、`tests/test_export_offline.py`（`socket.socket` 抛错）。
 
 验证：
 
@@ -129,8 +134,11 @@ $PY -m pytest tests/test_export_failures.py tests/test_export_offline.py -q
 改 `services/agent/tools/export.py`（新）、`tools/manager.py`、`tools/deps.py`、
 `services/agent/application.py`、`cli.py`（构造 + `ensure_output_root`）。
 
-- 工具描述写清两种 mode、输入是当前工作区、失败时 `status != exported` 不要声称成功。
-- `manager.py` 里 `_EXPORT_TOOL_NAMES` 与 `dynamic_js`/`workspace` 同样的强制禁用分支。
+- 工具描述写清两种 mode、输入是当前工作区、`name` / `description` 应先读代码再生成、
+  失败时 `status != exported` 不要声称成功。
+- 工具层在调用 service 前复查管理员；service 侧仍保留同一门禁与审计。
+- `manager.py` 里 `_EXPORT_TOOL_NAMES` 与 `dynamic_js`/`workspace` 同样的强制禁用分支；
+  因导出开关关闭而禁用时不出现在提示词的未启用工具说明里。
 
 新文件 `tests/test_export_tools.py`。既有 `tests/test_dynamic_js_tools.py` 的注册表断言
 若枚举全部工具，同步更新。

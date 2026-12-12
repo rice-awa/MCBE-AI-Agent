@@ -21,7 +21,7 @@ esbuild 缺席时给出确定结论。
 
 接入点（现有文件）：
 
-- `services/agent/tools/export.py`：唯一工具 `export_workspace(mode="runtime")`，工具名等于函数名。
+- `services/agent/tools/export.py`：唯一工具 `export_workspace(mode="runtime", name="", description="")`，工具名等于函数名；`name` / `description` 只写入 manifest 展示字段。
 - `services/agent/tools/manager.py`：注册表追加一行；`EXPORT_TOOL_NAMES` 受 `agent.workspace.export.enabled` 控制强制禁用。
 - `services/agent/tools/deps.py`：`AgentDeps.export_service: WorkspaceExporter | None = None`（fail closed）。
 - `services/agent/application.py` / `cli.py`：构造 exporter，启动前 `ensure_output_root()`，`info` 打印状态。
@@ -86,7 +86,9 @@ esbuild 缺席时给出确定结论。
   工作区路径。`COMPILE_FAILED` 总是携带 `diagnostics`。
 - hash：产物字节的 sha256 前 16 位十六进制，记 `compile_hash`。
 - 缓存：`<workspace_root>/build/<hash>/main.js` + `meta.json`（entry、hash、bytes、ts）。
-  同一 hash 已存在时跳过 esbuild 调用，直接复用；这也让"同一编译产物"可断言。
+  同一 hash 已存在时跳过 esbuild 调用，直接复用；同一工作区的 `runtime` / `dev` 导出
+  复用这份缓存。运行时 `eval_execute` 直接执行 JS，不读取该缓存，因此这里只承诺
+  "导出复用缓存"，不承诺"运行时与导出共用编译产物"。
 
 ### esbuild 缺失的降级判断
 
@@ -129,10 +131,14 @@ esbuild 缺席时给出确定结论。
 ```
 
 manifest 由模板 `runtime/manifest.json.tmpl` 渲染：`{{UUID}}`（header 与 script module 各一个
-独立 v4）、`{{PACK_NAME}}`、`{{VERSION}}`、`{{MIN_ENGINE}}`、`{{MODULE_NAME}}`、
-`{{DEPENDENCIES}}`。`min_engine_version`、`@minecraft/*` 版本来自
-`config/templates/addon/compat.json`（导出工具链自己的版本源），测试断言它与产品 addon
-manifest 不漂移。`dependencies` 只列 bundle 里实际出现的 `@minecraft/*`（`@minecraft/server`
+独立 v4）、`{{PACK_NAME}}`、`{{PACK_TITLE}}`、`{{PACK_DESCRIPTION}}`、`{{VERSION}}`、
+`{{MIN_ENGINE}}`、`{{MODULE_NAME}}`、`{{DEPENDENCIES}}`。`{{PACK_NAME}}` 继续用于目录与
+模块名；`{{PACK_TITLE}}` / `{{PACK_DESCRIPTION}}` 来自工具传入的 `name` / `description`
+（规范化后写入 header，留空用包名与默认描述）。`min_engine_version` 始终来自
+`config/templates/addon/compat.json`；`@minecraft/*` 版本优先取工作区 `package.json`
+（去掉 `^` / `~` / `>=` 前缀），再由 `node_modules/<module>/package.json` 覆盖，缺失时
+回落到 `compat.json`。测试断言 `compat.json` 自身完整有效，不再强制等于产品 addon
+manifest。`dependencies` 只列 bundle 里实际出现的 `@minecraft/*`（`@minecraft/server`
 恒有）。`capabilities` 仅在 `script_eval=true` 时存在。
 
 开发模式：
@@ -176,7 +182,10 @@ manifest 不漂移。`dependencies` 只列 bundle 里实际出现的 `@minecraft
 
 统一语义：除 `DEST_EXISTS` 外任何失败都删除 `.tmp`，最终目录只有在完整构建并校验通过后
 才通过一次 rename 出现；失败不写 `export_meta.json`。`export_id` 冲突时重新生成一次
-（最多 3 次）仍冲突才返回 `DEST_EXISTS`。审计写入失败只记 warning，不改变结果。
+（最多 3 次）仍冲突才返回 `DEST_EXISTS`。`SIZE_EXCEEDED` 时若本次是新编译，删除刚写入的
+`build/<compile_hash>/`；命中既有缓存则保留。审计写入失败只记 warning，不改变结果。
+关闭 `agent.workspace.export.enabled` 时工具强制禁用，且不出现在系统提示词的未启用工具
+说明里（`info` / 审计仍能看到）；其他禁用工具照旧列出。
 
 导出全程持有工作区写锁（已有则由本人续期，否则尝试获取）：拿到的是同一时刻的一致快照。
 锁不可用时立即 `BUSY`，不排队等待。
