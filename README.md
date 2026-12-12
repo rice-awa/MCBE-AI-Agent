@@ -144,6 +144,39 @@ python cli.py serve
 
 玩完后发送 `@ai 取消我的 rainbow 订阅`。想让朋友也能参加，或下次打开世界时继续玩？参见[如何保存为世界规则](docs/dynamic-js.md#哪些规则会留下来)。
 
+## 长程任务与断点续做
+
+需要几十步的开发任务不会再被旧版 180 秒的单轮时限截断。玩家不用学新命令，中断后回到原对话说「继续」就行。
+
+### 预算
+
+| 项目 | 新默认值 | 说明 |
+| --- | --- | --- |
+| 整轮时限 | 3600 秒 | 设为 `null` 可关闭，其余限制仍然生效 |
+| 模型请求 / 工具调用 | 300 次 / 1000 次 | 分别计数，任一用到 80% 时模型收到收尾提醒 |
+| 单次请求超时 | 300 秒 | 实例显式配置 `timeout` 时优先，否则用 `agent.request_timeout` |
+| 空闲超时 | 300 秒 | 流式增量和工具进展会刷新，连接心跳不算 |
+
+`python cli.py info` 会打印实际生效的整轮、空闲、请求、工具、重试预算（以及编译超时与写锁租约），并在每个 provider 行标注该实例的单次请求超时。
+
+升级不会覆盖已有配置：`config.json` 里显式写过的值继续生效，例如仍写着 `"run_timeout": 180.0` 的旧配置会保持 180 秒。想用新默认值，把 `run_timeout` / `request_limit` / `tool_calls_limit` 从 `config.json` 删掉再重启。旧 provider 没写 `timeout` 时，单次请求超时会从旧的 60 秒默认值变为 `agent.request_timeout`。
+
+### 说「继续」就能接着做
+
+多步任务会在当前对话里保存目标、步骤和每次写操作的意图与回执，默认位于 `data/conversations_v2/progress.sqlite3`。
+
+- `#stop`、断线或服务重启后，回原对话说「继续刚才的任务」：Agent 先读回计划，再核对文件版本、场地和同一部署的最近成功刻，只补缺失的步骤。已经确认生效的场地不会被重搭，结果未知的写入会先只读核实。
+- 问「做到哪了」只回答进度，不会自动开工；闲聊也不会触发续做。
+- 进度按世界、玩家和对话分别记录。换对话、换世界或权限发生变化后，旧任务不会自动续做。对话历史仍然只保存成功的轮次。
+
+### 工作区与调度
+
+开启 `agent.workspace.enabled` 后，服务启动时会创建入口目录（保留已有文件）并准备 esbuild：先找 `agent.workspace.export.esbuild_path`（默认在 `PATH` 上查找），再用缓存 `~/.cache/mcbe-ai-agent/esbuild/0.27.7/`，都没有时用 npm 安装固定版本 0.27.7 并校验。安装发生在工作区之外的缓存目录，不执行工作区内的安装脚本。
+
+断网且没有缓存时启动不会失败：`workspace_status` 返回 `compiler_available: false` 和原因，模型在写代码前就能看到；聊天、源码编辑和 `dev` 模式导出照常可用，`run_workspace` 与 `runtime` 导出返回 `ESBUILD_MISSING`。恢复网络，或把 `agent.workspace.export.esbuild_path` 指向本机已有的 esbuild，重启即可。
+
+动态 JS 还能让游戏框架负责计时，模型只写单次逻辑：`ctx.every(key, ticks, step)` 按刻重复、`ctx.after(ticks, step)` 延后一次、`ctx.batch(key, items, step)` 分批推进、`ctx.stop(key)` 在脚本内停止。给 `execute_js` 传稳定的 `deployment_id`（如 `pong-main`）注册的是**正式部署**，本轮请求结束后继续运行，同玩家同 ID 再次成功注册会整体替换旧版；不传 ID 的是**临时作业**，本轮结束就清理。`list_js_subscriptions` 返回的 `schedules` 里，`scheduled` 只代表已排程，`last_success_tick`、`completed`、`total`、`error` 才是运行证据。
+
 ## 更多文档
 
 [配置与兼容接口](docs/configuration.md) · [Android / Termux](docs/termux.md) · [本地审计](docs/audit-platform.md) · [旧版升级](docs/dev/migration-from-pre-refactor.md)

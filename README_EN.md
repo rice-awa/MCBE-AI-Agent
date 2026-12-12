@@ -142,6 +142,39 @@ Place red wool and look for “1/9, next: yellow.” Try blue on purpose to chec
 
 When you're done, send `@ai Unsubscribe me from rainbow`. To let friends play or bring the rule back when you reopen the world, [save it as a world deployment](docs/dynamic-js.en.md#choose-a-lifetime).
 
+## Long-running tasks and recovery
+
+Multi-step builds are no longer cut off by the old 180-second turn limit. There are no new commands: after an interruption, return to the same conversation and say “continue”.
+
+### Budgets
+
+| Setting | New default | Notes |
+| --- | --- | --- |
+| Whole-run limit | 3600 s | Set to `null` to disable it; other limits still apply |
+| Model requests / tool calls | 300 / 1000 | Counted separately; at 80% of either, the model is told to verify and wrap up |
+| Single-request timeout | 300 s | A provider-level `timeout` wins; otherwise `agent.request_timeout` |
+| Idle timeout | 300 s | Refreshed by stream deltas and tool progress, not by connection heartbeats |
+
+`python cli.py info` prints the budgets that are actually in effect (whole run, idle, requests, tool calls, retries, plus compile timeout and lock lease) and each provider's single-request timeout.
+
+Upgrades do not overwrite your config: explicit values in `config.json` keep working, so a config that still says `"run_timeout": 180.0` stays at 180 seconds. To use the new defaults, delete `run_timeout` / `request_limit` / `tool_calls_limit` from `config.json` and restart. For a provider with no `timeout`, the single-request timeout moves from the old 60-second default to `agent.request_timeout`.
+
+### Say “continue” to resume
+
+A multi-step task keeps its goal, steps, and the intent and receipt of every write, by default in `data/conversations_v2/progress.sqlite3`.
+
+- After `#stop`, a disconnect, or a service restart, say “continue” in the same conversation. The assistant reads the plan back, checks file versions, the built area, and the latest successful tick of the same deployment, then fills only the gaps. A court it already confirmed is not rebuilt; a write with an unknown result is verified read-only first.
+- Asking “how far did you get?” answers with progress only and does not resume building. Small talk does not resume anything either.
+- Progress is scoped by world, player, and conversation. Switching conversations or worlds, or a permission change, means an old task will not resume automatically. Conversation history still records successful turns only.
+
+### Workspaces and scheduling
+
+With `agent.workspace.enabled` on, startup creates the entry directory (keeping existing files) and prepares esbuild: `agent.workspace.export.esbuild_path` first (by default a lookup on `PATH`), then the cache at `~/.cache/mcbe-ai-agent/esbuild/0.27.7/`, then an npm install of the pinned 0.27.7 with a version check. Installation happens in a cache outside the workspace, and install scripts inside the workspace are never run.
+
+Offline with no cache, startup still succeeds: `workspace_status` reports `compiler_available: false` with the reason, so the model sees it before writing code. Chat, source editing, and `dev` exports keep working; `run_workspace` and `runtime` exports return `ESBUILD_MISSING`. Restore the network, or point `agent.workspace.export.esbuild_path` at an existing esbuild, then restart.
+
+Dynamic JS can also let the game framework handle timing while the model writes only the per-step logic: `ctx.every(key, ticks, step)` repeats on ticks, `ctx.after(ticks, step)` delays once, `ctx.batch(key, items, step)` works through items in batches, and `ctx.stop(key)` stops a schedule from inside the script. Passing a stable `deployment_id` (such as `pong-main`) to `execute_js` registers a **deployment** that keeps running after the request ends; registering the same ID again for the same player replaces the old version as a whole. Without an ID the job is **temporary** and is cleaned up when the turn ends. In the `schedules` returned by `list_js_subscriptions`, `scheduled` only means queued; `last_success_tick`, `completed`, `total`, and `error` are the actual evidence.
+
 ## More resources
 
 [Dynamic JS guide](docs/dynamic-js.en.md) · [Build the Addon](docs/build-addon.md)
