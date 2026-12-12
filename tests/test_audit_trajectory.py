@@ -428,21 +428,64 @@ def test_httpx_child_spans_become_sub_rows_under_their_tool() -> None:
     assert tools[0]["channel"] == "http"
 
 
-def test_unparented_httpx_span_falls_back_to_time_containment() -> None:
-    """fastmcp 的 HTTP span 挂在根 span 下；时间窗口落在工具调用内就归到该工具。"""
+def test_http_waits_for_model_span_without_becoming_mcp() -> None:
+    for url in ("https://api.deepseek.com/chat/completions", "https://wiki.example/api"):
+        http = _span(
+            "http", name="POST", operation=None, start=1.04, end=1.24,
+            scope="opentelemetry.instrumentation.httpx", parent_id="model",
+            attributes={"http.url": url},
+        )
+        model = _span("model", name="chat", operation="chat", start=1, end=52)
+        pending, = _by_kind(build_trajectory(_request(status="running"), [http], None), "sub")
+        assert pending["tool"] == "POST"
+        assert pending["parent_span_id"] is None
+        final, = _by_kind(build_trajectory(_request(), [http, model], None), "sub")
+        assert final["id"] == pending["id"]
+        assert final["parent_span_id"] == "model"
+
+
+def test_tool_replay_recovers_missing_spans_and_interrupted_calls() -> None:
+    events = [
+        _event(1, "step.tool_started", {"tool": "execute_js", "call_id": "a", "t0": 1}),
+        _event(2, "step.tool_finished", {
+            "call_id": "a", "t1": 2, "outcome": "success", "result": {"ok": False},
+        }),
+        _event(3, "step.tool_finished", {"call_id": "b", "t0": 3, "t1": 4, "outcome": "failed"}),
+        _event(4, "step.tool_started", {"tool": "execute_js", "call_id": "c", "t0": 5}),
+    ]
+    tools = _by_kind(build_trajectory(_request(status="running"), [], None, events), "tool")
+    assert [(s["call_id"], s["status"]) for s in tools] == [
+        ("a", "error"), ("b", "error"), ("c", "running")
+    ]
+    assert tools[0]["tool"] == "execute_js"
+    assert (tools[0]["t0"], tools[0]["t1"]) == (1, 2)
+    tools = _by_kind(build_trajectory(_request(status="error"), [], None, events), "tool")
+    assert tools[-1]["status"] == "error" and tools[-1]["t1"] is not None
+    messages = _messages()
+    messages[4]["parts"][0]["result"] = {"ok": False, "status": "rejected"}
+    tool, = _by_kind(build_trajectory(_request(), [], messages), "tool")
+    assert tool["status"] == "error"
+
+
+def test_unparented_mcp_httpx_span_ignores_shorter_parallel_js_tool() -> None:
+    """MCP 请求不能按最窄时间窗挂给同时执行的本地工具。"""
 
     spans = [
         _root({}),
         _span(
             "tool-span",
-            name="execute_tool wiki_search",
+            name="execute_tool mcp_get_symbol",
             operation="execute_tool",
             start=1.0,
             end=1.5,
             attributes={
-                "gen_ai.tool.name": "wiki_search",
-                "gen_ai.tool.call.id": "call_wiki",
+                "gen_ai.tool.name": "mcp_get_symbol",
+                "gen_ai.tool.call.id": "call_mcp",
             },
+        ),
+        _span(
+            "js", name="execute_tool execute_js", operation="execute_tool",
+            start=1.09, end=1.39, attributes={"gen_ai.tool.name": "execute_js"},
         ),
         _span(
             "http-span",
@@ -465,6 +508,13 @@ def test_unparented_httpx_span_falls_back_to_time_containment() -> None:
     assert subs[0]["id"] == "req-1:sub:http-span"
     assert subs[0]["parent_span_id"] == "tool-span"
     assert subs[0]["tool"] == "POST"
+    spans.append(_span(
+        "second", name="execute_tool mcp_get_symbol", operation="execute_tool",
+        start=1.03, end=1.42, attributes={"gen_ai.tool.name": "mcp_get_symbol"},
+    ))
+    ambiguous, = _by_kind(build_trajectory(_request(), spans, None), "sub")
+    assert ambiguous["parent_span_id"] is None
+    assert ambiguous["tool"] == "POST"
 
 
 def test_unattributed_httpx_spans_collapse_into_setup_rows_per_host() -> None:
@@ -493,7 +543,7 @@ def test_unattributed_httpx_spans_collapse_into_setup_rows_per_host() -> None:
         _http("h3", "sapi.dogelake.cn", 0.9, 0.95, "UNSET"),
         _http("h4", "wiki.example", 2.0, 2.1, "UNSET"),
         _http("h5", "wiki.example", 2.2, None, "UNSET"),
-        # 没有 ``http.url``：host 用 ``unknown`` 兜底。
+        # 没有 URL 时不猜协议。
         _span(
             "h6",
             name="POST",
@@ -510,7 +560,7 @@ def test_unattributed_httpx_spans_collapse_into_setup_rows_per_host() -> None:
     assert set(subs) == {
         "req-1:sub:setup:sapi.dogelake.cn",
         "req-1:sub:setup:wiki.example",
-        "req-1:sub:setup:unknown",
+        "req-1:sub:h6",
     }
 
     sapi = subs["req-1:sub:setup:sapi.dogelake.cn"]
@@ -529,8 +579,8 @@ def test_unattributed_httpx_spans_collapse_into_setup_rows_per_host() -> None:
     assert wiki["t1"] is None
     assert wiki["status"] == "running"
 
-    unknown = subs["req-1:sub:setup:unknown"]
-    assert unknown["args"] == {"host": "unknown", "requests": 1}
+    unknown = subs["req-1:sub:h6"]
+    assert unknown["tool"] == "POST"
     assert unknown["status"] == "ok"
 
 

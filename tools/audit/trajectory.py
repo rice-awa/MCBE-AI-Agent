@@ -14,9 +14,8 @@
    ``<system_remind>``）→ ``remind`` 行，一条消息一行，不并进 ``user`` 行。
 3. ``chat`` span → ``model`` 行；``execute_tool`` span → ``tool`` 行；
    ``opentelemetry.instrumentation.httpx`` 子 span → ``sub`` 行。``sub`` 的父行按三级
-   顺序判定：最近的 ``execute_tool`` / ``chat`` 祖先；祖先解析不到时按时间包含归到
-   包住它的 ``execute_tool`` span（容差 20ms）；仍无归属的 HTTP 请求（MCP 会话 / 握手 /
-   ``tools/list``）按 host 每轮合成一条 ``MCP 会话`` 汇总行，明细不进账本。
+   顺序判定：最近的 ``execute_tool`` / ``chat`` 祖先；MCP 请求匹配唯一的工具窗口；
+   会话初始化按 host 汇总。其余请求保留独立 HTTP 明细，父 span 到达后再归属。
 4. 关联键：message part 的 ``tool_call.id`` ↔ ``execute_tool`` span 的
    ``gen_ai.tool.call.id``。有 span 用 span 的 ``start_ns`` / ``end_ns``；没有 span
    的 part 用请求 ``started_at`` 兜底，``t1 = t0``（请求仍在运行时 ``t1`` 为 ``None``）。
@@ -62,7 +61,7 @@ KIND_PRIORITY: dict[str, int] = {
 _HTTP_SCOPE = "opentelemetry.instrumentation.httpx"
 #: 时间包含归属的容差（秒）：fastmcp 的 HTTP span 与 ``tools/call`` 窗口并不严格同界。
 _SUB_CONTAINMENT_TOLERANCE = 0.02
-#: 无归属 HTTP 请求汇总成一条 ``sub`` 行时使用的工具名。
+#: MCP 会话初始化请求的汇总行。
 _SETUP_TOOL = "MCP 会话"
 #: 走 HTTP 的工具（Wiki 检索）；其余只读世界工具经附加包能力执行。
 _HTTP_TOOLS = frozenset({"wiki_search", "wiki_get_page"})
@@ -247,20 +246,15 @@ def _sub_parent(span: dict[str, Any], spans_by_id: dict[str, dict[str, Any]]) ->
     return None
 
 
-def _containing_tool_span(
-    span: dict[str, Any], tool_spans: list[dict[str, Any]]
-) -> str | None:
-    """按时间包含归属：包住该 ``sub`` 的最窄 ``execute_tool`` span。
-
-    fastmcp 的 HTTP span 直接挂在根 span 下，没有指向 ``tools/call`` 的父子关系；
-    这里用时间窗口兜底（容差 20ms）。``sub`` 未结束时只比较起点。
-    """
+def _mcp_parents(
+    span: dict[str, Any], windows: list[tuple[dict[str, Any], str]]
+) -> set[str]:
+    """fastmcp 的 HTTP 直接挂在根下。只考虑 MCP 调用，重叠时不猜最短者。"""
 
     t0, t1 = _span_time(span)
     end = t1 if t1 is not None else t0
-    best_width: float | None = None
-    best_id: str | None = None
-    for tool in tool_spans:
+    matches = set()
+    for tool, parent_id in windows:
         start, tool_end = _span_time(tool)
         if tool_end is None:
             continue
@@ -268,21 +262,23 @@ def _containing_tool_span(
             continue
         if end > tool_end + _SUB_CONTAINMENT_TOLERANCE:
             continue
-        width = tool_end - start
-        if best_width is None or width < best_width:
-            best_width = width
-            span_id = tool.get("span_id")
-            best_id = span_id if isinstance(span_id, str) else None
-    return best_id
+        matches.add(parent_id)
+    return matches
 
 
-def _http_host(attributes: dict[str, Any]) -> str | None:
-    """``http.url`` 的 host；缺失或无法解析时返回 ``None``。"""
+def _mcp_host(attributes: dict[str, Any]) -> str | None:
+    """不能从缺失的父 span 推断协议。只对 MCP 端点做会话归并。"""
 
     url = attributes.get("http.url")
     if not isinstance(url, str) or not url:
         return None
-    return urlsplit(url).hostname or None
+    try:
+        parsed = urlsplit(url)
+        if parsed.path.rstrip("/").endswith("/mcp"):
+            return parsed.hostname
+    except ValueError:
+        return None
+    return None
 
 
 def _root_span(spans: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -797,6 +793,22 @@ def build_trajectory(
                 )
                 entry["result"] = part.get("result")
 
+    # 事件先于 span 落库，取消时还可能是唯一记录。按 call_id 补缺，不另造工具行。
+    for event in events or ():
+        payload = _event_payload(event)
+        call_id = _string(payload.get("call_id"))
+        if not call_id or event.get("type") not in ("step.tool_started", "step.tool_finished"):
+            continue
+        entry = pending_tool_calls.setdefault(call_id, {})
+        entry["name"] = entry.get("name") or payload.get("tool")
+        for field in ("args", "result", "channel", "t0"):
+            if entry.get(field) is None:
+                entry[field] = payload.get(field)
+        if event["type"] == "step.tool_finished":
+            entry["finished"] = True
+            entry["outcome"] = payload.get("outcome")
+            entry["t1"] = _float(payload.get("t1"), event.get("created_at"))
+
     # ── tool 行：message part ↔ execute_tool span ────────────────────────
     tool_spans_by_call: dict[str, dict[str, Any]] = {}
     unmatched_tool_spans: list[dict[str, Any]] = []
@@ -821,7 +833,7 @@ def build_trajectory(
     ) -> dict[str, Any]:
         name = entry.get("name")
         args = entry.get("args")
-        result = entry.get("result")
+        result = parse_json_value(entry.get("result"))
         span_id: str | None = None
         parent_span_id: str | None = None
         if span is not None:
@@ -836,9 +848,22 @@ def build_trajectory(
             if span_result is not None:
                 result = span_result
             t0, t1 = _span_time(span)
-            status = _span_status(span, result=result)
+            raw_status = span.get("status")
         else:
-            t0, t1, status = _fallback_time()
+            t0 = _float(entry.get("t0")) or started_at
+            t1 = _float(entry.get("t1"))
+            raw_status = None
+        if entry.get("outcome") == "failed":
+            raw_status = "ERROR"
+        if t1 is None and not entry.get("finished") and request_status == "running":
+            status = "running"
+        elif t1 is not None or entry.get("finished") or result is not None:
+            t1 = t1 if t1 is not None else t0
+            status = "error" if str(tool_status(raw_status, result)).upper() == "ERROR" else "ok"
+        else:
+            # 请求已终止却没有工具终态，不能推断执行成功。
+            t1 = _float(request.get("ended_at")) or t0
+            status = "error"
         return _step(
             request_id=request_id,
             kind="tool",
@@ -847,7 +872,7 @@ def build_trajectory(
             t1=t1,
             status=status,
             tool=name if isinstance(name, str) else None,
-            channel=tool_channel(name, args, result),
+            channel=tool_channel(name, args, result) or entry.get("channel"),
             call_id=key or None,
             args=args,
             result=result,
@@ -893,19 +918,36 @@ def build_trajectory(
         )
 
     # ── sub 行：httpx 子 span，挂在最近的 tool / model 祖先上 ────────────
-    # 解析不到祖先的请求不进账本，按 host 汇总成一条 ``MCP 会话`` 行（见模块 docstring）。
+    # 优先使用实际 tools/call 窗口（也支持没有 mcp_ 前缀的历史工具）。
+    mcp_windows = []
+    instrumented = set()
+    for call in span_rows:
+        if _attributes(call).get("mcp.method.name") != "tools/call":
+            continue
+        parent = _sub_parent(call, spans_by_id)
+        if parent and spans_by_id[parent].get("operation") == "execute_tool":
+            instrumented.add(parent)
+            mcp_windows.append((call, parent))
+    for tool in tool_spans:
+        tool_id = tool.get("span_id")
+        name = _attributes(tool).get("gen_ai.tool.name")
+        if tool_id and tool_id not in instrumented and tool_channel(name, None, None) == "mcp":
+            mcp_windows.append((tool, tool_id))
+
     setup_groups: dict[str, list[tuple[float, float | None, str]]] = {}
     for span in sub_spans:
         attributes = _attributes(span)
         t0, t1 = _span_time(span)
         status = _span_status(span)
         parent_span_id = _sub_parent(span, spans_by_id)
-        if parent_span_id is None:
-            parent_span_id = _containing_tool_span(span, tool_spans)
-        if parent_span_id is None:
-            host = _http_host(attributes) or "unknown"
-            setup_groups.setdefault(host, []).append((t0, t1, status))
-            continue
+        host = _mcp_host(attributes)
+        if parent_span_id is None and host:
+            matches = _mcp_parents(span, mcp_windows)
+            if len(matches) == 1:
+                parent_span_id = matches.pop()
+            elif not matches and (not chat_spans or t0 < _span_time(chat_spans[0])[0]):
+                setup_groups.setdefault(host, []).append((t0, t1, status))
+                continue
         steps.append(
             _step(
                 request_id=request_id,
