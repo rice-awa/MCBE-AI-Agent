@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/runtime-architecture.md", "reason": "AgentApplication 运行链路、压缩与裁剪的异步边界"}
+{"file": ".trellis/spec/backend/session-and-identity.md", "reason": "会话上下文、JSONL 与 summary 行的读写约定"}
+{"file": ".trellis/spec/backend/configuration-and-secrets.md", "reason": "新增 CompactionConfig 字段与 config.example.json 的规范"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Python 风格、类型与 pytest 交付检查"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "压缩失败/超时的降级与取消语义"}
