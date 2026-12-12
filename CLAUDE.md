@@ -85,16 +85,20 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 ## Agent 约束
 
 - 工具定义集中在 `services/agent/tools/` 包（`deps.py` / `world.py` / `command.py` /
-  `wiki.py` / `skills.py` / `dynamic_js.py` / `workspace.py` / `export.py`），由
+  `wiki.py` / `skills.py` / `dynamic_js.py` / `workspace.py` / `export.py` /
+  `run_workspace.py` / `todo.py`），由
   `services/agent/tools/manager.py` 的 `ToolManager` 统一注册；
   `agent_core.py` 的 `build_agent` 只从管理器取得工具列表，不再维护硬编码列表。新增工具 =
   在包内加模块 + 在 `TOOL_REGISTRY` 登记一行（工具名必须等于函数名）。当前工具：只读世界
   工具 `get_player_snapshot`、`get_look_block`、`get_inventory_snapshot`、`find_entities`，
   命令工具 `run_command`（`server` / `addon` 两种执行通道），`wiki_search` /
-  `wiki_get_page`，`read_skill`（按需读取 Agent Skill 正文），默认关闭的管理员动态 JS 工具
-  `execute_js` / `subscribe_js` / `unsubscribe_js` / `list_js_subscriptions`，默认关闭的
-  世界级工作区写锁工具
-  `workspace_lock` / `workspace_unlock` / `workspace_status`，以及默认关闭的管理员工作区
+  `wiki_get_page`，`read_skill`（按需读取 Agent Skill 正文），`todo`（读写当前对话的任务
+  计划，计划详情只在当前世界与对话作用域内可见），默认关闭的管理员动态 JS 工具 `execute_js` /
+  `subscribe_js` / `unsubscribe_js` / `list_js_subscriptions` 与部署管理工具
+  `put_js_deployment` / `list_js_deployments` / `disable_js_deployment` /
+  `delete_js_deployment`，默认关闭的世界级工作区写锁工具
+  `workspace_lock` / `workspace_unlock` / `workspace_status` 与 `run_workspace`（工作区预检与
+  真实编译执行，随 `agent.workspace.enabled` 注册），以及默认关闭的管理员工作区
   导出工具 `export_workspace`（`runtime` 产出可直接放入 `behavior_packs` + `resource_packs`
   的编译包，行为包与资源包互相声明依赖、导入后一起生效；`dev` 产出可继续开发的 ts-starter
   工程；工作区可用 `@minecraft/server` 与 `@minecraft/server-ui` 写 UI；可传
@@ -108,6 +112,13 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   落在工作区 `build/`）并复用同一审计文件。工作区文件工具来自
   Harness `FileSystem` capability，不经 `TOOL_REGISTRY`；同样仅管理员可见，写类工具受世界级
   写锁约束。
+- 长程进度：`services/agent/progress/` 把任务目标、步骤和每次有副作用操作的意图与回执
+  存进 `<storage.conversations_dir>/progress.sqlite3`，主键 `(world, player, conversation)`；
+  没有可信世界标识、权限标记变化或跨作用域时返回 `blocked`，不读取也不写入。回执只由
+  `ProgressGuard` 从真实工具结果推导，模型不能自填。`todo` 的入参与返回在写入成功历史前
+  被替换成占位内容（`agent_core._history_messages`），只保留 tool-call / tool-return 配对。
+  「继续」类续做先只读核实再补缺口；问进度与闲聊不触发施工。进度不依赖审计开关，也不
+  写入成功轮次 JSONL。
 - MCP 是只读查询能力，不是聊天主链路：`services/agent/mcp.py` 用 pydantic-ai
   `MCPToolset` 逐 server 构造（HTTP streamable 或 stdio），启动时带超时探测，失败只跳过
   该 server 并记 warning；运行期连接失败降级为本轮无 MCP 工具，`AI 你好` 等聊天不受影响。
@@ -146,7 +157,7 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   `SystemReminders`，以 request-scoped part 注入本次请求。harness 的动态提醒回调每个
   model request 都会调用，所以文本由 `AgentDeps.take_reminder()` 取一次：一轮只在第一次
   请求注入，工具调用产生的后续请求不再重复。条目按 key 去重、按 priority
-  截断，预算由 `agent.reminder_max_tokens`（默认 400）控制。volatile 只本轮可见；durable
+  截断，预算由 `agent.reminder_max_tokens`（默认 1500）控制。volatile 只本轮可见；durable
   以结构化条目写入 `turn` 行的 `reminders` 字段并在下一轮重新组装，渲染文本与提醒 part
   不进入 JSONL 的 `messages`（`run_agent` 用 `strip_reminder_parts()` 兜底）。审计记录
   `step.reminder`；轨迹里 system 消息是独立的 `remind` 行，不并进 `user` 行。
@@ -237,6 +248,10 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 内置的 `DeepSeekProvider`（自带思考字段与 `reasoning_content` 回传规则），不再手动传
 ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式配置一个实例。
 
+`providers.<name>.timeout` 默认 `null`，表示继承 `agent.request_timeout`；
+`Settings.request_timeout_for(name)` 是唯一解析点，`run_agent`、`cli.py info` 与
+`ModelRegistry` 都从这里取值，不要在别处再算一次。
+
 ## Supported Commands (In-Game)
 
 | Command | Description |
@@ -284,14 +299,25 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
 
 - `agent.system_prompt_file`：系统提示词单文件，默认 `prompts/system.md`；文件缺失、不是
   文件或为空白时 `serve` 在监听前退出。旧 `agent.instructions` / `agent.prompt_dir` 不再接受。
-- `agent.reminder_max_tokens`：每轮 `<system_remind>` 注入文本的 token 预算，默认 `400`，
+- `agent.reminder_max_tokens`：每轮 `<system_remind>` 注入文本的 token 预算，默认 `1500`，
   必须 ≥ 1；与上下文裁剪共用 `estimate_text_tokens` 估算口径。
+- `agent.run_timeout` / `agent.request_limit` / `agent.tool_calls_limit`：整轮时限默认
+  `3600.0`（显式 `null` 关闭，其余预算仍生效）与每轮用量上限默认 `300` / `1000`。三者
+  各自计数、各自归因，超时与超限的终态分别是 `TIMEOUT` / `IDLE_TIMEOUT` /
+  `REQUEST_TIMEOUT` / `USAGE_LIMIT`，不得合并成 `LLM_ERROR`。显式旧值（如 `180.0`）
+  继续生效，`python cli.py info` 的「单轮预算」行打印实际生效值。
+- `agent.request_timeout` / `agent.idle_timeout` / `agent_retries`：单次请求超时默认
+  `300`（`providers.<name>.timeout` 显式配置时优先，默认 `null` 表示继承），空闲超时
+  默认 `300`（只有流式增量与工具事件刷新，连接心跳不刷新），模型重试默认 `5`。
+- `agent.context_output_reserve_tokens`：输出预留默认 `16384`，实际取
+  `min(该值, context_window // 4)`。
 - `agent.compaction`：摘要式上下文压缩，默认
   `{"enabled": true, "notify_in_game": true, "summary_max_tokens": 1200,
   "timeout_seconds": 30.0, "provider": null, "trigger_tokens": null,
-  "trigger_ratio": null, "keep_ratio": 0.5}`。`trigger_tokens`（绝对 token）与
-  `trigger_ratio`（占模型窗口比例）互斥，同时配置会让启动校验失败；两者都为 `null` 时
-  使用真实预算。阈值始终与真实预算取 `min`，只允许提前压缩。`keep_ratio` 必须 `< 1`，
+  "trigger_ratio": 0.75, "keep_ratio": 0.6}`。`trigger_tokens`（绝对 token）与
+  `trigger_ratio`（占模型窗口比例）互斥，同时配置会让启动校验失败；未显式配置
+  `trigger_ratio` 时取 `0.75`；两者都未配置时使用真实预算。阈值始终与真实预算取 `min`，
+  只允许提前压缩。`keep_ratio` 必须 `< 1`，
   决定压缩后保留的逐字尾部占阈值的比例。触发是**惰性**的：仅当载入历史（含已有摘要）
   估算 token 超过阈值时才调用摘要模型，未超阈值时零额外 LLM 调用。`provider` 为 `null`
   时使用本轮 provider 实例，否则必须是已配置的实例名（启动时校验）。摘要失败 / 超时只在
