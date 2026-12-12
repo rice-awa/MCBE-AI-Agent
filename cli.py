@@ -546,6 +546,18 @@ def info() -> None:
         "  工作区工具: "
         + ("、".join(workspace_enabled) if workspace_enabled else "未启用")
     )
+    export = workspace.export
+    export_enabled = [spec.name for spec in tools.enabled if spec.name == "export_workspace"]
+    click.echo(f"工作区导出: {'已启用' if export.enabled else '未启用'}")
+    click.echo(f"  模板目录: {export.template_dir}")
+    click.echo(
+        f"  产物目录: {Path(export.output_dir) / export.server_id}"
+        f" / 保留 {export.keep_exports} 份"
+    )
+    click.echo(f"  esbuild: {export.esbuild_path}")
+    click.echo(
+        "  导出工具: " + ("、".join(export_enabled) if export_enabled else "未启用")
+    )
     compaction = settings.agent.compaction
     click.echo(
         f"上下文压缩: {'开启' if compaction.enabled else '关闭'}"

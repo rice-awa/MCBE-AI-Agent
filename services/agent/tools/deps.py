@@ -21,6 +21,7 @@ from services.agent.contracts import (
 from services.agent.workspace_lock import WorkspaceLock
 
 if TYPE_CHECKING:
+    from services.agent.export.service import WorkspaceExporter
     from services.agent.steering import SteerInbox
 
 
@@ -48,6 +49,8 @@ class AgentDeps:
     is_admin: bool = False
     # 世界级写锁；工作区关闭时为 None，写类文件工具也不会被注册。
     workspace_lock: WorkspaceLock | None = None
+    # 工作区导出服务；开关关闭时为 None（工具也已强制禁用，fail closed）。
+    export_service: WorkspaceExporter | None = None
 
     def take_reminder(self) -> str | None:
         """取走本轮的提醒文本：第一次调用返回内容，之后一律 ``None``。"""

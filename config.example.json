@@ -103,7 +103,21 @@
       "max_read_lines": 2000,
       "max_read_chars": 50000,
       "max_list_results": 1000,
-      "max_search_results": 1000
+      "max_search_results": 1000,
+      "export": {
+        "enabled": false,
+        "template_dir": "config/templates/addon",
+        "output_dir": "data/exports",
+        "server_id": "default",
+        "entry": "src/main.ts",
+        "esbuild_path": "esbuild",
+        "compile_timeout_seconds": 30,
+        "max_export_bytes": 8388608,
+        "keep_exports": 5,
+        "include_pack_icon": true,
+        "script_eval": false,
+        "pack_name_prefix": "mcbe-ai-export"
+      }
     },
     "command_denylist": [
       "stop",

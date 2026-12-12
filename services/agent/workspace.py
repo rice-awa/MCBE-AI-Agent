@@ -36,8 +36,13 @@ WRITE_FILE_TOOL_NAMES: frozenset[str] = frozenset(
     {"write_file", "edit_file", "create_directory"}
 )
 
-#: 非管理员看不到的全部工作区工具（文件工具 + 三个锁工具）。
-WORKSPACE_TOOL_NAMES: frozenset[str] = FILE_TOOL_NAMES | WORKSPACE_LOCK_TOOL_NAMES
+#: 导出工具同样只对管理员可见；服务层还会再查一次 ``is_admin``。
+EXPORT_TOOL_NAMES: frozenset[str] = frozenset({"export_workspace"})
+
+#: 非管理员看不到的全部工作区工具（文件工具 + 三个锁工具 + 导出工具）。
+WORKSPACE_TOOL_NAMES: frozenset[str] = (
+    FILE_TOOL_NAMES | WORKSPACE_LOCK_TOOL_NAMES | EXPORT_TOOL_NAMES
+)
 
 LOCK_REQUIRED_MESSAGE = "先调用 workspace_lock 获取工作区写锁，再修改工作区文件。"
 
@@ -184,6 +189,7 @@ def build_workspace(settings: Settings) -> WorkspaceRuntime | None:
 
 
 __all__ = [
+    "EXPORT_TOOL_NAMES",
     "FILE_TOOL_NAMES",
     "LOCK_REQUIRED_MESSAGE",
     "WORKSPACE_TOOL_NAMES",

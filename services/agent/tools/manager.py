@@ -20,6 +20,7 @@ from services.agent.tools.dynamic_js import (
     subscribe_js,
     unsubscribe_js,
 )
+from services.agent.tools.export import export_workspace
 from services.agent.tools.wiki import wiki_get_page, wiki_search
 from services.agent.tools.workspace import (
     workspace_lock,
@@ -81,6 +82,7 @@ TOOL_REGISTRY: tuple[ToolSpec, ...] = _build_registry(
     workspace_lock,
     workspace_unlock,
     workspace_status,
+    export_workspace,
 )
 
 # ``agent.dynamic_js.enabled=false`` 是安全开关：即使 ``enabled_tools`` 显式
@@ -93,6 +95,9 @@ _DYNAMIC_JS_TOOL_NAMES = frozenset(
 _WORKSPACE_TOOL_NAMES = frozenset(
     {"workspace_lock", "workspace_unlock", "workspace_status"}
 )
+
+# ``agent.workspace.export.enabled=false`` 时导出工具必须不可见。
+_EXPORT_TOOL_NAMES = frozenset({"export_workspace"})
 
 
 class ToolConfigurationError(ValueError):
@@ -138,6 +143,8 @@ class ToolManager:
             forced_disabled |= _DYNAMIC_JS_TOOL_NAMES
         if not config.workspace.enabled:
             forced_disabled |= _WORKSPACE_TOOL_NAMES
+        if not config.workspace.export.enabled:
+            forced_disabled |= _EXPORT_TOOL_NAMES
         if config.enabled_tools is not None:
             if disabled_names:
                 logger.warning(
@@ -167,6 +174,17 @@ class ToolManager:
                     "workspace_tools_forced_disabled",
                     reason="agent.workspace.enabled=false",
                     tools=sorted(workspace_requested),
+                )
+            export_requested = (
+                set()
+                if config.workspace.export.enabled
+                else _EXPORT_TOOL_NAMES & enabled_names
+            )
+            if export_requested:
+                logger.warning(
+                    "export_tools_forced_disabled",
+                    reason="agent.workspace.export.enabled=false",
+                    tools=sorted(export_requested),
                 )
         else:
             selected = set(available) - disabled_names

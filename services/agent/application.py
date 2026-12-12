@@ -45,6 +45,7 @@ from services.agent.contracts import (
     WorldGateway,
 )
 from services.agent.error_feedback import LastOutcome, feedback_reminder
+from services.agent.export.service import build_exporter
 from services.agent.events import (
     EventSink,
     Notice,
@@ -121,6 +122,9 @@ class AgentApplication:
         self._instructions = f"{instructions}\n\n{note}" if note else instructions
         # 工作区关闭时返回 None：不建目录、不构造 FileSystem、也不挂 workspace。
         self._workspace: WorkspaceRuntime | None = build_workspace(settings)
+        # 导出关闭或工作区缺失时不构造；模板不可用会在构造期抛
+        # ExportConfigurationError，让 serve 在监听前退出。
+        self._export = build_exporter(settings, self._workspace)
         self._agent = build_agent(
             settings,
             instructions=self._instructions,
@@ -159,6 +163,9 @@ class AgentApplication:
         if self._workspace is not None:
             # 目录创建失败让 ``serve`` 在监听前退出（WorkspaceConfigurationError）。
             await asyncio.to_thread(self._workspace.ensure_root)
+        if self._export is not None:
+            # 导出产物根目录同样是部署资产：创建失败即退出。
+            await asyncio.to_thread(self._export.ensure_output_root)
         # Skill 解析失败（缺 description、YAML 非法、目录缺失）属于部署错误，在监听
         # 之前直接向上抛；MCP 探测失败只跳过对应 server，不阻塞聊天。
         skills = build_skills()
@@ -508,6 +515,7 @@ class AgentApplication:
                         workspace_lock=(
                             self._workspace.lock if self._workspace else None
                         ),
+                        export_service=self._export,
                     ),
                     settings=self._settings,
                     sink=capture_sink,

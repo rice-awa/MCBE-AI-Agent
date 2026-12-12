@@ -13,6 +13,7 @@ from services.agent.tools.dynamic_js import (
     subscribe_js,
     unsubscribe_js,
 )
+from services.agent.tools.export import export_workspace
 from services.agent.tools.manager import (
     TOOL_REGISTRY,
     ToolConfigurationError,
@@ -41,6 +42,7 @@ __all__ = [
     "ToolManager",
     "ToolSpec",
     "execute_js",
+    "export_workspace",
     "find_entities",
     "get_inventory_snapshot",
     "get_look_block",

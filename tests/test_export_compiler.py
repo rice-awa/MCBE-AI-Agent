@@ -1,0 +1,142 @@
+"""编译缓存与「导出和运行时共用同一产物」的断言。
+
+运行时链路与导出都调用 ``services.agent.export.compiler.compile_workspace``，
+产物固定落在 ``<workspace>/build/<compile_hash>/main.js``；导出的 ``main.js``
+必须与它字节相同，第二次导出命中缓存、不再启动 esbuild。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from services.agent.export.compiler import compile_workspace
+
+
+def _calls(log: Path) -> list[dict[str, object]]:
+    if not log.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_compile_workspace_reuses_cached_artifact(
+    workspace_root: Path, fake_esbuild: str, esbuild_log: Path
+) -> None:
+    first = await compile_workspace(
+        workspace_root,
+        "src/main.ts",
+        esbuild_path=fake_esbuild,
+        timeout_seconds=5,
+    )
+    second = await compile_workspace(
+        workspace_root,
+        "src/main.ts",
+        esbuild_path=fake_esbuild,
+        timeout_seconds=5,
+    )
+
+    assert first.cached is False
+    assert second.cached is True
+    assert second.js == first.js
+    assert second.compile_hash == first.compile_hash
+    assert len(first.compile_hash) == 16
+    assert first.compile_hash == hashlib.sha256(first.js).hexdigest()[:16]
+    assert len(_calls(esbuild_log)) == 1
+
+    cached = workspace_root / "build" / first.compile_hash / "main.js"
+    assert cached.read_bytes() == first.js
+
+
+@pytest.mark.asyncio
+async def test_runtime_export_ships_the_cached_compile_artifact(
+    workspace_root: Path,
+    fake_esbuild: str,
+    esbuild_log: Path,
+    make_exporter,
+) -> None:
+    artifact = await compile_workspace(
+        workspace_root,
+        "src/main.ts",
+        esbuild_path=fake_esbuild,
+        timeout_seconds=5,
+    )
+    exporter = make_exporter()
+    exporter.ensure_output_root()
+
+    outcome = await exporter.export(
+        connection_id=uuid4(),
+        player_name="Admin",
+        is_admin=True,
+        mode="runtime",
+    )
+
+    assert outcome.ok is True
+    assert outcome.compile_hash == artifact.compile_hash
+    # 编译已在导出前完成，导出直接复用缓存。
+    assert len(_calls(esbuild_log)) == 1
+
+    meta = json.loads(
+        (Path(outcome.export_dir) / "export_meta.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    exported = (
+        Path(outcome.export_dir)
+        / "payload"
+        / meta["pack_name"]
+        / "scripts"
+        / "main.js"
+    )
+    assert exported.read_bytes() == artifact.js
+    assert (
+        workspace_root / "build" / artifact.compile_hash / "main.js"
+    ).read_bytes() == artifact.js
+
+    assert meta["compile"]["hash"] == artifact.compile_hash
+
+
+@pytest.mark.asyncio
+async def test_runtime_and_dev_share_one_compile_hash(
+    make_exporter, esbuild_log: Path
+) -> None:
+    exporter = make_exporter()
+    exporter.ensure_output_root()
+
+    runtime = await exporter.export(
+        connection_id=uuid4(),
+        player_name="Admin",
+        is_admin=True,
+        mode="runtime",
+    )
+    dev = await exporter.export(
+        connection_id=uuid4(),
+        player_name="Admin",
+        is_admin=True,
+        mode="dev",
+    )
+
+    assert runtime.ok is True and dev.ok is True
+    assert runtime.compile_hash == dev.compile_hash
+    assert len(_calls(esbuild_log)) == 1
+
+    runtime_meta = json.loads(
+        (Path(runtime.export_dir) / "export_meta.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    dev_meta = json.loads(
+        (Path(dev.export_dir) / "export_meta.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert runtime_meta["compile"] == dev_meta["compile"]
+    assert runtime_meta["compile_hash"] == dev_meta["compile_hash"]

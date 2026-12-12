@@ -78,6 +78,20 @@ def test_example_config_declares_workspace() -> None:
         "max_read_chars": 50000,
         "max_list_results": 1000,
         "max_search_results": 1000,
+        "export": {
+            "enabled": False,
+            "template_dir": "config/templates/addon",
+            "output_dir": "data/exports",
+            "server_id": "default",
+            "entry": "src/main.ts",
+            "esbuild_path": "esbuild",
+            "compile_timeout_seconds": 30,
+            "max_export_bytes": 8388608,
+            "keep_exports": 5,
+            "include_pack_icon": True,
+            "script_eval": False,
+            "pack_name_prefix": "mcbe-ai-export",
+        },
     }
 
 

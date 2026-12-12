@@ -1,0 +1,537 @@
+"""导出编排：门禁、写锁、临时目录构建、校验、原子改名、保留份数清理与审计。
+
+失败语义固定：除 ``DEST_EXISTS`` 外任何失败都删除临时目录；最终导出目录只有在
+payload 与 ``export_meta.json`` 都写完后才通过一次 ``rename`` 出现，所以调用方不会
+看到半成品。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import re
+import secrets
+import shutil
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING
+from uuid import UUID
+
+from config.logging import get_logger
+from services.agent.export.audit import append_export_audit
+from services.agent.export.compiler import (
+    CompileError,
+    compile_workspace,
+    find_esbuild,
+    scan_workspace_imports,
+    source_files,
+)
+from services.agent.export.dev_project import build_dev_project
+from services.agent.export.models import (
+    CompileDiagnostic,
+    ExportCompileMeta,
+    ExportErrorCode,
+    ExportMeta,
+    ExportMode,
+    ExportOutcome,
+    ExportSourceMeta,
+    ExportStatus,
+)
+from services.agent.export.runtime_pack import build_runtime_payload
+from services.agent.export.templates import (
+    AddonTemplates,
+    ExportTemplateError,
+    load_templates,
+)
+
+if TYPE_CHECKING:
+    from config.settings import ExportConfig, Settings
+    from services.agent.workspace import WorkspaceRuntime
+    from services.agent.workspace_lock import WorkspaceLock
+
+logger = get_logger(__name__)
+
+EXPORT_ID_PATTERN = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{4}$")
+_MAX_ID_ATTEMPTS = 3
+_SUPPORTED_MODES = frozenset({"runtime", "dev"})
+
+
+class ExportConfigurationError(RuntimeError):
+    """产物目录无法创建或模板不可用；``serve`` 在监听前退出。"""
+
+
+class _ExportFailure(Exception):
+    """内部失败信号：携带稳定错误码、诊断与已产生的 warning。"""
+
+    def __init__(
+        self,
+        code: ExportErrorCode,
+        message: str,
+        *,
+        warnings: tuple[str, ...] = (),
+        diagnostics: tuple[CompileDiagnostic, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.warnings = warnings
+        self.diagnostics = diagnostics
+
+
+def _resolve_path(value: Path | str) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    return path.resolve()
+
+
+def _directory_stats(root: Path) -> tuple[int, int]:
+    file_count = 0
+    byte_count = 0
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        file_count += 1
+        byte_count += path.stat().st_size
+    return file_count, byte_count
+
+
+class WorkspaceExporter:
+    """一次启动构造出的导出服务；配置关闭时不会存在实例。"""
+
+    def __init__(
+        self,
+        config: ExportConfig,
+        *,
+        root: Path,
+        lock: WorkspaceLock,
+        audit_file: Path | str,
+    ) -> None:
+        self._config = config
+        self._root = _resolve_path(root)
+        self._lock = lock
+        self._audit_file = Path(audit_file)
+        try:
+            self._templates: AddonTemplates = load_templates(config.template_dir)
+        except ExportTemplateError as exc:
+            raise ExportConfigurationError(str(exc)) from exc
+        self._output_root = _resolve_path(config.output_dir) / config.server_id
+
+    @property
+    def enabled(self) -> bool:
+        return self._config.enabled
+
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    @property
+    def output_root(self) -> Path:
+        return self._output_root
+
+    def ensure_output_root(self) -> None:
+        """创建产物根目录；失败抛 ``ExportConfigurationError`` 让 ``serve`` 退出。"""
+
+        try:
+            self._output_root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ExportConfigurationError(
+                f"无法创建导出目录 {self._output_root}: {exc}"
+            ) from exc
+        if not self._output_root.is_dir():
+            raise ExportConfigurationError(
+                f"导出路径不是目录: {self._output_root}"
+            )
+
+    async def export(
+        self,
+        *,
+        connection_id: UUID,
+        player_name: str,
+        is_admin: bool,
+        mode: str = ExportMode.RUNTIME.value,
+    ) -> ExportOutcome:
+        """执行一次导出；门禁与参数错误不触碰文件系统。"""
+
+        normalized = mode.strip().lower() if isinstance(mode, str) else ""
+        if not self._config.enabled:
+            return ExportOutcome(
+                status=ExportStatus.DISABLED,
+                reason=ExportErrorCode.DISABLED,
+                message="工作区导出未启用。",
+                mode=normalized,
+            )
+        if not is_admin:
+            return await self._audit(
+                connection_id,
+                player_name,
+                normalized,
+                ExportOutcome.rejected(
+                    ExportErrorCode.NOT_ADMIN,
+                    "工作区导出仅管理员可用。",
+                    mode=normalized,
+                ),
+            )
+        if normalized not in _SUPPORTED_MODES:
+            return await self._audit(
+                connection_id,
+                player_name,
+                normalized,
+                ExportOutcome.rejected(
+                    ExportErrorCode.INVALID_PARAMS,
+                    "mode 只接受 runtime 或 dev。",
+                    mode=normalized,
+                ),
+            )
+        entry_rel = self._entry_rel()
+        if entry_rel is None:
+            return await self._audit(
+                connection_id,
+                player_name,
+                normalized,
+                ExportOutcome.rejected(
+                    ExportErrorCode.INVALID_PARAMS,
+                    f"入口不存在或越出工作区: {self._config.entry}",
+                    mode=normalized,
+                ),
+            )
+
+        acquisition = await self._lock.acquire(player_name)
+        if not acquisition.acquired:
+            holder = acquisition.state.holder or "其他玩家"
+            return await self._audit(
+                connection_id,
+                player_name,
+                normalized,
+                ExportOutcome.rejected(
+                    ExportErrorCode.BUSY,
+                    f"工作区写锁由 {holder} 持有，导出未开始。",
+                    mode=normalized,
+                ),
+            )
+        newly_acquired = not acquisition.renewed
+        try:
+            outcome = await self._export_locked(
+                entry_rel=entry_rel,
+                mode=ExportMode(normalized),
+                player_name=player_name,
+            )
+        finally:
+            if newly_acquired:
+                await self._lock.release(player_name)
+        return await self._audit(
+            connection_id, player_name, normalized, outcome
+        )
+
+    # -- internals ---------------------------------------------------------
+
+    def _entry_rel(self) -> str | None:
+        raw = self._config.entry.strip()
+        relative = Path(raw)
+        if relative.is_absolute() or any(
+            part == ".." for part in relative.parts
+        ):
+            return None
+        target = (self._root / relative).resolve()
+        if not target.is_relative_to(self._root):
+            return None
+        if not target.is_file():
+            return None
+        return relative.as_posix()
+
+    def _new_export_id(self) -> str:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        return f"{stamp}-{secrets.token_hex(2)}"
+
+    def _pick_export_id(self) -> str:
+        export_id = self._new_export_id()
+        for _ in range(_MAX_ID_ATTEMPTS):
+            if not (self._output_root / export_id).exists():
+                return export_id
+            export_id = self._new_export_id()
+        return export_id
+
+    async def _export_locked(
+        self,
+        *,
+        entry_rel: str,
+        mode: ExportMode,
+        player_name: str,
+    ) -> ExportOutcome:
+        config = self._config
+        staging: Path | None = None
+        warnings: tuple[str, ...] = ()
+        try:
+            scan = scan_workspace_imports(self._root)
+            if scan.third_party:
+                raise _ExportFailure(
+                    ExportErrorCode.THIRD_PARTY_IMPORT,
+                    "工作区引用了 @minecraft/* 之外的依赖，无法导出："
+                    + "、".join(scan.third_party),
+                )
+
+            esbuild = find_esbuild(config.esbuild_path)
+            artifact = None
+            if esbuild is None:
+                if mode is ExportMode.RUNTIME:
+                    raise _ExportFailure(
+                        ExportErrorCode.ESBUILD_MISSING,
+                        "host 未找到 esbuild，纯使用模式无法编译 TypeScript；"
+                        "请先安装 esbuild 或改用 dev 模式导出源码。",
+                    )
+                warnings = (
+                    "host 未安装 esbuild，未做编译校验；"
+                    "请在本机 pnpm install && pnpm build 后使用。",
+                )
+            else:
+                artifact = await compile_workspace(
+                    self._root,
+                    entry_rel,
+                    esbuild_path=config.esbuild_path,
+                    timeout_seconds=config.compile_timeout_seconds,
+                )
+
+            export_id = self._pick_export_id()
+            pack_name = f"{config.pack_name_prefix}-{export_id}"
+            if mode is ExportMode.DEV:
+                pack_name = f"{pack_name}-dev"
+            staging = Path(
+                tempfile.mkdtemp(
+                    prefix=f".tmp-{export_id}-", dir=str(self._output_root)
+                )
+            )
+            payload = staging / "payload"
+            payload.mkdir()
+
+            if mode is ExportMode.RUNTIME:
+                if artifact is None:  # pragma: no cover - 上面的分支已拒绝
+                    raise _ExportFailure(
+                        ExportErrorCode.ESBUILD_MISSING,
+                        "缺少编译产物。",
+                    )
+                header_uuid = build_runtime_payload(
+                    payload,
+                    self._templates,
+                    pack_name=pack_name,
+                    js=artifact.js,
+                    modules=scan.minecraft_modules,
+                    script_eval=config.script_eval,
+                    include_pack_icon=config.include_pack_icon,
+                )
+            else:
+                header_uuid = build_dev_project(
+                    payload,
+                    self._templates,
+                    pack_name=pack_name,
+                    source_root=self._root,
+                    entry_rel=entry_rel,
+                    source_files=source_files(self._root),
+                    modules=scan.minecraft_modules,
+                    include_pack_icon=config.include_pack_icon,
+                )
+
+            file_count, byte_count = _directory_stats(payload)
+            if byte_count > config.max_export_bytes:
+                raise _ExportFailure(
+                    ExportErrorCode.SIZE_EXCEEDED,
+                    f"导出体积 {byte_count} 字节超过上限 "
+                    f"{config.max_export_bytes} 字节。",
+                    warnings=warnings,
+                )
+
+            meta = ExportMeta(
+                export_id=export_id,
+                mode=mode,
+                pack_name=pack_name,
+                uuid=header_uuid,
+                compile_hash=(
+                    artifact.compile_hash if artifact is not None else None
+                ),
+                compile=(
+                    ExportCompileMeta(
+                        status="ok",
+                        hash=artifact.compile_hash,
+                        bytes=artifact.byte_count,
+                    )
+                    if artifact is not None
+                    else ExportCompileMeta(status="unavailable")
+                ),
+                file_count=file_count,
+                bytes=byte_count,
+                source=ExportSourceMeta(
+                    entry=entry_rel, workspace=str(self._root)
+                ),
+                created_at=datetime.now().astimezone().isoformat(
+                    timespec="seconds"
+                ),
+                player=player_name,
+            )
+            (staging / "export_meta.json").write_text(
+                meta.dumps() + "\n", encoding="utf-8"
+            )
+
+            final = self._output_root / export_id
+            if final.exists():
+                raise _ExportFailure(
+                    ExportErrorCode.DEST_EXISTS,
+                    f"导出目录已存在: {final}",
+                    warnings=warnings,
+                )
+            try:
+                staging.rename(final)
+            except OSError as exc:
+                if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                    raise _ExportFailure(
+                        ExportErrorCode.DEST_EXISTS,
+                        f"导出目录已存在: {final}",
+                        warnings=warnings,
+                    ) from exc
+                raise
+            staging = None
+            self._prune()
+        except _ExportFailure as exc:
+            self._remove_staging(staging)
+            return ExportOutcome.failed(
+                exc.code,
+                exc.message,
+                mode=mode.value,
+                warnings=exc.warnings,
+                diagnostics=exc.diagnostics,
+            )
+        except CompileError as exc:
+            self._remove_staging(staging)
+            return ExportOutcome.failed(
+                exc.code,
+                exc.message,
+                mode=mode.value,
+                warnings=warnings,
+                diagnostics=exc.diagnostics,
+            )
+        except ExportTemplateError as exc:
+            self._remove_staging(staging)
+            return ExportOutcome.failed(
+                exc.code,
+                exc.message,
+                mode=mode.value,
+                warnings=warnings,
+            )
+        except OSError as exc:
+            self._remove_staging(staging)
+            code = (
+                ExportErrorCode.DISK_FULL
+                if exc.errno == errno.ENOSPC
+                else ExportErrorCode.IO_ERROR
+            )
+            return ExportOutcome.failed(
+                code,
+                f"文件系统错误: {exc}",
+                mode=mode.value,
+                warnings=warnings,
+            )
+
+        return ExportOutcome(
+            status=ExportStatus.EXPORTED,
+            message=f"已导出到 {final}",
+            mode=mode.value,
+            export_dir=str(final),
+            export_id=export_id,
+            file_count=file_count,
+            bytes=byte_count,
+            compile_hash=(
+                artifact.compile_hash if artifact is not None else None
+            ),
+            warnings=warnings,
+        )
+
+    def _remove_staging(self, staging: Path | None) -> None:
+        if staging is None:
+            return
+        shutil.rmtree(staging, ignore_errors=True)
+
+    def _prune(self) -> None:
+        """只清理匹配导出 id 的旧目录，按名称保留最新 ``keep_exports`` 份。"""
+
+        try:
+            entries = [
+                path
+                for path in self._output_root.iterdir()
+                if path.is_dir() and EXPORT_ID_PATTERN.fullmatch(path.name)
+            ]
+        except OSError as exc:
+            logger.warning(
+                "export_prune_failed", path=str(self._output_root), error=str(exc)
+            )
+            return
+        entries.sort(key=lambda item: item.name, reverse=True)
+        for old in entries[self._config.keep_exports :]:
+            try:
+                shutil.rmtree(old)
+            except OSError as exc:
+                logger.warning(
+                    "export_prune_failed", path=str(old), error=str(exc)
+                )
+
+    async def _audit(
+        self,
+        connection_id: UUID,
+        player_name: str,
+        mode: str,
+        outcome: ExportOutcome,
+    ) -> ExportOutcome:
+        """审计一行；写入失败只记 warning，不改变结果。"""
+
+        try:
+            await asyncio.to_thread(
+                append_export_audit,
+                self._audit_file,
+                player=player_name,
+                connection_id=connection_id,
+                mode=mode,
+                export_id=outcome.export_id,
+                ok=outcome.ok,
+                reason=(
+                    outcome.reason.value
+                    if outcome.reason is not None
+                    else None
+                ),
+                files=outcome.file_count,
+                bytes_used=outcome.bytes,
+                compile_hash=outcome.compile_hash,
+            )
+        except Exception as exc:  # noqa: BLE001 - audit never changes the result
+            logger.warning(
+                "export_audit_failed",
+                path=str(self._audit_file),
+                error_type=type(exc).__name__,
+            )
+        return outcome
+
+
+def build_exporter(
+    settings: Settings, workspace: WorkspaceRuntime | None
+) -> WorkspaceExporter | None:
+    """按配置构造导出服务；关闭或工作区缺失时返回 ``None``。"""
+
+    config = settings.agent.workspace.export
+    if not config.enabled:
+        return None
+    if workspace is None:
+        raise ExportConfigurationError(
+            "agent.workspace.export.enabled=true 需要 agent.workspace.enabled=true"
+        )
+    return WorkspaceExporter(
+        config,
+        root=workspace.root,
+        lock=workspace.lock,
+        audit_file=settings.agent.dynamic_js.audit_file,
+    )
+
+
+__all__ = [
+    "EXPORT_ID_PATTERN",
+    "ExportConfigurationError",
+    "WorkspaceExporter",
+    "build_exporter",
+]

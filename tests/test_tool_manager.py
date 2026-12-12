@@ -35,6 +35,7 @@ EXPECTED_ORDER = [
     "workspace_lock",
     "workspace_unlock",
     "workspace_status",
+    "export_workspace",
 ]
 DYNAMIC_JS_TOOLS = {
     "execute_js",
@@ -47,13 +48,18 @@ WORKSPACE_TOOLS = {
     "workspace_unlock",
     "workspace_status",
 }
+EXPORT_TOOLS = {"export_workspace"}
 FORCED_DISABLED_BY_DEFAULT = tuple(
-    name for name in EXPECTED_ORDER if name in DYNAMIC_JS_TOOLS | WORKSPACE_TOOLS
+    name
+    for name in EXPECTED_ORDER
+    if name in DYNAMIC_JS_TOOLS | WORKSPACE_TOOLS | EXPORT_TOOLS
 )
 BASE_TOOLS = [
     name
     for name in EXPECTED_ORDER
-    if name not in DYNAMIC_JS_TOOLS and name not in WORKSPACE_TOOLS
+    if name not in DYNAMIC_JS_TOOLS
+    and name not in WORKSPACE_TOOLS
+    and name not in EXPORT_TOOLS
 ]
 
 
@@ -91,7 +97,8 @@ def test_disabled_tools_removes_named_tools() -> None:
     assert manager.disabled_prompt_note() == (
         "本次未启用以下工具：run_command、execute_js、subscribe_js、"
         "unsubscribe_js、list_js_subscriptions、workspace_lock、"
-        "workspace_unlock、workspace_status。不要尝试调用，也不要声称已经调用；"
+        "workspace_unlock、workspace_status、export_workspace。"
+        "不要尝试调用，也不要声称已经调用；"
         "需要它们才能回答时，直接说明这些工具未启用。"
     )
 
@@ -178,11 +185,12 @@ def test_disabled_prompt_note_lists_every_disabled_tool() -> None:
         "workspace_lock",
         "workspace_unlock",
         "workspace_status",
+        "export_workspace",
     )
     assert (
         "本次未启用以下工具：run_command、wiki_get_page、execute_js、"
         "subscribe_js、unsubscribe_js、list_js_subscriptions、workspace_lock、"
-        "workspace_unlock、workspace_status。"
+        "workspace_unlock、workspace_status、export_workspace。"
     ) in manager.disabled_prompt_note()
 
 

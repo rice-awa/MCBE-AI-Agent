@@ -588,6 +588,88 @@ class McpConfig(BaseModel):
         return self
 
 
+_SAFE_PATH_SEGMENT = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _non_blank(value: str) -> str:
+    value = value.strip()
+    if not value:
+        raise ValueError("must not be blank")
+    return value
+
+
+class ExportConfig(BaseModel):
+    """工作区导出（独立 addon）的开关、模板与上限。
+
+    关闭时工具强制禁用、不构造 exporter、不建产物目录、也不校验模板。
+    开启后 ``template_dir`` 必须是含 ``runtime/`` 与 ``dev/`` 的目录（部署资产，
+    与 ``guards_file`` 同口径），否则启动失败。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    template_dir: Path = Path("config/templates/addon")
+    output_dir: Path = Path("data/exports")
+    server_id: str = "default"
+    entry: str = "src/main.ts"
+    esbuild_path: str = "esbuild"
+    compile_timeout_seconds: float = Field(default=30.0, gt=0)
+    max_export_bytes: int = Field(default=8_388_608, ge=1)
+    keep_exports: int = Field(default=5, ge=1)
+    include_pack_icon: bool = True
+    script_eval: bool = False
+    pack_name_prefix: str = "mcbe-ai-export"
+
+    @field_validator("enabled", "include_pack_icon", "script_eval", mode="before")
+    @classmethod
+    def _strict_bool(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("must be a boolean")
+        return value
+
+    @field_validator("template_dir", "output_dir", mode="before")
+    @classmethod
+    def _path_not_blank(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("path must not be blank")
+        return value
+
+    @field_validator("entry", "esbuild_path", mode="before")
+    @classmethod
+    def _text_not_blank(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            raise ValueError("must be a string")
+        return _non_blank(value)
+
+    @field_validator("server_id", "pack_name_prefix")
+    @classmethod
+    def _safe_segment(cls, value: str) -> str:
+        value = _non_blank(value)
+        if not _SAFE_PATH_SEGMENT.fullmatch(value):
+            raise ValueError(
+                "must contain only letters, digits, dots, dashes or underscores"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_templates(self) -> ExportConfig:
+        if not self.enabled:
+            return self
+        root = self.template_dir
+        if not root.is_dir():
+            raise ValueError(
+                f"agent.workspace.export.template_dir is not a directory: {root}"
+            )
+        for mode_dir in ("runtime", "dev"):
+            if not (root / mode_dir).is_dir():
+                raise ValueError(
+                    "agent.workspace.export.template_dir is missing "
+                    f"{mode_dir}/: {root}"
+                )
+        return self
+
+
 class WorkspaceConfig(BaseModel):
     """世界级工作区（文件工具与世界级写锁）的开关与上限。
 
@@ -605,6 +687,7 @@ class WorkspaceConfig(BaseModel):
     max_read_chars: int = Field(default=50_000, ge=1)
     max_list_results: int = Field(default=1000, ge=1)
     max_search_results: int = Field(default=1000, ge=1)
+    export: ExportConfig = Field(default_factory=ExportConfig)
 
     @field_validator("enabled", mode="before")
     @classmethod
@@ -619,6 +702,17 @@ class WorkspaceConfig(BaseModel):
         if isinstance(value, str) and not value.strip():
             raise ValueError("root_dir must not be blank")
         return value
+
+    @model_validator(mode="after")
+    def _export_requires_workspace(self) -> WorkspaceConfig:
+        # 导出的输入就是工作区根目录；没有工作区时开启导出只会得到一个永远失败
+        # 的开关，所以在启动边界直接拒绝。
+        if self.export.enabled and not self.enabled:
+            raise ValueError(
+                "agent.workspace.export.enabled=true requires "
+                "agent.workspace.enabled=true"
+            )
+        return self
 
 
 class AgentConfig(BaseModel):
@@ -725,7 +819,6 @@ class AgentConfig(BaseModel):
         if value is not None and not isinstance(value, bool):
             raise ValueError("thinking_summary must be a boolean or null")
         return value
-
 
 class FlowControlConfig(BaseModel):
     """出站分片配置（SDK 负责实际分片）。"""
