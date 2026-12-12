@@ -344,6 +344,11 @@ class CompactionConfig(BaseModel):
 
     ``provider`` 为 ``None`` 时使用本轮解析出的 provider 实例；否则必须是已配置的
     实例名（由 ``AgentApplication.__init__`` 在监听前校验）。
+
+    触发阈值二选一：``trigger_tokens``（绝对 token）或 ``trigger_ratio``（占模型窗口
+    的比例）；两者都为 ``null`` 时使用 ``token_budget(...)`` 算出的真实预算。阈值会与
+    真实预算取 ``min``，只允许提前压缩，不允许越过窗口。``keep_ratio`` 决定压缩后保留
+    的逐字尾部占阈值的比例，必须小于 1 才能留出回差。
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -353,6 +358,15 @@ class CompactionConfig(BaseModel):
     summary_max_tokens: int = Field(default=1200, ge=100)
     timeout_seconds: float = Field(default=30.0, gt=0)
     provider: str | None = None
+    trigger_tokens: int | None = Field(default=None, ge=1)
+    trigger_ratio: float | None = Field(default=None, gt=0, le=1)
+    keep_ratio: float = Field(default=0.5, gt=0, lt=1)
+
+    @model_validator(mode="after")
+    def _exclusive_trigger(self) -> CompactionConfig:
+        if self.trigger_tokens is not None and self.trigger_ratio is not None:
+            raise ValueError("trigger_tokens 与 trigger_ratio 互斥，只能配置一个")
+        return self
 
     @field_validator("enabled", "notify_in_game", mode="before")
     @classmethod
@@ -726,7 +740,6 @@ class AgentConfig(BaseModel):
     show_thinking: bool = False
     # 模型请求开关：向 provider 请求思考摘要/原文；None 表示不写入该字段。
     thinking_summary: bool | None = None
-    max_history_turns: int = Field(default=20, ge=1)
     context_output_reserve_tokens: int = Field(default=1024, ge=0)
     # 每轮注入的 <system_remind> 文本预算（token，与裁剪同一估算口径）。
     reminder_max_tokens: int = Field(default=400, ge=1)

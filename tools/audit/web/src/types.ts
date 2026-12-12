@@ -75,7 +75,7 @@ export interface TrajectoryStep {
   result?: unknown;
 
   // ── compact ────────────────────────────────────────────────────────
-  /** 压缩前总轮数 / 压缩后保留原文的轮数（轮次口径，与 `max_history_turns` 一致）。 */
+  /** 压缩前总轮数 / 压缩后保留原文的轮数（轮次口径，与压缩后保留的逐字尾部一致）。 */
   from_turns?: number | null;
   kept_turns?: number | null;
   /** 摘要字符数；事件没带正文时，界面可据此展示概述。 */
@@ -87,7 +87,7 @@ export interface TrajectoryStep {
   usage?: Record<string, number> | null;
   /** 事件给出的压缩耗时；与 `t1 - t0` 同源，保留原始精度。 */
   duration_ms?: number | null;
-  /** 失败时降级为普通裁剪（当前恒为 `"trim"`）。 */
+  /** 失败时的兜底方式（当前恒为 `"emergency_trim"`，即内存内紧急裁剪）。 */
   fallback?: string | null;
 
   // ── error ──────────────────────────────────────────────────────────

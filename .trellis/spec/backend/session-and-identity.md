@@ -72,8 +72,8 @@ usage 只出现在完成帧。
   ```
 
 - 只有 `outcome.success` 追加；失败、超时、取消不写，内存上下文保持上次成功状态。
-- 加载时跳过损坏/半截行，按顺序拼接所有 `turn.messages`；上下文裁剪只在内存按
-  `max_history_turns` 与 token 预算执行，磁盘保留完整记录。
+- 加载时跳过损坏/半截行，按顺序拼接所有 `turn.messages`；上下文压缩只在内存按阈值与
+  `keep_ratio` 执行，磁盘保留完整记录。
 - 旧 `data/conversations_v2/**/*.json` 不读取、不迁移；`list` 只返回 `.jsonl` 会话。
 
 ## 验证方式

@@ -8,8 +8,8 @@ DTO、DDUI 类型或分片逻辑。
 
 * 新连接的玩家初始没有 active 会话；第一次聊天或 ``new`` 时创建。
 * 每轮只有 ``outcome.success`` 才追加到 JSONL，失败/超时/取消不写。
-* 上下文从会话历史加载：启用压缩时先摘要最旧整轮并保留尾部原文，最终仍按 token
-  预算整轮裁剪兜底；压缩失败/超时只降级裁剪，不改变本轮终态。
+* 上下文从会话历史加载：启用压缩时超阈值才摘要最旧整轮并按 ``keep_tokens`` 保留
+  尾部原文；压缩失败/超时只在内存内做一次紧急裁剪，不改变本轮终态，也不落盘。
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ from config.observability import (
 from config.settings import ProviderConfig, Settings
 from services.agent.agent_core import RunOutcome, build_agent, run_agent, sanitize_error
 from services.agent.compaction import compaction_plan, count_user_turns, maybe_compact
-from services.agent.context import bound_turns, trim_history_with_model
+from services.agent.context import trim_history
 from services.agent.contracts import (
     DynamicCodeBinding,
     DynamicCodeGateway,
@@ -45,7 +45,6 @@ from services.agent.contracts import (
     WorldGateway,
 )
 from services.agent.error_feedback import LastOutcome, feedback_reminder
-from services.agent.export.service import build_exporter
 from services.agent.events import (
     EventSink,
     Notice,
@@ -55,6 +54,7 @@ from services.agent.events import (
     SubmitResult,
     TextDelta,
 )
+from services.agent.export.service import build_exporter
 from services.agent.history import ConversationStore
 from services.agent.mcp import McpRuntime, McpServerStatus, start_mcp
 from services.agent.prompts import load_system_prompt
@@ -434,10 +434,12 @@ class AgentApplication:
                 model_settings = self._model_settings(provider_name)
 
                 compaction = self._settings.agent.compaction
+                needs_emergency_trim = False
                 if compaction.enabled:
-                    # 摘要式压缩：超预算时把最旧整轮折叠成摘要，保留最近若干轮原文。
-                    # 失败/超时降级为确定性裁剪，本轮照常运行；取消原样向上传播。
-                    history = await self._maybe_compact_history(
+                    # 摘要式压缩：超阈值时把最旧整轮折叠成摘要，并按 keep_tokens 保留
+                    # 尾部原文。失败/超时返回 (原历史, True)，在提醒组装之后按硬预算
+                    # 紧急裁剪；取消原样向上传播。
+                    history, needs_emergency_trim = await self._maybe_compact_history(
                         history=history,
                         model=model,
                         model_settings=model_settings,
@@ -448,14 +450,9 @@ class AgentApplication:
                         sink=sink,
                         player_name=player_name,
                     )
-                else:
-                    # 关闭压缩：保留旧语义，仅按轮数收敛后交给最终裁剪。
-                    history = bound_turns(
-                        history, max_turns=self._settings.agent.max_history_turns
-                    )
 
-                # 提醒在最终裁剪之前组装：文本只通过 reserve_text 占用预算，
-                # 不参与压缩，也不会被当成历史轮次。
+                # 提醒在压缩之后组装：压缩阈值口径不含提醒文本；提醒只通过
+                # reserve_text 参与紧急裁剪的硬预算，也不会被当成历史轮次。
                 agent_cfg = self._settings.agent
                 durable_reminders = await asyncio.to_thread(
                     self._store.latest_durable_reminders,
@@ -493,15 +490,16 @@ class AgentApplication:
                         },
                     )
 
-                trimmed = await trim_history_with_model(
-                    history,
-                    model=model,
-                    model_settings=model_settings,
-                    context_window=config.context_window,
-                    output_reserve=agent_cfg.context_output_reserve_tokens,
-                    instructions=self._instructions,
-                    reserve_text=reminder_text or "",
-                )
+                if needs_emergency_trim:
+                    # 压缩失败：只在内存里裁到硬预算（含提醒文本），不落盘、不改
+                    # JSONL；下一轮仍从全量历史重新尝试压缩。
+                    history = trim_history(
+                        history,
+                        context_window=config.context_window,
+                        output_reserve=agent_cfg.context_output_reserve_tokens,
+                        instructions=self._instructions,
+                        reserve_text=reminder_text or "",
+                    )
 
                 steer_inbox = SteerInbox(
                     capacity=self._settings.agent.max_pending_per_player
@@ -514,7 +512,7 @@ class AgentApplication:
                     model=model,
                     model_settings=model_settings,
                     prompt=text,
-                    history=trimmed,
+                    history=history,
                     deps=AgentDeps(
                         connection_id=connection_id,
                         player_name=player_name,
@@ -785,32 +783,32 @@ class AgentApplication:
         response_id: str,
         sink: EventSink,
         player_name: str,
-    ) -> list[ModelMessage]:
-        """启用压缩时的历史准备：超预算才摘要，失败/超时降级，取消原样传播。
+    ) -> tuple[list[ModelMessage], bool]:
+        """启用压缩时的历史准备：超阈值才摘要，失败/超时降级，取消原样传播。
 
-        成功时落一条 ``summary`` 行（``turn`` 行不改）；失败/超时发 ``compaction_failed``
-        审计事件并降级为原历史交给最终裁剪；游戏内按需发灰色提示。
+        成功时落一条 ``summary`` 行（``turn`` 行不改）并返回
+        ``(压缩后的历史, False)``；失败/超时返回 ``(原历史, True)``，由调用方在提醒组装
+        之后按硬预算做一次内存内紧急裁剪；没有可折叠内容时返回 ``(原历史, False)``，
+        不提示也不记失败审计，只补一条带 ``skipped`` 的 ``compaction_finished`` 让轨迹
+        正常收尾。
         """
 
         agent_cfg = self._settings.agent
         compaction = agent_cfg.compaction
-        keep = compaction_plan(
+        plan = compaction_plan(
             history,
-            enabled=compaction.enabled,
+            config=compaction,
             context_window=config.context_window,
             output_reserve=agent_cfg.context_output_reserve_tokens,
             instructions=self._instructions,
-            max_history_turns=agent_cfg.max_history_turns,
-            summary_max_tokens=compaction.summary_max_tokens,
         )
-        if keep is None:
-            # 未超预算或没有可折叠的更早轮次：不做轮数硬截断（D5），直接交给最终裁剪。
-            return history
+        if plan is None:
+            # 未超阈值、没有可用预算，或尾部已覆盖全部历史：历史原样送入模型。
+            return history, False
 
         # 轮次口径：只数含 ``UserPromptPart`` 的请求，避免把前一条摘要消息
         # （它不是用户轮次）也算进去，导致审计里的 from_turns 比实际多 1。
         from_turns = count_user_turns(history)
-        kept_turns = count_user_turns(history[-keep:]) if keep else from_turns
         (
             summary_model,
             summary_settings,
@@ -827,7 +825,8 @@ class AgentApplication:
             "step.compaction_started",
             {
                 "t0": t0,
-                "kept_turns": kept_turns,
+                "threshold": plan.threshold,
+                "keep_tokens": plan.keep_tokens,
                 "from_turns": from_turns,
                 "provider": summary_provider,
                 "model": summary_model_name,
@@ -846,13 +845,10 @@ class AgentApplication:
 
         outcome = await maybe_compact(
             history,
+            plan=plan,
             model=model,
             model_settings=model_settings,
             config=compaction,
-            context_window=config.context_window,
-            output_reserve=agent_cfg.context_output_reserve_tokens,
-            instructions=self._instructions,
-            max_history_turns=agent_cfg.max_history_turns,
             conversation_id=conversation,
             summary_model=summary_model,
             summary_settings=summary_settings,
@@ -875,6 +871,11 @@ class AgentApplication:
                 model=summary_model_name,
                 usage=outcome.usage,
             )
+            kept_turns = (
+                count_user_turns(outcome.history[-outcome.kept_messages :])
+                if outcome.kept_messages
+                else 0
+            )
             record_step_event(
                 response_id,
                 "step.compaction_finished",
@@ -882,6 +883,8 @@ class AgentApplication:
                     "t0": t0,
                     "t1": t1,
                     "duration_ms": max(0.0, (t1 - t0) * 1_000),
+                    "threshold": plan.threshold,
+                    "kept_turns": kept_turns,
                     "summary_chars": len(outcome.summary_text),
                     "summary": outcome.summary_text,
                     "kept_messages": outcome.kept_messages,
@@ -890,9 +893,29 @@ class AgentApplication:
                     "ok": True,
                 },
             )
-            return outcome.history
+            return outcome.history, False
 
-        # 失败 / 超时（取消不走到这里）：审计 + 游戏内提示 + 降级为原历史的确定性裁剪。
+        if outcome.status == "skipped":
+            # 没有可折叠内容不是失败：不提示、不写 summary 行、不改变历史。仍要收尾
+            # 这个压缩周期（记 finished + skipped），否则轨迹里的 compact 步骤会一直
+            # 停在 running。
+            record_step_event(
+                response_id,
+                "step.compaction_finished",
+                {
+                    "t0": t0,
+                    "t1": t1,
+                    "duration_ms": max(0.0, (t1 - t0) * 1_000),
+                    "threshold": plan.threshold,
+                    "keep_tokens": plan.keep_tokens,
+                    "from_turns": from_turns,
+                    "skipped": True,
+                    "ok": True,
+                },
+            )
+            return history, False
+
+        # 失败 / 超时（取消不走到这里）：审计 + 游戏内提示，由调用方做紧急裁剪。
         record_step_event(
             response_id,
             "step.compaction_failed",
@@ -900,9 +923,10 @@ class AgentApplication:
                 "t0": t0,
                 "t1": t1,
                 "duration_ms": max(0.0, (t1 - t0) * 1_000),
+                "threshold": plan.threshold,
                 "code": outcome.code or "LLM_ERROR",
                 "message": outcome.message or "压缩失败",
-                "fallback": "trim",
+                "fallback": "emergency_trim",
             },
         )
         if compaction.notify_in_game:
@@ -912,11 +936,10 @@ class AgentApplication:
                     player_name=player_name,
                     conversation_id=conversation,
                     response_id=response_id,
-                    text="会话压缩失败，本轮已回退为普通裁剪",
+                    text="会话压缩失败，本轮已回退为紧急裁剪",
                 ),
             )
-        # 降级为原历史（不做轮数硬截断），交给最终 ``trim_history_with_model``。
-        return history
+        return history, True
 
     def _compaction_model(
         self,

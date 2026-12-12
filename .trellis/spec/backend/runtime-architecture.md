@@ -66,12 +66,14 @@ WebSocket 服务。
   只有最终 `AgentRunResultEvent` 算成功；取消、超时、usage limit 和异常分别映射到明确的
   `RunOutcome` 终止状态，不得伪造成成功。`agent.show_thinking` 开启时思考增量映射为
   `ThinkingDelta`，只交给 Gateway 的游戏内 tellraw，不发布 DDUI 事件。
-- 上下文在运行前由 `services/agent/context.py` 整轮裁剪：保留 tool-call/result 配对，
-  至少保留最新一轮；预算 = `context_window - context_output_reserve_tokens - instructions`。
-  `Model.count_tokens` 可用时使用真实计数，否则使用保守估算。启用
-  `agent.compaction`（默认开启）时，超预算的历史先由 `services/agent/compaction.py`
-  把最旧整轮摘要成一条 `CompactionPart` 消息、保留最近 `max_history_turns` 轮原文，
-  再交给最终裁剪兜底；摘要失败 / 超时降级为纯裁剪，不改变本轮终态。
+- 上下文在运行前由 `services/agent/context.py` 的 `trim_history` 按整轮裁剪：保留
+  tool-call/result 配对，至少保留最新一轮；预算 =
+  `context_window - context_output_reserve_tokens - instructions`。启用
+  `agent.compaction`（默认开启）时，历史超过阈值先由 `services/agent/compaction.py`
+  把最旧整轮摘要成一条 `CompactionPart` 消息，并按 `keep_tokens` 保留逐字尾部；阈值取
+  `trigger_tokens` / `trigger_ratio` / 预算三者之一并与预算取 `min`。摘要失败 / 超时时
+  只在内存内用 `trim_history` 做一次紧急裁剪，不落盘，不改变本轮终态；关闭压缩时历史
+  原样送入模型。
 
 ## SDK 适配边界
 

@@ -79,6 +79,24 @@ def test_info_command_shows_mid_turn_mode(
     assert "steer" in result.output
 
 
+def test_info_command_shows_compaction_threshold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    get_settings.cache_clear()
+    _example(tmp_path)
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code == 0
+    assert "触发阈值" in result.output
+    assert "默认预算" in result.output
+    assert "保留比例" in result.output
+    assert "max_history_turns" not in result.output
+
+
 def test_old_flat_provider_config_is_rejected(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("SECRET_KEY", "test-secret")
@@ -157,6 +175,47 @@ def test_settings_repr_does_not_leak_secrets() -> None:
 def test_old_agent_instructions_are_rejected() -> None:
     with pytest.raises(ValidationError, match="instructions"):
         Settings.model_validate({"agent": {"instructions": "旧提示词"}})
+
+
+def test_legacy_max_history_turns_is_rejected() -> None:
+    """旧配置项不提供兼容层：残留即启动失败。"""
+
+    with pytest.raises(ValidationError, match="max_history_turns"):
+        Settings.model_validate({"agent": {"max_history_turns": 20}})
+
+
+def test_compaction_trigger_fields_are_mutually_exclusive() -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        Settings.model_validate(
+            {
+                "agent": {
+                    "compaction": {
+                        "trigger_tokens": 1000,
+                        "trigger_ratio": 0.5,
+                    }
+                }
+            }
+        )
+
+    message = str(excinfo.value)
+    assert "trigger_tokens" in message
+    assert "trigger_ratio" in message
+
+
+def test_compaction_threshold_defaults() -> None:
+    settings = Settings()
+
+    assert settings.agent.compaction.trigger_tokens is None
+    assert settings.agent.compaction.trigger_ratio is None
+    assert settings.agent.compaction.keep_ratio == 0.5
+
+
+@pytest.mark.parametrize("keep_ratio", [0, 1, 1.5, -0.1])
+def test_compaction_keep_ratio_must_be_between_zero_and_one(keep_ratio: float) -> None:
+    with pytest.raises(ValidationError, match="keep_ratio"):
+        Settings.model_validate(
+            {"agent": {"compaction": {"keep_ratio": keep_ratio}}}
+        )
 
 
 def test_agent_prompt_and_thinking_defaults() -> None:

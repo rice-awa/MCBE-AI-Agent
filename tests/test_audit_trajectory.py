@@ -898,7 +898,8 @@ def test_compaction_finished_event_produces_compact_step() -> None:
             "step.compaction_started",
             {
                 "t0": STARTED + 1.0,
-                "kept_turns": 3,
+                # kept_turns 现在由 finished 事件携带（started 只报阈值口径）。
+                "threshold": 50_000,
                 "from_turns": 9,
                 "provider": "main",
                 "model": "deepseek-v4-flash",
@@ -912,6 +913,7 @@ def test_compaction_finished_event_produces_compact_step() -> None:
                 "t1": STARTED + 2.5,
                 "duration_ms": 1500,
                 "summary_chars": 320,
+                "kept_turns": 3,
                 "kept_messages": 12,
                 "covered_turns": 6,
                 "usage": {"in": 800, "out": 120},

@@ -54,11 +54,12 @@ Pydantic AI Agent 内核。
   结构化结果与失败语义。`agent.enabled_tools` / `agent.disabled_tools` 可在配置期启用或
   禁用单个工具。
 - **上下文管理**: 每轮从当前会话 JSONL 加载，预算为
-  `context_window - context_output_reserve_tokens - instructions`。超出预算时先做摘要式
-  压缩（`agent.compaction`，默认开启）：保留最近 `max_history_turns` 轮原文，更早的轮次
-  折叠为一条摘要；摘要失败 / 超时降级为确定性整轮裁剪，本轮照常运行。未超预算时零额外
-  LLM 调用。无论是否压缩都保留 tool-call/result 配对并至少保留最新一轮；只有成功的轮次
-  会追加到磁盘。
+  `context_window - context_output_reserve_tokens - instructions`。历史超过压缩阈值时做
+  摘要式压缩（`agent.compaction`，默认开启）：阈值取 `trigger_tokens` /
+  `trigger_ratio`（占窗口比例）/ 预算三者之一并与预算取 `min`，压缩后按
+  `keep_tokens = floor(threshold × keep_ratio) - summary_max_tokens` 保留逐字尾部，更早
+  的轮次折叠为一条摘要。未超阈值时零额外 LLM 调用；摘要失败 / 超时只在内存内做一次紧急
+  裁剪，本轮照常运行；关闭压缩时历史原样送入模型。只有成功的轮次会追加到磁盘。
 - **压缩可恢复**: 摘要以 `{"kind":"summary",...}` 行追加到同一 JSONL，不改写已有 `turn`
   行；重连、`resume` 与进程重启都会复用已有摘要，不重复为同一批轮次付费摘要。
 - **流式回复**: 增量合并后按句/长度刷新，完成帧只发一次 `text.done` 与 usage。
@@ -348,9 +349,11 @@ MCBE 世界通常只有一条 `/wsserver` WebSocket 连接，所有玩家的聊�
 | `agent.thinking` | 统一思考强度：`true` / `false` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | `true` |
 | `agent.show_thinking` | 仅在游戏内以灰色流式输出思考内容，不参与模型请求 | `false` |
 | `agent.thinking_summary` | 显式 `true` 时请求可读思考摘要；`null` 交给 provider 默认 | `null` |
-| `agent.max_history_turns` | 压缩时保留原文的尾部轮数（不再硬截断未超预算历史） | `20` |
-| `agent.compaction.enabled` | 摘要式上下文压缩开关；关闭时走 `bound_turns` + 裁剪旧路径 | `true` |
-| `agent.compaction.notify_in_game` | 压缩开始 / 失败降级时发灰色 tellraw | `true` |
+| `agent.compaction.enabled` | 摘要式上下文压缩开关；关闭时历史原样送入模型 | `true` |
+| `agent.compaction.trigger_tokens` | 绝对 token 触发阈值；与 `trigger_ratio` 互斥 | `null` |
+| `agent.compaction.trigger_ratio` | 触发阈值占模型窗口的比例；与 `trigger_tokens` 互斥 | `null` |
+| `agent.compaction.keep_ratio` | 压缩后保留的逐字尾部占阈值的比例（必须 `< 1`） | `0.5` |
+| `agent.compaction.notify_in_game` | 压缩开始 / 失败时发灰色 tellraw | `true` |
 | `agent.compaction.summary_max_tokens` | 摘要正文 token 上限 | `1200` |
 | `agent.compaction.timeout_seconds` | 摘要调用超时（秒） | `30.0` |
 | `agent.compaction.provider` | 摘要使用的 provider 实例；`null` = 本轮实例 | `null` |
