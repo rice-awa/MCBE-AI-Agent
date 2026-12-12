@@ -553,7 +553,7 @@ class AgentApplication:
                     model=model,
                     model_settings=model_settings,
                     prompt=text,
-                    history=trimmed,
+                    history=history,
                     deps=run_deps,
                     settings=self._settings,
                     sink=capture_sink,
