@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # MCBE AI Agent 启动脚本：自动准备虚拟环境 + 同步依赖 + 启动 Host/Agent
 # 用法：
-#   ./start.sh                 # 默认 0.0.0.0:18080
+#   ./start.sh                 # 默认 0.0.0.0:18080，并启动审计面板 127.0.0.1:8765
 #   ./start.sh --port 25566    # 传 CLI 参数（会覆盖脚本默认值）
+#   ./start.sh --audit-port 9000
 #   PORT=25566 ./start.sh      # 用环境变量改端口
 #   LOG_LEVEL=DEBUG ./start.sh
 set -euo pipefail
@@ -63,4 +64,4 @@ fi
 
 # --- 5. 启动 ---
 log "启动：host=$HOST port=$PORT log_level=$LOG_LEVEL"
-exec "$PY_BIN" cli.py serve --host "$HOST" --port "$PORT" --log-level "$LOG_LEVEL" "$@"
+exec "$PY_BIN" cli.py serve --host "$HOST" --port "$PORT" --log-level "$LOG_LEVEL" --audit "$@"
