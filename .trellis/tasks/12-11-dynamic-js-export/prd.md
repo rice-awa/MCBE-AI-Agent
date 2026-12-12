@@ -23,7 +23,7 @@
 
 ### R2 纯使用模式
 
-- 产出可直接放入 `behavior_packs` 的目录结构：`manifest.json` + `scripts/`（编译后的单文件 JS 入口）+ `pack_icon.png`（可选）+ 依赖声明。
+- 产出可直接放入 `behavior_packs` 与 `resource_packs` 的双包结构，两包 `dependencies` 互指、导入后一起生效：行为包含 `manifest.json` + `scripts/`（编译后的单文件 JS 入口）+ `pack_icon.png`（可选）+ 依赖声明，资源包含 `manifest.json`（`resources` 模块，依赖行为包）+ `pack_icon.png`（可选）。
 - manifest 的 `uuid` 必须每次新生成，避免与产品 addon 或其他导出包撞。
 - `min_engine_version` 来自导出工具链的 `compat.json`；`@minecraft/*` 版本优先取工作区 `package.json`（去掉 `^` / `~` / `>=` 等前缀），再由 `node_modules/<module>/package.json` 覆盖，缺失时回落到 `compat.json`。不写死产品 addon 的 2.7.0。
 - 工具可传 `name` / `description` 写入 manifest 展示字段：模型先阅读工作区实际代码，再生成简洁具体的名称（≤48 字符）与一句话描述（≤200 字符）；留空用默认值，超长返回 `INVALID_PARAMS`。
@@ -65,7 +65,7 @@
 
 ## 验收标准
 
-- [ ] 纯使用模式导出的目录放入 `behavior_packs` 后结构合法（manifest 字段、模块 entry 存在、版本合法），pytest 断言通过。
+- [ ] 纯使用模式导出的目录放入 `behavior_packs` / `resource_packs` 后结构合法（manifest 字段、模块 entry 存在、版本合法、BP↔RP 依赖互指），pytest 断言通过。
 - [ ] 开发模式导出的工程字段齐全（`package.json` scripts、`tsconfig.json`、scripts 目录），并有离线校验测试。
 - [ ] 导出复用编译缓存：同一工作区 runtime / dev 的编译 hash 一致，第二次导出不再调用 esbuild；运行时执行通道不读取该缓存。
 - [ ] 编译失败时返回结构化错误，且不留下导出目录。

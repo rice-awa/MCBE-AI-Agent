@@ -94,8 +94,10 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   `wiki_get_page`，默认关闭的管理员动态 JS 工具 `execute_js` / `subscribe_js` /
   `unsubscribe_js` / `list_js_subscriptions`，默认关闭的世界级工作区写锁工具
   `workspace_lock` / `workspace_unlock` / `workspace_status`，以及默认关闭的管理员工作区
-  导出工具 `export_workspace`（`runtime` 产出可直接放入 `behavior_packs` 的编译包，`dev`
-  产出可继续开发的 ts-starter 工程；可传 `name` / `description` 作为 manifest 展示字段，
+  导出工具 `export_workspace`（`runtime` 产出可直接放入 `behavior_packs` + `resource_packs`
+  的编译包，行为包与资源包互相声明依赖、导入后一起生效；`dev` 产出可继续开发的 ts-starter
+  工程；工作区可用 `@minecraft/server` 与 `@minecraft/server-ui` 写 UI；可传
+  `name` / `description` 作为 manifest 展示字段，
   要求模型先阅读工作区实际代码再生成简洁具体的名称与一句话描述，留空用默认值；受
   `agent.workspace.export.enabled` 控制且要求工作区开启）。新增只读能力直接扩展；写入、
   Shell、SubAgent、Code Mode 等有副作用或高权限能力
@@ -346,7 +348,12 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
   展示字段，`name` 上限 48 字符、`description` 上限 200 字符，超长返回 `INVALID_PARAMS`，
   留空分别回落到包名与默认描述；目录名与 `pack_name` 不变。`@minecraft/*` 版本优先取工作区
   `package.json`（去 `^` / `~` / `>=` 前缀）并由 `node_modules/<module>/package.json` 覆盖，
-  否则回落到 `compat.json`；`min_engine_version` 始终来自 `compat.json`。导出全程持有工作区
+  否则回落到 `compat.json`；`min_engine_version` 始终来自 `compat.json`，且与产品 addon 的
+  引擎基线一致（`tests/test_export_config.py` 有对齐断言）。两种模式的产物都是双包：
+  `runtime` 为 `payload/behavior_packs/<pack>` + `payload/resource_packs/<pack>`，
+  `dev` 为 `payload/<pack>/behavior_packs/<pack>` + `payload/<pack>/resource_packs/<pack>`；
+  行为包的 `dependencies` 含 `@minecraft/*` 模块与资源包 header uuid，资源包反向依赖行为包
+  header uuid，导出时校验双向 uuid 对得上。导出全程持有工作区
   写锁，失败不留下半成品目录；编译产物落在 `<workspace>/build/<compile_hash>/main.js`，
   同一工作区的 `runtime` / `dev` 导出复用该缓存，运行时执行通道不读取它。`SIZE_EXCEEDED`
   时若本次是新编译会删除刚写的缓存，命中既有缓存则保留；审计复用

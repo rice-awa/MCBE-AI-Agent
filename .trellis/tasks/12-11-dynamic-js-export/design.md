@@ -124,21 +124,28 @@ esbuild 缺席时给出确定结论。
 
 ```
 <export_dir>/export_meta.json
-<export_dir>/payload/mcbe-ai-export-<id>/
-├── manifest.json          # format_version 2，uuid 每次新 v4，version [1,0,0]
-├── pack_icon.png          # include_pack_icon=true 时
-└── scripts/main.js        # 与 build/<hash>/main.js 字节相同
+<export_dir>/payload/
+├── behavior_packs/<pack>/
+│   ├── manifest.json      # format_version 2，uuid 每次新 v4，version [1,0,0]
+│   ├── pack_icon.png      # include_pack_icon=true 时
+│   └── scripts/main.js    # 与 build/<hash>/main.js 字节相同
+└── resource_packs/<pack>/ # resources 模块 + pack_icon.png
+    └── manifest.json
 ```
 
-manifest 由模板 `runtime/manifest.json.tmpl` 渲染：`{{UUID}}`（header 与 script module 各一个
+两种模式都产出 BP+RP 双包，`dependencies` 互指：行为包列 `@minecraft/*` 模块与资源包
+header uuid，资源包只列行为包 header uuid。`validate_linked_packs` 在落盘前校验双向
+uuid/版本一致。这样把 BP 或 RP 任一导入世界，另一个会一起生效。
+
+manifest 由模板 `runtime/behavior_packs/manifest.json.tmpl` 与 `runtime/resource_packs/manifest.json.tmpl` 渲染：`{{UUID}}`（header 与 script module 各一个
 独立 v4）、`{{PACK_NAME}}`、`{{PACK_TITLE}}`、`{{PACK_DESCRIPTION}}`、`{{VERSION}}`、
 `{{MIN_ENGINE}}`、`{{MODULE_NAME}}`、`{{DEPENDENCIES}}`。`{{PACK_NAME}}` 继续用于目录与
 模块名；`{{PACK_TITLE}}` / `{{PACK_DESCRIPTION}}` 来自工具传入的 `name` / `description`
 （规范化后写入 header，留空用包名与默认描述）。`min_engine_version` 始终来自
 `config/templates/addon/compat.json`；`@minecraft/*` 版本优先取工作区 `package.json`
 （去掉 `^` / `~` / `>=` 前缀），再由 `node_modules/<module>/package.json` 覆盖，缺失时
-回落到 `compat.json`。测试断言 `compat.json` 自身完整有效，不再强制等于产品 addon
-manifest。`dependencies` 只列 bundle 里实际出现的 `@minecraft/*`（`@minecraft/server`
+回落到 `compat.json`。`tests/test_export_config.py` 既有 `compat.json` 自洽断言，也有与产品 addon
+manifest 的引擎基线对齐断言。`dependencies` 只列 bundle 里实际出现的 `@minecraft/*`（`@minecraft/server`
 恒有）。`capabilities` 仅在 `script_eval=true` 时存在。
 
 开发模式：
@@ -150,13 +157,13 @@ manifest。`dependencies` 只列 bundle 里实际出现的 `@minecraft/*`（`@mi
 ├── tsconfig.json
 ├── esbuild.config.mjs      # 与 host 相同的 bundle/external 参数
 ├── scripts/                # 工作区 src/**/*.ts 原样拷贝，主入口 scripts/main.ts
-├── behavior_packs/<pack>/  # manifest.json + pack_icon.png
-└── resource_packs/<pack>/  # manifest.json（resources 模块）+ pack_icon.png
+├── behavior_packs/<pack>/  # manifest.json（依赖 RP）+ pack_icon.png
+└── resource_packs/<pack>/  # manifest.json（依赖 BP）+ pack_icon.png
 ```
 
 不引入 `just-scripts`：生成工程要能离线安装后 `pnpm build` 直接出包，单一 esbuild 工具链
 比再多一个构建框架更短。`package.json` 的 `scripts.build` 调 `node esbuild.config.mjs`，
-输出仍写回 `behavior_packs/<pack>/scripts/main.js`。
+输出仍写回 `behavior_packs/<pack>/scripts/main.js`；BP/RP manifest 同样互指依赖。
 
 ## 5. 错误码与失败语义
 

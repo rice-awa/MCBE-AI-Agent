@@ -49,7 +49,8 @@ bytes/compile_hash/warnings`）。
 
 ```
 config/templates/addon/compat.json
-config/templates/addon/runtime/manifest.json.tmpl
+config/templates/addon/runtime/behavior_packs/manifest.json.tmpl
+config/templates/addon/runtime/resource_packs/manifest.json.tmpl
 config/templates/addon/runtime/pack_icon.png          # 从产品 addon 复制
 config/templates/addon/dev/package.json.tmpl
 config/templates/addon/dev/tsconfig.json
@@ -93,10 +94,10 @@ $PY -m pytest tests/test_export_compiler.py tests/test_export_esbuild_missing.py
 
 ## 6. 纯使用模式组装
 
-新文件 `services/agent/export/runtime_pack.py`：manifest 渲染与字段校验
-（`format_version`、两个独立 uuid、`modules[0].entry` 存在、`min_engine_version` 为三元数组、
-依赖去重）、`scripts/main.js` 字节写入、`pack_icon.png` 可选；`display_name` /
-`description` 写入 header，`versions` 覆盖依赖版本。
+新文件 `services/agent/export/runtime_pack.py`：BP+RP 双包组装与 manifest 校验
+（`format_version`、四个独立 uuid、script 模块 `entry` 存在、`min_engine_version` 为三元数组、
+依赖去重、`validate_linked_packs` 校验 BP↔RP 互指）、`scripts/main.js` 字节写入、
+`pack_icon.png` 可选；`display_name` / `description` 写入两侧 header，`versions` 覆盖模块版本。
 
 新文件 `tests/test_export_runtime.py`。
 
@@ -105,8 +106,9 @@ $PY -m pytest tests/test_export_compiler.py tests/test_export_esbuild_missing.py
 ## 7. 开发模式组装 **[可并行，与 6]**
 
 新文件 `services/agent/export/dev_project.py`：源码拷贝（保留相对路径）、入口重命名成
-`scripts/main.ts`、双包骨架、`package.json` / `tsconfig.json` 字段校验；双包 header 使用
-`display_name` / `description`，`package.json` dependencies 使用 `versions`。
+`scripts/main.ts`、双包骨架（复用 `runtime_pack.build_pack_pair`，BP↔RP 互指）、
+`package.json` / `tsconfig.json` 字段校验；双包 header 使用 `display_name` / `description`，
+`package.json` dependencies 使用 `versions`。
 
 新文件 `tests/test_export_dev.py`。
 

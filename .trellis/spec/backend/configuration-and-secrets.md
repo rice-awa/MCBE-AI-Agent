@@ -136,7 +136,8 @@
   全套资产；缺失让 `serve` 在监听前退出。`compat.json` 提供 `min_engine_version` 与
   `@minecraft/*` 兜底版本；工作区 `package.json` 的 `dependencies` 声明了版本时优先使用
   工作区版本（去掉 `^` / `~` / `>=` 等前缀），再由 `node_modules/<module>/package.json`
-  的 `version` 覆盖，非法值忽略。`min_engine_version` 始终来自 `compat.json`。
+  的 `version` 覆盖，非法值忽略。`min_engine_version` 始终来自 `compat.json`，并与产品
+  addon 保持同一引擎基线（`tests/test_export_config.py` 的对齐断言兜底）。
 - `output_dir` 默认 `data/exports`，产物落在
   `<output_dir>/<server_id>/<yyyymmdd-hhmmss>-<4hex>/`（`server_id` 默认 `default`）；启动时
   创建，失败即退出。`keep_exports` 只清理匹配导出 id 的旧目录，其他文件不动。
@@ -155,6 +156,12 @@
   持有工作区写锁，锁被其他玩家持有时立即返回 `BUSY`。`SIZE_EXCEEDED` 时若本次是新编译，
   同时删除 `<workspace>/build/<compile_hash>/`；命中既有缓存时保留。审计复用
   `agent.dynamic_js.audit_file`，一行 `kind: "export"`，不写源码或密钥。
+- 两种模式都产出行为包 + 资源包双包，二者 `dependencies` 互指（BP 写 RP 的 header uuid，
+  RP 写 BP 的 header uuid），导入后一起生效；导出时 `validate_linked_packs` 校验双向
+  uuid 与版本对得上。`runtime` 为 `payload/behavior_packs/<pack>` +
+  `payload/resource_packs/<pack>`，`dev` 为 `payload/<pack>/behavior_packs/<pack>` +
+  `payload/<pack>/resource_packs/<pack>`。资源包只含 `resources` 模块，不声明
+  `@minecraft/*`；工作区若 import `@minecraft/server-ui`，行为包依赖表自动补上对应模块。
 - 编译缓存：`<workspace>/build/<compile_hash>/main.js` 由导出的编译步骤写入，同一工作区的
   `runtime` / `dev` 导出复用；运行时执行通道（`eval_execute`）直接执行 JS，不读取该缓存。
   编译以工作区为 cwd、入口用相对路径传给 esbuild，导出 JS 中的模块注释只含工作区相对路径，

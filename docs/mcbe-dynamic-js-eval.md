@@ -570,7 +570,7 @@ A 的优点：`world`、`system`、`ItemStack` 直接可用；缺点：没有顶
 
 | 注入项 | 说明 |
 |---|---|
-| `__mc` | `await import("@minecraft/server" /* webpackIgnore: true */)` |
+| `__mc` | `await import("@minecraft/server")` 与 `@minecraft/server-ui` 的合并导出；同名以 server 为准，UI 模块缺失时只用 server |
 | `world` / `system` | 同上的解构别名；只读模块引用 |
 | `player` / `dimension` | 由 `params.player` 解析；缺省 `overworld` |
 | `ctx.request_id` | 当前 request id，日志对齐用 |
@@ -581,7 +581,10 @@ A 的优点：`world`、`system`、`ItemStack` 直接可用；缺点：没有顶
 | `ctx.cmd(cmd)` | 仅 `grants` 含 `command` 时注入 |
 | `runCommand` | 不注入；需要时走 `ctx.cmd` |
 
-不注入：`eval` / `Function`（防嵌套逃逸）、裸 `runCommand`、任何文件或网络 API。v0.2 设想的 `ctx.on` 已并入 `eval_subscribe`；`ctx.spawn` / `ctx.setBlock` / `ctx.tell` 这类便捷或坐标白名单包装属于可选的加固层，一期直接暴露模块对象 + guards 即可（发消息用 `player.sendMessage` / `world.sendMessage`）。
+不注入：`eval` / `Function`（防嵌套逃逸）、裸 `runCommand`、任何文件或网络 API。
+`@minecraft/server-ui` 的导出（`ActionFormData`、`ModalFormData`、DDUI 的 `CustomForm` /
+`Observable*`）与 server 一起解构注入，所以模型可以直接写表单代码；guards 仍禁止 `import`，
+UI 只能通过注入的全局名使用。v0.2 设想的 `ctx.on` 已并入 `eval_subscribe`；`ctx.spawn` / `ctx.setBlock` / `ctx.tell` 这类便捷或坐标白名单包装属于可选的加固层，一期直接暴露模块对象 + guards 即可（发消息用 `player.sendMessage` / `world.sendMessage`）。
 
 ### 6.6 定时器
 
