@@ -58,6 +58,34 @@
   `true` 时才请求可读思考摘要（映射到 `ModelSettings.thinking_summary`）。它不是界面显示
   开关，与 `show_thinking` 相互独立。
 
+## Agent 预算与长程运行
+
+四层预算分别配置、分别归因，任何一层都不能被另一层近似替代：
+
+| 字段 | 默认 | 约束与语义 |
+|---|---|---|
+| `agent.run_timeout` | `3600.0` | 允许显式 `null` 关闭整轮时限，其余预算仍生效 |
+| `agent.request_limit` | `300` | 每轮新建 `UsageLimits`，不跨轮累计 |
+| `agent.tool_calls_limit` | `1000` | 同上；超限时整批未执行 |
+| `agent.request_timeout` | `300.0` | provider 未写 `timeout` 时的单次请求超时 |
+| `agent.idle_timeout` | `300.0` | 只有流式增量与工具事件刷新，连接心跳不刷新 |
+| `agent.agent_retries` | `5` | 传给 `Agent(retries=...)` |
+| `agent.context_output_reserve_tokens` | `16384` | 运行时与 `context_window // 4` 取小 |
+| `agent.reminder_max_tokens` | `1500` | `<system_remind>` 注入预算，与裁剪同一估算口径 |
+| `agent.workspace.export.compile_timeout_seconds` | `60.0` | 编译超时，与写锁租约分开 |
+
+- `providers.<name>.timeout` 默认 `null`，表示继承 `agent.request_timeout`；
+  `Settings.request_timeout_for(name)` 是唯一解析点，`run_agent`、`cli.py info` 与
+  `ModelRegistry` 都从这里取。为什么：以前 provider 的 60 秒默认值会盖住 Agent 级设置。
+  违反：两处各算一次会出现"info 显示 300 秒、实际 60 秒"。
+- 升级保留显式值：`config.json` 写死的 `run_timeout` / `request_limit` /
+  `tool_calls_limit` 不会因为模板变化而失效，只有缺失字段才用新默认。为什么：静默放大预算
+  会让已有部署的成本与延迟突变。违反：用模板覆盖用户配置，长轮行为无法复现。
+- 压缩默认值随长程调整：`agent.compaction.trigger_ratio` 未显式配置时取 `0.75`，
+  `keep_ratio` 默认 `0.6`；`trigger_tokens` 与 `trigger_ratio` 仍互斥。
+- 进度检查点没有独立开关，路径由 `storage.conversations_dir` 派生
+  （`progress.sqlite3`）；`python cli.py info` 的"单轮预算"行打印实际生效值。
+
 ## Agent 世界与 Wiki 工具配置
 
 - `agent.wiki_base_url`（默认 `https://mcwiki.rice-awa.top`）必须以 `http://` 或
@@ -118,13 +146,19 @@
 - `agent.workspace.enabled` 默认 `false`。关闭时不构造 Harness `FileSystem`、不挂载
   workspace、不创建工作区目录，`workspace_lock` / `workspace_unlock` / `workspace_status`
   强制并入 disabled（优先于 `enabled_tools`）。
-- `root_dir` 默认 `data/workspaces/default`，是**世界级单根目录**；所有玩家共享，多玩家
-  隔离只是提示词里的目录约定，不是 harness 沙箱。相对路径按当前工作目录解析，启动时
-  `mkdir(parents=True, exist_ok=True)`；创建失败 `serve` 在监听前退出。
+- `root_dir` 默认 `data/workspaces`，相对当前工作目录。服务启动时创建父目录，失败则退出。
+  管理员首次使用时在其下按持久 UUID 创建世界目录和入口父目录。同世界共享，不自动迁移旧目录。
 - `lock_lease_seconds` 默认 `300`；`max_read_lines` / `max_read_chars` /
   `max_list_results` / `max_search_results` 透传给 `FileSystem`（默认沿用 Harness 值）。
 - 文件工具来自 capability，不在 `TOOL_REGISTRY`；只对管理员可见（`dev_mode` 或
   `auth.admins`）。写锁状态只在进程内，断线与玩家离开释放，重启清空。
+- 启动时 `WorkspaceManager.ensure_roots()` 只准备一次编译器，所有世界共用可执行文件。显式路径
+  必须存在、可执行、位于工作区之外且 `--version` 可解析；只有默认值 `esbuild` 才回落到
+  `PATH` → 缓存 `~/.cache/mcbe-ai-agent/esbuild/0.27.7/` → `npm install --ignore-scripts`
+  安装固定 `0.27.7` 并校验。为什么：首次启用不该让模型写完代码才发现没有编译器，也不该在
+  工作区内跑安装脚本。失败不阻止启动：`workspace_status` 返回 `compiler_available: false`
+  与含恢复方式的 `compiler_error`，`run_workspace` 与 `runtime` 导出返回
+  `ESBUILD_MISSING`；关闭工作区不联网、不建目录。
 
 ## 工作区导出配置
 
@@ -139,11 +173,11 @@
   的 `version` 覆盖，非法值忽略。`min_engine_version` 始终来自 `compat.json`，并与产品
   addon 保持同一引擎基线（`tests/test_export_config.py` 的对齐断言兜底）。
 - `output_dir` 默认 `data/exports`，产物落在
-  `<output_dir>/<server_id>/<yyyymmdd-hhmmss>-<4hex>/`（`server_id` 默认 `default`）；启动时
-  创建，失败即退出。`keep_exports` 只清理匹配导出 id 的旧目录，其他文件不动。
+  `<output_dir>/<server_id>/<world_id>/<yyyymmdd-hhmmss>-<4hex>/`（`server_id` 默认 `default`）。
+  `keep_exports` 只清理本世界中匹配导出 id 的旧目录，其他文件不动。
 - `entry` 默认 `src/main.ts`，必须是工作区内相对路径；绝对路径、`..` 越界或文件不存在返回
   `INVALID_PARAMS`。`esbuild_path` 含路径分隔符时按文件校验，否则按 `PATH` 查找，启动不校验。
-- `compile_timeout_seconds` 默认 `30`；`max_export_bytes` 默认 8388608（payload 字节总和）；
+- `compile_timeout_seconds` 默认 `60`；`max_export_bytes` 默认 8388608（payload 字节总和）；
   `include_pack_icon`、`script_eval`（仅显式为真时写 `capabilities: ["script_eval"]`）、
   `pack_name_prefix` 控制产物内容。
 - 工具可传 `name` / `description`，只影响 manifest 展示字段（目录名与 `pack_name` 不变）。

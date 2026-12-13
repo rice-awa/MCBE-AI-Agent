@@ -61,20 +61,20 @@ Try a read-only check: `@ai Run Dynamic JS once to read my coordinates and dimen
 
 Send one prompt at a time and test each change.
 
-1. **Trigger:** `@ai Create a personal subscription called rainbow. Show me the color whenever I place wool. Ignore other blocks.` Place red wool, then stone. Expect a single red indicator.
+1. **Trigger:** `@ai Save a world deployment called rainbow. Show me the color whenever I place wool. Ignore other players and other blocks.` Place red wool, then stone. Expect a single red indicator.
 2. **Rules:** `@ai Replace rainbow. Repeat red, yellow, blue. Show progress and the next color. Reset on mistakes. I win after nine correct blocks in a row.` Try red then blue to test the reset. Then repeat red, yellow, blue three times. Each block should count once.
 3. **Debug:** `@ai Check the hits, successes and last error for rainbow. Don't register it again.` A hit means an event was dispatched. Check the visible effect too.
-4. **Stop:** `@ai Unsubscribe me from rainbow and list my subscriptions to confirm.` Place another block and check that the indicator is gone. `#stop` only cancels the current request.
+4. **Stop:** `@ai Disable the rainbow world deployment and check its status.` Place another block and check that the indicator is gone. `#stop` only cancels the current request.
 
 ## Choose a lifetime
 
 | Goal | Tools | Lifetime |
 | --- | --- | --- |
 | Run once | `execute_js` | No ongoing listener. World changes aren't rolled back. |
-| Personal rule | `subscribe_js`, `list_js_subscriptions`, `unsubscribe_js` | Reusing your key replaces the rule. Leaving the world or reloading removes it. |
+| Temporary listener | `subscribe_js`, `list_js_subscriptions`, `unsubscribe_js` | Ends with the current turn. For actions after the reply, use a world rule even if it only affects you. |
 | World rule | `put_js_deployment`, `list_js_deployments`, `disable_js_deployment`, `delete_js_deployment` | Saves event code under a stable ID and attempts to restore it on world load. Disabling keeps the record; deleting removes it. |
 
-To keep the challenge, remove the personal subscription first. Then ask: `@ai Save the rainbow bridge rules as a world deployment named rainbow_bridge. Track each player separately and show deployment status.`
+Deployment counters reset when the listener is replaced or restored. Missing counts are unknown, not zero. A callback that filters out another player can still count as a success.
 Reopen the world, check the status, and test again. Saving a rule doesn't automatically persist scores.
 
 Disable or delete active deployments and verify the result before switching off Dynamic JS on the service. The service setting doesn't erase code saved in the world or undo previous changes.

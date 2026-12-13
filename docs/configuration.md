@@ -19,7 +19,6 @@
       "model": "deepseek-v4-flash",
       "api_key": "${DEEPSEEK_API_KEY}",
       "base_url": "https://api.deepseek.com",
-      "timeout": 60,
       "context_window": 128000,
       "vendor": "deepseek"
     }
@@ -51,7 +50,7 @@ JSON 路径和变量名。
 | `auth.*` | JWT 密钥、过期时间、默认密码 | 见 `config.example.json` |
 | `providers.default` | 默认 provider 实例名 | `main` |
 | `providers.<name>.protocol` | 四协议之一 | 必填 |
-| `providers.<name>.model` / `.api_key` / `.base_url` / `.timeout` / `.context_window` | 实例参数 | 见示例 |
+| `providers.<name>.model` / `.api_key` / `.base_url` / `.timeout` / `.context_window` | 实例参数；`timeout` 省略（`null`）时继承 `agent.request_timeout` | 见示例 |
 | `providers.<name>.vendor` | 指定服务商的模型行为 | `main` 为 `deepseek`，其他实例省略 |
 | `agent.system_prompt_file` | 系统提示词单文件路径，启动时读取一次 | `prompts/system.md` |
 | `agent.thinking` | 统一思考强度：`true` / `false` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | `true` |
@@ -59,18 +58,19 @@ JSON 路径和变量名。
 | `agent.thinking_summary` | 显式 `true` 时请求可读思考摘要；`null` 交给 provider 默认 | `null` |
 | `agent.compaction.enabled` | 摘要式上下文压缩开关；关闭时历史原样送入模型 | `true` |
 | `agent.compaction.trigger_tokens` | 绝对 token 触发阈值；与 `trigger_ratio` 互斥 | `null` |
-| `agent.compaction.trigger_ratio` | 触发阈值占模型窗口的比例；与 `trigger_tokens` 互斥 | `null` |
-| `agent.compaction.keep_ratio` | 压缩后保留的逐字尾部占阈值的比例（必须 `< 1`） | `0.5` |
+| `agent.compaction.trigger_ratio` | 触发阈值占模型窗口的比例；与 `trigger_tokens` 互斥，未配置时取 `0.75` | `0.75` |
+| `agent.compaction.keep_ratio` | 压缩后保留的逐字尾部占阈值的比例（必须 `< 1`） | `0.6` |
 | `agent.compaction.notify_in_game` | 压缩开始 / 失败时发灰色 tellraw | `true` |
 | `agent.compaction.summary_max_tokens` | 摘要正文 token 上限 | `1200` |
 | `agent.compaction.timeout_seconds` | 摘要调用超时（秒） | `30.0` |
 | `agent.compaction.provider` | 摘要使用的 provider 实例；`null` = 本轮实例 | `null` |
 | `agent.mid_turn.mode` | 回合中途消息语义：`steer` 注入当前 run，`queue` 排在当前轮之后 | `steer` |
 | `agent.mid_turn.notify_in_game` | steer 受理时发一条灰色 tellraw 提示 | `true` |
-| `agent.context_output_reserve_tokens` | 为输出预留的 token | `1024` |
-| `agent.request_limit` / `agent.tool_calls_limit` | 单次运行限制 | `100` / `100` |
-| `agent.run_timeout` / `request_timeout` | 超时（秒） | `180` / `90` |
-| `agent.agent_retries` | Agent 重试次数 | `3` |
+| `agent.context_output_reserve_tokens` | 为输出预留的 token；实际取 `min(该值, context_window // 4)` | `16384` |
+| `agent.request_limit` / `agent.tool_calls_limit` | 每轮模型请求 / 工具调用上限，分别计数 | `300` / `1000` |
+| `agent.run_timeout` / `request_timeout` / `idle_timeout` | 整轮 / 单次请求 / 空闲超时（秒）；整轮可显式 `null` 关闭 | `3600` / `300` / `300` |
+| `agent.reminder_max_tokens` | 每轮 `<system_remind>` 注入文本的 token 预算 | `1500` |
+| `agent.agent_retries` | Agent 重试次数 | `5` |
 | `agent.max_pending_per_player` | 每玩家排队上限 | `4` |
 | `agent.wiki_base_url` / `agent.wiki_timeout_seconds` | Wiki 服务地址与请求超时 | `https://mcwiki.rice-awa.top` / `10` |
 | `agent.wiki_max_chars` | 单次 `wiki_get_page` 返回字符上限 | `8000` |

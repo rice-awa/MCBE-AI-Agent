@@ -15,6 +15,7 @@ import json
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
+from services.agent.export.compiler import standalone_scheduler
 from services.agent.export.models import ExportErrorCode
 from services.agent.export.runtime_pack import (
     BEHAVIOR_DIR,
@@ -163,6 +164,12 @@ def build_dev_project(
     if not isinstance(tsconfig, dict):
         raise _project_error("tsconfig.json 根节点必须是对象")
     _validate_tsconfig(tsconfig)
+    if any(b"@minecraft/agent" in path.read_bytes() for path in source_files):
+        (project_root / "agent.ts").write_text(standalone_scheduler(), encoding="utf-8")
+        tsconfig["compilerOptions"].setdefault("paths", {})["@minecraft/agent"] = [
+            "./agent.ts"
+        ]
+        _write_json(project_root / "tsconfig.json", tsconfig)
     (project_root / "just.config.ts").write_text(
         templates.render(
             "dev/just.config.ts",
@@ -215,11 +222,11 @@ def build_dev_project(
         require_entry=False,
     )
     if include_pack_icon:
-        for relative in (
+        for icon in (
             Path(BEHAVIOR_DIR) / pack_name / "pack_icon.png",
             Path(RESOURCE_DIR) / pack_name / "pack_icon.png",
         ):
-            templates.copy_asset("dev/pack_icon.png", project_root / relative)
+            templates.copy_asset("dev/pack_icon.png", project_root / icon)
     return behavior_uuid
 
 

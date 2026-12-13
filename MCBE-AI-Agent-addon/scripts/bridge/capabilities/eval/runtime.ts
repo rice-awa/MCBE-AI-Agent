@@ -3,7 +3,7 @@ import { utf8ByteLength } from "../../../../../mcbe-ws-sdk/addon/scripts/bridge/
 
 import { isCurrentGeneration } from "./lifecycle";
 import { mapStack } from "./stack";
-import { scheduleAfter, type SystemLike, type TimerOwner } from "./timers";
+import type { SystemLike, TimerOwner } from "./timers";
 
 export const MAX_CODE_BYTES = 16384;
 export const MAX_VALUE_PREVIEW_BYTES = 2048;
@@ -18,12 +18,11 @@ export type Mode = "function" | "expr";
 
 export type EvalEnv = { player: unknown; dimension: unknown };
 
-export type EvalContext = {
+export type EvalContext = ReturnType<TimerOwner["scheduler"]["context"]> & {
   request_id: string;
   ownerName?: string;
   log: (...args: unknown[]) => void;
   repeat: (count: number, fn: (index: number) => unknown) => void;
-  after: (ticks: number, fn: () => void) => number;
   grant: (name: string) => boolean;
   cmd?: (command: string) => Promise<Record<string, unknown>>;
 };
@@ -128,7 +127,7 @@ export function buildContext(options: ContextOptions): EvalContext {
         fn(index);
       }
     },
-    after: (ticks: number, fn: () => void) => scheduleAfter(timerOwner, options.system, ticks, fn),
+    ...timerOwner.scheduler.context(options.system),
     grant: (name: string) => grants.includes(name),
   };
 
@@ -207,6 +206,12 @@ export function finalizeResult(result: Record<string, unknown>): Record<string, 
 
   const minimal: Record<string, unknown> = {
     ok: result.ok === true,
+    queue_ms: result.queue_ms,
+    execution_ms: result.execution_ms,
+    business_ok: result.business_ok,
+    phase: result.phase,
+    side_effects: result.side_effects,
+    ...(Array.isArray(result.schedules) ? { scheduled_count: result.schedules.length } : {}),
     ticks: typeof result.ticks === "number" ? result.ticks : 0,
   };
   if (typeof result.value_preview === "string") {

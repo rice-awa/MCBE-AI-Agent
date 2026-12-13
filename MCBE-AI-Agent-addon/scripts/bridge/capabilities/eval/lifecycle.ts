@@ -1,10 +1,25 @@
 let ready = false;
 let generation = 0;
+let hostEpoch = 0;
+const reloadHandlers = new Set<() => void>();
+
+export function currentHostEpoch(): number {
+  return hostEpoch;
+}
+
+export function invalidateHost(): void {
+  hostEpoch++;
+}
+
+export function onWorldReload(handler: () => void): void {
+  reloadHandlers.add(handler);
+}
 
 /** Open the world-ready gate and invalidate every callback from the previous generation. */
 export function markWorldReady(): void {
   ready = true;
   generation += 1;
+  for (const handler of reloadHandlers) handler();
 }
 
 export function isWorldReady(): boolean {

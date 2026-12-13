@@ -22,7 +22,7 @@ EXPECTED_EXAMPLE = {
     "server_id": "default",
     "entry": "src/main.ts",
     "esbuild_path": "esbuild",
-    "compile_timeout_seconds": 30,
+    "compile_timeout_seconds": 60,
     "max_export_bytes": 8388608,
     "keep_exports": 5,
     "include_pack_icon": True,
@@ -41,7 +41,7 @@ def test_defaults_are_disabled_and_bounded() -> None:
     assert config.server_id == "default"
     assert config.entry == "src/main.ts"
     assert config.esbuild_path == "esbuild"
-    assert config.compile_timeout_seconds == 30.0
+    assert config.compile_timeout_seconds == 60.0
     assert config.max_export_bytes == 8_388_608
     assert config.keep_exports == 5
     assert config.include_pack_icon is True
@@ -197,7 +197,7 @@ def test_info_shows_disabled_export(
     assert result.exit_code == 0
     assert "工作区导出: 未启用" in result.output
     assert "模板目录: config/templates/addon" in result.output
-    assert "产物目录: data/exports/default / 保留 5 份" in result.output
+    assert "产物目录: data/exports/default/<world_id> / 保留 5 份" in result.output
     assert "esbuild: esbuild" in result.output
     assert "导出工具: 未启用" in result.output
 
@@ -226,7 +226,7 @@ def test_info_shows_enabled_export(
     assert result.exit_code == 0
     assert "工作区导出: 已启用" in result.output
     assert "模板目录: " + str(TEMPLATES) in result.output
-    assert "保留 2 份" in result.output
+    assert f"产物目录: {tmp_path / 'exports' / 'world-a'}/<world_id> / 保留 2 份" in result.output
     assert "/opt/esbuild/bin/esbuild" in result.output
     assert "导出工具: export_workspace" in result.output
 

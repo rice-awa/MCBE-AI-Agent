@@ -1,0 +1,191 @@
+"""离线验证中途改分与脚本执行证据在玩家事件中的表现。"""
+
+import asyncio
+import json
+import threading
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from pydantic_ai.models.function import DeltaToolCall
+from test_agent_minimal import Collector, _last_tool_return, _model_factory, _settings, _wait_until
+from test_dynamic_js_gateway import FakeBridge, _audit, _gateway
+
+from services.agent.application import AgentApplication
+from services.agent.contracts import PlayerSnapshotOutcome, SnapshotStatus
+from services.agent.events import Notice, RunCompleted, RunFailed
+from services.agent.progress import ProgressRun
+from services.gateway.agent_gateway import V2SnapshotGateway
+
+
+async def test_steer_survives_compaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    seen: list[str] = []
+    writers: list[int] = []
+    save = ProgressRun.steer
+
+    def track(run: ProgressRun, text: str) -> bool:
+        writers.append(threading.get_ident())
+        return save(run, text)
+
+    monkeypatch.setattr(ProgressRun, "steer", track)
+
+    class Snapshots:
+        async def world_identity(self, connection_id: Any) -> str:
+            return "test"
+
+        async def fetch_player_snapshot(
+            self, connection_id: Any, player_name: str
+        ) -> PlayerSnapshotOutcome:
+            entered.set()
+            await release.wait()
+            return PlayerSnapshotOutcome(
+                status=SnapshotStatus.OK, target=player_name, data={"scene": "场地" * 1000}
+            )
+
+    async def stream(messages: Any, info: Any) -> AsyncIterator[Any]:
+        seen.append(str(messages))
+        if len(seen) <= 2:
+            yield {0: DeltaToolCall(
+                name="get_player_snapshot", json_args="{}", tool_call_id=f"read{len(seen)}"
+            )}
+        else:
+            yield "按 5 分验证。" if "先得 5 分" in seen[-1] else "按 11 分验证。"
+
+    settings = _settings(tmp_path, compaction={"trigger_tokens": 300})
+    app = AgentApplication(settings, Snapshots(), model_factory=_model_factory(stream))
+    connection = uuid4()
+    sink = Collector()
+
+    def submit(text: str) -> str:
+        return app.submit(connection_id=connection, player_name="Alice",
+                          conversation_id=None, text=text, sink=sink).reason
+
+    try:
+        assert submit("搭乒乓球场，先得 11 分") == "ACCEPTED"
+        await asyncio.wait_for(entered.wait(), 5)
+        assert submit("改成先得 5 分") == "STEERED"
+        release.set()
+        await sink.wait_terminal(1)
+        terminal = sink.terminals()[0]
+        assert isinstance(terminal, RunCompleted)
+        assert "原结果 read1" in seen[-1] and "搭乒乓球场" in seen[-1]
+        assert terminal.text == "按 5 分验证。"
+        assert len(writers) == 1 and writers[0] != threading.get_ident()
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.parametrize(("case", "notice"), [
+    ("success", "已登记游戏回调"),
+    ("business", "业务返回失败"),
+    ("partial", "部分操作可能已生效"),
+    ("unknown", "尚未收到确切结果"),
+])
+async def test_player_execution_notices(tmp_path: Path, case: str, notice: str) -> None:
+    results: list[dict[str, Any]] = []
+
+    async def respond(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "get_world_identity":
+            return {"result": {"ok": True, "world_id": str(uuid4())}}
+        assert method == "eval_execute"
+        if case == "unknown":
+            raise TimeoutError
+        return {"result": {
+            "ok": case != "partial", "business_ok": case != "business",
+            "phase": "running" if case == "partial" else "completed",
+            "side_effects": "partial" if case == "partial" else "possible",
+            "scheduled_count": int(case == "success"),
+        }}
+
+    async def stream(messages: Any, info: Any) -> AsyncIterator[Any]:
+        part = _last_tool_return(messages)
+        if part is None:
+            yield {0: DeltaToolCall(name="execute_js", tool_call_id="play", json_args=json.dumps({
+                "code": "ctx.every('ball', 1, () => 1)", "deployment_id": "pong"
+            }))}
+        else:
+            assert isinstance(part.content, dict)
+            results.append(part.content)
+            yield "还需要验证实际效果。"
+
+    bridge: Any = FakeBridge()
+    bridge.handler = respond
+    settings = _settings(tmp_path, dynamic_js={"enabled": True})
+    settings.auth.admins = ["Admin"]
+    app = AgentApplication(
+        settings, V2SnapshotGateway(bridge), model_factory=_model_factory(stream),
+        dynamic_code=_gateway(bridge, tmp_path),
+    )
+    sink = Collector()
+    try:
+        app.submit(connection_id=uuid4(), player_name="Admin", conversation_id=None,
+                   text="启动游戏", sink=sink)
+        await sink.wait_terminal(1)
+        assert not isinstance(sink.terminals()[0], RunFailed)
+        notices = [e.text for e in sink.events if isinstance(e, Notice)]
+        assert len(notices) == 1 and notice in notices[0], notices
+        audit = _audit(tmp_path / "dynamic_js_audit.jsonl")[-1]
+        assert results[0]["ok"] == audit["ok"] == (case == "success")
+        assert results[0]["status"] == audit["status"]
+    finally:
+        await app.shutdown()
+
+
+async def test_failed_steer_checkpoint_still_delivers_and_dispatches_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    monkeypatch.setattr(ProgressRun, "steer", lambda self, text: False)
+    seen: list[str] = []
+
+    async def stream(messages: Any, info: Any) -> AsyncIterator[Any]:
+        seen.append(str(messages))
+        if len(seen) == 1:
+            entered.set()
+            await release.wait()
+            yield {0: DeltaToolCall(
+                name="execute_js", tool_call_id="write", json_args='{"code":"return 1"}'
+            )}
+        else:
+            yield "改为 5 分。"
+
+    async def respond(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {"result": {"ok": True, "world_id": str(uuid4())}}
+
+    bridge: Any = FakeBridge()
+    bridge.handler = respond
+    settings = _settings(tmp_path, dynamic_js={"enabled": True})
+    settings.auth.admins = ["Admin"]
+    app = AgentApplication(
+        settings, V2SnapshotGateway(bridge), model_factory=_model_factory(stream),
+        dynamic_code=_gateway(bridge, tmp_path),
+    )
+    sink = Collector()
+    connection = uuid4()
+    try:
+        app.submit(connection_id=connection, player_name="Admin", conversation_id=None,
+                   text="开始搭球场", sink=sink)
+        await asyncio.wait_for(entered.wait(), 5)
+        result = app.submit(connection_id=connection, player_name="Admin", conversation_id=None,
+                            text="改成先得 5 分", sink=sink)
+        assert result.reason == "STEERED"
+        release.set()
+        await sink.wait_terminal(1)
+        terminal = sink.terminals()[0]
+        assert isinstance(terminal, RunCompleted)
+        assert len(seen) == 2 and seen[-1].count("改成先得 5 分") == 1
+        assert "executed" in seen[-1]
+        assert [p["code"] for _, m, p in bridge.calls if m == "eval_execute"] == ["return 1"]
+        await _wait_until(lambda: not app._tasks.get((connection, "Admin")))
+        notices = [e.text for e in sink.events if isinstance(e, Notice)]
+        assert any("补充指令未能保存" in text for text in notices)
+        assert not any("进度已保存" in text for text in notices)
+    finally:
+        await app.shutdown()

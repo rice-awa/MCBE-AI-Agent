@@ -370,3 +370,40 @@ review近期6项任务完成状态，确认方案四和方案五已完成；合�
 ### Next Steps
 
 - 按需运行 /finish-work 归档任务；后续可考虑 inspect_block 等只读方块工具，写世界能力需先设计审批。
+
+
+## Session 11: 动态 JS：回执超时归因、列表编码与订阅循环回收
+<!-- trellis-session: v=2 fp=89ecec61ce001535 -->
+
+**Date**: 2026-12-13
+**Task**: 动态 JS：回执超时归因、列表编码与订阅循环回收
+**Branch**: `feature/long-running-agent`
+
+### Summary
+
+修复第 26–28 号会话暴露的动态 JS 回执与列表问题：网关 15s 截止先于 SDK 兜底、取消命中区分、列表显式投影、订阅原生句柄随订阅回收，并补 Skill 状态分层与回放。
+
+### Main Changes
+
+- services/gateway/dynamic_code.py / server.py：DEADLINE_SECONDS=15 与 V2Bridge 20s 兜底，_Receipt 分层计时与 cancel hit/miss 审计，EXECUTION_TIMEOUT 归为 UNKNOWN。
+- services/gateway/agent_gateway.py：快照/查询/命令用 _bounded_request 保留 5s 自有截止。
+- Addon：listWorldDeployments 与 handleEvalRegistry 显式投影；订阅 system 视图跟踪并回收原生 runInterval/runTimeout/runJob。
+- skills/dynamic-js/SKILL.md：状态分层、事件过滤、有限生命周期诊断、回执未知处置。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `d96291c` | fix(dynamic-js): 修复回执超时归因、列表编码与订阅循环回收 |
+
+### Testing
+
+- [OK] pytest 820 passed；Addon vitest 227 passed；pnpm build 成功；ruff 干净。
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- AC2/AC6 需获准测试世界与 MCBE ≥1.26.30 设备后做分片逐档对照与跨重载闭环。

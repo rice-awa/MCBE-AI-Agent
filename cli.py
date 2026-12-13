@@ -277,10 +277,7 @@ def _collect_mcp_runtime(settings: Settings) -> McpRuntime:
 def _collect_skill_catalog() -> tuple[str, ...]:
     """解析随仓库发布的 Skill；失败时抛出 :class:`SkillConfigurationError`。"""
 
-    async def _run():
-        return await load_skill_catalog(build_skills())
-
-    catalog = asyncio.run(_run())
+    catalog = asyncio.run(load_skill_catalog(build_skills()))
     return tuple(skill.name for skill in catalog.skills)
 
 
@@ -444,6 +441,14 @@ def info() -> None:
     click.echo(f"版本: {__version__}")
     click.echo(f"服务器地址: {settings.host}:{settings.port}")
     click.echo(f"默认 provider: {settings.default_provider}")
+    agent = settings.agent
+    run_limit = f"{agent.run_timeout:g}s" if agent.run_timeout is not None else "不限"
+    click.echo(
+        f"单轮预算: 整轮={run_limit} / 空闲={agent.idle_timeout:g}s"
+        f" / 请求={agent.request_limit} / 工具={agent.tool_calls_limit}"
+        f" / 重试={agent.agent_retries} / 编译={agent.workspace.export.compile_timeout_seconds:g}s"
+        f" / 租约={agent.workspace.lock_lease_seconds:g}s"
+    )
     click.echo("可用 provider 实例:")
     missing_keys = settings.providers.missing_api_keys()
     for name in settings.providers.names():
@@ -456,6 +461,9 @@ def info() -> None:
         click.echo(
             f"  - {name}: {provider.protocol} / {provider.model}"
             f" / base_url={provider.base_url or '<default>'}{key_state}"
+            f" / 单次请求={settings.request_timeout_for(name):g}s"
+            f" ({'provider.timeout' if provider.timeout is not None else 'agent.request_timeout'})"
+            f" / 输出预留={agent.output_reserve_for(provider.context_window)} tokens"
         )
     if missing_keys:
         click.echo(
@@ -536,7 +544,7 @@ def info() -> None:
         spec.name for spec in tools.enabled if spec.name in workspace_tool_names
     ]
     click.echo(f"工作区: {'已启用' if workspace.enabled else '未启用'}")
-    click.echo(f"  根目录: {workspace.root_dir}")
+    click.echo(f"  根目录: {workspace.root_dir}/<world_id>")
     click.echo(f"  写锁租约: {workspace.lock_lease_seconds:g} 秒")
     click.echo(
         "  文件工具: "
@@ -551,7 +559,7 @@ def info() -> None:
     click.echo(f"工作区导出: {'已启用' if export.enabled else '未启用'}")
     click.echo(f"  模板目录: {export.template_dir}")
     click.echo(
-        f"  产物目录: {Path(export.output_dir) / export.server_id}"
+        f"  产物目录: {Path(export.output_dir) / export.server_id}/<world_id>"
         f" / 保留 {export.keep_exports} 份"
     )
     click.echo(f"  esbuild: {export.esbuild_path}")

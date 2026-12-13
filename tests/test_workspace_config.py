@@ -26,7 +26,7 @@ def test_defaults_are_disabled_and_bounded() -> None:
     workspace = settings.agent.workspace
     assert isinstance(workspace, WorkspaceConfig)
     assert workspace.enabled is False
-    assert workspace.root_dir == Path("data/workspaces/default")
+    assert workspace.root_dir == Path("data/workspaces")
     assert workspace.lock_lease_seconds == 300.0
     assert workspace.max_read_lines == 2000
     assert workspace.max_read_chars == 50_000
@@ -72,7 +72,7 @@ def test_example_config_declares_workspace() -> None:
 
     assert data["agent"]["workspace"] == {
         "enabled": False,
-        "root_dir": "data/workspaces/default",
+        "root_dir": "data/workspaces",
         "lock_lease_seconds": 300,
         "max_read_lines": 2000,
         "max_read_chars": 50000,
@@ -85,7 +85,7 @@ def test_example_config_declares_workspace() -> None:
             "server_id": "default",
             "entry": "src/main.ts",
             "esbuild_path": "esbuild",
-            "compile_timeout_seconds": 30,
+            "compile_timeout_seconds": 60,
             "max_export_bytes": 8388608,
             "keep_exports": 5,
             "include_pack_icon": True,
@@ -184,7 +184,7 @@ def test_info_shows_disabled_status(
 
     assert result.exit_code == 0
     assert "工作区: 未启用" in result.output
-    assert "根目录: data/workspaces/default" in result.output
+    assert "根目录: data/workspaces/<world_id>" in result.output
     assert "写锁租约: 300 秒" in result.output
     assert "工作区工具: 未启用" in result.output
 

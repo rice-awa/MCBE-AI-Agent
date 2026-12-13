@@ -27,6 +27,7 @@ from services.agent.tools.manager import (
 )
 from services.agent.tools.run_workspace import run_workspace
 from services.agent.tools.skills import read_skill
+from services.agent.tools.todo import todo
 from services.agent.tools.wiki import wiki_get_page, wiki_search
 from services.agent.tools.workspace import (
     workspace_lock,
@@ -62,6 +63,7 @@ __all__ = [
     "run_command",
     "put_js_deployment",
     "subscribe_js",
+    "todo",
     "unsubscribe_js",
     "wiki_get_page",
     "wiki_search",

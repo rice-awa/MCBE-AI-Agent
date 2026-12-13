@@ -1,13 +1,13 @@
 ---
 name: dynamic-js
-description: 在管理员启用 agent.dynamic_js 后，用 execute_js 与 subscribe_js 编写、执行和订阅 @minecraft/server 动态脚本；遵守准入、玩家隔离与结果约束，只核对会改变实现的 API 疑点。
-when_to_use: 玩家要求“写个脚本 / 做个小功能 / 监听某个事件 / 长按某物品触发效果”，且当前是管理员并已开启动态 JS；普通世界查询优先用 get_player_snapshot、get_look_block、find_entities 等只读工具。
+description: 管理员动态脚本：一次执行用 execute_js；回复后由玩家触发的绑定用 put_js_deployment；subscribe_js 仅本轮有效。
+when_to_use: 管理员需要一段短小、当前世界即时执行的 JavaScript，或需要动态事件/周期行为，且相应动态 JS 工具本轮可用；普通世界查询优先用只读世界工具，多文件或需维护的 TypeScript 工程用工作区工具（若本轮提供）。
 ---
 
 # dynamic-js
 
 把玩家的一句话需求变成可在当前世界执行的 `@minecraft/server` 脚本。动态 JS 与附加包同权限，
-没有沙箱；管理员身份是唯一授权边界，写世界前必须说明影响。
+没有沙箱，仅限管理员使用。
 
 ## 前置条件（缺一不可）
 
@@ -17,27 +17,33 @@ when_to_use: 玩家要求“写个脚本 / 做个小功能 / 监听某个事件 
 
 任一条件不满足就停下来说明原因，不要改用命令或其它工具绕过审批边界。
 
-## 工作顺序
+## 先选执行形态，再写代码
 
-1. **选最短的验证路径。** 测执行器时，用一次只读 `execute_js` 返回一个玩家能认出的值。
-   查已有订阅就直接列出；取消时按目标 key 解除并确认结果。目标已完成就停，不顺手测试
-   其它功能。
-2. **只查会改变实现的 API 疑点。** 先复用当前上下文中已核对且版本匹配的签名和示例；不确定
-   的成员再用 sapi-docs MCP 定向核对。其工具名带 `mcp_` 前缀，以本轮工具列表为准：已知名称
-   时直接查符号/成员（如 `mcp_get_symbol`），不知道名称才用 `mcp_search_docs` 搜索；需要时
-   用 `mcp_get_versions` 确认文档版本。信息足够就停；仍无法确认时说明限制，并用最小只读
-   验证或停止，不猜测高影响 API。
-3. **只做一条满足需求的触发路径。** 一次性行为用 `execute_js`，持续行为用 `subscribe_js`。
-   回调只有 `__ev`，没有 `player`、`dimension` 快捷变量或 `ctx.cmd`。从对应事件取触发者，
-   与已确认的提问者比对；订阅 owner 只决定谁能管理订阅，不会自动限制谁能触发回调。若无法
-   确定个人归属，不要注册会对全服生效的写入。先验证核心交互，再做装饰和奖励；不要暗中
-   增加备用触发入口。
-4. **看业务结果再决定是否继续。** 检查工具的 `ok`、`status` 与脚本返回值；工具成功不等于
-   脚本业务成功。只修正明确未执行的参数或语法错误；权限/策略拒绝后停止。执行后抛错、超时
-   或结果未知时，先只读核实；无法确认就停止写入，不自动重试可能已生效的代码。
-5. **只返回玩家需要的事实。** 脚本只返回判断成功和解释结果所需的值。日志、调用标识、版本
-   和信号名留在审计。已经请玩家试用后，若他说“没反应”，先核对旧订阅与实际效果，再决定
-   下一步，不从头重复查文档。
+- **一次性、有限动作或只读核验**：用 `execute_js`，直接 `return` 可核对的结果。少量同步循环可用
+  `for...of` 或 `ctx.repeat(n, fn)`；`ctx.repeat` 是同步有界重复，不是调度器。
+- **玩家说“绑定”“每次使用”或要在回复后试**：直接用 `put_js_deployment`，正式功能指定 `purpose="gameplay"`。
+  只有能在本轮内触发并核对的临时监听才用 `subscribe_js`，本轮结束自动清理。
+- **时间驱动动作**：一次延迟用 `ctx.after`，周期用 `ctx.every`，分批施工用 `ctx.batch`。
+  它们是受管任务；用稳定 key 替换/停止目标任务。不要用 `ctx.repeat` 模拟时间循环，也不要用
+  裸计时器或递归调度。
+- **多文件、需反复维护或编译的 TypeScript 工程**：用 `script-workspace` 的文件与运行工具；读取并
+  修改现有项目，不要把工程反复压成一大段 `execute_js`。若本轮没有工作区运行工具，就说明当前能力
+  不能在世界运行工程，不要用动态脚本重建一套工程。
+
+脚本超时或回执未知时，先用对应列表/状态和可区分的只读核验确认已知情况；不原样重放有副作用的脚本，
+不为同一玩法另起 ID。仅在下一步能区分原因时再试；否则说明结果未知并停在安全状态。
+
+## 工具结果与资料
+
+1. 测执行器时，用一次只读 `execute_js` 返回玩家能辨认的值；查已有订阅先列出，取消后确认目标 key 已解除。
+2. 只查会改变实现的 API 疑点。优先复用本轮已核对且版本匹配的签名；不确定的成员才用 sapi-docs
+   MCP 定向查符号/成员，需要时核对文档版本。信息足够就停，不猜高影响 API。
+3. 订阅回调从 `__ev` 取触发者，没有 `player`、`dimension` 快捷变量或 `ctx.cmd`。临时监听只把能识别为
+   当前玩家的事件交给回调。持久部署不会自动过滤玩家；个人玩法必须核对提问者身份，无法确认时不要写世界。
+   只做一条满足请求的触发路径，不暗加备用入口。
+4. 工具回执不等于业务效果；`ready` / `scheduled` 不等于已触发。玩家要求确认持续玩法时，再查触发记录、
+   可区分的实际效果和部署版本；没有证据就说尚未验证。权限或策略拒绝后停止。
+5. 只向玩家报告有证据的结果；源码、调用标识、版本和信号名留在审计。
 
 ## execute_js 注入与硬约束
 
@@ -56,18 +62,49 @@ when_to_use: 玩家要求“写个脚本 / 做个小功能 / 监听某个事件 
 
 - 禁止 `import` / `export`、`eval` / `Function`、`globalThis`、`process`、`require`、
   裸 `runCommand`、`while`、`do` 与 C 风格 `for`。
-- 循环用 `ctx.repeat(n, fn)`（`n` 最多 256），延时用 `ctx.after(ticks, fn)`；
+- 同步有限重复用 `ctx.repeat(n, fn)`（`n` 最多 256），延时用 `ctx.after(ticks, fn)`；
   `for (const x of ...)` 允许。
 - 结果 `value_preview` 最多 2048 B、整条结果最多 4096 B；日志最多 20 条 × 200 字符；
   栈最多 8 帧。返回大对象前先裁剪。
-- 工具调用超时由宿主截止；阻塞代码可能卡死托管客户端，没有可调 watchdog。
-- 写世界前先说明会影响哪些玩家或方块；不要清空背包、循环填区块或做无界操作。
+- 脚本执行最多 3000 ms，传输等待另计；无法抢占阻塞的同步代码。
+- 明确影响范围；不要清空背包、循环填区块或做无界操作。
+
+## 调度与部署的生命周期
+
+### 正式玩法
+
+需要回复后继续运行、跨轮保留的玩法，用 `put_js_deployment` 持久化事件部署；持续轮询用
+`execute_js` 传固定 `deployment_id`（如 `pong-main`）。同玩家同 ID 成功注册后整体替换
+旧版，不会叠加第二个循环；不要与持久事件部署重名。同一玩法的修复、重开和重启都沿用原
+ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。
+
+周期用 `ctx.every(key, ticks, step)`；一次延迟用 `ctx.after(ticks, step)`；施工用
+`ctx.batch("court", blocks, (block, index) => place(block))`。单项工作要短，每刻可能处理多项。
+只注册后返回，不等待已部署任务跑完。用 `list_js_subscriptions` 查看 `schedules`：
+`scheduled` 只代表排程，检查 `last_success_tick`、`completed`、`total`、`error` 和实际效果。
+脚本内可按键 `ctx.stop(key)`。外部停止玩家调度用
+`disable_js_deployment(deployment_id="pong-main", target="schedule")`。
+停用或删除时省略 `target` 表示世界持久事件部署；找不到调度时不要切换目标重试。
+
+### 测试与诊断
+
+玩家说“没用”时，先看上次用了什么工具。`subscribe_js` 的 `active=true` 只在当时有效，
+下轮列表为空符合预期，不能推断玩家退过世界。需要长期绑定时改用持久事件部署。
+
+已有持久绑定就用 `list_js_deployments` 查原 ID。比较同一版本、同一次加载内玩家操作前后的记录：
+
+- `hits` 没增加：没观察到该事件，先核对触发动作和事件语义。缺少计数表示未知，不能当成零。
+- `failures` 增加：看 `last_error`，修正原部署。其他事件能触发，不能证明这个事件也会触发。
+- `successes` 增加：回调可能因玩家或物品不匹配而提前返回。再核对目标玩家和可区分的世界变化。
+
+诊断用途 `purpose="diagnostic"` 禁止持久化，不要改标为正式功能重试。诊断优先只读；确需定时验证时用受管调度，不传 `deployment_id`，
+设置有限次数和自停条件。需要玩家操作时，只保留正式绑定，给出一个动作和预期效果。
 
 ## 多玩家
 
 同一世界可能有多个玩家。编写会写世界的脚本时：
 
-- 先说明影响范围（全服 / 指定玩家 / 当前位置）；
+- 限定影响范围（全服 / 指定玩家 / 当前位置）；
 - 需要落盘的工作区文件按玩家分目录（例如 `players/<name>/`），共享上层才放根目录；
   具体结构由你按任务设计；
 - 不要假设 `world.getAllPlayers()[0]` 就是提问者，优先使用注入的 `player`。
@@ -78,9 +115,13 @@ when_to_use: 玩家要求“写个脚本 / 做个小功能 / 监听某个事件 
 - `key` 幂等：同 key 再次订阅会替换旧订阅；上限 32 个，超出淘汰最老。
 - 回调里事件对象是 `__ev`；注入与 `execute_js` 相同，但没有 `player` / `dimension` 快捷变量。
 - 回调异常会被吞掉并计数，不影响其它事件；重活放到 `ctx.after(0, ...)`。
-- 订阅归当前玩家所有，`playerLeave` 时自动清理；`/reload` 后全部失效。
-- 事件是否触发由游戏版本决定。例如 `world.afterEvents.itemUse` 对没有使用行为的物品
-  （如钻石）可能不触发；不确定时先查 SAPI，再考虑自定义物品组件等静态方案。
+- 临时订阅归当前玩家所有，本轮结束、`playerLeave` 或重载都会清理。持久部署随世界恢复监听，
+  恢复监听不代表已经触发，也不代表上一局会继续运行。
+- `scriptEventReceive` 必须检查 `__ev.id`，需要时再核对 `__ev.sourceEntity`；
+  不要让无关桥接事件启动循环。物品使用和方块交互的过滤见示例 7。
+- 需要持续循环就用 `ctx.every`：同一 key 再次启动会替换旧循环，状态可用 `ctx.status`
+  读取。订阅回调里的裸 `system.run` / `system.runInterval` 会随订阅回收，但 `execute_js`
+  里的裸句柄不受部署管理，替换、停用和清理都回收不到。
 
 ## 示例
 
@@ -157,7 +198,7 @@ return { ok: true, scheduled_ticks: 20 };
 
 ### 6. 订阅玩家加入：向新玩家发送欢迎消息
 
-signal：`world.afterEvents.playerSpawn`
+欢迎后续加入的玩家用 `put_js_deployment`，signal：`world.afterEvents.playerSpawn`。
 
 ```js
 const joined = __ev.player;
@@ -169,10 +210,15 @@ joined.sendMessage("欢迎来到这个世界，" + joined.name + "！");
 
 ### 7. 订阅提问玩家的物品使用事件
 
-signal：`world.afterEvents.itemUse`
+“使用钻石时触发”按物品使用处理：用 `put_js_deployment`，signal：`world.afterEvents.itemUse`，
+读取 `__ev.source` 和 `__ev.itemStack`。钻石可能没有可用的使用动作，不能承诺对空气右键就能触发。
+只有玩家要求与方块交互时才选 `world.afterEvents.playerInteractWithBlock`，取 `__ev.player` 和
+交互前的 `__ev.beforeItemStack`。它要求成功交互，不能把右键任意方块当作等价替代。
 
 先通过只读玩家快照确认提问者名称，并将下面的 `OWNER_NAME` 替换为该确切名称。该过滤只
 证明哪个玩家触发了已提供的事件，不证明物品支持使用事件，也不检测按住时长。
+延时后执行不能证明玩家一直按住物品。需要验证长按时，先核实目标物品是否支持使用开始、
+停止事件；若无法检测，改成点击或更换触发物品前先征求玩家同意。
 
 ```js
 const used = __ev.itemStack;
@@ -183,7 +229,7 @@ if (!source || source.name !== "OWNER_NAME") {
 if (!used || used.typeId !== "minecraft:diamond") {
   return;
 }
-ctx.log("owner_item_use", used.typeId);
+source.sendMessage("检测到你使用了钻石");
 ```
 
 ### 8. 给提问玩家弹一个按钮表单
@@ -211,11 +257,72 @@ DDUI 的 `CustomForm` 是另一种形态：构造函数取 `(player, title)`，`
 `DataDrivenScreenClosedReason`，组件用 Observable 绑定实时值。需要富表单时先查 SAPI
 确认当前版本的构造签名与 Observable 类，不要凭记忆写。
 
+### 9. 事件部署：只响应目标事件，并用受管循环重开
+
+signal：`system.afterEvents.scriptEventReceive`；用
+`put_js_deployment(deployment_id="court-game", purpose="gameplay", ...)` 持久化。把 `OWNER_NAME` 与
+`court:start` 换成实际值。同一 `deployment_id` 再次成功部署会整体替换旧版。
+
+```js
+if (__ev.id !== "court:start") {
+  return;
+}
+const source = __ev.sourceEntity;
+if (!source || source.name !== "OWNER_NAME") {
+  return;
+}
+// 同一 key 再次启动会替换旧循环，不会叠加第二套。
+let ticks = 0;
+ctx.every("court-loop", 2, () => {
+  ticks += 1;
+  const score = world.scoreboard.getObjective("court")?.getScore(source);
+  if (typeof score === "number" && score >= 11) {
+    ctx.stop("court-loop");
+  } else if (ticks >= 6000) {
+    ctx.stop("court-loop");
+  }
+});
+return { started: true };
+```
+
+不要在回调里无条件 `system.runInterval`：桥接事件重复触发时会叠加出多套无法按 key
+回收的循环。物品事件用 `__ev.source` 与 `__ev.itemStack` 过滤（见示例 7）。
+
+### 10. 回执未知后的只读核对
+
+回执超时或查询失败时，先用原 `deployment_id` / key 核对，不要再部署一次。下面只读，
+仅在已知目标方块操作前的状态和预期变化时，用它核对现场效果。
+
+```js
+const stage = dimension.getBlock({ x: 0, y: 64, z: 0 })?.typeId ?? "missing";
+return {
+  ok: true,
+  stage,
+  tick: system.currentTick,
+  online: world.getAllPlayers().length,
+};
+```
+
+读取方块不能区分未部署和已部署但未触发。仍无新证据时如实报告 unknown。
+
+## 回执超时与未知
+
+`status` 为 `unknown`、`reason` 为 `TIMEOUT` / `REQUEST_CLOSED`，或查询接口失败时，写操作
+可能已经送达：
+
+- 用原 `deployment_id` / key 核对：`list_js_deployments`、`list_js_subscriptions`，或
+  重载后再读；不要换名新建同用途部署（`brick1` / `brick2` 之类会并行写入）。
+- 需要新的诊断时，每次只能有一个，且必须能区分至少两种可能原因（例如“未送达、没有
+  执行”与“已执行、只是回执丢失”）；没有新增证据就停止同类试错。
+- 如实报告 unknown 与已知状态（哪些调用有回执、哪些没有），给出下一步；不要宣称任务
+  已运行、已停止或未执行，除非证据能区分。
+- 玩家主动要求改方案时按新方案继续，不要为了保持原方案而无信息增量地重试。
+
 ## 失败与回报
 
 - 先看 `ok`、`status`、`reason` 和脚本返回值；只有结果能证明目标效果时才报告完成。
 - 明确未执行的语法/参数错误可做最小修正后重试；`GUARD_REJECTED`、权限或策略拒绝时说明限制并停止，不得绕过。
 - `WORLD_NOT_READY` 只在确认脚本尚未执行、且世界状态允许时再尝试；先检查当前返回契约，不要把所有失败都当成可重试。
-- 执行开始后抛错、取消、超时或 `UNKNOWN` 都可能已有部分副作用。先用只读方式核实；不清楚时停止写入并如实说明，不自动重复。
+- 执行开始后抛错、取消、超时或 `UNKNOWN` 都可能已有部分副作用。如实说明不确定性，结合最新指令和重复执行的风险选择下一步。
 - `DISABLED` / `UNAVAILABLE`：说明缺少的开关或世界能力，不改用其它工具绕过权限边界。
 - 告诉玩家已确认的影响与下一步即可。日志、栈、请求号和版本留在审计，除非玩家主动要求排障细节。

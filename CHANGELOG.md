@@ -9,13 +9,66 @@
 - 升级到 `mcbe-ws-sdk==0.4.2`，在分片前转义尖括号，避免脚本中的比较表达式直接进入命令解析器。
   开启元数据诊断后，可按同一连接的 `wire_request_id` 关联分片编号与原生命令状态码。
 
+### 🧭 长程任务与进度续做
+
+- 新增 `todo` 工具：模型在对话内维护目标与步骤，宿主独立记录每次写操作的意图与回执，
+  计划不再只存在于模型上下文里。
+- 新增按世界、玩家与对话隔离的进度检查点（`<storage.conversations_dir>/progress.sqlite3`）。
+  断线、`#stop` 或服务重启后，玩家在原对话说「继续」即可续做：Agent 先读回计划，再只读
+  核实文件版本、场地和同一部署的最近成功刻，只补缺口；已确认生效的写入不重放，结果未知
+  的写入先核实。查询进度与闲聊不会触发施工。
+- 权限标记（管理员 / 非管理员）变化后，旧任务不再可读、可覆盖或借道写入；跨世界、跨对话、
+  跨玩家都看不到彼此的任务。
+- `todo` 的调用参数与返回在写入成功历史前被替换为占位内容，只保留 tool-call / tool-return
+  配对，任务详情不会经历史泄露到其他作用域。
+- 回合中途消息语义（`steer` / `queue`）随长轮工作生效：`steer` 把玩家补充注入当前 run 的
+  下一次请求，不新建任务、不递增 generation。
+
+### 🛠 工作区与执行证据
+
+- 启用 `agent.workspace` 时启动即准备工作区：创建根目录与入口父目录（保留已有文件），
+  按「`PATH` → `~/.cache/mcbe-ai-agent/esbuild/0.27.7/` → npm 安装固定版本」准备编译器，
+  安装在工作区之外、不执行工作区内脚本。离线且无缓存不影响启动，`workspace_status` 返回
+  `compiler_available: false` 与原因，`run_workspace` 与 `runtime` 导出返回 `ESBUILD_MISSING`。
+- `run_workspace` 支持真实多文件 TypeScript 编译与预检：预检产出与运行使用同一份稳定源码，
+  编译或准入失败不下发世界请求。
+- 工具结果、审计与玩家回复统一区分「已保存 / 编译通过 / 已发出 / 已注册 / 已生效」，
+  传输耗时按往返减去排队与执行估算，不再把注册回执当成效果验证。
+
+### 🎮 Addon 调度
+
+- 动态 JS 与工作区导出包支持游戏刻调度：`ctx.every`（周期）、`ctx.after`（一次延迟）、
+  `ctx.batch`（分批施工）与 `ctx.stop` / `ctx.status`，分别映射 `system.runInterval` /
+  `runTimeout` / `runJob`，不使用浏览器或 Node 定时器。
+- 区分临时作业与正式部署：未传 `deployment_id` 的作业在本轮结束清理；传了 ID 的部署在请求
+  结束后继续运行，同玩家同 ID 再次注册整体替换旧版，`disable_js_deployment` 停整个部署。
+- `list_js_subscriptions` 的 `schedules` 中 `scheduled` 只表示已排程，
+  `last_success_tick` / `completed` / `total` / `error` 才是运行证据。
+
+### ⚙️ 配置（长程预算）
+
+- 默认预算放宽：整轮 `3600` 秒、模型请求 `300` 次、工具调用 `1000` 次，新增
+  `agent.idle_timeout`（默认 `300`，只有流式增量与工具事件刷新），`agent_retries` 默认
+  从 `3` 提到 `5`。任一有限预算用到 80% 时向模型追加收尾提醒。
+- 单次请求超时改为 `provider.timeout` 显式优先，否则取 `agent.request_timeout`（默认
+  `300`）；`providers.<name>.timeout` 默认从 `60` 改为 `null`（继承），
+  `config.example.json` 同步移除显式值。
+- `context_output_reserve_tokens` 默认 `1024` → `16384`，实际取
+  `min(该值, context_window // 4)`；`agent.reminder_max_tokens` 默认 `400` → `1500`。
+- 压缩默认值随长程调整：`trigger_ratio` 未配置时取 `0.75`，`keep_ratio` 默认 `0.6`。
+- 工作区导出 `compile_timeout_seconds` 默认 `30` → `60`。
+- 升级保留显式值：`config.json` 里写死的 `run_timeout` / `request_limit` /
+  `tool_calls_limit` 等继续生效，只有缺失字段才用新默认；`python cli.py info` 的
+  「单轮预算」行打印实际生效值。
+
+
 ### 🧠 上下文压缩
 
 - 上下文收敛改为**只有 LLM 摘要压缩一层**：删除确定性的整轮裁剪作为常规路径，
   `services/agent/context.py` 的 `trim_history` 只在压缩失败时作为内存内的紧急兜底。
 - `agent.compaction` 新增 `trigger_tokens`（绝对 token）与 `trigger_ratio`（占模型窗口
   比例）两个互斥的触发阈值，以及 `keep_ratio`（压缩后保留的逐字尾部占阈值的比例，默认
-  `0.5`，必须 `< 1`）。阈值始终与真实预算取 `min`，只允许提前压缩。
+  `0.6`，必须 `< 1`）。阈值始终与真实预算取 `min`，只允许提前压缩。
 - 压缩策略收敛为 `SummarizingCompaction(keep_tokens=...)`：删除
   `SlidingWindowCompaction` 兜底与 `FallbackCompaction` 包装；策略没有可折叠内容时记为
   `skipped`，不提示也不审计为失败。

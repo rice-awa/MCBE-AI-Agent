@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { world } from "@minecraft/server";
+import { __emitAfterEvent, system, world } from "@minecraft/server";
 import {
   deployWorldScript,
   listWorldDeployments,
@@ -15,9 +15,19 @@ import { registerEvalCapabilities } from "../../scripts/bridge/capabilities/eval
 import { markWorldReady, resetLifecycleForTests } from "../../scripts/bridge/capabilities/eval/lifecycle";
 import { resetProbeForTests } from "../../scripts/bridge/capabilities/eval/probe";
 import { handleEvalRegistry, resetSubscriptionsForTests } from "../../scripts/bridge/capabilities/eval/subscriptions";
+import { encode } from "../../../mcbe-ws-sdk/addon/scripts/bridge/v2/codec";
 
 const values = new Map<string, unknown>();
 const worldRecord = world as unknown as Record<string, unknown>;
+
+/** Encode a capability result exactly as the MCBEWS/2 response path does. */
+function encodeResult(result: Record<string, unknown>): string {
+  return encode({ v: "MCBEWS/2", kind: "response", id: "p.test.1", result });
+}
+
+function decodeResult(wire: string): Record<string, unknown> {
+  return (JSON.parse(wire) as { result: Record<string, unknown> }).result;
+}
 
 describe("world-level eval deployments", () => {
   beforeEach(() => {
@@ -37,6 +47,7 @@ describe("world-level eval deployments", () => {
   afterEach(() => {
     delete worldRecord.getDynamicProperty;
     delete worldRecord.setDynamicProperty;
+    delete worldRecord.getDynamicPropertyTotalByteCount;
   });
 
   it("persists a deployment before activating it and restores idempotently", async () => {
@@ -120,6 +131,115 @@ describe("world-level eval deployments", () => {
     await restoreWorldDeployments();
     expect(String(values.get(WORLD_DEPLOYMENTS_PROPERTY))).toBe(failedRecord);
     expect(failedRecord).not.toBe(before);
+  });
+
+  it("encodes an empty list without an unavailable storage_bytes field", async () => {
+    const result = await listWorldDeployments();
+    expect(result).not.toHaveProperty("storage_bytes");
+    expect(() => encodeResult(result)).not.toThrow();
+    expect(decodeResult(encodeResult(result))).toMatchObject({ ok: true, schema: 1, deployments: [] });
+  });
+
+  it("projects public fields through the real codec and never exposes stored code", async () => {
+    worldRecord.getDynamicPropertyTotalByteCount = () => 321;
+    await deployWorldScript({
+      deployment_id: "daily",
+      signal: "world.afterEvents.itemUse",
+      code: 'const SOURCE_MARKER = "not-on-the-wire";',
+    });
+
+    const result = await listWorldDeployments();
+    expect(result).toMatchObject({ storage_bytes: 321 });
+    const wire = encodeResult(result);
+    expect(wire).not.toContain("SOURCE_MARKER");
+    expect(wire).not.toContain('"code"');
+    expect(decodeResult(wire)).toMatchObject({
+      ok: true,
+      deployments: [
+        {
+          deployment_id: "daily",
+          schema: 1,
+          version: 1,
+          signal: "world.afterEvents.itemUse",
+          enabled: true,
+          status: "ready",
+          runtime_status: "ready",
+        },
+      ],
+    });
+    const [row] = decodeResult(wire).deployments as Array<Record<string, unknown>>;
+    expect(row).not.toHaveProperty("code");
+    expect(row).not.toHaveProperty("error");
+    expect(typeof row.updated_at).toBe("number");
+  });
+
+  it("reports live version stats without names, exceptions or stale counters", async () => {
+    const input = { deployment_id: "diamond", signal: "world.afterEvents.itemUse", code: 'if (__ev.bad) throw Error("SECRET");' };
+    const read = async () => (decodeResult(encodeResult(await listWorldDeployments())).deployments as Record<string, unknown>[])[0];
+    await deployWorldScript(input);
+    expect(await read()).toMatchObject({ hits: 0, successes: 0, failures: 0, async_tasks: 0 });
+    expect(await read()).not.toHaveProperty("last_trigger_tick");
+    __emitAfterEvent("itemUse", {});
+    __emitAfterEvent("itemUse", { bad: true, source: { name: "PrivateName" } });
+    const old = await read();
+    expect(old).toMatchObject({ hits: 2, successes: 1, failures: 1, last_trigger_tick: system.currentTick, last_error: "HANDLER_THROW" });
+    expect(JSON.stringify(old)).not.toMatch(/SECRET|PrivateName|owner/);
+    expect(await deployWorldScript({ ...input, code: "const =" })).toMatchObject({ ok: false });
+    expect(await read()).toEqual(old);
+    await deployWorldScript({ ...input, code: "return {ok:false};" });
+    expect(await read()).toMatchObject({ version: 2, hits: 0 });
+    expect(await read()).not.toHaveProperty("last_error");
+    __emitAfterEvent("itemUse", {});
+    expect(await read()).toMatchObject({ failures: 1, last_error: "HANDLER_RETURNED_FALSE" });
+    resetSubscriptionsForTests();
+    expect(await read()).toMatchObject({ runtime_status: "not-restored" });
+    expect(await read()).not.toHaveProperty("hits");
+    await restoreWorldDeployments();
+    expect(await read()).toMatchObject({ version: 2, hits: 0 });
+    await setWorldDeploymentEnabled("diamond", false);
+    expect(await read()).not.toHaveProperty("hits");
+    await setWorldDeploymentEnabled("diamond", true);
+    expect(await read()).toMatchObject({ version: 2, hits: 0 });
+  });
+
+  it("keeps disabled and failed records queryable through the codec", async () => {
+    await deployWorldScript({ deployment_id: "daily", signal: "world.afterEvents.itemUse", code: "return;" });
+    await setWorldDeploymentEnabled("daily", false);
+    const stored = JSON.parse(String(values.get(WORLD_DEPLOYMENTS_PROPERTY))) as { deployments: unknown[] };
+    values.set(
+      WORLD_DEPLOYMENTS_PROPERTY,
+      JSON.stringify({
+        schema: 1,
+        deployments: [
+          ...stored.deployments,
+          {
+            deployment_id: "broken",
+            schema: 1,
+            version: 2,
+            signal: "world.afterEvents.missing",
+            code: "SOURCE_MARKER_TOO",
+            enabled: true,
+            status: "failed",
+            updated_at: 3,
+            error: "REGISTRATION_FAILED",
+          },
+        ],
+      })
+    );
+
+    const wire = encodeResult(await listWorldDeployments());
+    const rows = decodeResult(wire).deployments as Array<Record<string, unknown>>;
+    expect(rows.find((row) => row.deployment_id === "daily")).toMatchObject({
+      enabled: false,
+      status: "disabled",
+      runtime_status: "disabled",
+    });
+    expect(rows.find((row) => row.deployment_id === "broken")).toMatchObject({
+      status: "failed",
+      error: "REGISTRATION_FAILED",
+    });
+    expect(wire).not.toContain("SOURCE_MARKER");
+    expect(wire).not.toContain('"code"');
   });
 
   it("registers the persistent deployment and temporary cleanup capability contracts", () => {

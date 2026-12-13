@@ -30,6 +30,21 @@ from services.agent.export.models import (
 )
 
 BUILD_DIR = "build"
+_SCHEDULER = (
+    Path(__file__).resolve().parents[3]
+    / "MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/scheduler.ts"
+)
+
+
+def standalone_scheduler() -> str:
+    """Bundle the Addon's actual scheduler, without bridge or host bindings."""
+    return (
+        'import { system } from "@minecraft/server";\n'
+        + _SCHEDULER.read_text(encoding="utf-8")
+        + "\nexport const ctx = new Scheduler(() => true).context(system);\n"
+    )
+
+
 _SOURCE_SUFFIXES = frozenset({".ts", ".tsx", ".mts"})
 _SKIP_DIRS = frozenset({"build", "node_modules", ".git"})
 _LOG_LIMIT_BYTES = 8 * 1024
@@ -117,6 +132,8 @@ def scan_workspace_imports(root: Path) -> ImportScan:
             continue
         for match in _IMPORT_PATTERN.finditer(text):
             specifier = match.group(1).strip()
+            if specifier == "@minecraft/agent":
+                specifier = "@minecraft/server"
             if not specifier:
                 continue
             if specifier.startswith(("./", "../")) or specifier in {".", ".."}:
@@ -168,11 +185,16 @@ def scan_imports(root: Path, files: Iterable[Path] | None = None) -> list[str]:
     return third_party
 
 
-def source_digest(root: Path, files: Iterable[Path] | None = None) -> str:
+def source_digest(
+    root: Path, files: Iterable[Path] | None = None, *, adapter: str = ""
+) -> str:
     """源码集合的内容摘要，用作编译缓存键（相对路径 + 字节）。"""
 
     selected = list(files) if files is not None else source_files(root)
     digest = hashlib.sha256()
+    if adapter:
+        digest.update(adapter.encode("utf-8"))
+        digest.update(b"\0")
     for path in sorted(
         selected, key=lambda item: item.relative_to(root).as_posix()
     ):
@@ -358,7 +380,10 @@ async def compile_workspace(
             f"host 未找到 esbuild（{esbuild_path}），无法编译 TypeScript。",
         )
     files = source_files(root)
-    digest = source_digest(root, files)
+    adapter = standalone_scheduler() if any(
+        b"@minecraft/agent" in path.read_bytes() for path in files
+    ) else ""
+    digest = source_digest(root, files, adapter=adapter)
     artifact_root = cache_root or root
     cached = _load_cached_by_source(artifact_root, digest, entry_rel)
     if cached is not None:
@@ -367,8 +392,13 @@ async def compile_workspace(
     with tempfile.TemporaryDirectory(prefix="mcbe-export-") as tmp:
         outfile = Path(tmp) / "main.js"
         try:
+            command = _command(esbuild, entry_rel, outfile)
+            if adapter:
+                module = Path(tmp) / "agent.ts"
+                module.write_text(adapter, encoding="utf-8")
+                command.append(f"--alias:@minecraft/agent={module}")
             process = await asyncio.create_subprocess_exec(
-                *_command(esbuild, entry_rel, outfile),
+                *command,
                 cwd=str(root),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,

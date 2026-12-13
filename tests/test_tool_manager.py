@@ -29,6 +29,7 @@ EXPECTED_ORDER = [
     "wiki_search",
     "wiki_get_page",
     "read_skill",
+    "todo",
     "execute_js",
     "subscribe_js",
     "unsubscribe_js",

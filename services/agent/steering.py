@@ -10,24 +10,35 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
+from collections.abc import Callable
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import ModelRequestContext
 
+from config.logging import get_logger
 from services.agent.tools.deps import AgentDeps
+
+logger = get_logger(__name__)
 
 
 class SteerInbox:
     """有界 FIFO；只在事件循环内读写，不需要锁。"""
 
-    def __init__(self, capacity: int) -> None:
+    def __init__(
+        self, capacity: int, *, checkpoint: Callable[[str], bool] | None = None
+    ) -> None:
         if capacity < 1:
             raise ValueError("capacity must be at least 1")
         self._capacity = capacity
         self._items: deque[str] = deque()
+        self._checkpoint = checkpoint
+        self._unsaved: deque[str] = deque()
+        self._writer: asyncio.Task[None] | None = None
+        self._saved = True
 
     def push(self, text: str) -> bool:
         """入队一条消息；队列已满时返回 ``False`` 且不改变队列。"""
@@ -35,7 +46,27 @@ class SteerInbox:
         if len(self._items) >= self._capacity:
             return False
         self._items.append(text)
+        if self._checkpoint is not None:
+            self._unsaved.append(text)
+            if self._writer is None or self._writer.done():
+                self._writer = asyncio.create_task(self._save(self._checkpoint))
         return True
+
+    async def _save(self, checkpoint: Callable[[str], bool]) -> None:
+        while self._unsaved:
+            text = self._unsaved.popleft()
+            try:
+                if not await asyncio.to_thread(checkpoint, text):
+                    self._saved = False
+            except Exception as exc:
+                self._saved = False
+                logger.warning("steer_checkpoint_error", error_type=type(exc).__name__)
+
+    async def flush(self) -> bool:
+        """收尾时等待后台事务。写入失败只影响进度记录，不影响消息交付。"""
+        if self._writer is not None:
+            await asyncio.shield(self._writer)
+        return self._saved
 
     def drain(self) -> list[str]:
         """取出并清空全部消息，保证每条只注入一次。"""

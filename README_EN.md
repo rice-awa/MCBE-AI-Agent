@@ -28,6 +28,14 @@ Type `@ai` in game chat to ask a question. MCBE AI Agent can check your inventor
 
 When you play with friends, everyone has their own conversations and model preferences. Want to add your own rules? [Design a minigame in chat](#advanced-gameplay).
 
+## Demo video
+
+<p align="center">
+  <a href="docs/assets/promo.mp4"><img src="docs/assets/promo-cover.jpg" width="100%" alt="MCBE AI Agent 45-second demo: inventory checks, block lookup, and a two-player Pong minigame built from one sentence"></a>
+</p>
+
+In 45 seconds: ask `@ai` about your inventory, identify the block under your crosshair, then build a two-player Pong minigame in front of you from one sentence. Click the cover to play. The footage is a gameplay simulation, not an in-game recording.
+
 ## Quick start
 
 You'll need **Minecraft Bedrock Edition**, **Python 3.11+**, and a model API key. The Addon runs in Minecraft and the Python service runs on your computer. This walkthrough uses DeepSeek and runs both on one machine.
@@ -141,6 +149,41 @@ Place red wool, then stone. You should see “Red” only once. Now you know the
 Place red wool and look for “1/9, next: yellow.” Try blue on purpose to check that the score resets. Then repeat red, yellow, blue three times and watch for the win message on the ninth block.
 
 When you're done, send `@ai Unsubscribe me from rainbow`. To let friends play or bring the rule back when you reopen the world, [save it as a world deployment](docs/dynamic-js.en.md#choose-a-lifetime).
+
+## Long-running tasks and recovery
+
+After a script times out, tell the assistant what to do next in the same conversation. For example: “Use fill instead to lay stone between these two corners.” You can change the area or ask for a progress report without saying “continue” first.
+
+### Budgets
+
+| Setting | New default | Notes |
+| --- | --- | --- |
+| Whole-run limit | 3600 s | Set to `null` to disable it; other limits still apply |
+| Model requests / tool calls | 300 / 1000 | Counted separately; at 80% of either, the model is told to verify and wrap up |
+| Single-request timeout | 300 s | A provider-level `timeout` wins; otherwise `agent.request_timeout` |
+| Idle timeout | 300 s | Refreshed by stream deltas and tool progress, not by connection heartbeats |
+
+`python cli.py info` prints the budgets that are actually in effect (whole run, idle, requests, tool calls, retries, plus compile timeout and lock lease) and each provider's single-request timeout.
+
+Upgrades do not overwrite your config: explicit values in `config.json` keep working, so a config that still says `"run_timeout": 180.0` stays at 180 seconds. To use the new defaults, delete `run_timeout` / `request_limit` / `tool_calls_limit` from `config.json` and restart. For a provider with no `timeout`, the single-request timeout moves from the old 60-second default to `agent.request_timeout`.
+
+### Picking up after an interruption
+
+After reconnecting or restarting the service, use `AI 对话 list` to find your conversation and `AI 对话 resume <number>` to reopen it. Conversation history contains only successful turns. The assistant can use `todo` to look up plans, follow-up instructions, and tool receipts as needed. Progress defaults to `data/conversations_v2/progress.sqlite3` and is scoped to the world, player, and conversation. A change in admin privileges blocks access to the old progress record.
+
+A timeout means the result is unknown. The operation may already have taken effect. The host never resends it automatically. The assistant chooses the next step based on your latest instructions and the available evidence. Repeating an operation can duplicate its effects. A failure to save progress is reported separately and does not change the tool result.
+
+### Workspaces and scheduling
+
+With `agent.workspace.enabled` on, the first admin chat in a world creates a project under `<root_dir>/<world_id>/`. Admins in that world share the source and write lock across connections. Exports are kept separately under `<output_dir>/<server_id>/<world_id>/`. If the Addon cannot provide a world UUID, chat remains available without workspace tools.
+
+**Upgrading:** Change `root_dir` from `data/workspaces/default` to `data/workspaces`. Ask the Agent to call `workspace_status` in the target world to find its `world_id`. Stop the service and copy the old sources and project configuration into that UUID directory, skipping `build/` and existing files. There is no automatic migration. Keeping the old setting creates UUID directories inside `default/`. Copied saves with identical UUIDs still share a project.
+
+Startup prepares esbuild once: `agent.workspace.export.esbuild_path` first (by default a lookup on `PATH`), then the cache at `~/.cache/mcbe-ai-agent/esbuild/0.27.7/`, then an npm install of the pinned 0.27.7 with a version check. Installation happens in a cache outside the workspace, and install scripts inside the workspace are never run.
+
+Offline with no cache, startup still succeeds: `workspace_status` reports `compiler_available: false` with the reason, so the model sees it before writing code. Chat, source editing, and `dev` exports keep working; `run_workspace` and `runtime` exports return `ESBUILD_MISSING`. Restore the network, or point `agent.workspace.export.esbuild_path` at an existing esbuild, then restart.
+
+Dynamic JS can also let the game framework handle timing while the model writes only the per-step logic: `ctx.every(key, ticks, step)` repeats on ticks, `ctx.after(ticks, step)` delays once, `ctx.batch(key, items, step)` works through items in batches, and `ctx.stop(key)` stops a schedule from inside the script. Passing a stable `deployment_id` (such as `pong-main`) to `execute_js` registers a **deployment** that keeps running after the request ends; registering the same ID again for the same player replaces the old version as a whole. Without an ID the job is **temporary** and is cleaned up when the turn ends. In the `schedules` returned by `list_js_subscriptions`, `scheduled` only means queued; `last_success_tick`, `completed`, `total`, and `error` are the actual evidence.
 
 ## More resources
 

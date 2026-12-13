@@ -8,6 +8,7 @@ outcome instead of leaking SDK exceptions into the model tool layer.
 
 from __future__ import annotations
 
+import asyncio
 from uuid import UUID
 
 from mcbe_ws_sdk import (
@@ -38,6 +39,29 @@ from services.agent.contracts import (
 logger = get_logger(__name__)
 
 _SNAPSHOT_METHOD = "get_player_snapshot"
+#: Snapshot, query and command calls keep their original fast-failure deadline.
+#: The SDK bridge timeout is shared with dynamic JS (which needs the longer
+#: gateway deadline), so these callers bound their own wait instead.
+_REQUEST_TIMEOUT_SECONDS = 5.0
+
+
+async def _bounded_request(
+    bridge: V2Bridge, connection_id: UUID, method: str, params: dict[str, object]
+) -> dict[str, object]:
+    """Bound one snapshot-side call to the original 5s wait.
+
+    The shared ``V2Bridge`` timeout sits above the dynamic-JS gateway deadline,
+    so these calls carry their own shorter deadline and map the wait expiry
+    onto the SDK timeout the callers already classify.
+    """
+
+    try:
+        return await asyncio.wait_for(
+            bridge.request(connection_id, method, params),
+            timeout=_REQUEST_TIMEOUT_SECONDS,
+        )
+    except TimeoutError as exc:
+        raise RequestTimeoutError(method, _REQUEST_TIMEOUT_SECONDS) from exc
 _ADDON_TIMEOUT_CODE = "TIMEOUT"
 _ADDON_NOT_EXECUTED_CODES = frozenset(
     {"INVALID_PARAMS", "INVALID_REQUEST", "LIMIT_EXCEEDED"}
@@ -97,6 +121,25 @@ class V2SnapshotGateway:
     def __init__(self, bridge: V2Bridge) -> None:
         self._bridge = bridge
 
+    async def world_identity(self, connection_id: UUID) -> str | None:
+        """Bind recovery only to an identity returned by the negotiated Addon."""
+        try:
+            response = await _bounded_request(
+                self._bridge, connection_id, "get_world_identity", {}
+            )
+            result = response.get("result")
+            if isinstance(result, dict) and result.get("ok") is True:
+                value = result.get("world_id")
+                if isinstance(value, str) and UUID(value).version == 4:
+                    return str(UUID(value))
+        except Exception as exc:
+            logger.warning(
+                "world_identity_unavailable",
+                connection_id=str(connection_id),
+                error_type=type(exc).__name__,
+            )
+        return None
+
     async def fetch_player_snapshot(
         self, connection_id: UUID, player_name: str
     ) -> PlayerSnapshotOutcome:
@@ -111,8 +154,8 @@ class V2SnapshotGateway:
                 message="玩家身份为空，未请求世界快照。",
             )
         try:
-            response = await self._bridge.request(
-                connection_id, _SNAPSHOT_METHOD, {"target": target}
+            response = await _bounded_request(
+                self._bridge, connection_id, _SNAPSHOT_METHOD, {"target": target}
             )
         except RequestTimeoutError:
             return PlayerSnapshotOutcome(
@@ -307,7 +350,9 @@ class V2WorldGateway:
                 message="玩家身份为空，未请求世界数据。",
             )
         try:
-            response = await self._bridge.request(connection_id, method, params)
+            response = await _bounded_request(
+                self._bridge, connection_id, method, params
+            )
         except RequestTimeoutError:
             return WorldQueryOutcome(
                 status=SnapshotStatus.UNKNOWN,
@@ -401,14 +446,15 @@ class V2WorldGateway:
             )
         try:
             response = await client.run(command)
-        except RequestTimeoutError:
+        except (RequestTimeoutError, RequestClosedError) as exc:
             return CommandOutcome(
                 status=CommandStatus.UNKNOWN,
                 executor=CommandExecutor.SERVER,
                 command=command,
-                message="等待命令响应超时，无法确认是否已执行。",
+                message="连接中断，无法确认是否已执行。" if isinstance(exc, RequestClosedError)
+                else "等待命令响应超时，无法确认是否已执行。",
             )
-        except (RequestClosedError, SendClosedError, NegotiationError):
+        except (SendClosedError, NegotiationError):
             return CommandOutcome(
                 status=CommandStatus.UNAVAILABLE,
                 executor=CommandExecutor.SERVER,
@@ -438,13 +484,18 @@ class V2WorldGateway:
                 connection_id=str(connection_id),
             )
             return CommandOutcome(
-                status=CommandStatus.FAILED,
+                status=CommandStatus.UNKNOWN,
                 executor=CommandExecutor.SERVER,
                 command=command,
-                message="命令执行失败。",
+                message="命令响应异常，无法确认是否已执行。",
             )
 
-        body = response.body if isinstance(response.body, dict) else {}
+        body = getattr(response, "body", None)
+        if not isinstance(body, dict) or type(body.get("statusCode")) is not int:
+            return CommandOutcome(
+                status=CommandStatus.UNKNOWN, executor=CommandExecutor.SERVER,
+                command=command, message="命令响应无效，无法确认是否已执行。",
+            )
         status_code = body.get("statusCode")
         raw_output = body.get("statusMessage")
         output = raw_output if isinstance(raw_output, str) else ""
@@ -464,19 +515,21 @@ class V2WorldGateway:
         self, connection_id: UUID, player_name: str, command: str
     ) -> CommandOutcome:
         try:
-            response = await self._bridge.request(
+            response = await _bounded_request(
+                self._bridge,
                 connection_id,
                 "run_world_command",
                 {"command": command, "player": player_name},
             )
-        except RequestTimeoutError:
+        except (RequestTimeoutError, RequestClosedError) as exc:
             return CommandOutcome(
                 status=CommandStatus.UNKNOWN,
                 executor=CommandExecutor.ADDON,
                 command=command,
-                message="等待命令响应超时，无法确认是否已执行。",
+                message="连接中断，无法确认是否已执行。" if isinstance(exc, RequestClosedError)
+                else "等待命令响应超时，无法确认是否已执行。",
             )
-        except (RequestClosedError, NegotiationError):
+        except (SendClosedError, NegotiationError):
             return CommandOutcome(
                 status=CommandStatus.UNAVAILABLE,
                 executor=CommandExecutor.ADDON,
@@ -492,12 +545,12 @@ class V2WorldGateway:
                 command=command,
                 message=exc.message or "命令执行失败。",
             )
-        except ValueError:
+        except (FrameTooLargeError, RequestLimitError, SendQueueFullError):
             return CommandOutcome(
                 status=CommandStatus.NOT_EXECUTED,
                 executor=CommandExecutor.ADDON,
                 command=command,
-                message="命令请求参数无效，未执行。",
+                message="命令未被发送（超过字节预算或发送队列已满），未执行。",
             )
         except Exception:
             logger.exception(
@@ -505,14 +558,19 @@ class V2WorldGateway:
                 connection_id=str(connection_id),
             )
             return CommandOutcome(
-                status=CommandStatus.FAILED,
+                status=CommandStatus.UNKNOWN,
                 executor=CommandExecutor.ADDON,
                 command=command,
-                message="命令执行失败。",
+                message="命令响应异常，无法确认是否已执行。",
             )
 
-        result = response.get("result")
-        payload = result.get("payload") if isinstance(result, dict) else None
+        result = response.get("result") if isinstance(response, dict) else None
+        if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+            return CommandOutcome(
+                status=CommandStatus.UNKNOWN, executor=CommandExecutor.ADDON,
+                command=command, message="命令响应无效，无法确认是否已执行。",
+            )
+        payload = result.get("payload")
         output = ""
         success_count: int | None = None
         if isinstance(payload, dict):
@@ -521,7 +579,7 @@ class V2WorldGateway:
             raw_count = payload.get("successCount")
             success_count = raw_count if type(raw_count) is int else None
 
-        if isinstance(result, dict) and result.get("ok") is True:
+        if result["ok"]:
             return CommandOutcome(
                 status=CommandStatus.OK,
                 executor=CommandExecutor.ADDON,
@@ -531,18 +589,19 @@ class V2WorldGateway:
             )
 
         code = addon_error_code(result)
-        status = (
-            CommandStatus.NOT_EXECUTED
-            if code in _ADDON_NOT_EXECUTED_CODES
-            else CommandStatus.FAILED
-        )
+        status = _remote_command_status(code)
+        if not code and (output or success_count is not None):
+            status = CommandStatus.FAILED
         return CommandOutcome(
             status=status,
             executor=CommandExecutor.ADDON,
             command=command,
             output=output,
             success_count=success_count,
-            message=addon_error_message(result, "附加包命令执行失败。"),
+            message=addon_error_message(
+                result, "无法确认命令是否已执行。" if status is CommandStatus.UNKNOWN
+                else "附加包命令执行失败。",
+            ),
         )
 
 
@@ -553,7 +612,7 @@ def _remote_command_status(code: str) -> CommandStatus:
         return CommandStatus.UNAVAILABLE
     if code in _ADDON_NOT_EXECUTED_CODES:
         return CommandStatus.NOT_EXECUTED
-    return CommandStatus.FAILED
+    return CommandStatus.UNKNOWN
 
 
 __all__ = ["V2SnapshotGateway", "V2WorldGateway"]

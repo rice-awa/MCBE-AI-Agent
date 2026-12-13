@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 10
-- **Last Active**: 2026-12-06
+- **Total Sessions**: 11
+- **Last Active**: 2026-12-13
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~372 | Active |
+| `journal-1.md` | ~409 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 11 | 2026-12-13 | 动态 JS：回执超时归因、列表编码与订阅循环回收 | `d96291c` | `feature/long-running-agent` |
 | 10 | 2026-12-06 | Agent 工具集中到 tools 包并引入工具管理器 | `ba2a8ac` | `refactor/agent-core` |
 | 9 | 2026-12-06 | Agent 工具增强：命令、Wiki 与世界查询 | `719e83d`, `61fa8af`, `ee870c6`, `80059fb`, `bdd5c59`, `cd5c7b5`, `2d12119`, `043123d`, `7680769` | `refactor/agent-core` |
 | 8 | 2026-08-16 | 完成 MCBE Chat Agent 架构与提示词审查 | `ec2a499` | `dev` |

@@ -74,12 +74,14 @@ def _setup_named_logger(
     logger_name: str,
     level: int,
     handler: logging.Handler,
+    *,
+    propagate: bool = True,
 ) -> None:
     named_logger = logging.getLogger(logger_name)
     named_logger.setLevel(level)
     named_logger.handlers.clear()
     named_logger.addHandler(handler)
-    named_logger.propagate = True
+    named_logger.propagate = propagate
 
 
 def setup_logging(
@@ -105,6 +107,7 @@ def setup_logging(
     ws_raw_enabled = (
         enable_ws_raw_log if enable_ws_raw_log is not None else log_cfg.enable_ws_raw_log
     )
+    ws_diagnostics_enabled = log_cfg.enable_ws_diagnostics
     llm_raw_enabled = (
         enable_llm_raw_log if enable_llm_raw_log is not None else log_cfg.enable_llm_raw_log
     )
@@ -181,6 +184,23 @@ def setup_logging(
             )
             _setup_named_logger("websocket.raw", level, ws_raw_handler)
 
+        # SDK 元数据诊断：仅记录帧类型、请求 ID、字节数和阶段，不记录包正文。
+        if ws_diagnostics_enabled:
+            diagnostics_handler = _create_daily_file_handler(
+                log_dir / log_cfg.files.websocket_diagnostics,
+                logging.DEBUG,
+                raw_file_formatter,
+                when=log_cfg.rotation_when,
+                interval=log_cfg.rotation_interval,
+                backup_count=log_cfg.rotation_backup_count,
+            )
+            _setup_named_logger(
+                "mcbe_ws_sdk.diagnostics",
+                logging.DEBUG,
+                diagnostics_handler,
+                propagate=False,
+            )
+
         # LLM 原始日志
         if llm_raw_enabled:
             llm_raw_handler = _create_daily_file_handler(
@@ -194,7 +214,12 @@ def setup_logging(
             _setup_named_logger("llm.raw", level, llm_raw_handler)
     else:
         # 避免禁用文件日志时仍保留历史 handler
-        for logger_name in ("websocket.raw", "llm.raw"):
+        for logger_name in (
+            "websocket.raw",
+            "websocket.diagnostics",
+            "llm.raw",
+            "mcbe_ws_sdk.diagnostics",
+        ):
             named_logger = logging.getLogger(logger_name)
             named_logger.handlers.clear()
 
@@ -205,6 +230,11 @@ def setup_logging(
     if not llm_raw_enabled:
         llm_raw_logger = logging.getLogger("llm.raw")
         llm_raw_logger.setLevel(logging.CRITICAL)
+    if not (file_logging and ws_diagnostics_enabled):
+        diagnostics_logger = logging.getLogger("mcbe_ws_sdk.diagnostics")
+        diagnostics_logger.handlers.clear()
+        diagnostics_logger.setLevel(logging.CRITICAL)
+        diagnostics_logger.propagate = False
 
 
 def get_logger(name: str | None = None) -> structlog.BoundLogger:

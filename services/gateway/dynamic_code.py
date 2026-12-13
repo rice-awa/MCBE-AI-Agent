@@ -2,9 +2,10 @@
 
 Every call passes the host-side gate first: feature flag, administrator
 identity, UTF-8 code size and the shared admission guards.  Rejected calls
-never reach ``V2Bridge.request``.  Requests are bounded by
-``agent.dynamic_js.timeout_ms`` plus one second; when the deadline expires the
-tool returns ``UNKNOWN`` immediately.  Execution requests carry a host-generated
+never reach ``V2Bridge.request``. The transport deadline (``DEADLINE_SECONDS``)
+is independent of the Addon's execution budget and sits below the SDK request
+timeout: when it expires the gateway sends one targeted ``eval_cancel`` and the
+tool returns ``UNKNOWN``.  Execution requests carry a host-generated
 ``request_id`` that the addon uses as its active-execution key, so a cancelled
 tool run (``#stop`` / disconnect) can send ``eval_cancel`` right away and a
 background watcher can retry it when the SDK reports its own timeout.
@@ -15,6 +16,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import time
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -35,6 +38,7 @@ from mcbe_ws_sdk import (
 from config.logging import get_logger
 from config.settings import Settings
 from services.agent.contracts import (
+    DeploymentTarget,
     DynamicCodeOutcome,
     DynamicCodeStatus,
 )
@@ -55,6 +59,16 @@ _CANCEL_METHOD = "eval_cancel"
 _REGISTRY_METHOD = "eval_registry"
 _CANCEL_TIMEOUT_SECONDS = 2.0
 
+#: One deadline for the whole dynamic-JS call chain.  ``server.py`` builds the
+#: SDK bridge with ``DEADLINE_SECONDS + CANCEL_MARGIN_SECONDS`` so this deadline
+#: always fires first: the gateway owns the immediate cancel and the
+#: UNKNOWN/TIMEOUT classification, and a late but successful receipt still
+#: arrives as data instead of an SDK ``RequestTimeoutError``.
+DEADLINE_SECONDS = 15.0
+#: Slack above the gateway deadline covering one ``_CANCEL_TIMEOUT_SECONDS``
+#: cancel round trip, so the SDK timeout is a fallback and never pre-empts it.
+CANCEL_MARGIN_SECONDS = 5.0
+
 
 class DynamicJsConfigurationError(ValueError):
     """A dynamic-JS deployment asset (guards file or audit directory) is unusable."""
@@ -69,7 +83,6 @@ _REMOTE_UNAVAILABLE_CODES = frozenset(
 )
 _REMOTE_REJECTED_CODES = frozenset(
     {
-        "CANCELLED",
         "GUARD_REJECTED",
         "INVALID_PARAMS",
         "INVALID_REQUEST",
@@ -80,6 +93,33 @@ _REMOTE_REJECTED_CODES = frozenset(
 
 def _string(value: object) -> str:
     return value if isinstance(value, str) else ""
+
+
+@dataclass
+class _Receipt:
+    """What the host actually observed for one capability request.
+
+    Every field stays ``None`` until that stage was observed, so an audit line
+    never claims a cancel, a reply size or a receipt class that did not happen.
+    """
+
+    request_bytes: int | None = None
+    response_bytes: int | None = None
+    #: ``handled`` / ``timeout`` / ``closed`` / ``invalid``.
+    receipt: str | None = None
+    #: ``hit`` / ``miss`` / ``failed``; ``not_sent`` when no cancel was attempted.
+    cancel_outcome: str | None = None
+    cancel_ms: float | None = None
+
+    def timing(self) -> dict[str, object]:
+        fields: dict[str, object] = {}
+        for name in (
+            "request_bytes", "response_bytes", "receipt", "cancel_outcome", "cancel_ms",
+        ):
+            value = getattr(self, name)
+            if value is not None:
+                fields[name] = value
+        return fields
 
 
 def _string_tuple(value: object) -> tuple[str, ...]:
@@ -115,7 +155,7 @@ def _status_for_remote_code(code: str) -> tuple[DynamicCodeStatus, str]:
         return DynamicCodeStatus.UNAVAILABLE, code
     if code in _REMOTE_REJECTED_CODES:
         return DynamicCodeStatus.REJECTED, code
-    return DynamicCodeStatus.UNAVAILABLE, code or "REMOTE_ERROR"
+    return DynamicCodeStatus.UNKNOWN, code or "REMOTE_ERROR"
 
 
 class V2DynamicCodeGateway:
@@ -135,7 +175,7 @@ class V2DynamicCodeGateway:
                 "agent.dynamic_js.audit_file parent directory does not exist: "
                 f"{audit_parent}"
             )
-        self._cancel_watchers: set[asyncio.Task[None]] = set()
+        self._cancel_watchers: set[asyncio.Task[Any]] = set()
         # Execution ids whose cancel the addon acknowledged; a timeout watcher
         # must not send a second cancel and audit it twice.
         self._cancelled_executions: set[str] = set()
@@ -150,6 +190,9 @@ class V2DynamicCodeGateway:
         *,
         code: str,
         mode: str,
+        deployment_id: str | None = None,
+        turn_id: str = "",
+        execution_id: str = "",
     ) -> DynamicCodeOutcome:
         grants = self._grants()
         rejection = await self._authorize(
@@ -162,10 +205,18 @@ class V2DynamicCodeGateway:
         if rejection is not None:
             return rejection
 
+        if deployment_id is not None and (
+            not deployment_id.strip() or len(deployment_id) > 128
+        ):
+            return DynamicCodeOutcome(
+                status=DynamicCodeStatus.REJECTED, reason="INVALID_DEPLOYMENT_ID",
+                message="deployment_id 必须是 1 到 128 个字符。",
+            )
+
         # The Addon keys active executions by this id, so a cancel does not have
         # to wait for the SDK's wire id (which only the timeout exception
         # exposes) and cannot hit a later execution by mistake.
-        execution_id = uuid4().hex
+        execution_id = execution_id or uuid4().hex
         params: dict[str, object] = {
             "code": code,
             "mode": mode,
@@ -175,6 +226,14 @@ class V2DynamicCodeGateway:
             "notify_risk": self._config.notify_risk,
             "request_id": execution_id,
         }
+        if deployment_id is not None:
+            params["deployment_id"] = deployment_id
+        if turn_id:
+            params["turn_id"] = turn_id
+            if deployment_id is None:
+                self._temporary_requests[(player_name, turn_id)] = connection_id
+        started = time.monotonic()
+        report = _Receipt()
         result, outcome = await self._call(
             connection_id,
             player_name,
@@ -185,9 +244,51 @@ class V2DynamicCodeGateway:
             mode=mode,
             grants=grants,
             execution_id=execution_id,
+            audit=False,
+            report=report,
+        )
+        elapsed = round((time.monotonic() - started) * 1000, 2)
+        receipt = result or outcome.data or {}
+        timing: dict[str, float] = {"round_trip_ms": elapsed}
+        for field in ("queue_ms", "execution_ms"):
+            value = receipt.get(field)
+            if isinstance(value, (float, int)) and not isinstance(value, bool) and value >= 0:
+                timing[field] = value
+        if "queue_ms" in timing and "execution_ms" in timing:
+            timing["transport_estimate_ms"] = max(
+                0.0, round(elapsed - timing["queue_ms"] - timing["execution_ms"], 2)
+            )
+        schedules = receipt.get("schedules")
+        schedule_count = _integer(receipt.get("scheduled_count"))
+        if result is not None and result.get("business_ok") is False:
+            outcome = DynamicCodeOutcome(
+                status=DynamicCodeStatus.FAILED, reason="BUSINESS_FAILED",
+                message="脚本已执行，但业务返回失败；请核实可能已生效的改动。",
+                execution_phase="completed", side_effects="possible",
+                value_preview=_string(result.get("value_preview")),
+                logs=_string_tuple(result.get("logs")),
+            )
+            result = None
+        details = dict(outcome.data or {})
+        details.update(timing)
+        details["execution_id"] = execution_id
+        if deployment_id:
+            details["deployment_id"] = deployment_id
+        if isinstance(schedules, list) and schedules:
+            details["schedules"] = schedules
+        if schedule_count:
+            details["scheduled_count"] = schedule_count
+        await self._audit(
+            "execute", connection_id, player_name, code=code, mode=mode, grants=grants,
+            ok=result is not None, reason=outcome.reason, ticks=_integer(receipt.get("ticks")),
+            frames=len(_string_tuple(receipt.get("frames"))),
+            timing={**timing, **report.timing()},
+            execution_id=execution_id, status=outcome.status.value,
         )
         if result is None:
-            return outcome
+            if outcome.status is DynamicCodeStatus.UNKNOWN:
+                outcome = replace(outcome, execution_phase="unknown", side_effects="possible")
+            return replace(outcome, data=details)
         return DynamicCodeOutcome(
             status=outcome.status,
             value_preview=_string(result.get("value_preview")),
@@ -195,7 +296,8 @@ class V2DynamicCodeGateway:
             logs=_string_tuple(result.get("logs")),
             frames=_string_tuple(result.get("frames")),
             reason=_string(result.get("reason")),
-            execution_phase=_string(result.get("phase")) or "completed",
+            execution_phase="registered" if schedules or schedule_count else _string(result.get("phase")) or "completed",
+            data=details,
             side_effects=_string(result.get("side_effects")) or "possible",
         )
 
@@ -265,8 +367,11 @@ class V2DynamicCodeGateway:
         }
         if "evicted" in result:
             data["evicted"] = result["evicted"]
+        if temporary:
+            data.update(lifetime="turn", temporary=True, expires_at="turn_end")
         return DynamicCodeOutcome(
             status=DynamicCodeStatus.EXECUTED,
+            message=("仅本轮有效，轮次结束自动清理；回复后仍需触发请用 put_js_deployment。" if temporary else ""),
             value_preview=_string(data.get("key")),
             value_type="subscription",
             data=data,
@@ -366,27 +471,35 @@ class V2DynamicCodeGateway:
         return self._deployment_outcome(result, "deployment_list")
 
     async def disable_deployment(
-        self, connection_id: UUID, player_name: str, *, deployment_id: str
+        self, connection_id: UUID, player_name: str, *, deployment_id: str,
+        target: DeploymentTarget = "world",
     ) -> DynamicCodeOutcome:
         return await self._deployment_action(
-            connection_id, player_name, deployment_id, "eval_deployment_disable"
+            connection_id, player_name, deployment_id, "eval_deployment_disable", target
         )
 
     async def delete_deployment(
-        self, connection_id: UUID, player_name: str, *, deployment_id: str
+        self, connection_id: UUID, player_name: str, *, deployment_id: str,
+        target: DeploymentTarget = "world",
     ) -> DynamicCodeOutcome:
         return await self._deployment_action(
-            connection_id, player_name, deployment_id, "eval_deployment_delete"
+            connection_id, player_name, deployment_id, "eval_deployment_delete", target
         )
 
     async def _deployment_action(
-        self, connection_id: UUID, player_name: str, deployment_id: str, method: str
+        self, connection_id: UUID, player_name: str, deployment_id: str, method: str,
+        target: DeploymentTarget,
     ) -> DynamicCodeOutcome:
         rejection = await self._authorize(
             connection_id, player_name, code="", mode="", grants=()
         )
         if rejection is not None:
             return rejection
+        if target not in ("world", "schedule"):
+            return DynamicCodeOutcome(
+                status=DynamicCodeStatus.REJECTED, reason="INVALID_TARGET",
+                message="target 必须指定 world 或 schedule。",
+            )
         if not deployment_id or len(deployment_id) > 128:
             return DynamicCodeOutcome(
                 status=DynamicCodeStatus.REJECTED,
@@ -397,7 +510,7 @@ class V2DynamicCodeGateway:
             connection_id,
             player_name,
             method=method,
-            params={"deployment_id": deployment_id},
+            params={"deployment_id": deployment_id, "player": player_name, "target": target},
             kind=method.removeprefix("eval_"),
             code="",
             mode="",
@@ -405,6 +518,14 @@ class V2DynamicCodeGateway:
         )
         if result is None:
             return outcome
+        if target == "schedule":
+            return DynamicCodeOutcome(
+                status=DynamicCodeStatus.EXECUTED,
+                value_type="schedule",
+                data={key: value for key, value in result.items() if key != "ok"},
+                execution_phase="completed",
+                side_effects="schedule_cleanup",
+            )
         return self._deployment_outcome(result, method.removeprefix("eval_"))
 
     @staticmethod
@@ -414,6 +535,10 @@ class V2DynamicCodeGateway:
         return DynamicCodeOutcome(
             status=DynamicCodeStatus.EXECUTED,
             value_type="deployment",
+            message={
+                "deployment_put": "仅确认持久化与注册，尚未验证触发或实际效果。请用 list_js_deployments 核对。",
+                "deployment_list": "hits 是事件派发数；回调正常返回也可能只做了过滤，不证明目标效果。",
+            }.get(operation, ""),
             data={key: value for key, value in result.items() if key != "ok"},
             execution_phase="persisted",
             side_effects="deployment_state",
@@ -511,7 +636,7 @@ class V2DynamicCodeGateway:
             connection_id,
             player_name,
             method=_REGISTRY_METHOD,
-            params={},
+            params={"player": player_name},
             kind="registry",
             code="",
             mode="",
@@ -528,10 +653,15 @@ class V2DynamicCodeGateway:
             for entry in raw_entries
             if isinstance(entry, dict) and entry.get("owner") == owner
         ] if isinstance(raw_entries, list) else []
+        registry: dict[str, object] = {"size": len(entries), "entries": entries}
+        schedules = result.get("schedules")
+        if isinstance(schedules, list):
+            registry["schedules"] = [
+                item for item in schedules
+                if isinstance(item, dict) and item.get("owner") == owner
+            ]
         return DynamicCodeOutcome(
-            status=DynamicCodeStatus.EXECUTED,
-            value_type="subscriptions",
-            data={"size": len(entries), "entries": entries},
+            status=DynamicCodeStatus.EXECUTED, value_type="subscriptions", data=registry
         )
 
     # -- admission ------------------------------------------------------------
@@ -640,9 +770,6 @@ class V2DynamicCodeGateway:
 
     # -- transport ------------------------------------------------------------
 
-    def _deadline_seconds(self) -> float:
-        return self._config.timeout_ms / 1000.0 + 1.0
-
     async def _call(
         self,
         connection_id: UUID,
@@ -656,13 +783,16 @@ class V2DynamicCodeGateway:
         grants: object,
         audit: bool = True,
         execution_id: str = "",
+        report: _Receipt | None = None,
     ) -> tuple[dict[str, Any] | None, DynamicCodeOutcome]:
+        if report is not None:
+            report.request_bytes = len(json.dumps(params).encode("utf-8"))
         task = asyncio.create_task(
             self._bridge.request(connection_id, method, params)
         )
         try:
             done, _ = await asyncio.wait(
-                {task}, timeout=self._deadline_seconds()
+                {task}, timeout=DEADLINE_SECONDS
             )
         except asyncio.CancelledError:
             if not task.done():
@@ -699,19 +829,25 @@ class V2DynamicCodeGateway:
                 grants=grants,
                 execution_id=execution_id,
             )
+            if report is not None:
+                report.receipt = "timeout"
             if execution_id:
                 # The deadline fired while the addon may still be running the
                 # code; ask it to stop at a checkpoint now instead of waiting
                 # for the SDK timeout.  The watcher retries if the request had
                 # not reached the addon yet.
-                self._spawn_cancel(
+                await self._observe_cancel(
+                    report,
                     connection_id,
-                    player_name,
-                    execution_id=execution_id,
+                    "",
+                    player_name=player_name,
                     code=code,
                     mode=mode,
                     grants=grants,
+                    execution_id=execution_id,
                 )
+            elif report is not None:
+                report.cancel_outcome = "not_sent"
             return await self._transport_failure(
                 DynamicCodeStatus.UNKNOWN,
                 "TIMEOUT",
@@ -723,14 +859,18 @@ class V2DynamicCodeGateway:
                 code=code,
                 mode=mode,
                 grants=grants,
+                report=report,
             )
 
         try:
             response = task.result()
         except RequestTimeoutError as exc:
             request_id = exc.request_id if isinstance(exc.request_id, str) else ""
+            if report is not None:
+                report.receipt = "timeout"
             if execution_id:
-                await self._cancel(
+                await self._observe_cancel(
+                    report,
                     connection_id,
                     request_id,
                     player_name=player_name,
@@ -739,6 +879,8 @@ class V2DynamicCodeGateway:
                     grants=grants,
                     execution_id=execution_id,
                 )
+            elif report is not None:
+                report.cancel_outcome = "not_sent"
             return await self._transport_failure(
                 DynamicCodeStatus.UNKNOWN,
                 "TIMEOUT",
@@ -750,8 +892,9 @@ class V2DynamicCodeGateway:
                 code=code,
                 mode=mode,
                 grants=grants,
+                report=report,
             )
-        except (RequestClosedError, NegotiationError):
+        except NegotiationError:
             return await self._transport_failure(
                 DynamicCodeStatus.UNAVAILABLE,
                 "UNAVAILABLE",
@@ -767,6 +910,8 @@ class V2DynamicCodeGateway:
         except RemoteCallError as exc:
             remote_code = exc.code if isinstance(exc.code, str) else ""
             status, reason = _status_for_remote_code(remote_code)
+            if report is not None:
+                report.receipt = "handled"
             return await self._transport_failure(
                 status,
                 reason,
@@ -778,6 +923,7 @@ class V2DynamicCodeGateway:
                 code=code,
                 mode=mode,
                 grants=grants,
+                report=report,
             )
         except FrameTooLargeError:
             return await self._transport_failure(
@@ -791,6 +937,7 @@ class V2DynamicCodeGateway:
                 code=code,
                 mode=mode,
                 grants=grants,
+                report=report,
             )
         except (
             RequestLimitError,
@@ -808,12 +955,16 @@ class V2DynamicCodeGateway:
                 code=code,
                 mode=mode,
                 grants=grants,
+                report=report,
             )
-        except TimeoutError:
+        except (TimeoutError, RequestClosedError) as exc:
+            closed = isinstance(exc, RequestClosedError)
+            if report is not None:
+                report.receipt = "closed" if closed else "timeout"
             return await self._transport_failure(
                 DynamicCodeStatus.UNKNOWN,
-                "TIMEOUT",
-                "等待执行结果超时，无法确认是否已执行。",
+                "REQUEST_CLOSED" if closed else "TIMEOUT",
+                "连接断开，执行结果未知。" if closed else "等待执行结果超时，无法确认是否已执行。",
                 audit=audit,
                 connection_id=connection_id,
                 player_name=player_name,
@@ -821,6 +972,7 @@ class V2DynamicCodeGateway:
                 code=code,
                 mode=mode,
                 grants=grants,
+                report=report,
             )
         except Exception:
             logger.exception(
@@ -830,9 +982,9 @@ class V2DynamicCodeGateway:
                 player_name=player_name,
             )
             return await self._transport_failure(
-                DynamicCodeStatus.UNAVAILABLE,
-                "UNAVAILABLE",
-                "动态 JS 请求失败。",
+                DynamicCodeStatus.UNKNOWN,
+                "REQUEST_FAILED",
+                "动态 JS 请求失败，执行结果未知。",
                 audit=audit,
                 connection_id=connection_id,
                 player_name=player_name,
@@ -840,14 +992,26 @@ class V2DynamicCodeGateway:
                 code=code,
                 mode=mode,
                 grants=grants,
+                report=report,
             )
 
-        result = response.get("result")
-        if not isinstance(result, dict):
+        result = response.get("result") if isinstance(response, dict) else None
+        if report is not None and isinstance(response, dict):
+            report.response_bytes = len(json.dumps(response).encode("utf-8"))
+        if (
+            not isinstance(result, dict)
+            or type(result.get("ok")) is not bool
+            or (
+                not result["ok"]
+                and not (_envelope_reason(result) or addon_error_code(result) or result.get("phase"))
+            )
+        ):
+            if report is not None:
+                report.receipt = "invalid"
             return await self._transport_failure(
-                DynamicCodeStatus.UNAVAILABLE,
+                DynamicCodeStatus.UNKNOWN,
                 "INVALID_RESPONSE",
-                "附加包返回了无法识别的动态 JS 结果。",
+                "附加包返回了无法识别的动态 JS 结果，无法确认是否已执行。",
                 audit=audit,
                 connection_id=connection_id,
                 player_name=player_name,
@@ -855,7 +1019,10 @@ class V2DynamicCodeGateway:
                 code=code,
                 mode=mode,
                 grants=grants,
+                report=report,
             )
+        if report is not None:
+            report.receipt = "handled"
 
         ticks = _integer(result.get("ticks"))
         frames = _string_tuple(result.get("frames"))
@@ -898,12 +1065,26 @@ class V2DynamicCodeGateway:
         side_effects = _string(result.get("side_effects")) or (
             "possible" if phase in {"running", "completed"} else "none"
         )
-        if kind == "execute" and phase in {"running", "completed"}:
-            status = (
-                DynamicCodeStatus.CANCELLED
-                if envelope_code == "CANCELLED"
-                else DynamicCodeStatus.FAILED
+        # Order matters: an execution-budget timeout arrives with
+        # ``phase="running"`` and must not fall into the completed/failed
+        # branch.  It is a real receipt that says "started, outcome unknown".
+        if kind == "execute" and (
+            envelope_code == "EXECUTION_TIMEOUT" or reason == "EXECUTION_TIMEOUT"
+        ):
+            status = DynamicCodeStatus.UNKNOWN
+            phase = "unknown"
+            side_effects = "possible"
+            message = (
+                "脚本已开始执行但超时，可能已产生部分改动；不要原样重放写操作。"
             )
+        elif kind == "execute" and envelope_code == "CANCELLED":
+            status = DynamicCodeStatus.CANCELLED
+        elif kind == "execute" and phase in {"running", "completed"}:
+            status = DynamicCodeStatus.FAILED
+        elif envelope_code in {"TIMEOUT", "CANCELLED"} or reason in {"TIMEOUT", "EXECUTION_TIMEOUT"}:
+            status = DynamicCodeStatus.UNKNOWN
+            phase = "unknown"
+            side_effects = "possible"
         return None, DynamicCodeOutcome(
             status=status,
             logs=logs,
@@ -932,7 +1113,15 @@ class V2DynamicCodeGateway:
         code: str,
         mode: str,
         grants: object,
+        report: _Receipt | None = None,
     ) -> tuple[None, DynamicCodeOutcome]:
+        timing: dict[str, object] | None = None
+        if report is not None:
+            if report.cancel_outcome is None:
+                # The call ended without a transport timeout, so no cancel was
+                # attempted for this execution.
+                report.cancel_outcome = "not_sent"
+            timing = report.timing()
         if audit:
             await self._audit(
                 kind,
@@ -943,9 +1132,12 @@ class V2DynamicCodeGateway:
                 grants=grants,
                 ok=False,
                 reason=reason,
+                timing=timing,
             )
         return None, DynamicCodeOutcome(
-            status=status, reason=reason, message=message
+            status=status, reason=reason, message=message,
+            execution_phase="unknown" if status is DynamicCodeStatus.UNKNOWN else "not_started",
+            side_effects="possible" if status is DynamicCodeStatus.UNKNOWN else "none",
         )
 
     # -- cancellation ---------------------------------------------------------
@@ -1039,6 +1231,37 @@ class V2DynamicCodeGateway:
         except Exception:  # noqa: BLE001 - the result is already UNKNOWN
             return
 
+    async def _observe_cancel(
+        self,
+        report: _Receipt | None,
+        connection_id: UUID,
+        request_id: str,
+        *,
+        player_name: str,
+        code: str,
+        mode: str,
+        grants: object,
+        execution_id: str,
+    ) -> None:
+        """Send one cancel and record what the addon acknowledged.
+
+        The tool audit reports the first attempt; a later retry from the
+        timeout watcher only matters when this attempt missed.
+        """
+
+        outcome, elapsed_ms = await self._cancel(
+            connection_id,
+            request_id,
+            player_name=player_name,
+            code=code,
+            mode=mode,
+            grants=grants,
+            execution_id=execution_id,
+        )
+        if report is not None:
+            report.cancel_outcome = outcome
+            report.cancel_ms = elapsed_ms
+
     async def _cancel(
         self,
         connection_id: UUID,
@@ -1049,34 +1272,43 @@ class V2DynamicCodeGateway:
         mode: str,
         grants: object,
         execution_id: str = "",
-    ) -> None:
+    ) -> tuple[str, float]:
+        """Ask the addon to stop one execution; returns ``(outcome, ms)``.
+
+        ``outcome`` is ``hit`` (the addon cancelled it), ``miss`` (the addon
+        answered but had nothing to cancel), ``failed`` (the request failed or
+        the reply carried no ``cancelled`` flag) or ``not_sent``.  A miss is
+        never recorded as cancelled, so the timeout watcher may retry it.
+        """
+
         if execution_id and execution_id in self._cancelled_executions:
-            return
+            return "hit", 0.0
         if not request_id and not execution_id:
             logger.warning(
                 "dynamic_js_cancel_unavailable",
                 connection_id=str(connection_id),
                 player_name=player_name,
             )
-            return
+            return "not_sent", 0.0
         params: dict[str, object] = {"id": request_id or execution_id}
         if execution_id:
             params["request_id"] = execution_id
+        started = time.monotonic()
+        cancelled: bool | None = None
         try:
             response = await asyncio.wait_for(
                 self._bridge.request(connection_id, _CANCEL_METHOD, params),
                 timeout=_CANCEL_TIMEOUT_SECONDS,
             )
             result = response.get("result") if isinstance(response, dict) else None
-            if (
-                execution_id
-                and isinstance(result, dict)
-                and result.get("cancelled") is True
-            ):
+            if isinstance(result, dict) and type(result.get("cancelled")) is bool:
+                cancelled = result["cancelled"]
+            if execution_id and cancelled is True:
                 if len(self._cancelled_executions) >= 256:
                     self._cancelled_executions.clear()
                 self._cancelled_executions.add(execution_id)
         except Exception as exc:  # noqa: BLE001 - cancellation is best effort
+            elapsed_ms = round((time.monotonic() - started) * 1000, 2)
             logger.debug(
                 "dynamic_js_cancel_failed",
                 connection_id=str(connection_id),
@@ -1092,8 +1324,25 @@ class V2DynamicCodeGateway:
                 grants=grants,
                 ok=False,
                 reason=type(exc).__name__,
+                timing={"cancel_ms": elapsed_ms, "cancel_outcome": "failed"},
+                execution_id=execution_id,
             )
-            return
+            return "failed", elapsed_ms
+        elapsed_ms = round((time.monotonic() - started) * 1000, 2)
+        timing: dict[str, object] = {"cancel_ms": elapsed_ms}
+        if cancelled is True:
+            timing["cancel_outcome"] = "hit"
+            timing["cancelled"] = True
+            ok, reason = True, ""
+        elif cancelled is False:
+            timing["cancel_outcome"] = "miss"
+            timing["cancelled"] = False
+            ok, reason = True, ""
+        else:
+            # The addon answered without the boolean: the cancel was delivered
+            # but nothing confirms it hit, so it is not recorded as cancelled.
+            timing["cancel_outcome"] = "failed"
+            ok, reason = False, "INVALID_CANCEL_RESPONSE"
         await self._audit(
             "cancel",
             connection_id,
@@ -1101,9 +1350,12 @@ class V2DynamicCodeGateway:
             code=code,
             mode=mode,
             grants=grants,
-            ok=True,
-            reason="",
+            ok=ok,
+            reason=reason,
+            timing=timing,
+            execution_id=execution_id,
         )
+        return str(timing["cancel_outcome"]), elapsed_ms
 
     # -- registry -------------------------------------------------------------
 
@@ -1140,11 +1392,14 @@ class V2DynamicCodeGateway:
         ticks: int = 0,
         frames: int = 0,
         byte_count: int | None = None,
+        timing: dict[str, object] | None = None,
+        execution_id: str = "",
+        status: str = "",
     ) -> None:
         bytes_used = (
             len(code.encode("utf-8")) if byte_count is None else byte_count
         )
-        payload = {
+        payload: dict[str, object] = {
             "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
             "kind": kind,
             "player": player_name,
@@ -1162,6 +1417,12 @@ class V2DynamicCodeGateway:
             "bytes": bytes_used,
             "frames": frames,
         }
+        if timing is not None:
+            payload.update(timing)
+        if execution_id:
+            payload["execution_id"] = execution_id
+        if status:
+            payload["status"] = status
         try:
             await asyncio.to_thread(self._append_audit_line, payload)
         except Exception as exc:  # noqa: BLE001 - audit never changes the result
@@ -1177,4 +1438,9 @@ class V2DynamicCodeGateway:
             handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
 
-__all__ = ["DynamicJsConfigurationError", "V2DynamicCodeGateway"]
+__all__ = [
+    "CANCEL_MARGIN_SECONDS",
+    "DEADLINE_SECONDS",
+    "DynamicJsConfigurationError",
+    "V2DynamicCodeGateway",
+]

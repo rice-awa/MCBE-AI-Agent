@@ -731,12 +731,13 @@ async def stream(connection_id, method, params, *, metadata=None, trace_id=None,
 
 - `bridge.request` 返回 `result` 字典；协议层错误抛 `RemoteCallError(code, ...)`
 - `bridge.stream` 要求协商到 `stream/1`，否则 `NegotiationError`；返回异步迭代器
-- 请求超时默认 5 s（`V2Bridge.timeout_seconds`）；`timeout_ms` 上限 3000，长任务必须改用流
+- Host 构造 `V2Bridge(timeout_seconds=20)`，只作 SDK 兜底；动态 JS 调用由网关固定
+  15 s 截止时间（`DEADLINE_SECONDS`）先行接管。`timeout_ms` 上限 3000，长任务必须改用流
 - 发送前会先等协商完成（`bridge.ready(connection_id)`），未就绪时由 SDK 抛错
-- Host 外层截止时间 = `agent.dynamic_js.timeout_ms + 1 s`；超过立即返回 `UNKNOWN`，同时
-  以 Host 生成的 `request_id` 发 best-effort `eval_cancel`。`eval_execute` 参数携带同一个
+- Host 外层截止时间固定为 15 s，与 `timeout_ms` 无关；超过后先发一次 `eval_cancel` 并
+  记录命中 / 未命中，再返回 `UNKNOWN`。`eval_execute` 参数携带同一个 Host 生成的
   `request_id`，Addon 用它作为 `activeExecutions` 的键，因此取消不依赖 SDK 的 wire id，
-  也不会误伤后续执行；SDK 超时 watcher 只在该请求尚未到达 Addon 时重试取消。
+  也不会误伤后续执行；SDK 超时 watcher 只在首个取消未命中时重试。
 
 ### 7.2 工具暴露
 

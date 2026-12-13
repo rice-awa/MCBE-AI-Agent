@@ -29,6 +29,14 @@
 
 和朋友一起玩时，每个人都有自己的对话记录和模型选择。想给世界加点新规则？试试[用自然语言设计小游戏](#进阶玩法)。
 
+## 演示视频
+
+<p align="center">
+  <a href="docs/assets/promo.mp4"><img src="docs/assets/promo-cover.jpg" width="100%" alt="MCBE AI Agent 45 秒演示：查背包、辨认方块、一句话造出双人乒乓球小游戏"></a>
+</p>
+
+45 秒看完整流程：喊一句 `@ai` 查背包、辨认准星对着的方块，再用一句话让世界在你面前长出双人乒乓球小游戏。点封面播放。画面为玩法模拟，非实机录屏。
+
 ## 快速开始
 
 你需要 **Minecraft 基岩版**、**Python 3.11+** 和一个模型服务的 API Key。
@@ -143,6 +151,41 @@ python cli.py serve
 先放红色，预期看到“1/9，下一块：黄色”。故意放一块蓝色，检查进度是否归零。接着按红、黄、蓝的顺序铺三轮，看看第 9 块放下时能否通关。
 
 玩完后发送 `@ai 取消我的 rainbow 订阅`。想让朋友也能参加，或下次打开世界时继续玩？参见[如何保存为世界规则](docs/dynamic-js.md#哪些规则会留下来)。
+
+## 长程任务与断点续做
+
+脚本超时后，回到原对话直接说下一步，例如「改用 fill，把两个角点之间的地面铺成石头」。可以换范围，也可以只问进度，无需先说「继续」。
+
+### 预算
+
+| 项目 | 新默认值 | 说明 |
+| --- | --- | --- |
+| 整轮时限 | 3600 秒 | 设为 `null` 可关闭，其余限制仍然生效 |
+| 模型请求 / 工具调用 | 300 次 / 1000 次 | 分别计数，任一用到 80% 时模型收到收尾提醒 |
+| 单次请求超时 | 300 秒 | 实例显式配置 `timeout` 时优先，否则用 `agent.request_timeout` |
+| 空闲超时 | 300 秒 | 流式增量和工具进展会刷新，连接心跳不算 |
+
+`python cli.py info` 会打印实际生效的整轮、空闲、请求、工具、重试预算（以及编译超时与写锁租约），并在每个 provider 行标注该实例的单次请求超时。
+
+升级不会覆盖已有配置：`config.json` 里显式写过的值继续生效，例如仍写着 `"run_timeout": 180.0` 的旧配置会保持 180 秒。想用新默认值，把 `run_timeout` / `request_limit` / `tool_calls_limit` 从 `config.json` 删掉再重启。旧 provider 没写 `timeout` 时，单次请求超时会从旧的 60 秒默认值变为 `agent.request_timeout`。
+
+### 中断后怎么接着做
+
+断线或服务重启后，用 `AI 对话 list` 找到原对话，再用 `AI 对话 resume <数字>` 切回去。对话历史只保存成功轮次。AI 可以按需用 `todo` 查看计划、补充要求和操作回执。进度默认保存在 `data/conversations_v2/progress.sqlite3`，按世界、玩家和对话隔离；管理员权限变化后不能读取旧进度。
+
+超时表示没收到确定结果，原操作可能已生效。宿主不会自动重发；AI 会根据最新要求和已有证据决定下一步。重复操作可能叠加效果。进度保存失败会单独提示，不改变工具实际返回的结果。
+
+### 工作区与调度
+
+开启 `agent.workspace.enabled` 后，管理员首次在某个世界对话时，服务会在 `<root_dir>/<world_id>/` 创建工程和入口目录。`root_dir` 默认是 `data/workspaces`。同一世界的管理员共享源码和写锁，重连后继续使用原工程。导出按 `<output_dir>/<server_id>/<world_id>/` 分别保留。若 Addon 无法提供世界 UUID，聊天仍可用，工作区工具暂不可用。
+
+**升级旧工程**：先把配置中的 `root_dir` 从 `data/workspaces/default` 改为 `data/workspaces`。进入目标世界，让 Agent 调用 `workspace_status` 查看 `world_id`。停止服务后，将旧目录中的源码和项目配置复制到对应 UUID 目录，不要覆盖已有文件或复制 `build/`。服务不会自动迁移。若保留原配置，UUID 目录会建在 `default/` 下。复制存档可能保留相同 UUID，此时两个副本仍共享工程。
+
+服务启动时统一准备 esbuild：先找 `agent.workspace.export.esbuild_path`（默认在 `PATH` 上查找），再用缓存 `~/.cache/mcbe-ai-agent/esbuild/0.27.7/`，都没有时用 npm 安装固定版本 0.27.7 并校验。安装发生在工作区之外的缓存目录，不执行工作区内的安装脚本。
+
+断网且没有缓存时启动不会失败：`workspace_status` 返回 `compiler_available: false` 和原因，模型在写代码前就能看到；聊天、源码编辑和 `dev` 模式导出照常可用，`run_workspace` 与 `runtime` 导出返回 `ESBUILD_MISSING`。恢复网络，或把 `agent.workspace.export.esbuild_path` 指向本机已有的 esbuild，重启即可。
+
+动态 JS 还能让游戏框架负责计时，模型只写单次逻辑：`ctx.every(key, ticks, step)` 按刻重复、`ctx.after(ticks, step)` 延后一次、`ctx.batch(key, items, step)` 分批推进、`ctx.stop(key)` 在脚本内停止。给 `execute_js` 传稳定的 `deployment_id`（如 `pong-main`）注册的是**正式部署**，本轮请求结束后继续运行，同玩家同 ID 再次成功注册会整体替换旧版；不传 ID 的是**临时作业**，本轮结束就清理。`list_js_subscriptions` 返回的 `schedules` 里，`scheduled` 只代表已排程，`last_success_tick`、`completed`、`total`、`error` 才是运行证据。
 
 ## 更多文档
 

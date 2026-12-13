@@ -76,6 +76,41 @@ usage 只出现在完成帧。
   `keep_ratio` 执行，磁盘保留完整记录。
 - 旧 `data/conversations_v2/**/*.json` 不读取、不迁移；`list` 只返回 `.jsonl` 会话。
 
+## 进度只记录事实，工具独立授权
+
+`ProgressStore.bind(world_id=…, player_name=…, conversation_id=…, is_admin=…, prompt=…)`
+按 `(world, player, conversation)` 绑定 `<storage.conversations_dir>/progress.sqlite3`
+中的 `progress_v1`。世界 UUIDv4 由 Addon 的 `get_world_identity` 返回，按连接缓存。
+`prompt` 仅用于新任务的脱敏目标，不解析查询或续做口令。进度独立于成功历史和审计开关。
+
+| 条件 | 进度行为 | 工具与运行行为 |
+|---|---|---|
+| 切换玩家、世界或对话 | 不读取其他作用域；身份缺失或管理员标记变化时拒绝访问旧进度 | 按当前事件身份、权限、策略、锁和预算判定 |
+| 同作用域重建运行 | `owner` 接管；旧运行迟到的回执不能覆盖当前记录 | 不因重连、恢复或提问自动下发操作 |
+| 计划修订号过期 | `todo(update)` 返回 `conflict` 和当前版本 | 冲突只影响这次计划更新 |
+| 意图或回执保存失败 | `checkpoint_record_failed` 记录阶段及关联 ID，独立通知；`todo` 如实返回读写错误 | 获准的调用仅下发一次，保留实际结果或取消 |
+| 补充要求保存失败 | 单独报告，不声称已保存 | `SteerInbox` 仍按顺序注入，停止或断线丢弃未送达消息 |
+
+`todo(read|update)` 可选，更新使用 `expected_revision`。不要每轮注入目标或计划。对话可跨世界
+恢复，`_history_messages` 将历史中的 `todo` 参数与结果替换为 `{}` 和「任务详情已省略。」，
+保留调用 ID 与结果配对。检查点只写脱敏摘要，不写思考原文、凭据或完整源码。
+
+恢复旧对话时，`prepare_history` 在压缩前处理内存副本。历史请求不沿用旧系统指令，已过期或
+本轮不可用的 Skill 正文不再作为指南传入。旧 `blocked` 中只有能确认属于下发前的进度拦截才
+改为「当时被进度规则拦截，未下发」。不能把所有 `blocked` 判为未执行：旧版回执保存失败也
+返回这个状态，操作可能已生效。保留真实工具回执和原始 JSONL。
+
+`ProgressGuard` 按操作 ID 关联意图（初始 `unknown`）和实际回执，只有明确未发送才记
+`not_sent`。模型标记步骤完成不能消除未决记录。比如脚本超时，模型新请求的 `fill` 可以执行，
+但它的成功不能把原脚本记成失败或成功。旧记录中的签名不参与授权。工作区运行的编译版本、
+执行 ID 和实际下发的快照必须对应。仅当玩家、部署、轮次、执行 ID 匹配且运行中的周期任务有
+成功 tick、无错误时，才可将对应的未知操作记为 `observed_running`。
+
+回归见 `tests/test_long_run_replay.py`（第 25 号会话的下发参数和次数）、
+`tests/test_progress.py`（故障、迟到、旧记录和版本冲突）、`tests/test_progress_history.py`
+（权限和历史配对）、`tests/test_long_run_acceptance.py`（补充与终态）和
+`tests/test_workspace_execution.py`（编译快照与执行 ID）。
+
 ## 验证方式
 
 涉及此规则的改动至少覆盖同一连接下两名玩家的隔离测试。现有参考包括

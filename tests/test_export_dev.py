@@ -35,6 +35,25 @@ def _project_root(outcome) -> Path:
 
 
 @pytest.mark.asyncio
+async def test_dev_scheduler_uses_native_system_without_host(
+    make_exporter, workspace_root: Path
+) -> None:
+    (workspace_root / "src/main.ts").write_text(
+        'import { ctx } from "@minecraft/agent";\nctx.after(3, () => {});',
+        encoding="utf-8",
+    )
+    outcome = await _export(make_exporter(esbuild_path="missing-local-esbuild"))
+    assert outcome.ok
+    project = _project_root(outcome)
+    config = json.loads((project / "tsconfig.json").read_text(encoding="utf-8"))
+    assert config["compilerOptions"]["paths"]["@minecraft/agent"] == ["./agent.ts"]
+    adapter = (project / "agent.ts").read_text(encoding="utf-8")
+    assert 'import { system } from "@minecraft/server"' in adapter
+    assert "__ctx" not in adapter
+    assert "@minecraft/agent" not in (project / "package.json").read_text()
+
+
+@pytest.mark.asyncio
 async def test_dev_export_contains_buildable_project(
     make_exporter, workspace_root: Path
 ) -> None:

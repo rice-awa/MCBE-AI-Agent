@@ -11,6 +11,7 @@ from pydantic_ai import Tool
 
 from config.settings import AgentConfig
 from services.agent.contracts import (
+    DeploymentTarget,
     DynamicCodeBinding,
     DynamicCodeOutcome,
     DynamicCodeStatus,
@@ -18,8 +19,11 @@ from services.agent.contracts import (
 from services.agent.tools import (
     AgentDeps,
     ToolManager,
+    delete_js_deployment,
+    disable_js_deployment,
     execute_js,
     list_js_subscriptions,
+    put_js_deployment,
     subscribe_js,
     unsubscribe_js,
 )
@@ -42,7 +46,8 @@ class FakeDynamicCode:
         )
 
     async def execute(
-        self, connection_id: UUID, player_name: str, *, code: str, mode: str
+        self, connection_id: UUID, player_name: str, *, code: str, mode: str,
+        deployment_id: str | None = None, turn_id: str = "", execution_id: str = "",
     ) -> DynamicCodeOutcome:
         self.calls.append(
             (
@@ -88,15 +93,24 @@ class FakeDynamicCode:
         return self.outcome
 
     async def put_deployment(self, connection_id: UUID, player_name: str, *, deployment_id: str, signal: str, code: str) -> DynamicCodeOutcome:
+        self.calls.append(("put", {"deployment_id": deployment_id, "code": code}))
         return self.outcome
 
     async def list_deployments(self, connection_id: UUID, player_name: str) -> DynamicCodeOutcome:
         return self.outcome
 
-    async def disable_deployment(self, connection_id: UUID, player_name: str, *, deployment_id: str) -> DynamicCodeOutcome:
+    async def disable_deployment(
+        self, connection_id: UUID, player_name: str, *, deployment_id: str,
+        target: DeploymentTarget = "world",
+    ) -> DynamicCodeOutcome:
+        self.calls.append(("disable", {"target": target, "player": player_name}))
         return self.outcome
 
-    async def delete_deployment(self, connection_id: UUID, player_name: str, *, deployment_id: str) -> DynamicCodeOutcome:
+    async def delete_deployment(
+        self, connection_id: UUID, player_name: str, *, deployment_id: str,
+        target: DeploymentTarget = "world",
+    ) -> DynamicCodeOutcome:
+        self.calls.append(("delete", {"target": target, "player": player_name}))
         return self.outcome
 
     async def unsubscribe(
@@ -155,6 +169,20 @@ def make_ctx(gateway: FakeDynamicCode) -> SimpleNamespace:
     return SimpleNamespace(deps=deps)
 
 
+@pytest.mark.asyncio
+async def test_only_explicit_gameplay_can_persist_event_recording() -> None:
+    schema = Tool(put_js_deployment).function_schema.json_schema
+    assert "purpose" in schema["required"]
+    gateway = FakeDynamicCode(DynamicCodeOutcome(status=DynamicCodeStatus.EXECUTED))
+    ctx = make_ctx(gateway)
+    code = 'world.setDynamicProperty("last", system.currentTick);'
+    args = (ctx, "probe-spawn", "world.afterEvents.entitySpawn", code)
+    rejected = await put_js_deployment(*args, purpose="diagnostic")
+    assert rejected["reason"] == "TEMPORARY_ONLY" and not gateway.calls
+    assert (await put_js_deployment(*args, purpose="gameplay"))["ok"]
+    assert gateway.calls == [("put", {"deployment_id": "probe-spawn", "code": code})]
+
+
 def test_tool_names_match_functions() -> None:
     assert execute_js.__name__ == "execute_js"
     assert subscribe_js.__name__ == "subscribe_js"
@@ -165,9 +193,25 @@ def test_tool_names_match_functions() -> None:
 def test_execute_schema_has_no_identity_or_grant_parameters() -> None:
     schema = Tool(execute_js).function_schema.json_schema
 
-    assert set(schema["properties"]) == {"code", "mode"}
+    assert set(schema["properties"]) == {"code", "mode", "deployment_id"}
     assert schema["required"] == ["code"]
     assert schema["properties"]["mode"]["default"] == "function"
+
+
+async def test_deployment_stop_requires_explicit_schedule_target() -> None:
+    gateway = FakeDynamicCode()
+    ctx = make_ctx(gateway)
+    binding = DynamicCodeBinding()
+    binding.bind(gateway)
+    ctx.deps.dynamic_js = binding
+    for tool in (disable_js_deployment, delete_js_deployment):
+        schema = Tool(tool).function_schema.json_schema
+        assert schema["properties"]["target"]["default"] == "world"
+        await tool(ctx, "ball")
+        await tool(ctx, "ball", target="schedule")
+        assert [params for _, params in gateway.calls[-2:]] == [
+            {"target": "world", "player": "Alex"}, {"target": "schedule", "player": "Alex"}
+        ]
 
 
 def test_subscription_schemas_have_no_owner_parameter() -> None:

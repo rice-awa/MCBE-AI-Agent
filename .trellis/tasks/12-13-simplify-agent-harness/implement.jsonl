@@ -1,0 +1,2 @@
+{"file":".trellis/spec/backend/session-and-identity.md","reason":"保留作用域、历史脱敏与身份隔离；旧续做门禁按新 PRD 修订。"}
+{"file":".trellis/spec/backend/runtime-architecture.md","reason":"确认工具调用、预算、取消与进度记录之间的边界。"}

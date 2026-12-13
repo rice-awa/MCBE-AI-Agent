@@ -4,10 +4,13 @@ import { currentGeneration, markWorldReady, resetLifecycleForTests } from "../..
 import {
   MAX_TIMERS_GLOBAL,
   MAX_TIMERS_PER_OWNER,
+  clearTemporaryTimers,
   clearTimers,
   createTimerOwner,
+  publishTimers,
   resetTimersForTests,
   scheduleAfter,
+  schedules,
 } from "../../scripts/bridge/capabilities/eval/timers";
 
 function fakeSystem() {
@@ -124,5 +127,45 @@ describe("eval timers", () => {
     });
 
     expect(() => vi.advanceTimersByTime(1)).not.toThrow();
+  });
+
+  // R5: diagnostics may schedule work, but only bounded work that stops itself.
+  it("stops a finite schedule after its last completed step", () => {
+    const { system } = fakeSystem();
+    const owner = createTimerOwner(currentGeneration());
+    const step = vi.fn();
+
+    owner.scheduler.context(system).after(1, step);
+    vi.advanceTimersByTime(1);
+    expect(step).toHaveBeenCalledTimes(1);
+    expect(owner.scheduler.snapshot()).toMatchObject([
+      { kind: "after", status: "completed", completed: 1, total: 1 },
+    ]);
+
+    vi.advanceTimersByTime(10);
+    expect(step).toHaveBeenCalledTimes(1);
+  });
+
+  // R5: turn cleanup removes test schedules and leaves cross-turn deployments alone.
+  it("clears turn-scoped schedules while published deployments keep running", () => {
+    const { system } = fakeSystem();
+    const temporary = createTimerOwner(currentGeneration());
+    temporary.scheduler.ready = false;
+    const temporaryStep = vi.fn();
+    temporary.scheduler.context(system).after(10, temporaryStep);
+
+    const deployed = createTimerOwner(currentGeneration());
+    const deployedStep = vi.fn();
+    deployed.scheduler.context(system).after(10, deployedStep);
+
+    expect(publishTimers("rice", "", "req-1", "turn-1", temporary)).toHaveLength(1);
+    expect(publishTimers("rice", "game", "req-2", "turn-2", deployed)).toHaveLength(1);
+
+    expect(clearTemporaryTimers("turn-1", "player:rice")).toBe(1);
+    expect(schedules("rice")).toMatchObject([{ deployment_id: "game", request_id: "req-2", turn_id: "turn-2" }]);
+
+    vi.advanceTimersByTime(10);
+    expect(temporaryStep).not.toHaveBeenCalled();
+    expect(deployedStep).toHaveBeenCalledTimes(1);
   });
 });

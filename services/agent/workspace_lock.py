@@ -131,6 +131,18 @@ class WorkspaceLock:
                 acquired=False, renewed=False, state=self._state(now)
             )
 
+    async def renew(self, player: str, lease_token: str, request_id: str) -> bool:
+        """只延长仍在生效的同一租约。超时或已释放时绝不重新获取。"""
+        async with self._mutex:
+            now = self._clock()
+            self._expire(now)
+            if (player, lease_token, request_id) != (
+                self._holder, self._lease_token, self._request_id
+            ):
+                return False
+            self._expires_at = now + self._lease_seconds
+            return True
+
     async def release(
         self,
         player: str,

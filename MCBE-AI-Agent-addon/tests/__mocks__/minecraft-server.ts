@@ -28,7 +28,11 @@ export const system = {
     },
   },
   currentTick: 0,
-  runInterval: () => {},
+  runInterval: (callback: () => void, ticks: number) => {
+    const id = nextTimerId++;
+    timers.set(id, setInterval(callback, ticks));
+    return id;
+  },
   runTimeout: (callback: () => void, ticks: number) => {
     const id = nextTimerId++;
     const timer = setTimeout(
@@ -54,15 +58,13 @@ export const system = {
     return 0;
   },
   runJob: (generator: Generator) => {
-    const run = () => {
-      const result = generator.next();
-      if (!result.done) {
-        queueMicrotask(run);
-      }
-    };
-    queueMicrotask(run);
-    return 0;
+    const id = nextTimerId++;
+    timers.set(id, setInterval(() => {
+      if (generator.next().done) system.clearJob(id);
+    }, 1));
+    return id;
   },
+  clearJob: (id: number) => system.clearRun(id),
 };
 
 type MockBlock = {
@@ -306,6 +308,7 @@ export function __emitAfterEvent(name: string, event: unknown): void {
  * (DDUI panel tests and host event sync tests).
  */
 export function __resetMinecraftServerMock(): void {
+  worldProperties.clear();
   players.length = 0;
   blockStore.clear();
   scriptEventSubscribers.clear();
@@ -382,7 +385,13 @@ function createDimension(id: string) {
   };
 }
 
+const worldProperties = new Map<string, string>();
 export const world = {
+  getDynamicProperty: (key: string) => worldProperties.get(key),
+  setDynamicProperty(key: string, value?: string) {
+    if (value === undefined) worldProperties.delete(key);
+    else worldProperties.set(key, value);
+  },
   afterEvents: {
     itemUse: afterEventHub("itemUse"),
     playerLeave: afterEventHub("playerLeave"),

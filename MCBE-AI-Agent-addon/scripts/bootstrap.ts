@@ -1,12 +1,13 @@
 import { handleRunWorldCommand, registerCapability } from "./bridge/sdk";
-import { bind, clear, openEvents } from "./bridge/hostClient";
+import { bind, clear, isReady, openEvents } from "./bridge/hostClient";
 import { handleHostEvent, handleHostEventsClosed } from "./bridge/hostSync";
 import { registerEvalCapabilities } from "./bridge/capabilities/eval";
-import { resetRiskNotices } from "./bridge/capabilities/eval/execute";
+import { closeHostWork, resetRiskNotices } from "./bridge/capabilities/eval/execute";
 import { markWorldReady } from "./bridge/capabilities/eval/lifecycle";
 import { registerPlayerLeaveCleanup } from "./bridge/capabilities/eval/subscriptions";
 import { handleFindEntities, type FindEntitiesRequest } from "./bridge/capabilities/findEntities";
 import { handleGetLookBlock, type GetLookBlockRequest } from "./bridge/capabilities/getLookBlock";
+import { getWorldIdentity } from "./bridge/capabilities/worldIdentity";
 import { registerUiEntry } from "./ui/entry";
 
 /** Register a product capability that takes only a payload. */
@@ -28,6 +29,7 @@ function registerPayloadCapability<T>(
  */
 export function configureProduct(): void {
   registerUiEntry();
+  registerPayloadCapability("get_world_identity", getWorldIdentity);
 
   registerCapability(
     "host.ready",
@@ -39,12 +41,14 @@ export function configureProduct(): void {
           error: { code: "BRIDGE_NOT_READY", message: "host.ready arrived without an endpoint client" },
         };
       }
+      if (isReady()) closeHostWork();
       bind(client);
       resetRiskNotices();
       // A closed event stream means this endpoint can no longer issue reverse
       // requests; drop it so the UI reports "not connected" until the host
       // sends `host.ready` again on a fresh connection.
       openEvents(handleHostEvent, () => {
+        closeHostWork();
         handleHostEventsClosed();
         clear();
       });

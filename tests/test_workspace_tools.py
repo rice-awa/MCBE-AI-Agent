@@ -37,6 +37,7 @@ from services.agent.tools.workspace import (
 from services.agent.wiki import UnavailableWikiGateway
 from services.agent.workspace import WorkspaceToolsetGuard
 from services.agent.workspace_lock import WorkspaceLock
+from services.gateway.agent_gateway import V2SnapshotGateway
 
 FILE_TOOL_NAMES = {
     "read_file",
@@ -59,6 +60,7 @@ BASE_TOOL_NAMES = [
     "run_command",
     "wiki_search",
     "wiki_get_page",
+    "todo",
 ]
 
 
@@ -67,7 +69,13 @@ BASE_TOOL_NAMES = [
 # ---------------------------------------------------------------------------
 
 
+WORLD_ID = str(uuid4())
+
+
 class _Snapshots:
+    async def world_identity(self, connection_id: UUID) -> str:
+        return WORLD_ID
+
     async def fetch_player_snapshot(
         self, connection_id: UUID, player_name: str
     ) -> PlayerSnapshotOutcome:
@@ -208,7 +216,7 @@ async def test_disabled_workspace_offers_no_tools_and_creates_no_directory(
 ) -> None:
     app, driver = await _run(tmp_path, [], admin=True, workspace=False)
 
-    assert app._workspace is None
+    assert app._workspaces is None
     assert set(driver.offered[0]) == set(BASE_TOOL_NAMES) | SKILL_TOOL_NAMES
     assert not (tmp_path / "ws").exists()
     await app.shutdown()
@@ -222,7 +230,7 @@ async def test_admin_sees_harness_file_tools_and_lock_tools(tmp_path: Path) -> N
     assert offered == (
         set(BASE_TOOL_NAMES) | FILE_TOOL_NAMES | LOCK_TOOL_NAMES | SKILL_TOOL_NAMES
     )
-    assert str(tmp_path / "ws") in driver.instructions[0]
+    assert str(tmp_path / "ws" / WORLD_ID) in driver.instructions[0]
     assert (tmp_path / "ws").is_dir()
     await app.shutdown()
 
@@ -234,7 +242,7 @@ async def test_non_admin_sees_no_workspace_tools(tmp_path: Path) -> None:
     assert set(driver.offered[0]) == set(BASE_TOOL_NAMES) | SKILL_TOOL_NAMES
     # 文件工具隐藏时也不泄露工作区绝对路径。
     assert str(tmp_path / "ws") not in driver.instructions[0]
-    assert app._workspace is not None
+    assert app._workspaces is not None
     await app.shutdown()
 
 
@@ -260,7 +268,7 @@ async def test_write_without_lock_is_rejected_but_read_is_allowed(
     assert write.outcome == "failed"
     assert "workspace_lock" in str(write.content)
     assert listing.outcome == "success"
-    assert not (tmp_path / "ws" / "a.txt").exists()
+    assert not (tmp_path / "ws" / WORLD_ID / "a.txt").exists()
     await app.shutdown()
 
 
@@ -284,10 +292,12 @@ async def test_lock_then_write_succeeds_and_unlock_releases(tmp_path: Path) -> N
     assert written.outcome == "success"
     assert released.outcome == "success"
 
-    target = tmp_path / "ws" / "a.txt"
+    target = tmp_path / "ws" / WORLD_ID / "a.txt"
     assert target.read_text(encoding="utf-8") == "hi"
-    assert app._workspace is not None
-    assert (await app._workspace.lock.status()).held is False
+    assert app._workspaces is not None
+    binding = app._workspaces.current(WORLD_ID)
+    assert binding is not None
+    assert (await binding.runtime.lock.status()).held is False
     await app.shutdown()
 
 
@@ -305,7 +315,7 @@ async def test_path_escape_is_rejected_by_harness(tmp_path: Path) -> None:
     escaped = driver.results[-1]
     assert escaped.outcome in {"failed", "retried"}
     assert "outside root_dir" in str(escaped.content)
-    assert not (tmp_path / "escape.txt").exists()
+    assert not (tmp_path / "ws" / "escape.txt").exists()
     await app.shutdown()
 
 
@@ -434,3 +444,96 @@ async def test_guard_rejects_workspace_tools_for_non_admin() -> None:
     for name in ("read_file", "workspace_lock"):
         with pytest.raises(ToolFailed):
             await guard.call_tool(name, {}, ctx, None)
+
+
+@pytest.mark.asyncio
+async def test_world_workspace_isolation_and_reconnect(tmp_path: Path) -> None:
+    first, second, reconnect, unknown = (uuid4() for _ in range(4))
+    a, b = str(uuid4()), str(uuid4())
+    ids = {first: a, second: b, reconnect: a}
+    queries: list[UUID] = []
+
+    class Bridge:
+        async def request(
+            self, connection_id: UUID, method: str, params: dict[str, Any]
+        ) -> dict[str, Any]:
+            assert method == "get_world_identity"
+            queries.append(connection_id)
+            return {"result": {"ok": True, "world_id": ids.get(connection_id, "../default")}}
+
+    settings = _settings(tmp_path, admin=True)
+    export = settings.agent.workspace.export
+    export.enabled = True
+    export.output_dir = tmp_path / "exports"
+    settings.agent.dynamic_js.audit_file = tmp_path / "audit.jsonl"
+    legacy = tmp_path / "ws" / "default" / "src" / "main.ts"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("legacy")
+    driver = _ToolDriver([])
+    app = AgentApplication(
+        settings, V2SnapshotGateway(Bridge()),
+        model_factory=lambda config: FunctionModel(
+            stream_function=driver.stream, model_name=config.model
+        ),
+    )
+    await app.start()
+
+    async def turn(connection: UUID, content: str | None = None) -> _ToolDriver:
+        nonlocal driver
+        driver = _ToolDriver([
+            ("workspace_lock", {}),
+            ("write_file", {"path": "src/main.ts", "content": content}),
+            ("workspace_unlock", {}),
+            ("workspace_status", {}),
+        ] if content else [])
+        collector = _Collector()
+        app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
+                   text="开始", sink=collector)
+        await collector.wait_terminal()
+        assert type(collector.terminals[0]).__name__ == "RunCompleted"
+        return driver
+
+    try:
+        manager = app._workspaces
+        assert manager
+        chat = await turn(unknown)
+        assert not set(chat.offered[0]) & (FILE_TOOL_NAMES | LOCK_TOOL_NAMES | {"export_workspace"})
+        assert str(tmp_path / "ws") not in chat.instructions[0]
+        for connection, world, source in [(first, a, "console.warn(1);"), (second, b, "console.warn(2);")]:
+            written = await turn(connection, source)
+            assert written.results[1].outcome == "success"
+            assert written.results[-1].content["world_id"] == world
+            assert str(tmp_path / "ws" / world) in written.instructions[0]
+            binding = manager.current(world)
+            assert binding and binding.exporter
+            assert binding.exporter.output_root == tmp_path / "exports" / "default" / world
+            assert binding.exporter.root == tmp_path / "ws" / world
+            outcome = await binding.exporter.export(
+                connection_id=connection, player_name="Alice", is_admin=True, mode="dev",
+            )
+            assert outcome.ok and outcome.export_dir
+            artifact = Path(outcome.export_dir)
+            assert artifact.parent == binding.exporter.output_root
+            assert next(artifact.glob("payload/*/scripts/src/main.ts")).read_text() == source
+        left, right = manager.current(a), manager.current(b)
+        assert left and right
+        assert (await left.runtime.lock.acquire("Alice")).acquired
+        assert (await right.runtime.lock.acquire("Alice")).acquired
+        await app.cancel_connection(first)
+        assert manager.current(a) is None
+        assert await right.runtime.lock.held_by("Alice")
+        await turn(reconnect)
+        await turn(reconnect)
+        assert queries.count(reconnect) == 1
+        assert (tmp_path / "ws" / a / "src/main.ts").read_text() == "console.warn(1);"
+        assert (tmp_path / "ws" / b / "src/main.ts").read_text() == "console.warn(2);"
+        assert legacy.read_text() == "legacy"
+        assert await manager.bind("../default") is None
+        alias = str(uuid4())
+        (tmp_path / "ws" / alias).symlink_to(tmp_path / "ws" / a, target_is_directory=True)
+        assert await manager.bind(alias) is None
+        shared = str(uuid4())
+        one, two = await asyncio.gather(manager.bind(shared), manager.bind(shared))
+        assert one and one is two
+    finally:
+        await app.shutdown()

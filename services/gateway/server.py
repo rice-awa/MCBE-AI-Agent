@@ -12,7 +12,7 @@ import asyncio
 from contextlib import suppress
 from typing import Any
 
-from mcbe_ws_sdk import McbeServer, V2Bridge
+from mcbe_ws_sdk import DiagnosticSettings, McbeServer, V2Bridge
 
 from config.logging import get_logger
 from config.settings import Settings
@@ -26,7 +26,11 @@ from services.gateway.agent_gateway import V2SnapshotGateway, V2WorldGateway
 from services.gateway.broadcast import BroadcastPolicy
 from services.gateway.business import HostBusiness
 from services.gateway.command_handlers import HostCommandHandlers
-from services.gateway.dynamic_code import V2DynamicCodeGateway
+from services.gateway.dynamic_code import (
+    CANCEL_MARGIN_SECONDS,
+    DEADLINE_SECONDS,
+    V2DynamicCodeGateway,
+)
 from services.gateway.events import EventBusRegistry
 from services.gateway.hook import HostConnectionHook
 from services.gateway.session_store import HostSessionStore
@@ -62,7 +66,13 @@ class HostGatewayServer:
 
         self._sessions = HostSessionStore(dev_mode=settings.dev_mode)
         self._buses = EventBusRegistry()
-        self._v2 = V2Bridge()
+        # The gateway deadline owns the dynamic-JS timeout path (immediate
+        # cancel + UNKNOWN/TIMEOUT classification).  The SDK request timeout
+        # sits above it with one cancel round trip of slack, so the SDK never
+        # pre-empts the gateway and a late but successful receipt still counts.
+        self._v2 = V2Bridge(
+            timeout_seconds=DEADLINE_SECONDS + CANCEL_MARGIN_SECONDS
+        )
         self._snapshots = V2SnapshotGateway(self._v2)
         self._dynamic_code = V2DynamicCodeGateway(self._v2, settings)
         self._dynamic_code_binding = (
@@ -108,6 +118,11 @@ class HostGatewayServer:
             sink=self._sink,
             registry=self._registry,
             surface=self._surface,
+            diagnostics=(
+                DiagnosticSettings(full_packets=False)
+                if settings.logging.enable_ws_diagnostics
+                else None
+            ),
             v2=self._v2,
         )
         # Native commands need the manager owned by the SDK server, so the
