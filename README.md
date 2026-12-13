@@ -177,7 +177,11 @@ python cli.py serve
 
 ### 工作区与调度
 
-开启 `agent.workspace.enabled` 后，服务启动时会创建入口目录（保留已有文件）并准备 esbuild：先找 `agent.workspace.export.esbuild_path`（默认在 `PATH` 上查找），再用缓存 `~/.cache/mcbe-ai-agent/esbuild/0.27.7/`，都没有时用 npm 安装固定版本 0.27.7 并校验。安装发生在工作区之外的缓存目录，不执行工作区内的安装脚本。
+开启 `agent.workspace.enabled` 后，管理员首次在某个世界对话时，服务会在 `<root_dir>/<world_id>/` 创建工程和入口目录。`root_dir` 默认是 `data/workspaces`。同一世界的管理员共享源码和写锁，重连后继续使用原工程。导出按 `<output_dir>/<server_id>/<world_id>/` 分别保留。若 Addon 无法提供世界 UUID，聊天仍可用，工作区工具暂不可用。
+
+**升级旧工程**：先把配置中的 `root_dir` 从 `data/workspaces/default` 改为 `data/workspaces`。进入目标世界，让 Agent 调用 `workspace_status` 查看 `world_id`。停止服务后，将旧目录中的源码和项目配置复制到对应 UUID 目录，不要覆盖已有文件或复制 `build/`。服务不会自动迁移。若保留原配置，UUID 目录会建在 `default/` 下。复制存档可能保留相同 UUID，此时两个副本仍共享工程。
+
+服务启动时统一准备 esbuild：先找 `agent.workspace.export.esbuild_path`（默认在 `PATH` 上查找），再用缓存 `~/.cache/mcbe-ai-agent/esbuild/0.27.7/`，都没有时用 npm 安装固定版本 0.27.7 并校验。安装发生在工作区之外的缓存目录，不执行工作区内的安装脚本。
 
 断网且没有缓存时启动不会失败：`workspace_status` 返回 `compiler_available: false` 和原因，模型在写代码前就能看到；聊天、源码编辑和 `dev` 模式导出照常可用，`run_workspace` 与 `runtime` 导出返回 `ESBUILD_MISSING`。恢复网络，或把 `agent.workspace.export.esbuild_path` 指向本机已有的 esbuild，重启即可。
 

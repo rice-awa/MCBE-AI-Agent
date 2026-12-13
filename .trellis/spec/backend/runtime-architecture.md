@@ -132,17 +132,16 @@ WebSocket 服务。
 
 工作区关闭（默认）时 `AgentApplication` 不构造任何工作区对象。启用时：
 
-- `services/agent/workspace.py` 构造 Harness `FileSystem` capability 与
-  `WorkspaceAccessCapability`，并解析世界级单根目录；`AgentApplication.start()` 创建目录。
-- 每次 `run_agent` 通过 `workspace=LocalWorkspaceBackend(root)` 挂载同一个根目录；文件路径
+- `WorkspaceManager` 复用 `AgentApplication._world_ids` 的身份，按世界延迟构造并缓存
+  Agent、文件能力、写锁和导出器。非管理员或无有效世界身份时使用无工作区工具的 Agent。
+- 每次 `run_agent` 通过 `workspace=LocalWorkspaceBackend(root)` 挂载当前世界目录；文件路径
   规范化、越界拒绝、只读模式与体积上限全部由 Harness 负责，宿主不自造第二套路径校验。
 - `WorkspaceAccessCapability.get_wrapper_toolset` 包装本次运行已组装的工具集：
   `get_tools` 对非管理员隐藏文件工具与三个锁工具；`call_tool` 对 `write_file` /
   `edit_file` / `create_directory` 要求 `AgentDeps.workspace_lock` 由当前玩家持有，否则抛
   `ToolFailed`。读类工具不加锁。
 - `AgentDeps.is_admin` 由 `services/gateway/auth.py:is_admin` 在每轮组装时计算；
-  `workspace_lock` 由 `AgentApplication` 持有并在 `cancel_player` / `cancel_connection` /
-  `shutdown` 释放（只释放该玩家自己的锁）。
+  轮次结束时用本轮租约令牌释放对应世界的写锁。最后一个连接断开时移除世界缓存，保留磁盘工程。
 
 ## 工作区导出链路
 
@@ -155,7 +154,7 @@ WebSocket 服务。
   `<workspace>/build/<compile_hash>/main.js`；同一源码集合再次导出直接复用缓存。找不到
   esbuild 时 `runtime` 返回 `ESBUILD_MISSING` 且不产出目录，`dev` 照常导出源码并写
   `compile.status="unavailable"`。
-- `runtime_pack.py` / `dev_project.py` 在 `<output_dir>/<server_id>/.tmp-*` 内组装 payload，
+- `runtime_pack.py` / `dev_project.py` 在 `<output_dir>/<server_id>/<world_id>/.tmp-*` 内组装 payload，
   校验 manifest 与体积后一次 `rename` 成最终目录；失败删除临时目录，调用方看不到半成品。
 - 产物 `payload/<pack_name>/scripts/main.js` 与编译缓存字节相同；manifest 的 header 与 module
   uuid 每次新生成 v4，`min_engine_version` 与依赖版本来自模板 `compat.json`。

@@ -121,6 +121,7 @@ async def workspace_status(ctx: RunContext[AgentDeps]) -> dict[str, object]:
     state = await lock.status()
     runtime = ctx.deps.workspace_runtime
     return {
+        "world_id": str(runtime.world_id) if runtime and runtime.world_id else None,
         "entry": runtime.entry if runtime else None,
         "compiler_available": bool(runtime and runtime.compiler.path),
         "compiler_version": runtime.compiler.version if runtime else None,

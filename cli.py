@@ -544,7 +544,7 @@ def info() -> None:
         spec.name for spec in tools.enabled if spec.name in workspace_tool_names
     ]
     click.echo(f"工作区: {'已启用' if workspace.enabled else '未启用'}")
-    click.echo(f"  根目录: {workspace.root_dir}")
+    click.echo(f"  根目录: {workspace.root_dir}/<world_id>")
     click.echo(f"  写锁租约: {workspace.lock_lease_seconds:g} 秒")
     click.echo(
         "  文件工具: "
@@ -559,7 +559,7 @@ def info() -> None:
     click.echo(f"工作区导出: {'已启用' if export.enabled else '未启用'}")
     click.echo(f"  模板目录: {export.template_dir}")
     click.echo(
-        f"  产物目录: {Path(export.output_dir) / export.server_id}"
+        f"  产物目录: {Path(export.output_dir) / export.server_id}/<world_id>"
         f" / 保留 {export.keep_exports} 份"
     )
     click.echo(f"  esbuild: {export.esbuild_path}")

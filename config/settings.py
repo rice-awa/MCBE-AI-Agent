@@ -697,7 +697,7 @@ class WorkspaceConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = False
-    root_dir: Path = Path("data/workspaces/default")
+    root_dir: Path = Path("data/workspaces")
     lock_lease_seconds: float = Field(default=300.0, gt=0)
     max_read_lines: int = Field(default=2000, ge=1)
     max_read_chars: int = Field(default=50_000, ge=1)

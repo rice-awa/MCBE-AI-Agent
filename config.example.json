@@ -97,7 +97,7 @@
     },
     "workspace": {
       "enabled": false,
-      "root_dir": "data/workspaces/default",
+      "root_dir": "data/workspaces",
       "lock_lease_seconds": 300,
       "max_read_lines": 2000,
       "max_read_chars": 50000,
