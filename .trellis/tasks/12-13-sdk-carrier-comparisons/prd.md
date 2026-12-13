@@ -30,3 +30,5 @@ c-f07a1abd 紧凑脚本部署成功；c-d41f8898 七次超时的 112 片离线�
 - 同一连接用 wire_request_id 将 prepared 的 transport_id、fragment_index、fragment_count 与 received 的 status_code 关联。原生命令成功不代表脚本执行成功。后续若实机确认拒绝状态码，再评估按传输 ID 提前终止等待，不自动重放。
 - Host：隔离环境叠加依赖时全套 pytest 在加载 logfire.testing 处中断；改用项目依赖与单独安装的候选 wheel，契约及动态 JS 网关 32 项通过。按用户要求不重复全套。
 - [发布流程](https://github.com/rice-awa/mcbe-ws-sdk/actions/runs/49074517750)通过，PyPI 和 [GitHub Release](https://github.com/rice-awa/mcbe-ws-sdk/releases/tag/v0.4.2) 已发布。
+- [发布流程](https://github.com/rice-awa/mcbe-ws-sdk/actions/runs/49076286053)通过，PyPI 与 [GitHub Release v0.4.3](https://github.com/rice-awa/mcbe-ws-sdk/releases/tag/v0.4.3) 已发布；集成包内含 `mc-ws-sdk.mcaddon` / `mc-ws-sdk-base.mcaddon`（pack 1.1.3）与 0.4.3 wheel。Host 侧 `tools/check_sdk_wheel.py` 对已发布 wheel 通过，全套 pytest 826 项、Addon 231 项与 `pnpm build`（含 protocol:check）均通过。
+- 合入 `dev` 并推送。真机对照仍未执行：当前测试设备为 Android 8 / MCBE 1.21.132.1，低于 1.26.30 引擎基线，无法加载新包。
