@@ -1,0 +1,4 @@
+{"file": ".trellis/tasks/12-13-dynamic-js-reliability/research/sessions-26-27.md", "reason": "两次会话的故障时间线、对照数据及证据边界"}
+{"file": ".trellis/spec/addon/bridge-protocol.md", "reason": "MCBEWS/2 的 SDK 边界、就绪与重连约定"}
+{"file": ".trellis/spec/backend/logging-and-observability.md", "reason": "回执关联和审计字段的脱敏约束"}
+{"file": ".trellis/tasks/12-13-dynamic-js-reliability/research/session-28.md", "reason": "低片数超时、换名重试及跨轮测试调度残留的回归证据"}
