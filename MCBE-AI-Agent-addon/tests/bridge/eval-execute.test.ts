@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { __resetMinecraftServerMock, __setMockPlayers, system, world } from "@minecraft/server";
+import { __emitAfterEvent, __resetMinecraftServerMock, __setMockPlayers, system, world } from "@minecraft/server";
 import { V2RequestCancellation } from "../../../mcbe-ws-sdk/addon/scripts/bridge/capabilityRegistry";
 import { utf8ByteLength } from "../../../mcbe-ws-sdk/addon/scripts/bridge/chunking";
 import { encode } from "../../../mcbe-ws-sdk/addon/scripts/bridge/v2/codec";
@@ -55,6 +55,40 @@ describe("eval_execute", () => {
     resetTimersForTests();
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  it("keeps a listener-only workspace alive until a matching player starts and restarts a game", async () => {
+    vi.useFakeTimers();
+    const result = await handleEvalExecute({
+      request_id: "pong", turn_id: "turn", deployment_id: "pong", player: "Alice",
+      code: `const { world: w } = __mc;
+        w.afterEvents.itemUse.subscribe(e => {
+          if (e.source.name !== "Alice" || e.itemStack.typeId !== "minecraft:diamond") return;
+          ctx.every("ball", 4, () => system.currentTick++);
+        });
+        world.afterEvents.playerLeave.subscribe(() => ctx.stop("ball"));`,
+    }, makeContext());
+    expect(result.ok).toBe(true);
+    cleanupTurn("player:Alice", "turn");
+    vi.advanceTimersByTime(200);
+    const trigger = (name = "Alice", typeId = "minecraft:diamond") =>
+      __emitAfterEvent("itemUse", { source: { name }, itemStack: { typeId } });
+    trigger("Bob");
+    trigger("Alice", "minecraft:stone");
+    expect(vi.getTimerCount()).toBe(0);
+    trigger();
+    trigger();
+    vi.advanceTimersByTime(20);
+    expect(system.currentTick).toBe(5);
+    expect(result.runtime).toMatchObject({ state: "waiting_event", listeners: 2, active_tasks: 0 });
+    __emitAfterEvent("playerLeave", {});
+    expect(vi.getTimerCount()).toBe(0);
+    trigger();
+    vi.advanceTimersByTime(4);
+    expect(system.currentTick).toBe(6);
+    expect(stopDeployment("Alice", "pong")).toBe(true);
+    trigger();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("publishes only successful deployments and replaces the full previous generation", async () => {
@@ -148,6 +182,19 @@ describe("eval_execute", () => {
       logs: [],
       frames: [],
     });
+  });
+
+  it("preserves expression leading lines for fault locations", async () => {
+    const result = await handleEvalExecute({ mode: "expr", code: "\n\n (() => { throw new Error('line') })()" }, makeContext());
+    expect(result).toMatchObject({ ok: false, error: { message: expect.stringContaining("line") } });
+    expect(mapStack("Error\n at anonymous (<input>:6:4)", 3, 8)).toEqual(["at <input>:3"]);
+  });
+
+  it("keeps runtime identity when oversized optional detail is trimmed", async () => {
+    const result = await handleEvalExecute({ request_id: "fault-id", execution_id: "fault-id", player: "Alice",
+      deployment_id: "pong", code: "ctx.after(1, () => {}); return '😀'.repeat(2000);" }, makeContext());
+    expect(result).toMatchObject({ ok: true, runtime: { execution_id: "fault-id", target: "schedule" } });
+    expect(utf8ByteLength(JSON.stringify(result))).toBeLessThanOrEqual(MAX_RESULT_BYTES);
   });
 
   it("evaluates expression mode", async () => {

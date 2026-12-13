@@ -1,8 +1,8 @@
 import type { CapabilityContext } from "../../sdk";
-import { utf8ByteLength } from "../../../../../mcbe-ws-sdk/addon/scripts/bridge/chunking";
+import { utf8ByteLength } from "../../sdk";
 
-import { deploymentStats, handleEvalSubscribe, handleEvalUnsubscribe } from "./subscriptions";
-import { currentGeneration } from "./lifecycle";
+import { deploymentStats, registerSubscription, handleEvalUnsubscribe } from "./subscriptions";
+import { currentGeneration, currentHostEpoch, onWorldReload } from "./lifecycle";
 
 export const WORLD_DEPLOYMENTS_PROPERTY = "mcbeai:eval_deployments_v1";
 export const WORLD_DEPLOYMENTS_SCHEMA = 1;
@@ -20,6 +20,8 @@ export type WorldDeployment = {
   status: "ready" | "failed" | "disabled";
   updated_at: number;
   error?: string;
+  player?: string;
+  execution_id?: string;
 };
 
 type DeploymentStore = { schema: 1; deployments: WorldDeployment[] };
@@ -32,7 +34,7 @@ type WorldStorage = {
 
 const runtimeStatus = new Map<string, string>();
 let recoveryHookRegistered = false;
-let recoveryRunning = false;
+onWorldReload(() => runtimeStatus.clear());
 let lastRecoveryGeneration = -1;
 
 function isDeployment(value: unknown): value is WorldDeployment {
@@ -44,6 +46,8 @@ function isDeployment(value: unknown): value is WorldDeployment {
     /^[A-Za-z0-9_-]{1,128}$/.test(row.deployment_id) &&
     Number.isSafeInteger(row.version) &&
     (row.version as number) > 0 &&
+    (row.player === undefined || typeof row.player === "string") &&
+    (row.execution_id === undefined || typeof row.execution_id === "string") &&
     typeof row.signal === "string" &&
     typeof row.code === "string" &&
     typeof row.enabled === "boolean" &&
@@ -72,7 +76,7 @@ function storageOf(world: WorldStorage): DeploymentStore {
   return parsed as DeploymentStore;
 }
 
-function persist(world: WorldStorage, store: DeploymentStore): number | undefined {
+function persist(world: WorldStorage, store: DeploymentStore): void {
   if (typeof world.setDynamicProperty !== "function" || typeof world.getDynamicProperty !== "function") {
     throw new Error("world dynamic properties are unavailable");
   }
@@ -82,11 +86,13 @@ function persist(world: WorldStorage, store: DeploymentStore): number | undefine
   if (world.getDynamicProperty(WORLD_DEPLOYMENTS_PROPERTY) !== serialized) {
     throw new Error("deployment record read-back verification failed");
   }
-  return world.getDynamicPropertyTotalByteCount?.();
 }
 
-function contextOf(): CapabilityContext {
-  return { caller: { kind: "server" }, requestVersion: 2, metadata: {} } as CapabilityContext;
+function install(mc: Record<string, unknown>, item: WorldDeployment, commit?: () => void,
+  context: CapabilityContext = { caller: { kind: "server" }, requestVersion: 2 }) {
+  return registerSubscription(mc, {
+    ...item, key: item.deployment_id, owner: ownerOf(item.deployment_id), owner_only: false,
+  }, context, commit);
 }
 
 function ownerOf(id: string): string {
@@ -97,8 +103,13 @@ export async function deployWorldScript(input: {
   deployment_id: string;
   signal: string;
   code: string;
-}): Promise<Record<string, unknown>> {
+  player?: string;
+  execution_id?: string;
+}, context?: CapabilityContext): Promise<Record<string, unknown>> {
+  const generation = currentGeneration();
+  const epoch = currentHostEpoch();
   const mc = await import("@minecraft/server" /* webpackIgnore: true */);
+  if (generation !== currentGeneration() || epoch !== currentHostEpoch()) return { ok: false, reason: "REQUEST_CLOSED" };
   const world = mc.world as unknown as WorldStorage;
   let previousStore: DeploymentStore;
   try {
@@ -116,6 +127,7 @@ export async function deployWorldScript(input: {
     version: (old?.version ?? 0) + 1,
     signal: input.signal,
     code: input.code,
+    ...(input.player && input.execution_id ? { player: input.player, execution_id: input.execution_id } : {}),
     enabled: true,
     status: "ready",
     updated_at: Date.now(),
@@ -124,43 +136,26 @@ export async function deployWorldScript(input: {
     schema: 1 as const,
     deployments: [...previousStore.deployments.filter((item) => item.deployment_id !== next.deployment_id), next],
   };
-  try {
-    persist(world, nextStore);
-  } catch (error) {
-    return {
-      ok: false,
-      reason: "STORAGE_BUDGET_EXCEEDED",
-      error: error instanceof Error ? error.message : String(error),
-    };
+  if (utf8ByteLength(JSON.stringify(nextStore)) > WORLD_DEPLOYMENTS_MAX_BYTES) {
+    return { ok: false, reason: "STORAGE_BUDGET_EXCEEDED" };
   }
-  const result = await handleEvalSubscribe(
-    {
-      key: next.deployment_id,
-      version: next.version,
-      owner: ownerOf(next.deployment_id),
-      signal: next.signal,
-      code: next.code,
-      owner_only: false,
-    },
-    contextOf()
-  );
-  if (result.ok !== true) {
-    try {
-      persist(world, previousStore);
-    } catch {
-      /* Preserve in-memory diagnostics when storage is unavailable. */
-    }
+  const result = install(mc, next, () => persist(world, nextStore), context);
+  if (!result.ok) {
+    if (result.reason === "STORAGE_WRITE_FAILED" || result.reason === "CANCELLED") return result;
     return { ok: false, reason: "REGISTRATION_FAILED", deployment_id: next.deployment_id, details: result };
   }
   runtimeStatus.set(next.deployment_id, "ready");
-  return { ok: true, deployment_id: next.deployment_id, version: next.version, status: "ready" };
+  return { ok: true, deployment_id: next.deployment_id, version: next.version, status: "ready", runtime: result.runtime };
 }
 
 export async function setWorldDeploymentEnabled(
   deploymentId: string,
   enabled: boolean
 ): Promise<Record<string, unknown>> {
+  const generation = currentGeneration();
+  const epoch = currentHostEpoch();
   const mc = await import("@minecraft/server" /* webpackIgnore: true */);
+  if (generation !== currentGeneration() || epoch !== currentHostEpoch()) return { ok: false, reason: "REQUEST_CLOSED" };
   const world = mc.world as unknown as WorldStorage;
   let store: DeploymentStore;
   try {
@@ -176,32 +171,19 @@ export async function setWorldDeploymentEnabled(
     status: enabled ? ("ready" as const) : ("disabled" as const),
     updated_at: Date.now(),
   };
-  try {
-    persist(world, {
-      schema: 1,
-      deployments: store.deployments.map((item) => (item.deployment_id === deploymentId ? updated : item)),
-    });
-  } catch (error) {
-    return { ok: false, reason: "STORAGE_WRITE_FAILED", error: error instanceof Error ? error.message : String(error) };
-  }
+  const commit = () => persist(world, {
+    schema: 1, deployments: store.deployments.map(item => item === found ? updated : item),
+  });
   if (enabled) {
-    const result = await handleEvalSubscribe(
-      {
-        key: updated.deployment_id,
-        version: updated.version,
-        owner: ownerOf(updated.deployment_id),
-        signal: updated.signal,
-        code: updated.code,
-        owner_only: false,
-      },
-      contextOf()
-    );
-    if (result.ok !== true) {
-      runtimeStatus.set(deploymentId, "failed:REGISTRATION_FAILED");
-      return { ok: false, reason: "REGISTRATION_FAILED", details: result };
-    }
+    const result = install(mc, updated, commit);
+    if (!result.ok) return result;
     runtimeStatus.set(deploymentId, "ready");
   } else {
+    try {
+      commit();
+    } catch (error) {
+      return { ok: false, reason: "STORAGE_WRITE_FAILED", error: error instanceof Error ? error.message : String(error) };
+    }
     handleEvalUnsubscribe({ key: deploymentId, owner: ownerOf(deploymentId) });
     runtimeStatus.set(deploymentId, "disabled");
   }
@@ -209,7 +191,10 @@ export async function setWorldDeploymentEnabled(
 }
 
 export async function removeWorldDeployment(deploymentId: string): Promise<Record<string, unknown>> {
+  const generation = currentGeneration();
+  const epoch = currentHostEpoch();
   const mc = await import("@minecraft/server" /* webpackIgnore: true */);
+  if (generation !== currentGeneration() || epoch !== currentHostEpoch()) return { ok: false, reason: "REQUEST_CLOSED" };
   const world = mc.world as unknown as WorldStorage;
   let store: DeploymentStore;
   try {
@@ -276,54 +261,35 @@ function listRow(item: WorldDeployment): Record<string, unknown> {
 }
 
 export async function restoreWorldDeployments(): Promise<void> {
-  if (recoveryRunning) return;
   const generation = currentGeneration();
   if (lastRecoveryGeneration === generation) return;
   lastRecoveryGeneration = generation;
-  recoveryRunning = true;
   try {
     const mc = await import("@minecraft/server" /* webpackIgnore: true */);
+    if (generation !== currentGeneration()) return;
     const world = mc.world as unknown as WorldStorage;
+    // Storage and activation run in one synchronous section after all imports.
     const store = storageOf(world);
-    for (const deployment of store.deployments) {
-      if (!deployment.enabled || deployment.status === "disabled" || deployment.status === "failed") continue;
-      const result = await handleEvalSubscribe(
-        {
-          key: deployment.deployment_id,
-          version: deployment.version,
-          owner: ownerOf(deployment.deployment_id),
-          signal: deployment.signal,
-          code: deployment.code,
-          owner_only: false,
-        },
-        contextOf()
-      );
-      const status: WorldDeployment["status"] = result.ok === true ? "ready" : "failed";
-      runtimeStatus.set(
-        deployment.deployment_id,
-        result.ok === true ? "ready" : `failed:${String(result.reason ?? "registration failed")}`
-      );
-      store.deployments = store.deployments.map((item) =>
-        item.deployment_id === deployment.deployment_id
-          ? {
-              ...item,
-              status,
-              ...(result.ok === true
-                ? { error: "" }
-                : { error: String(result.reason ?? "registration failed").slice(0, 240) }),
-            }
-          : item
-      );
+    for (const item of store.deployments) {
+      if (!item.enabled || item.status !== "ready") continue;
+      const id = item.deployment_id;
+      if (deploymentStats(ownerOf(id), id, item.version, item.signal)) continue;
+      const result = install(mc, item);
+      if (result.ok) {
+        runtimeStatus.set(id, "ready");
+        continue;
+      }
+      item.status = "failed";
+      item.error = String(result.reason ?? "registration failed").slice(0, 240);
+      runtimeStatus.set(id, `failed:${item.error}`);
       try {
         persist(world, store);
       } catch {
-        runtimeStatus.set(deployment.deployment_id, "failed:status persistence failed");
+        runtimeStatus.set(id, "failed:status persistence failed");
       }
     }
   } catch {
     // listWorldDeployments reports invalid storage without a synthetic deployment ID.
-  } finally {
-    recoveryRunning = false;
   }
 }
 
@@ -331,7 +297,6 @@ export async function restoreWorldDeployments(): Promise<void> {
 export function resetDeploymentStateForTests(): void {
   runtimeStatus.clear();
   recoveryHookRegistered = false;
-  recoveryRunning = false;
   lastRecoveryGeneration = -1;
 }
 

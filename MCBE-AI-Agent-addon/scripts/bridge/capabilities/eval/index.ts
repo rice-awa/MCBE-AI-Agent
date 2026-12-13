@@ -1,7 +1,8 @@
+import { utf8ByteLength } from "../../sdk";
 import type { CapabilityHandler, RegisterCapabilityOptions } from "../../sdk";
 
 import { cleanupTurn, handleEvalCancel, handleEvalExecute } from "./execute";
-import { schedules, stopDeployment } from "./timers";
+import { runtimeRegistry, schedules, stopDeployment } from "./timers";
 import { handleEvalPing } from "./probe";
 import { registerWorldDeploymentRecovery } from "./deployments";
 import {
@@ -18,6 +19,33 @@ import {
 } from "./subscriptions";
 
 type RegisterFn = (name: string, handler: CapabilityHandler, options?: RegisterCapabilityOptions) => unknown;
+
+// Reserve space for the MCBEWS/2 envelope. Exact backfill does not include
+// unrelated scripts; a long schedule history must never crowd out a fault.
+export function registryResult(payload: Record<string, unknown>) {
+  const exact = typeof payload.execution_id === "string" && !!payload.execution_id;
+  const { instances, errors } = runtimeRegistry(payload);
+  const { entries, size } = exact ? { entries: [], size: 0 } : handleEvalRegistry(payload.player, !payload.player);
+  let budget = 60 * 1024;
+  let truncated = false;
+  function fit<T>(rows: T[]) {
+    const result = [];
+    for (const row of rows) {
+      const bytes = utf8ByteLength(JSON.stringify(row)) + 1;
+      if (bytes > budget) {
+        truncated = true;
+        break;
+      }
+      budget -= bytes;
+      result.push(row);
+    }
+    return result;
+  }
+  return {
+    ok: true, size, instances: fit(instances), errors: fit(errors), entries: fit(entries),
+    schedules: exact ? [] : fit(schedules(payload.player)), ...(truncated ? { truncated } : {}),
+  };
+}
 
 export function registerEvalCapabilities(register: RegisterFn): void {
   registerWorldDeploymentRecovery();
@@ -48,10 +76,7 @@ export function registerEvalCapabilities(register: RegisterFn): void {
     },
   });
 
-  register("eval_registry", (_capability, payload) => ({
-    ...handleEvalRegistry(),
-    schedules: schedules(payload.player),
-  }), { replace: true });
+  register("eval_registry", (_capability, payload) => registryResult(payload), { replace: true });
   register(
     "eval_cleanup",
     (_capability, payload) => ({
@@ -82,12 +107,14 @@ export function registerEvalCapabilities(register: RegisterFn): void {
 
   register(
     "eval_deployment_put",
-    (_capability, payload) =>
+    (_capability, payload, context) =>
       deployWorldScript({
         deployment_id: String(payload.deployment_id ?? ""),
         signal: String(payload.signal ?? ""),
         code: typeof payload.code === "string" ? payload.code : "",
-      }),
+        player: typeof payload.player === "string" ? payload.player : undefined,
+        execution_id: typeof payload.execution_id === "string" ? payload.execution_id : undefined,
+      }, context),
     {
       replace: true,
       validate: (payload) => {

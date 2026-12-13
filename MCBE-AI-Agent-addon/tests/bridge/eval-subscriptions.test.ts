@@ -18,6 +18,7 @@ import {
 } from "../../scripts/bridge/capabilities/eval/subscriptions";
 import { resetTimersForTests } from "../../scripts/bridge/capabilities/eval/timers";
 import type { CapabilityContext } from "../../scripts/bridge/sdk";
+import { bind, resetHostClientForTests } from "../../scripts/bridge/hostClient";
 import { encode } from "../../../mcbe-ws-sdk/addon/scripts/bridge/v2/codec";
 
 type Harness = { context: CapabilityContext; notify: ReturnType<typeof vi.fn> };
@@ -61,6 +62,7 @@ describe("eval subscriptions", () => {
     resetProbeForTests();
     resetSubscriptionsForTests();
     resetTimersForTests();
+    resetHostClientForTests();
     __resetMinecraftServerMock();
     markWorldReady();
   });
@@ -151,51 +153,51 @@ describe("eval subscriptions", () => {
     ).resolves.toMatchObject({ ok: false, reason: "UNKNOWN_SIGNAL" });
   });
 
-  it("evicts the oldest registration past the limit", async () => {
+  it("rejects new registrations without evicting the oldest at capacity", async () => {
     const harness = makeHarness();
     for (let index = 0; index < 33; index += 1) {
       const result = await subscribe(harness, `k${index}`);
-      if (index === 32) expect(result).toMatchObject({ ok: true, evicted: "k0" });
+      if (index === 32) expect(result).toMatchObject({ ok: false, reason: "SUBSCRIPTION_LIMIT" });
     }
 
     const registry = handleEvalRegistry();
     expect(registry.size).toBe(32);
     const keys = (registry.entries as Array<{ key: string }>).map((entry) => entry.key);
-    expect(keys).not.toContain("k0");
-    expect(keys).toContain("k32");
+    expect(keys).toContain("k0");
+    expect(keys).not.toContain("k32");
   });
 
-  it("evicts by insertion order across owners, not by raw key", async () => {
+  it("does not evict another owner with the same key", async () => {
     const harness = makeHarness();
     for (let index = 0; index < 32; index += 1) {
       await subscribe(harness, `k${index}`, "", "player:rice");
     }
 
     const result = await subscribe(harness, "k0", "", "player:alex");
-    expect(result).toMatchObject({ ok: true, key: "k0", owner: "player:alex", evicted: "k0" });
+    expect(result).toMatchObject({ ok: false, reason: "SUBSCRIPTION_LIMIT" });
 
     const entries = handleEvalRegistry().entries as Array<{ key: string; owner: string }>;
     expect(entries).toHaveLength(32);
-    expect(entries.some((entry) => entry.key === "k0" && entry.owner === "player:alex")).toBe(true);
-    expect(entries.some((entry) => entry.key === "k0" && entry.owner === "player:rice")).toBe(false);
+    expect(entries.some((entry) => entry.key === "k0" && entry.owner === "player:alex")).toBe(false);
+    expect(entries.some((entry) => entry.key === "k0" && entry.owner === "player:rice")).toBe(true);
   });
 
-  it("honors the max_subscriptions payload limit", async () => {
+  it("refuses capacity overflow instead of evicting live subscriptions", async () => {
     const harness = makeHarness();
     await subscribe(harness, "k0", "", "player:rice", 2);
     await subscribe(harness, "k1", "", "player:rice", 2);
     const third = await subscribe(harness, "k2", "", "player:rice", 2);
 
-    expect(third).toMatchObject({ ok: true, evicted: "k0" });
+    expect(third).toMatchObject({ ok: false, reason: "SUBSCRIPTION_LIMIT" });
     expect(handleEvalRegistry().size).toBe(2);
   });
 
-  it("clamps a numeric max_subscriptions into 1..256", async () => {
+  it("rejects new subscriptions at the clamped limit", async () => {
     const harness = makeHarness();
     await subscribe(harness, "k0", "", "player:rice", 0);
     const second = await subscribe(harness, "k1", "", "player:rice", 0);
 
-    expect(second).toMatchObject({ ok: true, evicted: "k0" });
+    expect(second).toMatchObject({ ok: false, reason: "SUBSCRIPTION_LIMIT" });
     expect(handleEvalRegistry().size).toBe(1);
   });
 
@@ -210,7 +212,7 @@ describe("eval subscriptions", () => {
       await subscribe(harness, `k${index}`, "", "player:rice", "nope");
     }
     const overflow = await subscribe(harness, "k32", "", "player:rice", "nope");
-    expect(overflow).toMatchObject({ ok: true, evicted: "k0" });
+    expect(overflow).toMatchObject({ ok: false, reason: "SUBSCRIPTION_LIMIT" });
     expect(handleEvalRegistry().size).toBe(32);
   });
 
@@ -323,6 +325,19 @@ describe("eval subscriptions", () => {
     ).resolves.toMatchObject({ ok: false, reason: "REQUEST_CLOSED" });
   });
 
+  it("notifies bounded structured callback faults", async () => {
+    const harness = makeHarness();
+    bind(harness.context.client!);
+    await handleEvalSubscribe({ key: "fault", owner_only: false, signal: "world.afterEvents.itemUse", owner: "player:rice",
+      execution_id: "exec-fault", code: "if (__ev.id === 'go') throw Object.assign(new Error('boom'), {name: ''});" }, harness.context);
+    __emitAfterEvent("itemUse", {id:"go"});
+    expect(handleEvalRegistry().entries).toMatchObject([{ runtime: { state: "failed", event_failures: 1 } }]);
+    await Promise.resolve();
+    expect(harness.notify).toHaveBeenCalledWith("host.script.runtime_error", expect.objectContaining({
+      phase: "event", signal: "world.afterEvents.itemUse", error: expect.objectContaining({ name: "Error" }),
+    }));
+  });
+
   it("sends at most one eval_event notification per key per tick", async () => {
     const harness = makeHarness();
     await subscribe(harness, "k1");
@@ -345,7 +360,7 @@ describe("eval subscriptions", () => {
     markWorldReady();
     __emitAfterEvent("itemUse", {});
 
-    expect((handleEvalRegistry().entries as Array<{ hits: number }>)[0].hits).toBe(0);
+    expect(handleEvalRegistry().entries).toEqual([]);
   });
 
   it("runs playerLeave cleanup under the generation created by markWorldReady", async () => {
@@ -372,7 +387,7 @@ describe("eval subscriptions", () => {
     markWorldReady();
     __emitAfterEvent("playerLeave", { playerName: "rice" });
 
-    expect(handleEvalRegistry().size).toBe(1);
+    expect(handleEvalRegistry().size).toBe(0);
   });
 
   it("encodes an empty registry through the real codec", () => {

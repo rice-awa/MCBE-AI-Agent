@@ -1,8 +1,10 @@
 import type { CapabilityContext } from "../../sdk";
-import { utf8ByteLength } from "../../../../../mcbe-ws-sdk/addon/scripts/bridge/chunking";
+import { utf8ByteLength } from "../../sdk";
 
+import { ownedModule } from "./native";
+import { Health, wireText } from "./health";
 import { checkCode } from "./guards";
-import { assertWorldReady, currentGeneration, currentHostEpoch, isCurrentGeneration } from "./lifecycle";
+import { assertWorldReady, currentGeneration, currentHostEpoch, onWorldReload, isCurrentGeneration } from "./lifecycle";
 import { isEvalAvailable } from "./probe";
 import { MAX_CODE_BYTES, buildContext, createLogCollector, type EvalContext } from "./runtime";
 import { UNAVAILABLE_SYSTEM, cancelTimerOwner, createTimerOwner, type SystemLike, type TimerOwner } from "./timers";
@@ -36,7 +38,7 @@ type Subscription = {
   client?: CapabilityContext["client"];
   system: SystemLike;
   timerOwner: TimerOwner;
-  unsub: () => void;
+  unsub: (reason?: "replaced" | "stopped") => void;
 };
 
 const registry = new Map<string, Subscription>();
@@ -77,108 +79,6 @@ function systemOf(mc: Record<string, unknown>): SystemLike {
     return UNAVAILABLE_SYSTEM;
   }
   return system as SystemLike;
-}
-
-type OwnedSystem = { system: SystemLike; clear: () => void };
-
-/**
- * Per-subscription view of `system`. Native `run` / `runInterval` /
- * `runTimeout` / `runJob` handles created by the handler are otherwise owned by
- * the engine and survive unsubscribe, replacement or deletion, so the view
- * tracks them and reclaims them with the timer owner.
- *
- * After the subscription is cancelled every scheduling call returns 0 and its
- * already-scheduled callbacks stop running inline: a late engine callback that
- * runs one more time cannot write the world or start a new loop.
- *
- * Members this view does not replace are read from and called on the engine
- * object itself. Native accessors and methods may reject a foreign receiver, so
- * inheriting them through `Object.create` is not enough.
- */
-function ownedSystem(base: SystemLike, live: () => boolean): OwnedSystem {
-  const runs = new Set<number>();
-  const jobs = new Set<number>();
-  const members = base as unknown as Record<string, unknown>;
-  const wrapper = Object.create(base) as Record<string, unknown>;
-
-  const trackRun = (schedule: (callback: () => void) => number, callback: () => void): number => {
-    if (!live()) return 0;
-    const id = schedule(() => {
-      runs.delete(id);
-      if (live()) callback();
-    });
-    runs.add(id);
-    return id;
-  };
-
-  wrapper.runTimeout = (callback: () => void, ticks: number): number =>
-    trackRun((next) => base.runTimeout(next, ticks), callback);
-  if (typeof members.run === "function") {
-    wrapper.run = (callback: () => void): number =>
-      trackRun((next) => (members.run as (next: () => void) => number).call(base, next), callback);
-  }
-  wrapper.clearRun = (id: number): void => {
-    runs.delete(id);
-    base.clearRun(id);
-  };
-  if (typeof base.runInterval === "function") {
-    wrapper.runInterval = (callback: () => void, ticks: number): number => {
-      if (!live()) return 0;
-      const id = base.runInterval!(() => {
-        if (live()) callback();
-      }, ticks);
-      runs.add(id);
-      return id;
-    };
-  }
-  if (typeof base.runJob === "function") {
-    wrapper.runJob = (job: Generator<void, void, void>): number => {
-      if (!live()) return 0;
-      const id = base.runJob!(job);
-      jobs.add(id);
-      return id;
-    };
-  }
-  if (typeof base.clearJob === "function") {
-    wrapper.clearJob = (id: number): void => {
-      jobs.delete(id);
-      base.clearJob!(id);
-    };
-  }
-
-  for (const name of ["afterEvents", "beforeEvents", "currentTick", "isEditorWorld", "serverSystemInfo"]) {
-    if (!(name in members)) continue;
-    Object.defineProperty(wrapper, name, {
-      get: () => members[name],
-      configurable: true,
-    });
-  }
-  for (const name of ["waitTicks", "wait"]) {
-    if (typeof members[name] !== "function") continue;
-    wrapper[name] = (...args: unknown[]) =>
-      (members[name] as (...args: unknown[]) => unknown).apply(base, args);
-  }
-
-  const clear = (): void => {
-    for (const id of runs) {
-      try {
-        base.clearRun(id);
-      } catch {
-        // The engine may already have released the handle.
-      }
-    }
-    runs.clear();
-    for (const id of jobs) {
-      try {
-        base.clearJob?.(id);
-      } catch {
-        // Same for jobs.
-      }
-    }
-    jobs.clear();
-  };
-
-  return { system: wrapper as unknown as SystemLike, clear };
 }
 
 function resolveSignal(mc: Record<string, unknown>, signal: string): { event: EventLike } | { reason: string } {
@@ -226,17 +126,17 @@ function notifyHit(entry: Subscription): void {
   }
 }
 
-function removeEntry(composite: string): Subscription | undefined {
+function removeEntry(composite: string, reason?: "replaced" | "stopped"): Subscription | undefined {
   const entry = registry.get(composite);
   if (!entry) return undefined;
   registry.delete(composite);
-  entry.unsub();
+  entry.unsub(reason);
   return entry;
 }
 
 function errorSummary(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  return message.replace(/[\r\n\t]+/g, " ").slice(0, 240);
+  return wireText(message, 240);
 }
 
 function isBusinessFailure(value: unknown): boolean {
@@ -248,6 +148,7 @@ export async function handleEvalSubscribe(
   context: CapabilityContext
 ): Promise<Record<string, unknown>> {
   const epoch = currentHostEpoch();
+  const generation = currentGeneration();
   if (!isEvalAvailable()) {
     return {
       ok: false,
@@ -259,6 +160,29 @@ export async function handleEvalSubscribe(
     return { ok: false, reason: "WORLD_NOT_READY", error: { code: "WORLD_NOT_READY", message: "world is not ready" } };
   }
 
+  let mc: Record<string, unknown>;
+  try {
+    mc = moduleOf(await import("@minecraft/server" /* webpackIgnore: true */));
+  } catch {
+    return {
+      ok: false,
+      reason: "EVAL_UNAVAILABLE",
+      error: { code: "EVAL_UNAVAILABLE", message: "@minecraft/server is unavailable" },
+    };
+  }
+
+  if (epoch !== currentHostEpoch() || !isCurrentGeneration(generation)) return { ok: false, reason: "REQUEST_CLOSED" };
+  return registerSubscription(mc, payload, context);
+}
+
+/** No await between binding a dormant candidate, persisting it and swapping owners. */
+export function registerSubscription(
+  mc: Record<string, unknown>, payload: Record<string, unknown>, context: CapabilityContext,
+  commit?: () => void,
+): Record<string, unknown> {
+  const epoch = currentHostEpoch();
+  if (!isEvalAvailable()) return { ok: false, reason: "EVAL_UNAVAILABLE" };
+  if (context.cancellation?.cancelled) return { ok: false, reason: "CANCELLED" };
   const key = typeof payload.key === "string" ? payload.key.trim() : "";
   const signal = typeof payload.signal === "string" ? payload.signal.trim() : "";
   const code = typeof payload.code === "string" ? payload.code : "";
@@ -273,11 +197,11 @@ export async function handleEvalSubscribe(
     typeof payload.owner_only === "boolean" ? payload.owner_only : owner.startsWith("player:");
   const limit = subscriptionLimit(payload.max_subscriptions);
 
-  if (!key || !signal) {
+  if (!key || !signal || key !== wireText(key, 128)) {
     return {
       ok: false,
       reason: "INVALID_PARAMS",
-      error: { code: "INVALID_PARAMS", message: "key and signal are required" },
+      error: { code: "INVALID_PARAMS", message: "key and signal are required; key must be printable and at most 128 characters" },
     };
   }
   if (payload.temporary === true && !temporaryRequestId) {
@@ -312,17 +236,6 @@ export async function handleEvalSubscribe(
     return { ok: false, reason: "GUARD_REJECTED", error: { code: "GUARD_REJECTED", message: guard.message } };
   }
 
-  let mc: Record<string, unknown>;
-  try {
-    mc = moduleOf(await import("@minecraft/server" /* webpackIgnore: true */));
-  } catch {
-    return {
-      ok: false,
-      reason: "EVAL_UNAVAILABLE",
-      error: { code: "EVAL_UNAVAILABLE", message: "@minecraft/server is unavailable" },
-    };
-  }
-
   const resolved = resolveSignal(mc, signal);
   if ("reason" in resolved) {
     return {
@@ -335,11 +248,20 @@ export async function handleEvalSubscribe(
   let handler: ReturnType<typeof compileHandler>;
   const composite = registryKey(owner, key);
   const generation = currentGeneration();
-  const timerOwner = createTimerOwner(generation);
+  if (!registry.has(composite) && registry.size >= limit) return { ok: false, reason: "SUBSCRIPTION_LIMIT" };
+  const world = owner.startsWith("world-deployment:");
+  const publisher = world ? (typeof payload.player === "string" ? payload.player : "") :
+    owner.startsWith("player:") ? owner.slice(7) : "";
+  const health = new Health(publisher, {
+    target: world ? "world" : "subscription", version,
+    ...(world ? { deployment_id: key } : { key }),
+    ...(temporaryRequestId ? { turn_id: temporaryRequestId } : {}),
+    execution_id: typeof payload.execution_id === "string" ? payload.execution_id : "",
+  });
+  const timerOwner = createTimerOwner(generation, health);
+  timerOwner.scheduler.ready = false;
   const system = systemOf(mc);
-  const owned = ownedSystem(system, () => !timerOwner.cancelled && isCurrentGeneration(generation));
-  // The handler sees the tracked system view; the rest of the module is unchanged.
-  const handlerModule: Record<string, unknown> = { ...mc, system: owned.system };
+  const handlerModule = ownedModule(mc, system, timerOwner);
   try {
     handler = compileHandler(handlerModule, code);
   } catch (error) {
@@ -354,7 +276,7 @@ export async function handleEvalSubscribe(
     requestId: `subscribe:${key}`,
     ownerName: owner.startsWith("player:") ? owner.slice("player:".length) : undefined,
     grants: [],
-    client: context.client,
+    client: world ? undefined : context.client,
     playerName: owner.startsWith("player:") ? owner.slice("player:".length) : undefined,
     timerOwner,
     system,
@@ -376,14 +298,27 @@ export async function handleEvalSubscribe(
     version,
     generation,
     lastNotifyTick: -1,
-    client: context.client,
+    client: world ? undefined : context.client,
     system,
     timerOwner,
     unsub: () => {},
   };
 
+  const live = () => timerOwner.live() && timerOwner.scheduler.ready;
+  const failed = (kind: NonNullable<Subscription["failureKind"]>, error: unknown) => {
+    if (!live()) return;
+    entry.failures++;
+    entry.failureKind = kind;
+    health.failure({ phase: "event", signal }, error, system.currentTick);
+    try { entry.lastError = errorSummary(error); } catch { entry.lastError = "handler failed"; }
+  };
+  const success = (value: unknown) => {
+    if (!live()) return;
+    if (isBusinessFailure(value)) failed("HANDLER_RETURNED_FALSE", (value as {reason?: unknown}).reason ?? "handler returned ok:false");
+    else entry.successes++;
+  };
   const callback = (event: unknown): void => {
-    if (!isCurrentGeneration(entry.generation) || entry.timerOwner.cancelled) return;
+    if (!live()) return;
     entry.hits += 1;
     entry.lastTriggerTick = typeof system.currentTick === "number" ? system.currentTick : undefined;
     const eventPlayer = event as {
@@ -398,41 +333,23 @@ export async function handleEvalSubscribe(
       eventPlayer?.playerName ??
       eventPlayer?.sourceName;
     entry.lastTriggerPlayer = typeof triggerPlayer === "string" ? triggerPlayer : undefined;
-    if (entry.ownerOnly && entry.lastTriggerPlayer !== entry.owner.slice("player:".length)) return;
+    if (entry.owner.startsWith("world-deployment:")) entry.lastTriggerPlayer = undefined;
+    if (entry.ownerOnly && entry.lastTriggerPlayer !== entry.owner.slice("player:".length)) {
+      notifyHit(entry);
+      return;
+    }
     try {
       const result = handler(handlerModule, event, ctx);
       if (result && typeof (result as PromiseLike<unknown>).then === "function") {
         entry.asyncTasks += 1;
-        void Promise.resolve(result)
-          .then(
-            (value: unknown) => {
-              if (isBusinessFailure(value)) {
-                entry.failures += 1;
-                entry.failureKind = "HANDLER_RETURNED_FALSE";
-                entry.lastError = "handler returned ok:false";
-              } else entry.successes += 1;
-            },
-            (error: unknown) => {
-              entry.failures += 1;
-              entry.failureKind = "HANDLER_REJECTED";
-              entry.lastError = errorSummary(error);
-            }
-          )
-          .finally(() => {
-            entry.asyncTasks = Math.max(0, entry.asyncTasks - 1);
-            notifyHit(entry);
-          });
-      } else {
-        if (isBusinessFailure(result)) {
-          entry.failures += 1;
-          entry.failureKind = "HANDLER_RETURNED_FALSE";
-          entry.lastError = "handler returned ok:false";
-        } else entry.successes += 1;
-      }
+        void Promise.resolve(result).then(success).catch(error => failed("HANDLER_REJECTED", error)).finally(() => {
+          if (!live()) return;
+          entry.asyncTasks = Math.max(0, entry.asyncTasks - 1);
+          notifyHit(entry);
+        });
+      } else success(result);
     } catch (error) {
-      entry.failures += 1;
-      entry.failureKind = "HANDLER_THROW";
-      entry.lastError = errorSummary(error);
+      failed("HANDLER_THROW", error);
     }
     notifyHit(entry);
   };
@@ -448,48 +365,30 @@ export async function handleEvalSubscribe(
     };
   }
 
-  if (
-    lifecycleKey &&
-    (epoch !== currentHostEpoch() || closedTemporaryRequests.has(lifecycleKey) ||
-      closedTemporaryRequests.has(temporaryLifecycleKey(owner, temporaryRequestId as string)))
-  ) {
+  timerOwner.rootListener = true;
+  entry.unsub = (reason) => {
+    cancelTimerOwner(timerOwner, system, reason);
     try {
       if (subscription && typeof subscription.unsubscribe === "function") subscription.unsubscribe();
       else resolved.event.unsubscribe?.(callback);
-    } catch {
-      // A closed request must not leave its late registration active.
-    }
-    cancelTimerOwner(timerOwner, system);
-    owned.clear();
-    return {
-      ok: false,
-      reason: "REQUEST_CLOSED",
-      error: { code: "REQUEST_CLOSED", message: "temporary request ended during registration" },
-    };
-  }
-
-  entry.unsub = () => {
-    try {
-      if (subscription && typeof subscription.unsubscribe === "function") subscription.unsubscribe();
-      else if (typeof resolved.event.unsubscribe === "function") resolved.event.unsubscribe(callback);
-    } catch {
-      // Already removed by the engine, for example after /reload.
-    }
-    owned.clear();
-    cancelTimerOwner(entry.timerOwner, entry.system);
+    } catch { /* Dispatch is already disabled. */ }
   };
-
-  removeEntry(composite);
-  registry.set(composite, entry);
-
-  let evicted: string | undefined;
-  while (registry.size > limit) {
-    const oldest = registry.keys().next().value as string | undefined;
-    if (oldest === undefined || oldest === composite) break;
-    evicted = removeEntry(oldest)?.key;
+  if (!timerOwner.live() || context.cancellation?.cancelled || epoch !== currentHostEpoch() ||
+    (lifecycleKey && (closedTemporaryRequests.has(lifecycleKey) ||
+      closedTemporaryRequests.has(temporaryLifecycleKey(owner, temporaryRequestId as string))))) {
+    entry.unsub();
+    return { ok: false, reason: "REQUEST_CLOSED" };
   }
-
-  return { ok: true, key, owner, signal, active: true, ...(evicted === undefined ? {} : { evicted }) };
+  try {
+    commit?.();
+  } catch (error) {
+    entry.unsub();
+    return { ok: false, reason: "STORAGE_WRITE_FAILED", error: errorSummary(error) };
+  }
+  removeEntry(composite, "replaced");
+  registry.set(composite, entry);
+  timerOwner.activate();
+  return { ok: true, key, owner, signal, active: true, runtime: timerOwner.summary() };
 }
 
 export function handleEvalUnsubscribe(payload: Record<string, unknown>): Record<string, unknown> {
@@ -506,6 +405,7 @@ export function deploymentStats(owner: string, key: string, version: number, sig
     return undefined;
   }
   return {
+    runtime: entry.timerOwner.summary(true),
     hits: entry.hits,
     successes: entry.successes,
     failures: entry.failures,
@@ -515,11 +415,12 @@ export function deploymentStats(owner: string, key: string, version: number, sig
   };
 }
 
-export function handleEvalRegistry(): Record<string, unknown> {
+export function handleEvalRegistry(player?: unknown, publicOnly = false) {
+  const entries = [...registry.values()].filter(entry => player === undefined || entry.owner === `player:${player}`);
   return {
     ok: true,
-    size: registry.size,
-    entries: [...registry.values()].map((entry) => registryRow(entry)),
+    size: entries.length,
+    entries: entries.map(entry => publicOnly ? { key: entry.key, owner: entry.owner } : registryRow(entry)),
   };
 }
 
@@ -530,6 +431,7 @@ export function handleEvalRegistry(): Record<string, unknown> {
  */
 function registryRow(entry: Subscription): Record<string, unknown> {
   const row: Record<string, unknown> = {
+    runtime: entry.timerOwner.summary(),
     key: entry.key,
     signal: entry.signal,
     owner: entry.owner,
@@ -603,6 +505,12 @@ export function registerPlayerLeaveCleanup(): void {
     }
   })();
 }
+
+onWorldReload(() => {
+  for (const key of registry.keys()) removeEntry(key);
+  closedTemporaryRequests.clear();
+  playerLeaveRegistered = false;
+});
 
 /** @internal Reset registry bookkeeping between tests. */
 export function resetSubscriptionsForTests(): void {

@@ -1,6 +1,8 @@
 import type { CapabilityContext } from "../../sdk";
-import { utf8ByteLength } from "../../../../../mcbe-ws-sdk/addon/scripts/bridge/chunking";
+import { utf8ByteLength } from "../../sdk";
 
+import { Health } from "./health";
+import { ownedModule } from "./native";
 import { checkCode } from "./guards";
 import { assertWorldReady, currentGeneration, currentHostEpoch, invalidateHost, onWorldReload } from "./lifecycle";
 import { isEvalAvailable } from "./probe";
@@ -13,6 +15,7 @@ import {
   describeFailure,
   describeValue,
   finalizeResult,
+  headerLines,
   type Mode,
 } from "./runtime";
 import {
@@ -188,7 +191,10 @@ async function execute(
   const owner = "player:" + (playerName ?? "");
   if (!deploymentId && turnClosed(owner, turnId)) return { ok: false, reason: "REQUEST_CLOSED" };
   const generation = currentGeneration();
-  const timerOwner = createTimerOwner(generation);
+  const timerOwner = createTimerOwner(generation, new Health(playerName ?? "", {
+    target: deploymentId ? "schedule" : "temporary", execution_id: typeof payload.execution_id === "string" ? payload.execution_id : requestId,
+    turn_id: turnId, ...(deploymentId ? { deployment_id: deploymentId } : {}),
+  }, headerLines(mode)));
   timerOwner.scheduler.ready = !deploymentId;
   let committed = false;
   let watchdog: number | undefined;
@@ -257,6 +263,7 @@ async function execute(
     const dimension = resolveDimension(mc, player);
     if (payload.notify_risk === true) notifyRisk(player);
 
+    mc = ownedModule(mc, system, timerOwner);
     const logs = createLogCollector();
     const ctx = buildContext({
       requestId,
@@ -311,10 +318,11 @@ async function execute(
       const preview = describeValue(value);
       const businessFailure = isRecord(value) && value.ok === false;
       const schedules = businessFailure ? [] : publishTimers(playerName ?? "", deploymentId, requestId, turnId, timerOwner);
-      committed = schedules.length > 0;
+      committed = !businessFailure && timerOwner.size > 0;
       const result: Record<string, unknown> = {
         ...(businessFailure ? { business_ok: false } : {}),
-        ...(committed ? { schedules } : {}),
+        ...(committed ? { runtime: timerOwner.summary() } : {}),
+        ...(schedules.length ? { schedules } : {}),
         ok: true,
         phase: "completed",
         side_effects: "possible",
@@ -385,7 +393,7 @@ export function cleanupTurn(owner: string, turnId: string): number {
 export function closeHostWork(): void {
   invalidateHost();
   for (const execution of activeExecutions.values()) {
-    if (!execution.deploymentId) cancelTimerOwner(execution.timerOwner);
+    cancelTimerOwner(execution.timerOwner);
   }
   clearHostTimers();
   clearHostSubscriptions();
