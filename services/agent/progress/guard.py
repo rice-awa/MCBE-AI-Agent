@@ -1,9 +1,7 @@
-"""所有写操作先落意图，再调用已有工具；无回执的意图本身就是未知状态。"""
+"""记录工具意图和实际回执；没有回执的操作保持未知。"""
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -14,16 +12,14 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 
-from services.agent.progress.store import ProgressRun, error, summary
+from services.agent.progress.store import ProgressRun, summary
 from services.agent.tools.deps import AgentDeps
 from services.agent.tools.run_workspace import artifact_version, prepare_workspace
 
 _FILES = {"write_file", "edit_file", "create_directory"}
-_WORLD_READ = {
+_READS = {
     "list_js_subscriptions", "list_js_deployments", "get_player_snapshot",
     "get_inventory_snapshot", "get_look_block", "find_entities",
-}
-_READS = _WORLD_READ | {
     "read_file", "file_info", "search_files", "list_directory", "find_files",
     "todo", "wiki_search", "wiki_get_page", "read_skill", "workspace_status",
     "workspace_lock", "workspace_unlock",
@@ -36,13 +32,11 @@ _FILE_VERSION = re.compile(r"\[hash:([a-fA-F0-9]+)\]$")
 
 
 def _intent(name: str, args: dict[str, Any]) -> dict[str, str]:
-    # 区分相同工具的不同操作以防重放，不保存源码、命令文本或工具返回正文。
-    key = json.dumps([name, args], ensure_ascii=False, sort_keys=True, default=str)
     target = args.get("path") or args.get("deployment_id") or args.get("subscription_id")
     return {
         "id": uuid4().hex, "tool": name, "state": "unknown",
         "target": summary(str(target or "")),
-        "signature": hashlib.blake2s(key.encode()).hexdigest(),
+        "signature": "",  # progress_v1 的旧读者按键取值，操作关联仅用 id。
     }
 
 
@@ -84,39 +78,13 @@ def _receipt(intent: dict[str, str], result: Any) -> dict[str, str]:
     return op
 
 
-def _restriction(run: ProgressRun, op: dict[str, str]) -> str:
-    if run.blocked:
-        return run.blocked
-    if run.query or (run.restored and not run.resume):
-        return "未确认续做，本轮只读。"
-    name = op["tool"]
-    if name in _FILES and run.restored and any(
-        old["target"] == op["target"] and old["tool"] in _FILES
-        for old in run.task.operations
-    ) and op["target"] not in run.reads:
-        return "请重读同一路径，核实最新文件后再合并。"
-    for old in run.task.operations:
-        if old["state"] in ("not_sent", "failed"):
-            continue
-        unresolved = old["state"] in ("unknown", "partial")
-        if unresolved and name in _WORLD and old["tool"] in _WORLD:
-            return "仍有世界写入结果未知或部分生效。先只读核实，不得更换通道重放。"
-        if (run.restored or unresolved) and old["signature"] == op["signature"]:
-            return "已有相同操作的意图或回执，先核实效果，不重复执行。"
-        if run.restored and name in _WORLD and old["tool"] in _WORLD and not (
-            run.reads & _WORLD_READ
-        ):
-            return "请先只读核实当前世界和同键部署，仅补缺口。"
-    return ""
-
-
 async def _observe(run: ProgressRun, result: dict[str, Any]) -> None:
     data = result.get("data")
     schedules = data.get("schedules") if isinstance(data, dict) else None
     if not isinstance(schedules, list):
         return
     for op in run.task.pending():
-        if not op["target"] or not op.get("turn_id") or op["tool"] not in (
+        if not op.get("target") or not op.get("turn_id") or op["tool"] not in (
             "execute_js", "run_workspace",
         ):
             continue
@@ -134,10 +102,10 @@ async def _observe(run: ProgressRun, result: dict[str, Any]) -> None:
                 and not entry.get("error")
                 and op["state"] == "unknown"
             ):
-                await run.record({
+                await run.try_record({
                     **op, "state": "observed_running",
                     "last_success_tick": str(entry["last_success_tick"]),
-                })
+                }, "observation")
                 break
 
 
@@ -158,14 +126,9 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
             or (isinstance(annotations, dict) and annotations.get("readOnlyHint") is True)
         ):
             result = await super().call_tool(name, tool_args, ctx, tool)
-            if name == "read_file":
-                run.reads.add(summary(str(tool_args.get("path", ""))))
-            if name in _WORLD_READ and isinstance(result, dict) and result.get("ok") is True:
-                run.reads.add(name)
-                if name == "list_js_subscriptions" and not run.query:
-                    async with run.dispatch_lock:
-                        if not run.restored or run.resume:
-                            await _observe(run, result)
+            if name == "list_js_subscriptions" and isinstance(result, dict) and result.get("ok") is True:
+                async with run.dispatch_lock:
+                    await _observe(run, result)
             return result
         async with run.dispatch_lock:
             try:
@@ -178,49 +141,27 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
         self, run: ProgressRun, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDeps],
         tool: ToolsetTool[AgentDeps],
     ) -> Any:
+        intent = _intent(name, tool_args)
+        intent["turn_id"] = ctx.deps.request_id
         if name == "run_workspace":
-            if run.blocked or run.query or (run.restored and not run.resume):
-                return error(run.blocked or "未确认续做，本轮只读。")
             prepared = await prepare_workspace(ctx)
             if isinstance(prepared, dict):
-                intent = _intent(name, tool_args)
-                intent["turn_id"] = ctx.deps.request_id
-                saved = await run.record(_receipt(intent, prepared))
-                return prepared if saved["ok"] else saved
+                await run.try_record(_receipt(intent, prepared), "preflight")
+                return prepared
             run.workspace_code = prepared
-            # 默认参数是否显式传入不改变产物身份。
-            version = artifact_version(prepared)
-            intent = _intent(name, {
-                "deployment_id": tool_args.get("deployment_id"), "compile_hash": version,
-            })
-            intent["compile_hash"] = version
-        else:
-            intent = _intent(name, tool_args)
-        intent["turn_id"] = ctx.deps.request_id
+            intent["compile_hash"] = artifact_version(prepared)
         if name in ("execute_js", "run_workspace"):
             run.execution_id = intent["execution_id"] = intent["id"]
-        if message := _restriction(run, intent):
-            return error(message)
-        saved = await run.record(intent)
-        if not saved["ok"]:
-            return saved
-        notify = ctx.deps.before_world_write if name in _WORLD else None
-        if notify:
-            await notify(name)
-        inbox = getattr(ctx.deps, "steering", None)
-        if inbox is not None and not await inbox.flush():
-            await run.record({**intent, "state": "not_sent"})
-            return error("无法保存补充指令，已暂停写入。")
+        await run.try_record(intent, "intent")
         try:
             result = await super().call_tool(name, tool_args, ctx, tool)
         except (ToolFailed, ModelRetry):
             if name in _FILES:
-                await run.record({**intent, "state": "not_sent"})
+                await run.try_record({**intent, "state": "not_sent"}, "receipt")
             raise
         receipt = _receipt(intent, result)
-        saved = await run.record(receipt)
-        if not saved["ok"]:
-            return error("操作可能已生效，回执未能保存；请先只读核实，不要重试。")
+        await run.try_record(receipt, "receipt")
+        notify = ctx.deps.notify_execution if name in _WORLD else None
         state = receipt["state"]
         if notify:
             if receipt.get("reason") == "BUSINESS_FAILED":

@@ -6,7 +6,7 @@ import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -28,7 +28,7 @@ async def _run(
 def _ctx(run: ProgressRun) -> Any:
     return SimpleNamespace(
         deps=SimpleNamespace(
-            progress=run, request_id="turn", before_world_write=None,
+            progress=run, request_id="turn", notify_execution=None,
             is_admin=True, workspace_lock=object(), workspace_runtime=SimpleNamespace(
                 compile_execution_target=AsyncMock(return_value=SimpleNamespace(code=None,
                     reason="COMPILE_FAILED", diagnostics=[]))
@@ -51,9 +51,13 @@ async def test_revision_conflict_isolation_and_late_result(tmp_path: Path) -> No
     assert sum(r.get("status") == "conflict" for r in results) == 1
     assert all(r["revision"] == 1 for r in results)
     assert run.steer("改成先得 5 分。密码: secret-value")
-    assert (await _run(path, player="Bob")).reminder() is None
-    assert (await _run(path, world="two")).reminder() is None
-    assert (await _run(path, conversation="other")).reminder() is None
+    for other in (
+        await _run(path, player="Bob"), await _run(path, world="two"),
+        await _run(path, conversation="other"),
+    ):
+        assert not other.restored
+        view = await other.read()
+        assert view["instructions"] == [] and view["steps"] == [] and view["revision"] == 0
     assert not (await (await _run(path, admin=False)).read())["ok"]
     resumed = await _run(path, "继续刚才的游戏")
     assert resumed.task.instructions == ["改成先得 5 分。"]
@@ -61,7 +65,7 @@ async def test_revision_conflict_isolation_and_late_result(tmp_path: Path) -> No
     assert (await resumed.update(1, [{"id": "a", "title": "验证", "status": "done"}]))["ok"]
     await resumed.finish(success=True)
     assert not (await run.record({"id": "late", "state": "acknowledged"}))["ok"]
-    assert (await _run(path)).reminder() is None
+    assert not (await _run(path)).restored
 
 
 async def test_unknown_schedule_requires_matching_evidence(tmp_path: Path) -> None:
@@ -71,9 +75,11 @@ async def test_unknown_schedule_requires_matching_evidence(tmp_path: Path) -> No
     with pytest.raises(asyncio.CancelledError):
         await _call(run, write, "execute_js", deployment_id="ball", code="not-stored")
     assert b"not-stored" not in path.read_bytes()
+    note = await run.finish(success=False)
+    assert note and "进度已保存" in note and "尚未确认" in note and "继续" not in note
     resumed = await _run(path, "接着做")
     assert len(resumed.task.pending()) == 1
-    assert not (await _call(resumed, write, "run_workspace"))["ok"]
+    assert (await _call(resumed, write, "run_workspace"))["reason"] == "COMPILE_FAILED"
     entry = {
         "deployment_id": "ball", "turn_id": "old", "owner": "player:Alice",
         "last_success_tick": 20, "kind": "every", "status": "running",
@@ -85,30 +91,96 @@ async def test_unknown_schedule_requires_matching_evidence(tmp_path: Path) -> No
     entry["turn_id"] = "turn"
     await _call(resumed, read, "list_js_subscriptions")
     assert not resumed.task.pending()
-    assert not (await _call(
-        resumed, write, "execute_js", deployment_id="ball", code="not-stored",
-    ))["ok"]
     write.assert_awaited_once()
+    retry = AsyncMock(return_value={"ok": True})
+    await _call(resumed, retry, "execute_js", deployment_id="ball", code="not-stored")
+    retry.assert_awaited_once()
+    assert resumed.task.operations[-1]["execution_id"] != entry["request_id"]
 
 
-async def test_received_without_todo_and_checkpoint_failure(tmp_path: Path) -> None:
+async def test_restore_does_not_replay_or_restrict_model_requests(tmp_path: Path) -> None:
     path = tmp_path / "p.sqlite"
     run = await _run(path)
     write = AsyncMock(return_value={"ok": True, "status": "ok"})
-    await _call(run, write, "run_command", command="setblock 1 2 3 stone")
+    command = "setblock 1 2 3 stone"
+    await _call(run, write, "run_command", command=command)
     old = run.task.operations[0]
     for prompt in ("你好", "做到哪了？", "继续刚才的游戏"):
         current = await _run(path, prompt)
         assert current.task.operations == [old]
-        assert not (await _call(
-            current, write, "run_command", command="setblock 1 2 3 stone",
-        ))["ok"]
-    for blocked in (await _run(path / "invalid"), await _run(path, world=None)):
-        assert not (await _call(blocked, write, "execute_js"))["ok"]
+        write.assert_awaited_once()
+    assert (await _call(current, write, "run_command", command=command))["ok"]
+    assert write.await_count == 2
+    assert current.task.operations[1]["id"] != old["id"]
+
+
+async def test_unbound_scope_blocks_only_progress(tmp_path: Path) -> None:
+    path = tmp_path / "p.sqlite"
+    bound = await _run(path)
+    assert bound.steer("建场")
+    for run in (await _run(path / "invalid"), await _run(path, world=None)):
+        assert not run.restored
+        assert not (await todo(_ctx(run)))["ok"]
+        assert not (await todo(_ctx(run), "update", 0, [TodoStep("a", "写", "done")]))["ok"]
+        assert not run.steer("换成五分")
+        write = AsyncMock(return_value={"ok": True, "status": "executed"})
+        assert (await _call(run, write, "execute_js"))["ok"]
+        write.assert_awaited_once()
+        assert "未能保存" in str(await run.finish(success=False))
+    assert (await _run(path)).task.instructions == ["建场"]
+
+
+@pytest.mark.parametrize("stage", ["intent", "receipt"])
+@pytest.mark.parametrize("ok", [True, False])
+async def test_persistence_failure_never_replaces_tool_result(
+    tmp_path: Path, stage: str, ok: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "p.sqlite"
+    run = await _run(path)
+    logger = Mock()
+    monkeypatch.setattr("services.agent.progress.store.logger", logger)
+    if stage == "intent":
+        run.store.path = path / "invalid"
+    receipt = {"ok": True, "status": "executed"} if ok else {
+        "ok": False, "status": "unknown", "reason": "TIMEOUT", "side_effects": "possible",
+    }
+
+    async def execute(*args: Any) -> dict[str, object]:
+        run.store.path = path / "invalid"
+        return receipt
+
+    write = AsyncMock(side_effect=execute)
+    result = await _call(run, write, "execute_js", code="private-source")
+    assert result is receipt
     write.assert_awaited_once()
+    assert "未能保存" in str(await run.finish(success=ok))
+    assert not (await run.read())["ok"]
+    log = logger.warning.call_args_list[-1]
+    assert log.args == ("checkpoint_record_failed",)
+    assert log.kwargs["stage"] == stage and log.kwargs["response_id"] == "turn"
+    assert "private-source" not in str(logger.mock_calls)
+    restored = await _run(path)
+    assert [op["state"] for op in restored.task.operations] == (
+        ["unknown"] if stage == "receipt" else []
+    )
 
 
-async def test_not_sent_and_reread_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stage", ["intent", "receipt"])
+async def test_cancellation_during_persistence_propagates(
+    tmp_path: Path, stage: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = await _run(tmp_path / "p.sqlite")
+    write = AsyncMock(return_value={"ok": True})
+    outcomes = [{"ok": True}] if stage == "receipt" else []
+    record = AsyncMock(side_effect=[*outcomes, asyncio.CancelledError()])
+    monkeypatch.setattr(run, "record", record)
+    with pytest.raises(asyncio.CancelledError):
+        await _call(run, write, "execute_js")
+    assert write.await_count == int(stage == "receipt")
+    assert run.execution_id == "" and not run.record_failed
+
+
+async def test_not_sent_and_file_update_without_forced_reread(tmp_path: Path) -> None:
     path = tmp_path / "p.sqlite"
     run = await _run(path)
     compile_error = AsyncMock(return_value={"ok": False, "run_status": "not_started"})
@@ -119,8 +191,6 @@ async def test_not_sent_and_reread_file(tmp_path: Path) -> None:
     await _call(run, write, "write_file", path="main.ts", content="old")
     resumed = await _run(path, "继续")
     assert resumed.task.operations[-1]["version"] == "deadbeef"
-    assert not (await _call(resumed, write, "write_file", path="main.ts", content="new"))["ok"]
-    await _call(resumed, AsyncMock(return_value="old"), "read_file", path="main.ts")
     await _call(resumed, write, "write_file", path="main.ts", content="new")
     assert write.await_count == 2
 
@@ -138,7 +208,7 @@ async def test_explicit_command_failure_allows_correction(tmp_path: Path, status
     assert not (await _run(run.store.path, "搭个新场地")).restored
 
 
-async def test_partial_command_cannot_be_replayed_after_unrelated_read(tmp_path: Path) -> None:
+async def test_partial_command_survives_cross_channel_success(tmp_path: Path) -> None:
     path = tmp_path / "p.sqlite"
     run = await _run(path)
     failure = AsyncMock(return_value={"ok": False, "status": "failed", "success_count": 1})
@@ -147,28 +217,40 @@ async def test_partial_command_cannot_be_replayed_after_unrelated_read(tmp_path:
     resumed = await _run(path, "继续")
     assert resumed.task.pending()[0]["state"] == "partial"
     await _call(resumed, AsyncMock(return_value={"ok": True}), "get_player_snapshot")
-    blocked = await _call(resumed, failure, "execute_js", code="return 1")
-    assert blocked["status"] == "blocked"
+    alternative = AsyncMock(return_value={"ok": True, "status": "executed"})
+    assert (await _call(resumed, alternative, "execute_js", code="return 1"))["ok"]
     failure.assert_awaited_once()
+    alternative.assert_awaited_once()
+    await resumed.finish(success=True)
+    assert [op["state"] for op in (await _run(path)).task.operations] == [
+        "partial", "acknowledged",
+    ]
 
 
-@pytest.mark.parametrize("text", [
-    "先不要再继续施工，告诉我还剩什么", "你觉得应该继续吗？", "别再接着做了",
-    "我没让你继续", "继续会发生什么？", "Can we continue?", "do not resume",
-])
-async def test_negation_or_question_cannot_resume_after_a_snapshot(
-    tmp_path: Path, text: str,
-) -> None:
+@pytest.mark.parametrize("state", ["unknown", "partial"])
+async def test_legacy_pending_receipt_and_optional_plan(tmp_path: Path, state: str) -> None:
     path = tmp_path / "p.sqlite"
     run = await _run(path)
+    legacy = {
+        "id": "old", "tool": "execute_js", "state": state, "signature": "private-signature",
+        "target": "", "turn_id": "old-turn",
+    }
+    assert (await run.record(legacy))["ok"]
+    resumed = await _run(path, "进度如何？")
+    assert resumed.task.pending() == [legacy]
+    assert "private-signature" not in str(await resumed.read())
+    step = TodoStep("a", "核对范围", "in_progress")
+    assert (await todo(_ctx(resumed), "update", 0, [step]))["ok"]
+    conflict = await todo(_ctx(resumed), "update", 0, [step])
+    assert conflict["status"] == "conflict"
     writer = AsyncMock(return_value={"ok": True})
-    await _call(run, writer, "run_command", command="say hi")
-    resumed = await _run(path, text)
-    assert not resumed.resume
-    await _call(resumed, AsyncMock(return_value={"ok": True}), "get_player_snapshot")
-    assert not (await _call(resumed, writer, "run_command", command="say bye"))["ok"]
-    assert not (await resumed.update(0, [{"id": "a", "title": "x", "status": "done"}]))["ok"]
+    await _call(resumed, writer, "execute_js", code="return 1")
     writer.assert_awaited_once()
+    await resumed.finish(success=True)
+    restored = await _run(path, "你好")
+    assert restored.task.pending() == [legacy]
+    assert restored.task.steps[0]["title"] == "核对范围"
+    assert restored.task.operations[-1]["state"] == "acknowledged"
 
 
 async def test_registered_without_plan_can_resume_and_finish(tmp_path: Path) -> None:
@@ -178,7 +260,7 @@ async def test_registered_without_plan_can_resume_and_finish(tmp_path: Path) -> 
     await _call(run, writer, "execute_js", deployment_id="ball", code="v1")
     await run.finish(success=True)
     resumed = await _run(path, "请继续验证")
-    assert resumed.restored and resumed.resume
+    assert resumed.restored
     assert resumed.task.goal == run.task.goal
     assert (await resumed.update(0, [{"id": "a", "title": "已验证", "status": "done"}]))["ok"]
     await resumed.finish(success=True)
@@ -213,13 +295,14 @@ async def test_only_current_execution_running_tick_can_resolve_lost_receipt(tmp_
     assert resumed.task.operations[-1]["state"] == "observed_running"
 
 
-async def test_failed_steer_persistence_stops_dispatch(tmp_path: Path) -> None:
+async def test_dispatch_does_not_wait_for_steer_persistence(tmp_path: Path) -> None:
     run = await _run(tmp_path / "p.sqlite")
     ctx = _ctx(run)
     ctx.deps.steering = SimpleNamespace(flush=AsyncMock(return_value=False))
-    writer = AsyncMock()
+    writer = AsyncMock(return_value={"ok": True})
     guard = ProgressGuard(wrapped=cast(Any, SimpleNamespace(call_tool=writer)))
     result = await guard.call_tool("run_command", {"command": "say hi"}, ctx, cast(Any, None))
-    assert result["status"] == "blocked"
-    writer.assert_not_awaited()
-    assert run.task.operations[-1]["state"] == "not_sent"
+    assert result["ok"]
+    ctx.deps.steering.flush.assert_not_awaited()
+    writer.assert_awaited_once()
+    assert run.task.operations[-1]["state"] == "acknowledged"

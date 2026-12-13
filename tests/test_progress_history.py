@@ -17,7 +17,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 
 from config.settings import Settings
-from services.agent.agent_core import _history_messages, build_agent, run_agent
+from services.agent.agent_core import _history_messages, build_agent, prepare_history, run_agent
 from services.agent.contracts import SnapshotBinding, WorldBinding
 from services.agent.progress import ProgressStore
 from services.agent.tools import AgentDeps, ToolManager
@@ -53,7 +53,7 @@ def _call(run: Any, mock: AsyncMock, name: str, **kwargs: Any) -> Any:
     from services.agent.progress.guard import ProgressGuard
 
     ctx = SimpleNamespace(
-        deps=SimpleNamespace(progress=run, request_id="turn", before_world_write=None)
+        deps=SimpleNamespace(progress=run, request_id="turn", notify_execution=None)
     )
     return ProgressGuard(wrapped=cast(Any, SimpleNamespace(call_tool=mock))).call_tool(
         name, kwargs, ctx, cast(Any, None)
@@ -96,7 +96,7 @@ def test_scrubbed_todo_history_keeps_pairing_and_drops_details() -> None:
     todo_call, todo_return = saved[0].parts[0], saved[1].parts[0]
     assert isinstance(todo_call, ToolCallPart) and isinstance(todo_return, ToolReturnPart)
     assert todo_call.args == {} and todo_call.tool_call_id == "t"
-    assert todo_return.content == "请重新读取当前任务。" and todo_return.tool_call_id == "t"
+    assert todo_return.content == "任务详情已省略。" and todo_return.tool_call_id == "t"
     assert todo_call.tool_name == todo_return.tool_name == "todo"
     assert "private" not in repr(saved)
 
@@ -151,9 +151,15 @@ async def test_scrubbed_history_is_accepted_by_the_next_run(tmp_path: Path) -> N
         second.append(list(messages))
         yield "下一轮"
 
+    # 旧 JSONL 中的占位文案也不能成为下一轮的指令。
+    for message in outcome.messages:
+        for part in message.parts:
+            if isinstance(part, ToolReturnPart) and part.tool_name == "todo":
+                part.content = "请重新读取当前任务。"
     follow = await run_agent(
         agent, model=FunctionModel(stream_function=next_run), model_settings=None,
-        prompt="下一步", history=outcome.messages, deps=deps, settings=settings, sink=None,
+        prompt="下一步", history=prepare_history(outcome.messages, skills={}),
+        deps=deps, settings=settings, sink=None,
     )
     assert follow.success
     sent = second[0]
@@ -166,7 +172,7 @@ async def test_scrubbed_history_is_accepted_by_the_next_run(tmp_path: Path) -> N
     assert isinstance(todo_parts[0], ToolCallPart) and todo_parts[0].args == {}
     assert (
         isinstance(todo_parts[1], ToolReturnPart)
-        and todo_parts[1].content == "请重新读取当前任务。"
+        and todo_parts[1].content == "任务详情已省略。"
     )
 
 
@@ -189,8 +195,9 @@ async def test_admin_change_cannot_take_over_or_mutate_task(tmp_path: Path) -> N
     assert not (await intruder.record({"id": "x", "state": "acknowledged"}))["ok"]
     assert not intruder.steer("覆盖旧任务")
     write = AsyncMock(return_value={"ok": True, "status": "ok"})
-    assert not (await _call(intruder, write, "run_command", command="setblock 1 2 3 stone"))["ok"]
-    write.assert_not_awaited()
+    # 权限变化隔离的是旧进度，不是本次独立获准的命令。
+    assert (await _call(intruder, write, "run_command", command="setblock 1 2 3 stone"))["ok"]
+    write.assert_awaited_once()
 
     # 旧任务行没有被越权写入：所有者继续工作，续做只看到自己的修改。
     assert owner.steer("换成五分")

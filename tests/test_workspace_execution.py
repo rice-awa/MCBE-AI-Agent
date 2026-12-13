@@ -48,7 +48,7 @@ def _context(root: Path, compiler: str = "esbuild") -> Any:
     return SimpleNamespace(deps=SimpleNamespace(
         workspace_runtime=runtime, workspace_lock=runtime.lock, is_admin=True,
         connection_id=uuid4(), player_name="Alice", request_id="turn-a",
-        dynamic_js=SimpleNamespace(execute=AsyncMock()), progress=None, before_world_write=None,
+        dynamic_js=SimpleNamespace(execute=AsyncMock()), progress=None, notify_execution=None,
     ))
 
 
@@ -163,7 +163,47 @@ async def test_rejected_snapshot_never_sent(
     ctx.deps.dynamic_js.execute.assert_not_awaited()
 
 
-async def test_resume_deploys_only_changed_artifact(tmp_path: Path, binary: Path) -> None:
+async def test_workspace_without_progress_preserves_preflight_and_execution(
+    tmp_path: Path, binary: Path,
+) -> None:
+    root = tmp_path / "ws"
+    ctx = _context(root, str(binary))
+    ctx.deps.progress = await ProgressStore(tmp_path / "progress.db").bind(
+        world_id=None, player_name="Alice", conversation_id="c", is_admin=True, prompt="运行",
+    )
+    source = root / "nested/src/main.ts"
+    execute = ctx.deps.dynamic_js.execute
+    execute.return_value = DynamicCodeOutcome(
+        DynamicCodeStatus.UNKNOWN, reason="TIMEOUT", execution_phase="unknown",
+        side_effects="possible",
+    )
+
+    async def invoke(name: str, args: Any, context: Any, tool: Any) -> Any:
+        return await run_workspace(context, **args)
+
+    guard = ProgressGuard(wrapped=cast(Any, SimpleNamespace(call_tool=invoke)))
+    tool = cast(Any, None)
+    ctx.deps.is_admin = False
+    denied = await guard.call_tool("run_workspace", {}, ctx, tool)
+    assert denied["reason"] == "NOT_ADMIN"
+    ctx.deps.is_admin = True
+    source.write_text("const broken: = ;", encoding="utf-8")
+    error = await guard.call_tool("run_workspace", {}, ctx, tool)
+    assert error["reason"] == "COMPILE_FAILED" and error["run_status"] == "not_started"
+    source.write_text("console.log('ok');", encoding="utf-8")
+    check = await guard.call_tool("run_workspace", {"check_only": True}, ctx, tool)
+    assert check["status"] == "checked"
+    execute.assert_not_awaited()
+    result = await guard.call_tool("run_workspace", {}, ctx, tool)
+    execute.assert_awaited_once()
+    assert result["run_status"] == "unknown" and result["side_effects"] == "possible"
+    assert result["reason"] == "TIMEOUT" and execute.await_args.kwargs["execution_id"]
+    assert ctx.deps.progress.workspace_code is None and ctx.deps.progress.execution_id == ""
+
+
+async def test_resume_runs_requested_artifact_and_binds_exact_snapshot(
+    tmp_path: Path, binary: Path,
+) -> None:
     root = tmp_path / "ws"
     ctx = _context(root, str(binary))
     source = root / "nested/src/main.ts"
@@ -177,8 +217,9 @@ async def test_resume_deploys_only_changed_artifact(tmp_path: Path, binary: Path
         )
 
     async def invoke(name: str, args: Any, context: Any, tool: Any) -> Any:
-        if name == "list_js_subscriptions":
-            return {"ok": True}
+        if execute.await_count == 2:
+            # 编译预检与下发之间再改文件，仍应执行预检的 v2。
+            source.write_text("console.log('v3');", encoding="utf-8")
         return await run_workspace(context, **args)
 
     guard = ProgressGuard(wrapped=cast(Any, SimpleNamespace(call_tool=invoke)))
@@ -193,18 +234,16 @@ async def test_resume_deploys_only_changed_artifact(tmp_path: Path, binary: Path
     assert old["ok"] and execute.await_count == 1
     assert ctx.deps.progress.workspace_code is None
     await ctx.deps.progress.finish(success=True)
-    ctx.deps.progress = await bind("继续")
-    await guard.call_tool("list_js_subscriptions", {}, ctx, tool)
+    ctx.deps.progress = await bind("直接运行")
+    first_id = execute.await_args.kwargs["execution_id"]
     duplicate = await guard.call_tool("run_workspace", {**args, "check_only": False}, ctx, tool)
-    assert duplicate["status"] == "blocked" and execute.await_count == 1
+    assert duplicate["ok"] and execute.await_count == 2
+    assert duplicate["compile_hash"] == old["compile_hash"]
+    assert execute.await_args.kwargs["execution_id"] != first_id
     source.write_text("console.log('v2');", encoding="utf-8")
 
-    async def before_write(stage: str) -> None:
-        source.write_text("console.log('v3');", encoding="utf-8")
-
-    ctx.deps.before_world_write = before_write
     new = await guard.call_tool("run_workspace", args, ctx, tool)
-    assert new["ok"] and execute.await_count == 2
+    assert new["ok"] and execute.await_count == 3
     assert new["compile_hash"] != old["compile_hash"]
     sent = execute.await_args.kwargs
     assert "v2" in sent["code"] and "v3" not in sent["code"]

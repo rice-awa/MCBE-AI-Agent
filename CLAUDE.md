@@ -112,13 +112,14 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   落在工作区 `build/`）并复用同一审计文件。工作区文件工具来自
   Harness `FileSystem` capability，不经 `TOOL_REGISTRY`；同样仅管理员可见，写类工具受世界级
   写锁约束。
-- 长程进度：`services/agent/progress/` 把任务目标、步骤和每次有副作用操作的意图与回执
-  存进 `<storage.conversations_dir>/progress.sqlite3`，主键 `(world, player, conversation)`；
-  没有可信世界标识、权限标记变化或跨作用域时返回 `blocked`，不读取也不写入。回执只由
-  `ProgressGuard` 从真实工具结果推导，模型不能自填。`todo` 的入参与返回在写入成功历史前
-  被替换成占位内容（`agent_core._history_messages`），只保留 tool-call / tool-return 配对。
-  「继续」类续做先只读核实再补缺口；问进度与闲聊不触发施工。进度不依赖审计开关，也不
-  写入成功轮次 JSONL。
+- 长程进度：`services/agent/progress/` 按 `(world, player, conversation)` 在
+  `<storage.conversations_dir>/progress.sqlite3` 记录目标、步骤、补充、意图与真实回执。
+  `todo` 按需使用，不把计划注入每一轮；历史中的参数与返回由 `agent_core._history_messages`
+  脱敏并保留调用配对。世界身份不明、权限变化时禁止访问旧进度。
+  `ProgressGuard` 不根据玩家措辞或旧回执拦截工具。模型决定是否重试或换方案，宿主不自动重放；
+  每次调用独立校验权限、命令策略、写锁和预算。进度写入失败单独报告，不替换工具结果、
+  中断补充指令交付或覆盖终态。新操作成功不能核销另一项未知回执。
+
 - MCP 是只读查询能力，不是聊天主链路：`services/agent/mcp.py` 用 pydantic-ai
   `MCPToolset` 逐 server 构造（HTTP streamable 或 stdio），启动时带超时探测，失败只跳过
   该 server 并记 warning；运行期连接失败降级为本轮无 MCP 工具，`AI 你好` 等聊天不受影响。

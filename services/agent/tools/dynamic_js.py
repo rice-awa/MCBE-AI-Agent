@@ -35,7 +35,7 @@ async def execute_js(
 ) -> dict[str, object]:
     """执行一段 @minecraft/server JavaScript（仅管理员，一次性执行）。
 
-    写代码前先用 ``read_skill`` 读取 dynamic-js Skill。已有与当前版本匹配的可靠示例
+    可用 ``read_skill`` 查阅 dynamic-js Skill。已有与当前版本匹配的可靠示例
     可直接复用；只对不确定且会改变实现的 API 成员用 sapi-docs MCP 核对名称与签名。
 
     Args:
@@ -46,7 +46,7 @@ async def execute_js(
             ``ctx.repeat(n, fn)``，延时请用 ``ctx.after(ticks, fn)``。
         mode: ``function``（默认，支持 return / await）或 ``expr``（表达式求值）。
         deployment_id: 需要跨轮运行时使用稳定的部署名。省略时调度只在本轮有效。
-            注册后用 list_js_subscriptions 核实最近成功 tick，再验证实际效果。
+            list_js_subscriptions 可查看最近成功 tick；注册不代表实际生效。
 
     结果包含 ``status``、``value_preview``、可选 ``logs`` / ``frames`` 与失败
     ``message``；``status`` 不是 ``executed`` 时不要声称执行成功。

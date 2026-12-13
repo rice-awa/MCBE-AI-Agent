@@ -35,7 +35,13 @@ from config.observability import (
     step_event_recorder,
 )
 from config.settings import ProviderConfig, Settings
-from services.agent.agent_core import RunOutcome, build_agent, run_agent, sanitize_error
+from services.agent.agent_core import (
+    RunOutcome,
+    build_agent,
+    prepare_history,
+    run_agent,
+    sanitize_error,
+)
 from services.agent.compaction import compaction_plan, count_user_turns, maybe_compact
 from services.agent.context import trim_history
 from services.agent.contracts import (
@@ -282,8 +288,6 @@ class AgentApplication:
                     >= self._settings.agent.max_pending_per_player
                 ):
                     return SubmitResult.busy()
-                if steer_inbox.failed:
-                    return SubmitResult.rejected("CHECKPOINT_UNAVAILABLE")
                 if not steer_inbox.push(prompt):
                     return SubmitResult.busy()
                 self._notify_steered(player_key, sink)
@@ -420,22 +424,20 @@ class AgentApplication:
         progress: ProgressRun | None = None
         announced: set[str] = set()
 
-        async def notify_progress(stage: str) -> None:
+        async def notify_execution(stage: str) -> None:
             messages = {
-                "writing": "准备修改当前世界。已完成的改动不会随停止自动撤销。",
-                "scheduled": "已登记游戏回调，还需确认它实际运行。",
-                "failed": "脚本返回失败，正在核对执行结果。",
-                "business": "脚本已执行，但业务返回失败，需要核实现场。",
-                "partial": "部分操作可能已生效，需要先核实现场。",
-                "unknown": "尚未收到确切结果，先核实现场再决定是否继续。",
+                "scheduled": "已登记游戏回调，运行效果待确认。",
+                "failed": "本次操作未成功。",
+                "business": "脚本已执行，但业务返回失败。",
+                "partial": "部分操作可能已生效。",
+                "unknown": "尚未收到确切结果，操作可能已生效。",
             }
-            key = stage if stage in messages else "writing"
-            if key in announced or self._is_stale(player_key, generation):
+            if stage in announced or self._is_stale(player_key, generation):
                 return
-            announced.add(key)
+            announced.add(stage)
             await self._emit(sink, Notice(
                 player_name=player_name, conversation_id=conversation,
-                response_id=response_id, text=messages[key],
+                response_id=response_id, text=messages[stage],
             ))
 
         async def capture_sink(event: Any) -> None:
@@ -461,6 +463,18 @@ class AgentApplication:
                 history = await asyncio.to_thread(
                     self._store.load, player_name, conversation
                 )
+                available_tools = {spec.name for spec in self._tools.enabled}
+                run_is_admin = is_admin(self._settings, player_name)
+                run_skills = (
+                    available_model_skills(
+                        self._skill_catalog,
+                        available_tools=available_tools,
+                        is_admin=run_is_admin,
+                    )
+                    if self._skill_catalog is not None
+                    else {}
+                )
+                history = prepare_history(history, skills=run_skills)
                 model = self._model_for(config, provider_name)
                 model_settings = self._model_settings(provider_name)
 
@@ -491,8 +505,6 @@ class AgentApplication:
                     conversation,
                 )
                 reminder_items: list[Reminder] = [*durable_reminders]
-                available_tools = {spec.name for spec in self._tools.enabled}
-                run_is_admin = is_admin(self._settings, player_name)
                 world_id = self._world_ids.get(connection_id)
                 resolve_id = getattr(self._snapshots, "world_identity", None)
                 if world_id is None and resolve_id is not None:
@@ -503,8 +515,6 @@ class AgentApplication:
                     world_id=world_id, player_name=player_name,
                     conversation_id=conversation, is_admin=run_is_admin, prompt=text,
                 )
-                if checkpoint := progress.reminder():
-                    reminder_items.append(checkpoint)
                 if self._skill_catalog is not None:
                     catalog_text = skill_catalog_text(
                         self._skill_catalog,
@@ -515,15 +525,6 @@ class AgentApplication:
                         reminder_items.append(
                             Reminder(key="available_skills", text=catalog_text, priority=100)
                         )
-                run_skills = (
-                    available_model_skills(
-                        self._skill_catalog,
-                        available_tools=available_tools,
-                        is_admin=run_is_admin,
-                    )
-                    if self._skill_catalog is not None
-                    else {}
-                )
                 # 上一轮失败/取消/超时：注入一次 volatile 提醒，取走即消费，不在下一轮重放。
                 previous = self._last_outcome.pop(player_key, None)
                 error_feedback = feedback_reminder(previous)
@@ -586,7 +587,7 @@ class AgentApplication:
                     reminder_text=reminder_text,
                     steering=steer_inbox,
                     progress=progress,
-                    before_world_write=notify_progress,
+                    notify_execution=notify_execution,
                     is_admin=run_is_admin,
                     workspace_lock=(
                         self._workspace.lock if self._workspace else None
@@ -623,11 +624,8 @@ class AgentApplication:
                 if self._active_responses.get(player_key) == response_id:
                     self._active_responses.pop(player_key, None)
 
-                if not await steer_inbox.flush():
-                    discard_steer = True
-                    outcome = RunOutcome.failed(
-                        "CHECKPOINT_UNAVAILABLE", "补充指令保存失败，已暂停写入，请重新发送补充要求。"
-                    )
+                # 补充已独立交给模型；在交出玩家锁前收完后台写入，不改运行终态。
+                await steer_inbox.flush()
 
                 # 失败/超时/使用量超限：立即记录失败终态，部分输出进入审计。
                 if not outcome.success:
@@ -858,9 +856,11 @@ class AgentApplication:
                 )
             if progress is not None:
                 try:
-                    if steer_inbox is not None and not await steer_inbox.flush():
-                        discard_steer = True
+                    saved = steer_inbox is None or await steer_inbox.flush()
                     note = await progress.finish(success=succeeded)
+                    if not saved:
+                        logger.warning("steer_checkpoint_failed", response_id=response_id)
+                        note = "部分补充指令未能保存到任务进度。"
                     if note and not self._is_stale(player_key, generation):
                         await self._emit(sink, Notice(
                             player_name=player_name, conversation_id=conversation,

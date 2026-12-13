@@ -79,7 +79,7 @@ class RunBudget(AbstractCapability[AgentDeps]):
         near = [f"{name} {used:g}/{cap:g}" for name, used, cap in limits if used >= cap * 0.8]
         warning = "、".join(near) + "，请优先验证并收尾。" if near else ""
         if self.streak >= 5:
-            warning += "连续五次相同失败，请检查输入、缩小问题或更换方案；先核实再决定是否重试写入。"
+            warning += "连续五次相同失败，请检查输入或调整方案。"
         return warning
 
     async def before_model_request(

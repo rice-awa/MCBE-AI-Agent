@@ -74,7 +74,7 @@ STEP_TEXT_FLUSH_SECONDS = 0.15
 _monotonic = time.monotonic
 
 
-_SCRUBBED_TODO_RESULT = "请重新读取当前任务。"
+_SCRUBBED_TODO_RESULT = "任务详情已省略。"
 
 
 def _scrub_todo_part(part: Any) -> Any:
@@ -102,6 +102,45 @@ def _history_messages(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
             # 两个 message 类型的 ``parts`` 是不同联合；先显式收集再一次性替换。
             scrubbed: list[Any] = [_scrub_todo_part(part) for part in message.parts]
             history[index] = replace(cast(Any, message), parts=scrubbed)
+    return history
+
+
+# 只替换可确认未下发的旧门禁文案。回执未保存等同为 blocked，但可能已经执行。
+_LEGACY_PROGRESS_DENIALS = {
+    "未确认续做，本轮只读。",
+    "请重读同一路径，核实最新文件后再合并。",
+    "仍有世界写入结果未知或部分生效。先只读核实，不得更换通道重放。",
+    "已有相同操作的意图或回执，先核实效果，不重复执行。",
+    "请先只读核实当前世界和同键部署，仅补缺口。",
+    "当前世界与对话没有可续做的任务，请先确认目标。",
+}
+
+
+def _historical_result(part: ToolReturnPart, skills: Mapping[str, str]) -> ToolReturnPart:
+    data = part.content
+    if not isinstance(data, dict):
+        return part
+    if data.get("status") == "blocked" and str(data.get("message")) in _LEGACY_PROGRESS_DENIALS:
+        return replace(part, content={**data, "message": "当时被进度规则拦截，未下发。"})
+    if part.tool_name == "read_skill" and data.get("status") == "loaded":
+        name = data.get("name")
+        if isinstance(name, str) and data.get("instructions") != skills.get(name):
+            return replace(part, content={**data, "instructions": "历史指南已省略。"})
+    return part
+
+
+def prepare_history(
+    messages: Sequence[ModelMessage], *, skills: Mapping[str, str],
+) -> list[ModelMessage]:
+    """压缩前只保留当前可用的指南，系统指令由本轮 Agent 提供。"""
+    history = _history_messages(messages)
+    for index, message in enumerate(history):
+        if isinstance(message, ModelRequest):
+            parts = [
+                _historical_result(part, skills) if isinstance(part, ToolReturnPart) else part
+                for part in message.parts
+            ]
+            history[index] = replace(message, parts=parts, instructions=None)
     return history
 
 
@@ -654,6 +693,7 @@ __all__ = [
     "AuditStepSink",
     "RunOutcome",
     "build_agent",
+    "prepare_history",
     "run_agent",
     "sanitize_error",
 ]
