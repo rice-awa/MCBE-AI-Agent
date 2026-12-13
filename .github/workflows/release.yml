@@ -45,6 +45,13 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Checkout matching SDK addon source
+        uses: actions/checkout@v4
+        with:
+          repository: rice-awa/mcbe-ws-sdk
+          ref: refs/tags/v0.4.3
+          path: mcbe-ws-sdk
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -57,6 +64,10 @@ jobs:
           node-version: '20'
           cache: 'pnpm'
           cache-dependency-path: ./MCBE-AI-Agent-addon/pnpm-lock.yaml
+
+      - name: Install SDK addon types
+        working-directory: ./mcbe-ws-sdk/addon
+        run: npm ci --ignore-scripts
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile

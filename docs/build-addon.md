@@ -9,7 +9,7 @@
 Release users can import the matching `.mcaddon` directly. To build from source, install Node.js 20+, pnpm 9 and Git. Start at the repository root. Skip the clone if you already have the matching SDK checkout.
 
 ```bash
-git clone --depth 1 --branch v0.4.2 https://github.com/rice-awa/mcbe-ws-sdk.git mcbe-ws-sdk
+git clone --depth 1 --branch v0.4.3 https://github.com/rice-awa/mcbe-ws-sdk.git mcbe-ws-sdk
 cd mcbe-ws-sdk/addon
 npm ci --ignore-scripts
 cd ../../MCBE-AI-Agent-addon

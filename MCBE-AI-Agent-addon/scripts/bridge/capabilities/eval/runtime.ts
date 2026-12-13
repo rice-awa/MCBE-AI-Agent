@@ -39,11 +39,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function truncateUtf8(text: string, maxBytes: number): { text: string; truncated: boolean } {
+export function truncateUtf8(
+  text: string,
+  maxBytes: number,
+  measure = utf8ByteLength
+): { text: string; truncated: boolean } {
   let bytes = 0;
   let output = "";
   for (const symbol of text) {
-    const size = utf8ByteLength(symbol);
+    const size = measure(symbol);
     if (bytes + size > maxBytes) return { text: output, truncated: true };
     output += symbol;
     bytes += size;
@@ -206,18 +210,27 @@ export function finalizeResult(result: Record<string, unknown>): Record<string, 
 
   const minimal: Record<string, unknown> = {
     ok: result.ok === true,
-    queue_ms: result.queue_ms,
-    execution_ms: result.execution_ms,
-    business_ok: result.business_ok,
-    phase: result.phase,
-    side_effects: result.side_effects,
     ...(Array.isArray(result.schedules) ? { scheduled_count: result.schedules.length } : {}),
     ticks: typeof result.ticks === "number" ? result.ticks : 0,
   };
-  if (typeof result.value_preview === "string") {
-    minimal.value_preview = truncateUtf8(result.value_preview, MAX_VALUE_PREVIEW_BYTES).text;
+  // The SDK validates own properties before JSON.stringify can omit undefined.
+  for (const key of ["queue_ms", "execution_ms", "business_ok", "phase", "side_effects", "reason", "value_type"]) {
+    if (result[key] !== undefined) minimal[key] = result[key];
   }
-  if (typeof result.value_type === "string") minimal.value_type = result.value_type;
-  if (typeof result.reason === "string") minimal.reason = result.reason;
+
+  // Count the JSON escapes inside the already budgeted pair of quotes.
+  const fit = (text: string) => {
+    const remaining = MAX_RESULT_BYTES - utf8ByteLength(JSON.stringify(minimal));
+    return truncateUtf8(text, remaining, (symbol) => utf8ByteLength(JSON.stringify(symbol)) - 2).text;
+  };
+  const error = result.error;
+  if (isRecord(error) && typeof error.code === "string" && typeof error.message === "string") {
+    const detail = { code: error.code, message: "" };
+    minimal.error = detail;
+    detail.message = fit(error.message);
+  } else if (typeof result.value_preview === "string") {
+    minimal.value_preview = "";
+    minimal.value_preview = fit(result.value_preview);
+  }
   return minimal;
 }
