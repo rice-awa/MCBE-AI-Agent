@@ -2,9 +2,9 @@ import type { CapabilityContext } from "../../sdk";
 import { utf8ByteLength } from "../../../../../mcbe-ws-sdk/addon/scripts/bridge/chunking";
 
 import { checkCode } from "./guards";
-import { assertWorldReady, currentGeneration, onWorldReload } from "./lifecycle";
+import { assertWorldReady, currentGeneration, currentHostEpoch, invalidateHost, onWorldReload } from "./lifecycle";
 import { isEvalAvailable } from "./probe";
-import { clearTemporarySubscriptions } from "./subscriptions";
+import { clearHostSubscriptions, clearTemporarySubscriptions } from "./subscriptions";
 import {
   MAX_CODE_BYTES,
   buildContext,
@@ -18,6 +18,7 @@ import {
 import {
   UNAVAILABLE_SYSTEM,
   cancelTimerOwner,
+  clearHostTimers,
   createTimerOwner,
   clearTemporaryTimers,
   publishTimers,
@@ -151,7 +152,9 @@ async function execute(
   begin: () => number
 ): Promise<Record<string, unknown>> {
   if (!isEvalAvailable()) return unavailable();
+  const epoch = currentHostEpoch();
   if (!(await assertWorldReady())) return worldNotReady();
+  if (epoch !== currentHostEpoch()) return { ok: false, reason: "REQUEST_CLOSED" };
 
   const code = typeof payload.code === "string" ? payload.code : "";
   if (utf8ByteLength(code) > MAX_CODE_BYTES) {
@@ -376,6 +379,16 @@ export function cleanupTurn(owner: string, turnId: string): number {
     }
   }
   return clearTemporaryTimers(turnId, owner);
+}
+
+/** host.events has one active generation; formal deployments belong to the world. */
+export function closeHostWork(): void {
+  invalidateHost();
+  for (const execution of activeExecutions.values()) {
+    if (!execution.deploymentId) cancelTimerOwner(execution.timerOwner);
+  }
+  clearHostTimers();
+  clearHostSubscriptions();
 }
 
 /** @internal Clear per-connection risk notices when a fresh endpoint binds. */

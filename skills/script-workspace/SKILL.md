@@ -50,6 +50,7 @@ ctx.batch("floor", blocks, (block) => place(block));
 这里只示范三种用法；分批施工完成、核实场地后再启动游戏。每项保持短小，用
 `ctx.status("floor")` 查看进度，`ctx.stop("ball")` 停指定循环。单次延迟和周期的单位是游戏刻。
 正式游戏用 `run_workspace` 传稳定 `deployment_id`，成功注册后整体替换该部署；临时任务随整轮清理。
+停用该游戏用 `disable_js_deployment` 并显式指定 `target="schedule"`；默认目标是世界持久事件部署。
 查询 `list_js_subscriptions` 的 `schedules`，核实最近成功 tick 与实际玩法。注册成功不代表游戏已可玩。
 导出时调度器随包交付，不需要宿主或安装名为 `@minecraft/agent` 的依赖。
 

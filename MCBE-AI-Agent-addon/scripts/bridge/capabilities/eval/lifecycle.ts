@@ -1,6 +1,15 @@
 let ready = false;
 let generation = 0;
+let hostEpoch = 0;
 const reloadHandlers = new Set<() => void>();
+
+export function currentHostEpoch(): number {
+  return hostEpoch;
+}
+
+export function invalidateHost(): void {
+  hostEpoch++;
+}
 
 export function onWorldReload(handler: () => void): void {
   reloadHandlers.add(handler);

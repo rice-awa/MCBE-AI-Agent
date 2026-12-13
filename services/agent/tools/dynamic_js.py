@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pydantic_ai import RunContext
 
-from services.agent.contracts import DynamicCodeOutcome, DynamicCodeStatus
+from services.agent.contracts import DeploymentTarget, DynamicCodeOutcome, DynamicCodeStatus
 from services.agent.tools.deps import AgentDeps
 
 _MODES = frozenset({"function", "expr"})
@@ -65,6 +65,7 @@ async def execute_js(
         mode=normalized_mode,
         deployment_id=deployment_id,
         turn_id=ctx.deps.request_id,
+        execution_id=ctx.deps.progress.execution_id if ctx.deps.progress else "",
     )
     return _result(outcome)
 
@@ -186,31 +187,33 @@ async def list_js_deployments(ctx: RunContext[AgentDeps]) -> dict[str, object]:
 
 
 async def disable_js_deployment(
-    ctx: RunContext[AgentDeps], deployment_id: str
+    ctx: RunContext[AgentDeps], deployment_id: str, target: DeploymentTarget = "world"
 ) -> dict[str, object]:
-    """停用持久部署并移除当前运行中的 handler（仅管理员）。"""
+    """停用世界持久部署（world）；停止本人游戏调度必须指定 target=schedule。"""
 
     normalized_id = deployment_id.strip()
     if not normalized_id:
         return _not_executed("deployment_id 不能为空。")
     return _result(
         await ctx.deps.dynamic_js.disable_deployment(
-            ctx.deps.connection_id, ctx.deps.player_name, deployment_id=normalized_id
+            ctx.deps.connection_id, ctx.deps.player_name, deployment_id=normalized_id,
+            target=target,
         )
     )
 
 
 async def delete_js_deployment(
-    ctx: RunContext[AgentDeps], deployment_id: str
+    ctx: RunContext[AgentDeps], deployment_id: str, target: DeploymentTarget = "world"
 ) -> dict[str, object]:
-    """删除持久部署记录并移除当前运行中的 handler（仅管理员）。"""
+    """删除世界持久部署（world）；移除本人游戏调度必须指定 target=schedule。"""
 
     normalized_id = deployment_id.strip()
     if not normalized_id:
         return _not_executed("deployment_id 不能为空。")
     return _result(
         await ctx.deps.dynamic_js.delete_deployment(
-            ctx.deps.connection_id, ctx.deps.player_name, deployment_id=normalized_id
+            ctx.deps.connection_id, ctx.deps.player_name, deployment_id=normalized_id,
+            target=target,
         )
     )
 

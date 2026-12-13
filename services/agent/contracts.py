@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Protocol
+from typing import Literal, Protocol
 from uuid import UUID
 
 
@@ -217,6 +217,9 @@ class DynamicCodeOutcome:
         return result
 
 
+DeploymentTarget = Literal["world", "schedule"]
+
+
 class DynamicCodeGateway(Protocol):
     """宿主实现的动态 JS 执行与订阅能力。"""
 
@@ -229,6 +232,7 @@ class DynamicCodeGateway(Protocol):
         mode: str,
         deployment_id: str | None = None,
         turn_id: str = "",
+        execution_id: str = "",
     ) -> DynamicCodeOutcome: ...
 
     async def subscribe(
@@ -260,11 +264,13 @@ class DynamicCodeGateway(Protocol):
     ) -> DynamicCodeOutcome: ...
 
     async def disable_deployment(
-        self, connection_id: UUID, player_name: str, *, deployment_id: str
+        self, connection_id: UUID, player_name: str, *, deployment_id: str,
+        target: DeploymentTarget = "world",
     ) -> DynamicCodeOutcome: ...
 
     async def delete_deployment(
-        self, connection_id: UUID, player_name: str, *, deployment_id: str
+        self, connection_id: UUID, player_name: str, *, deployment_id: str,
+        target: DeploymentTarget = "world",
     ) -> DynamicCodeOutcome: ...
 
     async def unsubscribe(
@@ -306,13 +312,14 @@ class DynamicCodeBinding:
         mode: str,
         deployment_id: str | None = None,
         turn_id: str = "",
+        execution_id: str = "",
     ) -> DynamicCodeOutcome:
         gateway = self._gateway
         if gateway is None:
             return self._unavailable()
         return await gateway.execute(
             connection_id, player_name, code=code, mode=mode,
-            deployment_id=deployment_id, turn_id=turn_id,
+            deployment_id=deployment_id, turn_id=turn_id, execution_id=execution_id,
         )
 
     async def subscribe(
@@ -374,23 +381,25 @@ class DynamicCodeBinding:
         return await gateway.list_deployments(connection_id, player_name)
 
     async def disable_deployment(
-        self, connection_id: UUID, player_name: str, *, deployment_id: str
+        self, connection_id: UUID, player_name: str, *, deployment_id: str,
+        target: DeploymentTarget = "world",
     ) -> DynamicCodeOutcome:
         gateway = self._gateway
         if gateway is None:
             return self._unavailable()
         return await gateway.disable_deployment(
-            connection_id, player_name, deployment_id=deployment_id
+            connection_id, player_name, deployment_id=deployment_id, target=target
         )
 
     async def delete_deployment(
-        self, connection_id: UUID, player_name: str, *, deployment_id: str
+        self, connection_id: UUID, player_name: str, *, deployment_id: str,
+        target: DeploymentTarget = "world",
     ) -> DynamicCodeOutcome:
         gateway = self._gateway
         if gateway is None:
             return self._unavailable()
         return await gateway.delete_deployment(
-            connection_id, player_name, deployment_id=deployment_id
+            connection_id, player_name, deployment_id=deployment_id, target=target
         )
 
     async def unsubscribe(

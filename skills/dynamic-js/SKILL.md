@@ -82,7 +82,9 @@ return ctx.status("clock");
 `ctx.batch("court", blocks, (block, index) => place(block))`。单项工作要短，每刻可能处理多项。
 只注册后返回，不等待已部署任务跑完。用 `list_js_subscriptions` 查看 `schedules`：
 `scheduled` 只代表排程，检查 `last_success_tick`、`completed`、`total`、`error` 和实际效果。
-脚本内可按键 `ctx.stop(key)`；外部用 `disable_js_deployment` 停整个部署。
+脚本内可按键 `ctx.stop(key)`。外部停止玩家调度用
+`disable_js_deployment(deployment_id="pong-main", target="schedule")`。
+停用或删除时省略 `target` 表示世界持久事件部署；找不到调度时不要切换目标重试。
 
 ## 多玩家
 

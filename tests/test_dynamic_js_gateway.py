@@ -242,10 +242,10 @@ async def test_request_timeout_maps_to_unknown_and_cancels(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_closed_and_negotiation_errors_are_unavailable(tmp_path: Path) -> None:
-    for error in (
-        RequestClosedError(),
-        NegotiationError("UNSUPPORTED_PROTOCOL", "no v2"),
+async def test_disconnect_after_dispatch_differs_from_failed_negotiation(tmp_path: Path) -> None:
+    for error, status in (
+        (RequestClosedError(), DynamicCodeStatus.UNKNOWN),
+        (NegotiationError("UNSUPPORTED_PROTOCOL", "no v2"), DynamicCodeStatus.UNAVAILABLE),
     ):
         bridge = FakeBridge()
 
@@ -259,7 +259,7 @@ async def test_closed_and_negotiation_errors_are_unavailable(tmp_path: Path) -> 
         outcome = await gateway.execute(
             uuid4(), "Admin", code="return 1", mode="function"
         )
-        assert outcome.status is DynamicCodeStatus.UNAVAILABLE
+        assert outcome.status is status
 
 
 @pytest.mark.asyncio
@@ -938,15 +938,19 @@ async def test_deployment_capabilities_use_addon_contract_and_admin_gate(tmp_pat
         "code": "ctx.log(__ev)",
     }
     assert bridge.calls[1][2] == {}
-    assert bridge.calls[2][2] == {"deployment_id": "build_gate", "player": "Admin"}
-    assert bridge.calls[3][2] == {"deployment_id": "build_gate", "player": "Admin"}
+    expected = {"deployment_id": "build_gate", "player": "Admin", "target": "world"}
+    assert bridge.calls[2][2] == bridge.calls[3][2] == expected
+    for action in (gateway.disable_deployment, gateway.delete_deployment):
+        stopped = await action(connection_id, "Admin", deployment_id="build_gate", target="schedule")
+        assert bridge.calls[-1][2] == {**expected, "target": "schedule"}
+        assert stopped.side_effects == "schedule_cleanup"
     assert listed.execution_phase == "persisted"
     assert disabled.side_effects == "deployment_state"
     assert deleted.status is DynamicCodeStatus.EXECUTED
 
     denied = await gateway.list_deployments(connection_id, "Guest")
     assert denied.status is DynamicCodeStatus.REJECTED
-    assert len(bridge.calls) == 4
+    assert len(bridge.calls) == 6
 
 
 @pytest.mark.asyncio

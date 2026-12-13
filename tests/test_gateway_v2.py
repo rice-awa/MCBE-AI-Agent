@@ -906,6 +906,20 @@ async def test_world_gateway_addon_command_channel():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("executor", [CommandExecutor.ADDON, CommandExecutor.SERVER])
+@pytest.mark.parametrize("closed", [True, False])
+async def test_world_gateway_unconfirmed_command_response(executor, closed):
+    failure = RequestClosedError("r") if closed else None
+    client = FakeCommandClient(response=SimpleNamespace(body={}), error=failure)
+    gateway = V2WorldGateway(
+        FakeBridge(result={"result": {"ok": False}}, error=failure),
+        FakeCommandManager(state=SimpleNamespace(command_client=client)),
+    )
+    outcome = await gateway.run_command(uuid4(), "Alice", command="say hi", executor=executor)
+    assert outcome.status is CommandStatus.UNKNOWN
+
+
+@pytest.mark.asyncio
 async def test_world_gateway_native_command_channel():
     cid = uuid4()
 

@@ -2,7 +2,7 @@ import type { CapabilityContext } from "../../sdk";
 import { utf8ByteLength } from "../../../../../mcbe-ws-sdk/addon/scripts/bridge/chunking";
 
 import { checkCode } from "./guards";
-import { assertWorldReady, currentGeneration, isCurrentGeneration } from "./lifecycle";
+import { assertWorldReady, currentGeneration, currentHostEpoch, isCurrentGeneration } from "./lifecycle";
 import { isEvalAvailable } from "./probe";
 import { MAX_CODE_BYTES, buildContext, createLogCollector, type EvalContext } from "./runtime";
 import { UNAVAILABLE_SYSTEM, cancelTimerOwner, createTimerOwner, type SystemLike, type TimerOwner } from "./timers";
@@ -144,6 +144,7 @@ export async function handleEvalSubscribe(
   payload: Record<string, unknown>,
   context: CapabilityContext
 ): Promise<Record<string, unknown>> {
+  const epoch = currentHostEpoch();
   if (!isEvalAvailable()) {
     return {
       ok: false,
@@ -186,7 +187,7 @@ export async function handleEvalSubscribe(
   const lifecycleKey = temporaryRequestId ? temporaryLifecycleKey(owner, temporaryRequestId, version) : undefined;
   if (
     lifecycleKey &&
-    (closedTemporaryRequests.has(lifecycleKey) ||
+    (epoch !== currentHostEpoch() || closedTemporaryRequests.has(lifecycleKey) ||
       closedTemporaryRequests.has(temporaryLifecycleKey(owner, temporaryRequestId as string)))
   ) {
     return {
@@ -339,7 +340,7 @@ export async function handleEvalSubscribe(
 
   if (
     lifecycleKey &&
-    (closedTemporaryRequests.has(lifecycleKey) ||
+    (epoch !== currentHostEpoch() || closedTemporaryRequests.has(lifecycleKey) ||
       closedTemporaryRequests.has(temporaryLifecycleKey(owner, temporaryRequestId as string)))
   ) {
     try {
@@ -415,6 +416,12 @@ export function clearSubscriptionsForOwner(owner: string): number {
     if (removeEntry(entry.registryKey) !== undefined) removed += 1;
   }
   return removed;
+}
+
+export function clearHostSubscriptions(): void {
+  for (const entry of registry.values()) {
+    if (entry.temporaryRequestId) removeEntry(entry.registryKey);
+  }
 }
 
 /** Remove only temporary registrations owned by a specific execution request. */

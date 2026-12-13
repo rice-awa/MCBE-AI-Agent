@@ -107,6 +107,14 @@ export function clearTemporaryTimers(requestId: string, owner?: string): number 
   return removed;
 }
 
+export function clearHostTimers(): void {
+  for (const entry of registry) {
+    if (entry.deployment_id) continue;
+    cancelTimerOwner(entry.timerOwner);
+    registry.delete(entry);
+  }
+}
+
 export function publishTimers(
   player: string, deploymentId: string, requestId: string, turnId: string, timerOwner: TimerOwner
 ) {

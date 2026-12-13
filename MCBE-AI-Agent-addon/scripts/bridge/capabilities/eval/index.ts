@@ -101,28 +101,28 @@ export function registerEvalCapabilities(register: RegisterFn): void {
   );
 
   register("eval_deployment_list", () => listWorldDeployments(), { replace: true });
-  register(
-    "eval_deployment_disable",
-    (_capability, payload) => stopDeployment(payload.player, String(payload.deployment_id ?? ""))
-      ? { ok: true, deployment_id: payload.deployment_id, enabled: false }
-      : setWorldDeploymentEnabled(String(payload.deployment_id ?? ""), false),
-    {
+  for (const action of ["disable", "delete"]) {
+    register(`eval_deployment_${action}`, (_capability, payload) => {
+      const id = String(payload.deployment_id ?? "").trim();
+      if (payload.target === "schedule") {
+        const removed = stopDeployment(payload.player, id);
+        return { ok: true, target: "schedule", deployment_id: id, removed, enabled: false };
+      }
+      if (payload.target !== undefined && payload.target !== "world") {
+        return { ok: false, reason: "INVALID_PARAMS" };
+      }
+      return action === "delete" ? removeWorldDeployment(id) : setWorldDeploymentEnabled(id, false);
+    }, {
       replace: true,
-      validate: (payload) =>
-        typeof payload.deployment_id === "string" && payload.deployment_id.trim() ? null : "deployment_id is required",
-    }
-  );
-  register(
-    "eval_deployment_delete",
-    (_capability, payload) => stopDeployment(payload.player, String(payload.deployment_id ?? ""))
-      ? { ok: true, deployment_id: payload.deployment_id, removed: true }
-      : removeWorldDeployment(String(payload.deployment_id ?? "")),
-    {
-      replace: true,
-      validate: (payload) =>
-        typeof payload.deployment_id === "string" && payload.deployment_id.trim() ? null : "deployment_id is required",
-    }
-  );
+      validate: (payload) => {
+        if (typeof payload.deployment_id !== "string" || !payload.deployment_id.trim()) return "deployment_id is required";
+        if (payload.target === "schedule" && (typeof payload.player !== "string" || !payload.player.trim())) {
+          return "player is required for schedules";
+        }
+        return null;
+      },
+    });
+  }
 
   register("eval_cancel", (_capability, payload) => handleEvalCancel(payload), {
     replace: true,

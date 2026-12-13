@@ -8,6 +8,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from mcbe_ws_sdk import RequestClosedError
 from pydantic_ai.models.function import DeltaToolCall
 from test_agent_minimal import Collector, _model_factory, _settings
 from test_dynamic_js_gateway import FakeBridge, _audit, _gateway
@@ -40,6 +41,7 @@ async def test_reconnect_after_court(tmp_path: Path, lost: bool) -> None:
                 return {"result": {"ok": True, "schedules": [{
                     "owner": "player:Admin", "deployment_id": "ball",
                     "turn_id": calls[1]["turn_id"], "last_success_tick": 25,
+                    "request_id": calls[1]["request_id"], "kind": "every", "status": "running",
                 }]}}
             assert method == "eval_cleanup"
             return {"result": {"ok": True, "removed": 0}}
@@ -133,3 +135,53 @@ async def test_execution_evidence(tmp_path: Path, case: str) -> None:
     else:
         assert audit["queue_ms"] == 2 and audit["execution_ms"] == 5
         assert audit["transport_estimate_ms"] >= 0
+
+
+@pytest.mark.parametrize("failure", ["closed", "invalid", "missing_ok", "bare_failure"])
+async def test_lost_or_malformed_receipt_cannot_repeat_write(
+    tmp_path: Path, failure: str,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    seen: list[str] = []
+
+    async def respond(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "get_world_identity":
+            return {"result": {"ok": True, "world_id": str(uuid4())}}
+        assert method == "eval_execute"
+        calls.append(params)
+        if failure == "closed":
+            raise RequestClosedError()
+        if failure == "bare_failure":
+            return {"result": {"ok": False}}
+        return {"result": None if failure == "invalid" else {}}
+
+    async def stream(messages: Any, info: Any) -> AsyncIterator[Any]:
+        seen.append(str(messages))
+        if len(seen) <= 2:
+            yield {0: DeltaToolCall(
+                name="execute_js", tool_call_id=str(len(seen)),
+                json_args=json.dumps({"code": "return 1", "deployment_id": "ball"}),
+            )}
+        else:
+            yield "需要先核实现场。"
+
+    settings = _settings(tmp_path, dynamic_js={"enabled": True})
+    settings.auth.admins = ["Admin"]
+    bridge: Any = FakeBridge()
+    bridge.handler = respond
+    app = AgentApplication(
+        settings, V2SnapshotGateway(bridge), model_factory=_model_factory(stream),
+        dynamic_code=_gateway(bridge, tmp_path),
+    )
+    sink = Collector()
+    try:
+        app.submit(connection_id=uuid4(), player_name="Admin", conversation_id=None,
+                   text="搭球场", sink=sink)
+        await sink.wait_terminal(1)
+        assert isinstance(sink.terminals()[0], RunCompleted)
+        assert "unknown" in seen[1] and "blocked" in seen[2]
+        assert len(calls) == 1
+        audit = _audit(tmp_path / "dynamic_js_audit.jsonl")[-1]
+        assert audit["status"] == "unknown" and audit["execution_id"] == calls[0]["request_id"]
+    finally:
+        await app.shutdown()

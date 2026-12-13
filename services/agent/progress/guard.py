@@ -16,6 +16,7 @@ from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 
 from services.agent.progress.store import ProgressRun, error, summary
 from services.agent.tools.deps import AgentDeps
+from services.agent.tools.run_workspace import artifact_version, prepare_workspace
 
 _FILES = {"write_file", "edit_file", "create_directory"}
 _WORLD_READ = {
@@ -45,7 +46,7 @@ def _intent(name: str, args: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def _state(result: dict[str, Any]) -> str:
+def _state(result: dict[str, Any], name: str) -> str:
     status = result.get("status")
     if status == "unknown":
         return "unknown"
@@ -53,18 +54,25 @@ def _state(result: dict[str, Any]) -> str:
         return "partial"
     if result.get("ok") is True:
         return "acknowledged"
+    if name == "run_command":
+        if status == "unavailable":
+            return "not_sent"
+        if status == "failed":
+            return "partial" if result.get("success_count") else "failed"
     if status in ("rejected", "denied", "not_executed", "disabled") or (
         result.get("run_status") == "not_started"
         or (result.get("execution_phase") == "not_started" and result.get("side_effects") == "none")
     ):
         return "not_sent"
-    return "partial" if result.get("execution_phase") in ("started", "completed") else "unknown"
+    return "partial" if result.get("execution_phase") in (
+        "running", "started", "completed"
+    ) else "unknown"
 
 
 def _receipt(intent: dict[str, str], result: Any) -> dict[str, str]:
     op = intent.copy()
     if isinstance(result, dict):
-        op["state"] = _state(result)
+        op["state"] = _state(result, op["tool"])
         for field in ("compile_status", "run_status", "execution_phase", "side_effects",
                       "status", "reason", "compile_hash"):
             if field in result and re.fullmatch(r"[\w.-]{1,128}", str(result[field])):
@@ -88,7 +96,7 @@ def _restriction(run: ProgressRun, op: dict[str, str]) -> str:
     ) and op["target"] not in run.reads:
         return "请重读同一路径，核实最新文件后再合并。"
     for old in run.task.operations:
-        if old["state"] == "not_sent":
+        if old["state"] in ("not_sent", "failed"):
             continue
         unresolved = old["state"] in ("unknown", "partial")
         if unresolved and name in _WORLD and old["tool"] in _WORLD:
@@ -117,6 +125,10 @@ async def _observe(run: ProgressRun, result: dict[str, Any]) -> None:
                 isinstance(entry, dict)
                 and entry.get("deployment_id") == op["target"]
                 and entry.get("turn_id") == op["turn_id"]
+                and op.get("execution_id")
+                and entry.get("request_id") == op["execution_id"]
+                and entry.get("status") == "running"
+                and entry.get("kind") == "every"
                 and entry.get("owner") == "player:" + run.scope[1]
                 and type(entry.get("last_success_tick")) is int
                 and not entry.get("error")
@@ -150,18 +162,43 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
                 run.reads.add(summary(str(tool_args.get("path", ""))))
             if name in _WORLD_READ and isinstance(result, dict) and result.get("ok") is True:
                 run.reads.add(name)
-                if name == "list_js_subscriptions" and run.resume and not run.query:
-                    await _observe(run, result)
+                if name == "list_js_subscriptions" and not run.query:
+                    async with run.dispatch_lock:
+                        if not run.restored or run.resume:
+                            await _observe(run, result)
             return result
         async with run.dispatch_lock:
-            return await self._dispatch(run, name, tool_args, ctx, tool)
+            try:
+                return await self._dispatch(run, name, tool_args, ctx, tool)
+            finally:
+                run.workspace_code = None
+                run.execution_id = ""
 
     async def _dispatch(
         self, run: ProgressRun, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDeps],
         tool: ToolsetTool[AgentDeps],
     ) -> Any:
-        intent = _intent(name, tool_args)
+        if name == "run_workspace":
+            if run.blocked or run.query or (run.restored and not run.resume):
+                return error(run.blocked or "未确认续做，本轮只读。")
+            prepared = await prepare_workspace(ctx)
+            if isinstance(prepared, dict):
+                intent = _intent(name, tool_args)
+                intent["turn_id"] = ctx.deps.request_id
+                saved = await run.record(_receipt(intent, prepared))
+                return prepared if saved["ok"] else saved
+            run.workspace_code = prepared
+            # 默认参数是否显式传入不改变产物身份。
+            version = artifact_version(prepared)
+            intent = _intent(name, {
+                "deployment_id": tool_args.get("deployment_id"), "compile_hash": version,
+            })
+            intent["compile_hash"] = version
+        else:
+            intent = _intent(name, tool_args)
         intent["turn_id"] = ctx.deps.request_id
+        if name in ("execute_js", "run_workspace"):
+            run.execution_id = intent["execution_id"] = intent["id"]
         if message := _restriction(run, intent):
             return error(message)
         saved = await run.record(intent)
@@ -170,6 +207,10 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
         notify = ctx.deps.before_world_write if name in _WORLD else None
         if notify:
             await notify(name)
+        inbox = getattr(ctx.deps, "steering", None)
+        if inbox is not None and not await inbox.flush():
+            await run.record({**intent, "state": "not_sent"})
+            return error("无法保存补充指令，已暂停写入。")
         try:
             result = await super().call_tool(name, tool_args, ctx, tool)
         except (ToolFailed, ModelRetry):
@@ -182,9 +223,11 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
             return error("操作可能已生效，回执未能保存；请先只读核实，不要重试。")
         state = receipt["state"]
         if notify:
-            if state in ("partial", "unknown"):
+            if receipt.get("reason") == "BUSINESS_FAILED":
+                await notify("business")
+            elif state in ("partial", "unknown"):
                 await notify(state)
-            elif state == "not_sent":
+            elif state in ("not_sent", "failed"):
                 await notify("failed")
             elif receipt.get("execution_phase") == "registered":
                 await notify("scheduled")

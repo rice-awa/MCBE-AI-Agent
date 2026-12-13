@@ -116,7 +116,6 @@ class AgentApplication:
             Path(settings.storage.conversations_dir) / "progress.sqlite3"
         )
         self._world_ids: dict[UUID, str] = {}
-        self._active_progress: dict[PlayerKey, ProgressRun] = {}
         self._model_factory = model_factory
         self._registry = None if model_factory is not None else ModelRegistry(settings)
         # 启动时解析一次工具集合；未知工具名在这里（监听之前）失败。
@@ -283,8 +282,7 @@ class AgentApplication:
                     >= self._settings.agent.max_pending_per_player
                 ):
                     return SubmitResult.busy()
-                progress = self._active_progress.get(player_key)
-                if progress is not None and not progress.steer(prompt):
+                if steer_inbox.failed:
                     return SubmitResult.rejected("CHECKPOINT_UNAVAILABLE")
                 if not steer_inbox.push(prompt):
                     return SubmitResult.busy()
@@ -427,6 +425,7 @@ class AgentApplication:
                 "writing": "准备修改当前世界。已完成的改动不会随停止自动撤销。",
                 "scheduled": "已登记游戏回调，还需确认它实际运行。",
                 "failed": "脚本返回失败，正在核对执行结果。",
+                "business": "脚本已执行，但业务返回失败，需要核实现场。",
                 "partial": "部分操作可能已生效，需要先核实现场。",
                 "unknown": "尚未收到确切结果，先核实现场再决定是否继续。",
             }
@@ -567,10 +566,10 @@ class AgentApplication:
                     )
 
                 steer_inbox = SteerInbox(
-                    capacity=self._settings.agent.max_pending_per_player
+                    capacity=self._settings.agent.max_pending_per_player,
+                    checkpoint=progress.steer,
                 )
                 self._steer_inboxes[player_key] = steer_inbox
-                self._active_progress[player_key] = progress
                 self._active_responses[player_key] = response_id
 
                 run_deps = AgentDeps(
@@ -623,6 +622,12 @@ class AgentApplication:
                     self._steer_inboxes.pop(player_key, None)
                 if self._active_responses.get(player_key) == response_id:
                     self._active_responses.pop(player_key, None)
+
+                if not await steer_inbox.flush():
+                    discard_steer = True
+                    outcome = RunOutcome.failed(
+                        "CHECKPOINT_UNAVAILABLE", "补充指令保存失败，已暂停写入，请重新发送补充要求。"
+                    )
 
                 # 失败/超时/使用量超限：立即记录失败终态，部分输出进入审计。
                 if not outcome.success:
@@ -822,8 +827,8 @@ class AgentApplication:
                     ),
                 )
         finally:
-            if self._active_progress.get(player_key) is progress:
-                self._active_progress.pop(player_key, None)
+            if self._steer_inboxes.get(player_key) is steer_inbox:
+                self._steer_inboxes.pop(player_key, None)
             if (
                 self._workspace is not None
                 and run_deps is not None
@@ -853,6 +858,8 @@ class AgentApplication:
                 )
             if progress is not None:
                 try:
+                    if steer_inbox is not None and not await steer_inbox.flush():
+                        discard_steer = True
                     note = await progress.finish(success=succeeded)
                     if note and not self._is_stale(player_key, generation):
                         await self._emit(sink, Notice(
@@ -870,8 +877,6 @@ class AgentApplication:
                 )
             self._pending[player_key] = max(0, self._pending.get(player_key, 1) - 1)
             if steer_inbox is not None:
-                if self._steer_inboxes.get(player_key) is steer_inbox:
-                    self._steer_inboxes.pop(player_key, None)
                 if self._active_responses.get(player_key) == response_id:
                     self._active_responses.pop(player_key, None)
                 leftover = steer_inbox.drain()
@@ -1153,11 +1158,9 @@ class AgentApplication:
         player_key: PlayerKey = (connection_id, player)
         async with self._session_lock_for(player_key):
             existing = self._active.get(player_key)
-            if existing and await asyncio.to_thread(
-                self._store.conversation_exists, player, existing
-            ):
-                return existing
             if existing:
+                if await asyncio.to_thread(self._store.conversation_exists, player, existing):
+                    return existing
                 info = await asyncio.to_thread(
                     self._store.create_conversation, player, existing
                 )
@@ -1271,9 +1274,7 @@ class AgentApplication:
 
             if action == "history":
                 requested = (conversation_id or "").strip()
-                conversation = requested or self.active_conversation(
-                    connection_id, player
-                )
+                conversation = requested or self.active_conversation(connection_id, player) or ""
                 if not conversation:
                     return SessionResult(
                         ok=True,

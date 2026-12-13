@@ -16,11 +16,18 @@ from services.agent.reminders import Reminder
 
 _ERRORS = (sqlite3.Error, OSError, ValueError, TypeError)
 _UNAVAILABLE = "无法保存任务检查点，已暂停写入。"
-_RESUME = re.compile(r"继续|接着|续做|接上|完成刚才|恢复任务|接续|\b(?:continue|resume)\b", re.I)
+_RESUME = re.compile(
+    r"^(?:(?:好[的啊]?|现在|请|麻烦|帮我|你|我们|可以|那就|那)[，,、\s]*)*"
+    r"(?:继续|接着|续做|接上|完成刚才|恢复任务|接续|(?:please\s+)?(?:continue|resume)\b)",
+    re.I,
+)
 _QUERY = re.compile(
-    r"做到哪|进度如何|查进度|进展如何|状态如何|怎么样了|完成了[吗没]|别继续|不要继续|不继续|先别|暂停|"
+    r"做到哪|进度如何|查进度|进展如何|状态如何|怎么样了|完成了[吗没]|先别|暂停|"
+    r"(?:不|别|勿|禁止|无需|停止)[^，,。！？!?]{0,8}(?:继续|接着|续做|恢复|施工|写入|修改|执行)|"
+    r"(?:继续|接着|续做|恢复任务).*(?:[吗么？?]|还剩|能否|是否|如何|进度|状态)|"
     r"停下|只[问看读]|可以继续吗|能继续吗|^(?:你好|在吗|嗨|谢谢|hi|hello|thanks)[！!。？，? ]*$|"
-    r"\b(?:status|progress|stop|pause)\b", re.I,
+    r"\b(?:status|progress|stop|pause|don't|do not|not|never)\b.*\b(?:continue|resume)\b|"
+    r"\b(?:status|progress|stop|pause)\b|(?:continue|resume).*[?？]", re.I,
 )
 _SENSITIVE = re.compile(
     r"密码|密钥|凭据|口令|#登录|token\b|password|secret|api[_-]?key|bearer\s|sk-[\w-]+|"
@@ -82,10 +89,12 @@ class ProgressStore:
         self, *, world_id: str | None, player_name: str, conversation_id: str,
         is_admin: bool, prompt: str,
     ) -> ProgressRun:
+        text = prompt.strip()
+        query = bool(_QUERY.search(text))
         run = ProgressRun(
             self, (world_id or "", player_name, conversation_id),
-            Task(summary(prompt, 512), is_admin), bool(_QUERY.search(prompt.strip())),
-            bool(_RESUME.search(prompt)),
+            Task(summary(prompt, 512), is_admin), query,
+            not query and bool(_RESUME.match(text)),
         )
         if not all(run.scope):
             run.blocked = "当前世界或会话身份不明，不能恢复或写入。"
@@ -110,6 +119,9 @@ class ProgressRun:
     touched: bool = False
     reads: set[str] = field(default_factory=set)
     dispatch_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # 单个写调用的宿主绑定信息，仅在 dispatch_lock 内使用，不由模型传参。
+    execution_id: str = ""
+    workspace_code: str | None = field(default=None, repr=False)
 
     def claim(self) -> None:
         with self.store.transaction() as db:
@@ -244,7 +256,12 @@ class ProgressRun:
             return self.blocked
         task = self.task
         unresolved = task.pending()
-        if success and not unresolved and all(s["status"] == "done" for s in task.steps):
+        if task.steps:
+            complete = all(s["status"] == "done" for s in task.steps)
+        else:
+            # 无需计划的普通单次操作照常收尾；注册回执本身不能证明游戏已运行。
+            complete = not any(op.get("execution_phase") == "registered" for op in task.operations)
+        if success and not unresolved and complete:
             await asyncio.to_thread(self._change, lambda _: {"ok": True}, close=True)
             return self.blocked or None
         if success:

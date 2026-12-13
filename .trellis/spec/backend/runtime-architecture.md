@@ -190,9 +190,11 @@ Addon 的 `MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/scheduler.ts` �
   违反：无界注册会把 tick 预算拖垮。
 - `schedules` 中的 `scheduled` 只表示已排程；`last_success_tick` / `completed` / `total` /
   `error` 才是运行证据，宿主与模型都必须把注册回执与效果验证分开。
-- 未传 `deployment_id` 的临时作业由 `clearTemporaryTimers` 在本轮结束时清理；传了
+- 未传 `deployment_id` 的临时作业在本轮结束时清理。当前 `host.events` 关闭或重绑时，
+  Addon 也会取消临时作业与临时订阅，拒绝旧连接尚未完成的临时注册。传了
   `deployment_id` 的正式部署经 `publishTimers` 登记，请求结束后继续运行，
-  `disable_js_deployment` 停整个部署。`publishTimers` 在有新排程时先 `stopDeployment` 同玩家
+  `disable_js_deployment` 和 `delete_js_deployment` 必须指定 `target="schedule"` 才操作玩家调度。
+  缺省的 `world` 仅操作世界持久事件部署；重试不得切换目标。`publishTimers` 在有新排程时先 `stopDeployment` 同玩家
   同 ID 的旧登记，因此"新版本就绪再替换、失败保留旧版"成立；没有排程的版本不触发替换。
   工作区导出包用原生 `system` 实现同一套语义，不依赖宿主注入。
 

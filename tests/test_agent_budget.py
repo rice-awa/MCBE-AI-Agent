@@ -6,13 +6,13 @@
 * ``RunBudget.before_model_request`` 的轮内压缩分支（超阈值才压缩、关闭时不压）；
 * ``maintain_lease`` 在整轮运行期间后台续租，退出后停止。
 
-另有一条长轮次测试证明「持续有进展时不会撞空闲超时」。真实墙钟上的
-180 秒 / 3600 秒行为**未**由这些测试模拟，见各测试 docstring。
+设置 MCBE_LONG_REPLAY=1 可用默认预算实际跨过 180 秒旧时限。
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -443,20 +443,19 @@ async def test_maintain_lease_renews_in_background_and_stops_after_exit() -> Non
 
 @pytest.mark.asyncio
 async def test_continuous_progress_survives_idle_timeout(tmp_path: Path) -> None:
-    """每 ~50ms 一个事件、持续约 0.5s，idle_timeout=0.2 且 run_timeout=None 时仍成功。
-
-    本测试只证明「有进展时空闲计时被顺延」；真实 180 秒 / 3600 秒墙钟行为、
-    以及真实 provider 的增量节奏**未**由本测试模拟。
-    """
+    """快速模式验证空闲续期；长时模式使用缺省配置，每 18.1 秒输出一个增量。"""
+    long_run = os.environ.get("MCBE_LONG_REPLAY") == "1"
 
     async def stream(
         messages: list[ModelMessage], info: AgentInfo
     ) -> AsyncIterator[str]:
         for index in range(10):
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(18.1 if long_run else 0.05)
             yield f"片段{index}"
 
-    settings = _settings(tmp_path, run_timeout=None, idle_timeout=0.2)
+    settings = _settings(tmp_path) if long_run else _settings(
+        tmp_path, run_timeout=None, idle_timeout=0.2
+    )
     app = AgentApplication(
         settings,
         _Snapshots(),
@@ -474,10 +473,10 @@ async def test_continuous_progress_survives_idle_timeout(tmp_path: Path) -> None
             text="慢慢说",
             sink=collector,
         )
-        terminal = await collector.wait_terminal()
+        terminal = await collector.wait_terminal(timeout=210 if long_run else 10)
         elapsed = time.monotonic() - started
         assert isinstance(terminal, RunCompleted)
         assert "片段9" in terminal.text
-        assert elapsed >= 0.4
+        assert elapsed >= (180 if long_run else 0.4)
     finally:
         await app.shutdown()

@@ -96,16 +96,17 @@
 | 并发修订 / 迟到回执 | 不在回放 | 同上的 `gather` 双更新与 `record` 迟到断言 |
 | 审计关闭 | 隐含覆盖 | 回放用默认配置（未开本地审计）；`ProgressStore` 不依赖审计开关 |
 
+## 审查修复后的补充验证
+
+- 默认预算离线长时运行：`MCBE_LONG_REPLAY=1 .venv/bin/python -m pytest -q tests/test_agent_budget.py::test_continuous_progress_survives_idle_timeout --durations=1`，10 次模型增量、用时 181.37 秒，终态为 `RunCompleted`。这是单独的时长实验，不计入上表的断线回放。
+- `tests/test_long_run_acceptance.py`：中途将 11 分改为 5 分，下一次压缩后仍按 5 分验证；后台保存失败不下发世界写入。四类执行结果分别核对工具、审计和面向玩家的 Notice。
+- `tests/test_progress.py` 和 `tests/test_workspace_execution.py`：续做时只接受对应 execution_id 的运行中周期任务成功 tick；无效回执不可重放，明确未发送可修正，变更后的产物允许按原部署 ID 更新。未知或部分生效且无法核实的写入保持阻塞。
+
 ## 尚无证据
 
 以下一律标记为**未验证**，不能从离线回放推出：
 
-- **时长维度**：没有任何测试让一轮真正跨过 180 秒或 3600 秒。`test_run_timeout_emits_timeout_failure`
-  只用 0.05 秒验证 `TIMEOUT` / `IDLE_TIMEOUT` / `REQUEST_TIMEOUT` 三种归因可区分，
-  `test_inherited_timeout_and_small_window` 只验证显式旧值与 provider 覆盖的取值，
-  `test_continuous_progress_survives_idle_timeout` 用 0.5 秒 / 0.2 秒空闲预算证明「有进展时
-  空闲计时被顺延」。默认预算不再在 180 秒处截断，由「默认 3600 秒 + 逐事件顺延」共同证明，
-  不是真实 180 秒运行的实测。
+- **时长维度**：未实跑至 3600 秒整轮上限，超时归因使用短时限验证。
 - **请求 / 工具上限耗尽**：已有行为测试（`tests/test_agent_budget.py`，上限 1～2 次），
   归因、玩家文案、审计 `limit` 与不写历史都被断言；真实 300 / 1000 次上限与真实 provider
   下的表现仍未验证。
@@ -126,4 +127,4 @@
 .venv/bin/python -m pytest tests/test_long_run_replay.py -q -rA --durations=10
 ```
 
-6 项通过，约 0.6 秒。它是离线控制流回放，不访问真实模型、世界或外网。
+这是离线控制流回放，不访问真实模型、世界或外网。

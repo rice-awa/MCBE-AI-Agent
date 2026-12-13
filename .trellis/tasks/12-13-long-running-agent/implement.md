@@ -19,19 +19,19 @@
 ## 3. 放宽长程预算（R1）
 
 - [x] 对齐配置模型、示例、初始化、实际调用与升级说明。用离线模型和可控时钟验证持续进展超过 180 秒、显式短超时、请求和工具上限、重复失败提示与停止。
-  证据：`tests/test_cli_config_validation.py` 断言 `info` 打印 `整轮=3600s / 空闲=300s / 请求=300 / 工具=1000`；`tests/test_agent_minimal.py::test_inherited_timeout_and_small_window` 断言显式旧值与 provider 覆盖；`tests/test_agent_budget.py` 的上限耗尽两条与 `test_continuous_progress_survives_idle_timeout`；`test_repeated_failure_and_budget_warning_are_request_only`；`tests/test_stop_command.py`。180 秒墙钟未实跑，见回放文档「尚无证据」。
+  证据：`tests/test_cli_config_validation.py` 断言 `info` 打印 `整轮=3600s / 空闲=300s / 请求=300 / 工具=1000`；`tests/test_agent_minimal.py::test_inherited_timeout_and_small_window` 断言显式旧值与 provider 覆盖；`tests/test_agent_budget.py` 的上限耗尽两条与 `test_continuous_progress_survives_idle_timeout`；`test_repeated_failure_and_budget_warning_are_request_only`；`tests/test_stop_command.py`。默认预算离线长时回放 181.37 秒后成功，见回放文档。
 - [x] 接入轮内压缩、预算提醒和租约续期。压缩失败或超限后仍能保存进度、释放写锁，旧请求不能释放新租约。
   证据：`tests/test_agent_budget.py::test_before_model_request_compacts_over_threshold_only`、`::test_before_model_request_does_not_compact_when_disabled`、`::test_maintain_lease_renews_in_background_and_stops_after_exit`；`tests/test_compaction.py::test_summary_failure_is_failed_without_fallback`、`::test_mid_turn_compaction_protects_unresolved_and_latest_pair`；`tests/test_workspace_lock.py::test_expired_same_name_lease_cannot_release_new_generation`。
 
 ## 4. 复用 SAPI 调度（R4）
 
 - [x] 扩展 TimerOwner、运行目标、导出适配及两个 Skill。用模拟 tick 验证周期、一次延迟、分批作业、错误清理、同键替换、取消和重载；检查长期任务与临时回调分离。
-  证据：`MCBE-AI-Agent-addon` 的 vitest 210 项通过（周期、一次延迟、分批、错误清理、同键替换、取消与重载），本批次未改 Addon 代码。
+  证据：Addon Vitest 214 项通过，覆盖周期、一次延迟、分批、错误清理、同键替换、取消、重载、断线、重绑与同名部署隔离。
 
 ## 5. 集成验收
 
 - [x] 在仓库根目录执行 `pytest`，对改动模块执行已配置的 Ruff 和 mypy 检查。Addon 目录分别执行 `pnpm protocol:check`、`pnpm test`、`pnpm build`。默认测试不访问真实模型或外网。
-  证据：`pytest -q` → 772 passed；`ruff check services tests` → 干净；`mypy --explicit-package-bases --follow-imports=silent` 仅剩 `origin/dev` 既有 7 条。Addon：`protocol:check` + `test`（210）+ `build` 通过。默认测试不访问真实模型或外网。
+  证据：审查修复后 `pytest -q` → 796 passed；`ruff check services tests` 和本轮修复涉及的 Python 源码 mypy 检查通过。Addon：`protocol:check`、`test`（214）和 `build` 通过。默认测试不访问真实模型或外网。
 - [x] 回放第 24 号会话的脱敏场景，比较耗时、模型请求与工具次数、玩家可见消息、检查点和重复写入次数。
   证据：[research/session-24-replay.md](research/session-24-replay.md)。
 - [ ] 独立测试世界实机执行 PRD 末项，记录客户端、Addon、SAPI 版本和世界结果。尚未实测，不能用模拟 tick 代替。
