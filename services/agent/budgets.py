@@ -15,6 +15,7 @@ from pydantic_ai.models import ModelRequestContext
 
 from config.settings import AgentConfig
 from services.agent.compaction import compact_request, resolve_threshold
+from services.agent.tool_feedback import result_failed
 from services.agent.tools.deps import AgentDeps
 
 
@@ -47,9 +48,7 @@ def _failure(part: ToolReturnPart | RetryPromptPart) -> str | None:
     if not isinstance(data, dict):
         return None
     status = data.get("status")
-    if data.get("ok") is False or data.get("error") or status in (
-        "failed", "error", "unknown", "denied", "not_executed", "timeout", "unavailable"
-    ):
+    if result_failed(data):
         return str(data.get("code") or data.get("error") or data.get("message") or status)
     return None
 

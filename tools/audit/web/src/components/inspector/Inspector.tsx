@@ -48,6 +48,13 @@ const CHANNEL_LABEL: Record<ToolChannel, string> = {
   mcp: "MCP",
 };
 
+const STAGE_LABEL: Record<string, string> = {
+  announce: "调用提示", dispatch: "等待调度", lock_wait: "等待写锁",
+  intent: "记录意图", command_setup: "命令准备", gateway: "网关调用",
+  preflight: "脚本预检", tool_return: "工具处理", receipt: "记录回执",
+  notify: "状态通知", finish: "返回处理",
+};
+
 const STEP_STATUS_LABEL: Record<StepStatus, string> = {
   ok: "成功",
   error: "失败",
@@ -134,6 +141,21 @@ function durationCell(step: TrajectoryStep) {
   return <Duration ms={ms} />;
 }
 
+function CommandTimings({ stages }: { stages: Record<string, number> }) {
+  const total = Object.values(stages).reduce((sum, ms) => sum + ms, 0);
+  return (
+    <Section title="命令耗时">
+      {Object.entries(stages).map(([key, ms]) => (
+        <div key={key} className="audit-insp-timing">
+          <span>{STAGE_LABEL[key] ?? key}</span>
+          <div aria-hidden="true"><i style={{ width: total ? `${100 * ms / total}%` : "0" }} /></div>
+          <Duration ms={ms} />
+        </div>
+      ))}
+    </Section>
+  );
+}
+
 function Overview({
   step,
   turn,
@@ -186,7 +208,7 @@ function Overview({
               label="状态"
               tone={status === "error" ? "error" : status === "running" ? "running" : "ok"}
             >
-              {STEP_STATUS_LABEL[status]}
+              {step.business_status === "unknown" ? "结果未知" : STEP_STATUS_LABEL[status]}
             </Row>
             <Row label="开始">{fmtClock(step.t0, true)}</Row>
             <Row label="结束">{endCell(step)}</Row>
@@ -290,6 +312,9 @@ function Overview({
     return (
       <>
         {body}
+        {step.timings_ms && step.tool === "run_command" && (
+          <CommandTimings stages={step.timings_ms} />
+        )}
         <Section title="参数">
           <JsonBlock value={step.args ?? {}} maxHeight={PREVIEW_MAX_HEIGHT} />
         </Section>

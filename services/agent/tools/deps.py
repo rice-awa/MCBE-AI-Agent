@@ -19,6 +19,7 @@ from services.agent.contracts import (
     WikiGateway,
     WorldGateway,
 )
+from services.agent.tool_feedback import ToolTiming
 from services.agent.workspace_lock import WorkspaceLock
 
 if TYPE_CHECKING:
@@ -64,6 +65,8 @@ class AgentDeps:
     skills: Mapping[str, str] = field(default_factory=dict)
     progress: ProgressRun | None = None
     notify_execution: Callable[[str], Awaitable[None]] | None = None
+
+    tool_timings: dict[str, ToolTiming] = field(default_factory=dict)
 
     def take_reminder(self) -> str | None:
         """取走本轮的提醒文本：第一次调用返回内容，之后一律 ``None``。"""

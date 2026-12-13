@@ -53,12 +53,16 @@ function withExtras(): TrajectoryTurn[] {
     kind: "tool",
     status: "error",
     t0: B + 1.472,
-    t1: B + 1.6,
+    t1: B + 4.6,
     tool: "run_command",
     channel: "addon",
     call_id: "call_00_addon00000000001",
     args: { command: "summon minecraft:cow ~ ~ ~" },
-    result: { status: "error", message: "脚本通道超时（3s）" },
+    result: { ok: false, status: "unknown", message: "脚本通道超时（3s）" },
+    call_outcome: "success",
+    business_status: "unknown",
+    timings_ms: { announce: 9, dispatch: 2, lock_wait: 10, intent: 55, command_setup: 1,
+      gateway: 3000, tool_return: 1, receipt: 40, notify: 9, finish: 1 },
   };
 
   first.steps = [

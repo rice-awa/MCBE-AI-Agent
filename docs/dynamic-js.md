@@ -10,11 +10,13 @@
 
 | 想做什么 | 需要开启的配置 | 依赖 |
 | --- | --- | --- |
-| 运行一次脚本、订阅事件或保存世界规则 | `agent.dynamic_js.enabled` | 无 |
+| 运行一次脚本、订阅事件或保存世界规则 | `agent.dynamic_js.enabled` | 首次自动安装检查器需要 Node.js 和 npm |
 | 读写工作区里的项目文件 | `agent.workspace.enabled` | 要在游戏中运行工作区代码（`run_workspace`），还需开启动态 JS |
 | 将工作区导出为 Addon 或源码工程 | `agent.workspace.export.enabled` | 必须同时开启工作区，否则服务无法启动 |
 
 脚本拥有行为包权限，没有独立沙箱。先备份世界，并按[快速开始](../README.md#快速开始)安装同版本的服务和 Addon，开启 Beta API。当前行为包的 [manifest](../MCBE-AI-Agent-addon/behavior_packs/MCBE-AI-Agent/manifest.json) 已声明 `script_eval`。
+
+**静态检查自动准备。** 启用需要检查的脚本工具后，`python cli.py serve` 会先验证本地检查器，缺失或损坏时按锁文件自动安装，优先使用 npm 缓存。之后复用本地副本；`python cli.py info` 只查看状态。安装失败时普通聊天仍可用，未通过检查的脚本不会下发。离线部署可从同平台准备机复制 `services/agent/preflight/node_modules`，或用已有缓存运行 `python services/agent/preflight/prepare.py --offline`。
 
 ### 本地开发：快速体验全部三项功能
 

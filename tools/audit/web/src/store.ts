@@ -253,9 +253,9 @@ function applyStepEvent(turn: TrajectoryTurn, payload: StepEventPayload, event: 
   const id = `${turn.request_id}:tool:${payload.call_id}`;
   const existing = turn.steps.find((s) => s.id === id);
   const finished = event === "step.tool_finished";
-  // `outcome` 只说明工具函数有没有抛异常：业务失败（`ok: false`）也算 success。
+  // 旧事件可能将业务失败标成 success，仍须读取回执。
   const ok = resultOk(payload.result);
-  const status = ok === null ? (payload.outcome === "failed" ? "error" : "ok") : ok ? "ok" : "error";
+  const status = payload.outcome === "failed" || ok === false ? "error" : "ok";
   const step: TrajectoryStep = {
     id,
     n: 0,
@@ -267,6 +267,9 @@ function applyStepEvent(turn: TrajectoryTurn, payload: StepEventPayload, event: 
     tool: payload.tool ?? existing?.tool ?? null,
     channel: payload.channel ?? existing?.channel ?? null,
     call_id: payload.call_id,
+    call_outcome: payload.call_outcome,
+    business_status: payload.business_status,
+    timings_ms: payload.timings_ms,
     args: payload.args ?? existing?.args,
     result: payload.result ?? existing?.result,
   };
@@ -334,7 +337,7 @@ function applySpan(turn: TrajectoryTurn, span: SpanDelta): TrajectoryTurn {
   const next: TrajectoryStep = {
     ...step,
     span_id: step.span_id ?? span.span_id,
-    t1: span.end_ns / 1e9,
+    t1: step.timings_ms ? step.t1 : span.end_ns / 1e9,
     // `execute_tool` span 的状态是 UNSET（工具不抛异常），不能把已判定的失败改回成功。
     status: step.status === "error" || span.status === "ERROR" ? "error" : "ok",
   };

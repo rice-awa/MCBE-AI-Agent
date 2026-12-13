@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -57,14 +56,16 @@ from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.workspaces import WorkspaceBackend
 from pydantic_ai_harness.system_reminders import SystemReminders
 
+from config.logging import get_logger
 from config.settings import Settings
 from services.agent.budgets import RunBudget, maintain_lease
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
 from services.agent.reminders import ScriptFaultPart, strip_reminder_parts
 from services.agent.steering import SteeringCapability
+from services.agent.tool_feedback import ToolTiming, result_failed
 from services.agent.tools import AgentDeps, ToolManager
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: 步骤级审计回调：``(event_type, payload)``，同步、不 await、不抛异常。
 AuditStepSink = Callable[[str, Mapping[str, Any]], None]
@@ -283,6 +284,8 @@ def _tool_channel(name: str, args: object) -> str | None:
         executor = args.get("executor")
         if isinstance(executor, str) and executor in ("server", "addon"):
             return executor
+    if name == "run_command":
+        return "server"
     if name in _HTTP_TOOL_NAMES:
         return "http"
     if name in _ADDON_TOOL_NAMES:
@@ -337,7 +340,7 @@ def _audit_emit(
     try:
         audit(event_type, payload)
     except Exception:  # noqa: BLE001 - 审计不能让 Agent 轮次失败
-        logger.debug("audit_step_event_failed type=%s", event_type, exc_info=True)
+        logger.debug("audit_step_event_failed", event_type=event_type, exc_info=True)
 
 
 def _audit_args(part: object) -> Any:
@@ -431,7 +434,6 @@ async def run_agent(
     think_index = 0
     current_think_index: int | None = None
     think_started_at: dict[int, float] = {}
-    tool_started_at: dict[str, float] = {}
 
     def _close_think(*, interrupted: bool) -> None:
         """结束当前思考块的 block 级时钟。
@@ -573,9 +575,10 @@ async def run_agent(
                     tool_name = getattr(part, "tool_name", "")
                     call_id = getattr(part, "tool_call_id", "") or ""
                     args = _audit_args(part)
-                    started = time.time()
+                    timing = ToolTiming()
+                    started = timing.wall_start
                     if call_id:
-                        tool_started_at[call_id] = started
+                        deps.tool_timings[call_id] = timing
                     text_buffer.flush()
                     _audit_emit(
                         audit,
@@ -599,16 +602,29 @@ async def run_agent(
                             detail=_tool_args_detail(part),
                         ),
                     )
+                    timing.mark("announce")
                 elif isinstance(event, FunctionToolResultEvent):
                     part = getattr(event, "part", None)
-                    # RetryPromptPart 没有 outcome：审计按失败记，游戏内呈现保持
-                    # 既有语义（缺省视为 success）。
                     raw_outcome = getattr(part, "outcome", None)
-                    outcome = raw_outcome or "success"
+                    result = _audit_result(part)
+                    success = raw_outcome == "success" and not result_failed(result)
                     tool_name = getattr(part, "tool_name", "")
                     call_id = getattr(part, "tool_call_id", "") or ""
                     finished = time.time()
-                    started = tool_started_at.pop(call_id, finished)
+                    measured = deps.tool_timings.pop(call_id, None)
+                    started = measured.wall_start if measured else finished
+                    if measured:
+                        measured.mark("finish")
+                    stages = measured.stages if measured else {}
+                    duration = sum(stages.values())
+                    status = result.get("status") if isinstance(result, dict) else None
+                    if tool_name == "run_command" and (duration >= 1000 or status == "unknown"):
+                        logger.warning(
+                            "agent_tool_timing", response_id=response_id, call_id=call_id,
+                            tool=tool_name, connection_id=str(deps.connection_id),
+                            duration_ms=round(duration, 2),
+                            timings_ms={k: round(v, 2) for k, v in stages.items()},
+                        )
                     text_buffer.flush()
                     _audit_emit(
                         audit,
@@ -616,11 +632,14 @@ async def run_agent(
                         {
                             "tool": tool_name,
                             "call_id": call_id or None,
-                            "outcome": "success" if raw_outcome == "success" else "failed",
-                            "duration_ms": max(0.0, (finished - started) * 1_000),
+                            "outcome": "success" if success else "failed",
+                            "call_outcome": raw_outcome or "failed",
+                            "business_status": status if isinstance(status, str) else None,
+                            "duration_ms": duration,
+                            "timings_ms": stages,
                             "t0": started,
                             "t1": finished,
-                            "result": _audit_result(part),
+                            "result": result,
                         },
                     )
                     await _emit(
@@ -630,7 +649,8 @@ async def run_agent(
                             conversation_id=conversation_id,
                             response_id=response_id,
                             tool_name=tool_name,
-                            state="completed" if outcome == "success" else "failed",
+                            state="completed" if success else "failed",
+                            detail="结果未知，操作可能已生效" if status == "unknown" else None,
                         ),
                     )
                 elif isinstance(event, EnqueuedMessagesEvent):

@@ -444,6 +444,23 @@ def test_http_waits_for_model_span_without_becoming_mcp() -> None:
         assert final["parent_span_id"] == "model"
 
 
+def test_command_timing_covers_full_call_even_with_shorter_span() -> None:
+    spans = [_span(
+        "t", name="execute_tool run_command", operation="execute_tool", start=2, end=7,
+        attributes={"gen_ai.tool.call.id": "cmd", "gen_ai.tool.name": "run_command"},
+    )]
+    stages = {"intent": 1000, "gateway": 5000, "receipt": 3000}
+    events = [_event(1, "step.tool_finished", {
+        "tool": "run_command", "call_id": "cmd", "t0": 1, "t1": 10, "outcome": "failed",
+        "business_status": "unknown", "call_outcome": "success", "timings_ms": stages,
+        "result": {"__truncated__": True},
+    })]
+    tool, = _by_kind(build_trajectory(_request(), spans, None, events), "tool")
+    assert (tool["t0"], tool["t1"]) == (1, 10)
+    assert tool["timings_ms"] == stages and tool["business_status"] == "unknown"
+    assert tool["status"] == "error" and tool["call_outcome"] == "success"
+
+
 def test_tool_replay_recovers_missing_spans_and_interrupted_calls() -> None:
     events = [
         _event(1, "step.tool_started", {"tool": "execute_js", "call_id": "a", "t0": 1}),

@@ -27,8 +27,14 @@ export interface TokenUsage {
   reasoning: number;
 }
 
+interface ToolFeedback {
+  call_outcome?: string | null;
+  business_status?: string | null;
+  timings_ms?: Record<string, number> | null;
+}
+
 /** 轨迹上的一步。字段全部可选地按 kind 出现，界面不要假设某 kind 一定有某字段。 */
-export interface TrajectoryStep {
+export interface TrajectoryStep extends ToolFeedback {
   /** 会话内稳定唯一：`${request_id}:${kind}:${key}`。SSE 增量按它合并。 */
   id: string;
   /** 会话内连续序号，从 1 起。 */
@@ -237,7 +243,7 @@ export interface StepTextDelta {
  * `step.think_finished` / `step.error` 的 payload。
  * 时间戳由后端给（epoch 秒），前端不猜时间。
  */
-export interface StepEventPayload {
+export interface StepEventPayload extends ToolFeedback {
   /** step.script_feedback：同时刷新发布轮次。 */
   origin_request_id?: string;
   /** step.steered：系统提醒也会入队，只有玩家补充才有正文。 */

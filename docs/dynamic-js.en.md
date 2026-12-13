@@ -10,9 +10,11 @@ Tell the assistant what should trigger a rule, what should happen, and who it sh
 
 | Goal | Flag to enable | Requirements |
 | --- | --- | --- |
-| Run a script, subscribe to events, or save a world rule | `agent.dynamic_js.enabled` | None |
+| Run a script, subscribe to events, or save a world rule | `agent.dynamic_js.enabled` | Node.js and npm for the first automatic install |
 | Read and edit project files in the workspace | `agent.workspace.enabled` | Running workspace code in-game (`run_workspace`) also requires Dynamic JS |
 | Export the workspace as an Addon or a source project | `agent.workspace.export.enabled` | Workspace access must also be enabled or the service won't start |
+
+When script tools need static checks, `python cli.py serve` verifies the local checker and installs missing or damaged dependencies from the lockfile, preferring the npm cache. `python cli.py info` reports readiness without installing. If setup fails, chat stays available and unchecked scripts are blocked. For offline deployments, copy `services/agent/preflight/node_modules` from a prepared machine on the same platform or run `python services/agent/preflight/prepare.py --offline` with a populated npm cache.
 
 Scripts run with the permissions of the behavior pack, without a separate sandbox. Back up your world, follow the [quick start](../README_EN.md#quick-start) with a matching service and Addon, and turn on Beta APIs. The [behavior pack manifest](../MCBE-AI-Agent-addon/behavior_packs/MCBE-AI-Agent/manifest.json) declares `script_eval`.
 

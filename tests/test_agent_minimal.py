@@ -317,6 +317,7 @@ async def test_tool_failure_is_reported_not_fabricated(tmp_path: Path) -> None:
     await collector.wait_terminal(1)
 
     assert tool_results[0]["status"] == "unavailable"
+    assert [e.state for e in collector.events if isinstance(e, ToolStatus)] == ["started", "failed"]
     completed = collector.terminals()[0]
     assert isinstance(completed, RunCompleted)
     assert completed.text == "我无法读取你当前的位置。"

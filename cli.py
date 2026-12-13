@@ -7,6 +7,7 @@ import os
 import secrets
 import shutil
 import signal
+import subprocess
 import threading
 import webbrowser
 from contextlib import suppress
@@ -26,6 +27,7 @@ from services.agent.contracts import (
 )
 from services.agent.dynamic_js.guards import GuardRulesError
 from services.agent.mcp import McpRuntime, McpToolNameConflict, start_mcp
+from services.agent.preflight import prepare
 from services.agent.prompts import PromptConfigurationError
 from services.agent.skills import (
     SkillConfigurationError,
@@ -262,6 +264,37 @@ def _echo_dynamic_js_warning(settings: Settings) -> None:
     )
 
 
+def _script_checker(tools: ToolManager, *, auto_install: bool) -> None:
+    entries = {"execute_js", "subscribe_js", "put_js_deployment", "run_workspace"}
+    if not any(spec.name in entries for spec in tools.enabled):
+        return
+    if prepare.is_ready():
+        click.echo("脚本静态检查：已就绪（本地）")
+        return
+    if not auto_install:
+        click.echo("脚本静态检查：未就绪，serve 启动时将自动安装。")
+        return
+
+    click.echo("正在安装并验证本地脚本静态检查器（优先使用 npm 缓存）…")
+    try:
+        prepare.install()
+    except (OSError, subprocess.SubprocessError) as exc:
+        if isinstance(exc, subprocess.TimeoutExpired):
+            cause = "安装或验证超时"
+        elif isinstance(exc, subprocess.CalledProcessError):
+            cause = f"安装或验证失败，退出码 {exc.returncode}"
+        elif isinstance(exc, FileNotFoundError):
+            cause = "缺少 Node.js、npm 或检查器文件"
+        else:
+            cause = "无法读写本地检查器"
+        click.echo(
+            f"⚠️ 脚本静态检查不可用：{cause}。未经检查的脚本不会下发，普通聊天不受影响。"
+            f"{prepare.RECOVERY}", err=True,
+        )
+        return
+    click.echo("脚本静态检查：本地安装并验证成功。")
+
+
 def _collect_mcp_runtime(settings: Settings) -> McpRuntime:
     """``info`` 用的一次性探测；关闭时零网络（``start_mcp`` 直接返回 disabled）。"""
 
@@ -399,6 +432,8 @@ def serve(
     if audit:
         audit_server, audit_store = _start_audit_viewer(settings, port=audit_port)
     try:
+        if settings.agent.dynamic_js.enabled:
+            _script_checker(ToolManager.from_settings(settings.agent), auto_install=True)
         asyncio.run(_run(settings))
     except PromptConfigurationError as exc:
         click.echo(f"❌ 提示词加载失败: {exc}", err=True)
@@ -489,6 +524,7 @@ def info() -> None:
     disabled = ", ".join(tools.disabled_names())
     click.echo(f"启用工具: {enabled or '无'}")
     click.echo(f"未启用工具: {disabled or '无'}")
+    _script_checker(tools, auto_install=False)
     mcp = settings.agent.mcp
     if mcp.enabled:
         click.echo("MCP: 已启用（只读查询）")
