@@ -1,0 +1,30 @@
+{
+  "id": "script-runtime",
+  "name": "script-runtime",
+  "title": "修复游戏脚本生命周期、SAPI 预检与运行错误回传",
+  "description": "以 c-33b5e75f 和 c-f07a1abd 为回归样本，统一工作区与动态脚本资源管理，按目标 SAPI 类型预检，按部署版本映射并向 Agent 反馈异步异常，验证替换、隔离、导出及实际玩法。",
+  "status": "in_progress",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "rice-awa",
+  "assignee": "rice-awa",
+  "createdAt": "2026-12-13",
+  "completedAt": null,
+  "branch": "fix/script-runtime",
+  "base_branch": "dev",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-13-script-ownership",
+    "12-13-script-preflight",
+    "12-13-script-feedback"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

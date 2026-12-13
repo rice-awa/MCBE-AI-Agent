@@ -1,0 +1,4 @@
+{
+  "owner": "function owner(): Player | undefined {\n  if (!state.owner) {\n    return undefined;\n  }\n  const name = state.owner;\n  for (const each of world.getAllPlayers()) {\n    if (each.name === name) {\n      return each;\n    }\n  }\n  return undefined;\n}",
+  "reportError": "function reportError(where: string, err: unknown): void {\n  try {\n    const text = err instanceof Error ? err.message : String(err);\n    lastError = where + \": \" + text;\n    const player = owner();\n    if (player) {\n      player.sendMessage(\"§c[乒乓球] \" + where + \" 出错: \" + text);\n    }\n  } catch (inner) {\n    lastError = where + \": \" + String(inner);\n  }\n}"
+}
