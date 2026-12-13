@@ -1,7 +1,7 @@
 import type { CapabilityContext } from "../../sdk";
 import { utf8ByteLength } from "../../../../../mcbe-ws-sdk/addon/scripts/bridge/chunking";
 
-import { handleEvalSubscribe, handleEvalUnsubscribe } from "./subscriptions";
+import { deploymentStats, handleEvalSubscribe, handleEvalUnsubscribe } from "./subscriptions";
 import { currentGeneration } from "./lifecycle";
 
 export const WORLD_DEPLOYMENTS_PROPERTY = "mcbeai:eval_deployments_v1";
@@ -136,6 +136,7 @@ export async function deployWorldScript(input: {
   const result = await handleEvalSubscribe(
     {
       key: next.deployment_id,
+      version: next.version,
       owner: ownerOf(next.deployment_id),
       signal: next.signal,
       code: next.code,
@@ -149,7 +150,6 @@ export async function deployWorldScript(input: {
     } catch {
       /* Preserve in-memory diagnostics when storage is unavailable. */
     }
-    runtimeStatus.set(next.deployment_id, `failed:${String(result.reason ?? "registration failed")}`);
     return { ok: false, reason: "REGISTRATION_FAILED", deployment_id: next.deployment_id, details: result };
   }
   runtimeStatus.set(next.deployment_id, "ready");
@@ -188,6 +188,7 @@ export async function setWorldDeploymentEnabled(
     const result = await handleEvalSubscribe(
       {
         key: updated.deployment_id,
+        version: updated.version,
         owner: ownerOf(updated.deployment_id),
         signal: updated.signal,
         code: updated.code,
@@ -195,7 +196,10 @@ export async function setWorldDeploymentEnabled(
       },
       contextOf()
     );
-    if (result.ok !== true) return { ok: false, reason: "REGISTRATION_FAILED", details: result };
+    if (result.ok !== true) {
+      runtimeStatus.set(deploymentId, "failed:REGISTRATION_FAILED");
+      return { ok: false, reason: "REGISTRATION_FAILED", details: result };
+    }
     runtimeStatus.set(deploymentId, "ready");
   } else {
     handleEvalUnsubscribe({ key: deploymentId, owner: ownerOf(deploymentId) });
@@ -251,6 +255,10 @@ export async function listWorldDeployments(): Promise<Record<string, unknown>> {
  * serialization, so optional fields are omitted instead of spread through.
  */
 function listRow(item: WorldDeployment): Record<string, unknown> {
+  const stats = item.enabled && item.status === "ready"
+    ? deploymentStats(ownerOf(item.deployment_id), item.deployment_id, item.version, item.signal)
+    : undefined;
+  const failure = runtimeStatus.get(item.deployment_id);
   const row: Record<string, unknown> = {
     deployment_id: item.deployment_id,
     schema: item.schema,
@@ -259,9 +267,11 @@ function listRow(item: WorldDeployment): Record<string, unknown> {
     enabled: item.enabled,
     status: item.status,
     updated_at: item.updated_at,
-    runtime_status: runtimeStatus.get(item.deployment_id) ?? (item.enabled ? "not-restored" : "disabled"),
+    runtime_status: !item.enabled ? "disabled" : failure?.startsWith("failed:") ? failure
+      : stats ? "ready" : item.status === "failed" ? "failed" : "not-restored",
+    ...stats,
   };
-  if (typeof item.error === "string" && item.error) row.error = item.error;
+  if (item.status === "failed") row.error = "REGISTRATION_FAILED";
   return row;
 }
 
@@ -280,6 +290,7 @@ export async function restoreWorldDeployments(): Promise<void> {
       const result = await handleEvalSubscribe(
         {
           key: deployment.deployment_id,
+          version: deployment.version,
           owner: ownerOf(deployment.deployment_id),
           signal: deployment.signal,
           code: deployment.code,
@@ -292,7 +303,7 @@ export async function restoreWorldDeployments(): Promise<void> {
         deployment.deployment_id,
         result.ok === true ? "ready" : `failed:${String(result.reason ?? "registration failed")}`
       );
-      const updated = store.deployments.map((item) =>
+      store.deployments = store.deployments.map((item) =>
         item.deployment_id === deployment.deployment_id
           ? {
               ...item,
@@ -304,13 +315,13 @@ export async function restoreWorldDeployments(): Promise<void> {
           : item
       );
       try {
-        persist(world, { schema: 1, deployments: updated });
+        persist(world, store);
       } catch {
         runtimeStatus.set(deployment.deployment_id, "failed:status persistence failed");
       }
     }
-  } catch (error) {
-    runtimeStatus.set("__store__", `failed:${error instanceof Error ? error.message : String(error)}`);
+  } catch {
+    // listWorldDeployments reports invalid storage without a synthetic deployment ID.
   } finally {
     recoveryRunning = false;
   }

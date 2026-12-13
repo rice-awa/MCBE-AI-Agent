@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { world } from "@minecraft/server";
+import { __emitAfterEvent, system, world } from "@minecraft/server";
 import {
   deployWorldScript,
   listWorldDeployments,
@@ -171,6 +171,35 @@ describe("world-level eval deployments", () => {
     expect(row).not.toHaveProperty("code");
     expect(row).not.toHaveProperty("error");
     expect(typeof row.updated_at).toBe("number");
+  });
+
+  it("reports live version stats without names, exceptions or stale counters", async () => {
+    const input = { deployment_id: "diamond", signal: "world.afterEvents.itemUse", code: 'if (__ev.bad) throw Error("SECRET");' };
+    const read = async () => (decodeResult(encodeResult(await listWorldDeployments())).deployments as Record<string, unknown>[])[0];
+    await deployWorldScript(input);
+    expect(await read()).toMatchObject({ hits: 0, successes: 0, failures: 0, async_tasks: 0 });
+    expect(await read()).not.toHaveProperty("last_trigger_tick");
+    __emitAfterEvent("itemUse", {});
+    __emitAfterEvent("itemUse", { bad: true, source: { name: "PrivateName" } });
+    const old = await read();
+    expect(old).toMatchObject({ hits: 2, successes: 1, failures: 1, last_trigger_tick: system.currentTick, last_error: "HANDLER_THROW" });
+    expect(JSON.stringify(old)).not.toMatch(/SECRET|PrivateName|owner/);
+    expect(await deployWorldScript({ ...input, code: "const =" })).toMatchObject({ ok: false });
+    expect(await read()).toEqual(old);
+    await deployWorldScript({ ...input, code: "return {ok:false};" });
+    expect(await read()).toMatchObject({ version: 2, hits: 0 });
+    expect(await read()).not.toHaveProperty("last_error");
+    __emitAfterEvent("itemUse", {});
+    expect(await read()).toMatchObject({ failures: 1, last_error: "HANDLER_RETURNED_FALSE" });
+    resetSubscriptionsForTests();
+    expect(await read()).toMatchObject({ runtime_status: "not-restored" });
+    expect(await read()).not.toHaveProperty("hits");
+    await restoreWorldDeployments();
+    expect(await read()).toMatchObject({ version: 2, hits: 0 });
+    await setWorldDeploymentEnabled("diamond", false);
+    expect(await read()).not.toHaveProperty("hits");
+    await setWorldDeploymentEnabled("diamond", true);
+    expect(await read()).toMatchObject({ version: 2, hits: 0 });
   });
 
   it("keeps disabled and failed records queryable through the codec", async () => {

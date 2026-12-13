@@ -365,6 +365,75 @@ async def test_resume_old_history_preserves_evidence_not_obsolete_instructions(
 # ---------------------------------------------------------------------------
 
 
+async def test_session_31_temporary_binding_recovers_before_reply(tmp_path: Path) -> None:
+    world = str(uuid4())
+    calls: list[str] = []
+    signal = "world.afterEvents.itemUse"
+    code = ('const p = __ev.source; if (p?.name !== "Admin" || '
+            '__ev.itemStack?.typeId !== "minecraft:diamond") return; '
+            'p.dimension.spawnEntity("minecraft:creeper", p.location);')
+
+    async def respond(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "get_world_identity":
+            return {"result": {"ok": True, "world_id": world}}
+        calls.append(method)
+        if method == "eval_subscribe":
+            assert params["temporary"] and params["owner"] == "player:Admin"
+            return {"result": {"ok": True, "active": True}}
+        if method == "eval_deployment_put":
+            assert params == {"deployment_id": "diamond-creeper", "signal": signal, "code": code}
+            return {"result": {"ok": True, "status": "ready", "version": 1}}
+        if method == "eval_deployment_list":
+            return {"result": {"ok": True, "deployments": [{
+                "deployment_id": "diamond-creeper", "runtime_status": "ready",
+                "hits": 0, "successes": 0, "failures": 0,
+            }]}}
+        assert method == "eval_cleanup"
+        return {"result": {"ok": True, "removed": 1}}
+
+    async def stream(messages: Any, info: Any) -> AsyncIterator[Any]:
+        part = _last_tool_return(messages)
+        if part is None:
+            name, args = "subscribe_js", {"key": "diamond-creeper", "signal": signal, "code": code}
+        elif part.tool_name == "list_js_deployments":
+            row = part.content["data"]["deployments"][0]
+            if row["runtime_status"] == "ready" and row["hits"] == 0:
+                yield "已注册，尚未观测到事件，钻石触发效果未验证。"
+            else:
+                yield "状态未知。"
+            return
+        else:
+            data = part.content["data"]
+            choices = [t.name for t in info.function_tools if t.name in part.content["message"]]
+            assert len(choices) == 1
+            name = choices[0]
+            if data.get("lifetime") == "turn":
+                args = {"deployment_id": data["key"], "purpose": "gameplay", "signal": signal, "code": code}
+            else:
+                assert data["status"] == "ready" and "尚未验证" in part.content["message"]
+                args = {}
+        yield {0: DeltaToolCall(name=name, tool_call_id=name, json_args=json.dumps(args))}
+
+    settings = _settings(tmp_path, dynamic_js={"enabled": True})
+    settings.auth.admins = ["Admin"]
+    bridge: Any = FakeBridge()
+    bridge.handler = respond
+    app = AgentApplication(settings, V2SnapshotGateway(bridge), model_factory=_model_factory(stream),
+                           dynamic_code=_gateway(bridge, tmp_path))
+    sink = Collector()
+    try:
+        app.submit(connection_id=uuid4(), player_name="Admin", conversation_id=None,
+                   text="绑定钻石召唤苦力怕，我收到回复后测试", sink=sink)
+        await sink.wait_terminal(1)
+        terminal = sink.terminals()[0]
+        assert isinstance(terminal, RunCompleted)
+        assert "未验证" in terminal.text and "绑定好了" not in terminal.text
+        await _wait_until(lambda: "eval_cleanup" in calls)
+        assert calls == ["eval_subscribe", "eval_deployment_put", "eval_deployment_list", "eval_cleanup"]
+    finally:
+        await app.shutdown()
+
+
 async def test_unverified_deployment_receipt_is_not_reported_as_playing(
     tmp_path: Path,
 ) -> None:
@@ -422,6 +491,7 @@ async def test_unverified_deployment_receipt_is_not_reported_as_playing(
     actions = [
         ("put_js_deployment", {
             "deployment_id": "court-game", "signal": signal, "code": handler,
+            "purpose": "gameplay",
         }),
         ("execute_js", {"code": busy_loop, "deployment_id": "court-loop"}),
         ("list_js_subscriptions", {}),
@@ -538,6 +608,7 @@ async def test_temporary_test_schedule_is_cleaned_without_global_wipe(
             yield {0: DeltaToolCall(
                 name="put_js_deployment", tool_call_id="put", json_args=json.dumps({
                     "deployment_id": "pong-main",
+                    "purpose": "gameplay",
                     "signal": "world.afterEvents.itemUse",
                     "code": 'if (!__ev.source) { return; } ctx.log("used");',
                 }),
@@ -629,6 +700,7 @@ async def test_timeout_with_failed_queries_reports_unknown_without_new_ids(
     actions = [
         ("put_js_deployment", {
             "deployment_id": "breakout", "signal": signal,
+            "purpose": "gameplay",
             "code": 'if (__ev.id !== "breakout:tick") { return; }',
         }),
         ("list_js_subscriptions", {}),

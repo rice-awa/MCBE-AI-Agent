@@ -24,3 +24,8 @@
 ```
 
 Addon 重点用例：tests/bridge/eval-deployments.test.ts、eval-subscriptions.test.ts、eval-timers.test.ts、eval-lifecycle.test.ts。实机结果只留脱敏统计及环境版本，逐条同步 prd.md 和本清单。
+
+## 本轮补充（2026-12-13）
+
+- [x] R9 / AC11：`test_session_31_temporary_binding_recovers_before_reply` 用 FunctionModel 读取实际回执选择工具，验证零命中时的回复及清理；工具层同名同脚本区分正式用途和诊断；Addon 通过真实编码检查替换、停用、恢复及脱敏。Host 相邻 87 项、Addon 230 项和构建、lint 通过。
+- [ ] R9 / AC12：没有获准的测试世界，尚未验证真实模型选择、钻石触发和历史探针现状。

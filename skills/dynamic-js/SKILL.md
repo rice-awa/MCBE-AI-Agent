@@ -1,6 +1,6 @@
 ---
 name: dynamic-js
-description: 在管理员启用 agent.dynamic_js 后，用 execute_js 与 subscribe_js 编写、执行和订阅 @minecraft/server 动态脚本；遵守准入、玩家隔离与结果约束，只核对会改变实现的 API 疑点。
+description: 管理员动态脚本：一次执行用 execute_js；回复后由玩家触发的绑定用 put_js_deployment；subscribe_js 仅本轮有效。
 when_to_use: 玩家要求“写个脚本 / 做个小功能 / 监听某个事件 / 长按某物品触发效果”，且当前是管理员并已开启动态 JS；普通世界查询优先用 get_player_snapshot、get_look_block、find_entities 等只读工具。
 ---
 
@@ -27,11 +27,11 @@ when_to_use: 玩家要求“写个脚本 / 做个小功能 / 监听某个事件 
    时直接查符号/成员（如 `mcp_get_symbol`），不知道名称才用 `mcp_search_docs` 搜索；需要时
    用 `mcp_get_versions` 确认文档版本。信息足够就停；仍无法确认时说明限制，并用最小只读
    验证或停止，不猜测高影响 API。
-3. **只做一条满足需求的触发路径。** 一次性行为用 `execute_js`，持续行为用 `subscribe_js`。
-   回调只有 `__ev`，没有 `player`、`dimension` 快捷变量或 `ctx.cmd`。从对应事件取触发者，
-   与已确认的提问者比对；订阅 owner 只决定谁能管理订阅，不会自动限制谁能触发回调。若无法
-   确定个人归属，不要注册会对全服生效的写入。先验证核心交互，再做装饰和奖励；不要暗中
-   增加备用触发入口。
+3. **玩家说“绑定”“每次使用”或要在回复后试**：直接用 `put_js_deployment`，正式功能指定 `purpose="gameplay"`。
+   只有能在本轮内触发并核对的临时监听才用 `subscribe_js`，本轮结束自动清理。
+   订阅回调从 `__ev` 取触发者，没有 `player`、`dimension` 快捷变量或 `ctx.cmd`。临时监听只把能识别为
+   当前玩家的事件交给回调。持久部署不会自动过滤玩家；个人玩法必须核对提问者身份，无法确认时不要写世界。
+   只做一条满足请求的触发路径，不暗加备用入口。
 4. **按请求核对结果。** 工具回执不等于业务效果；注册或排程也不等于已经触发。一次性脚本只验证
    能证明本次请求的结果。玩家要求确认持续玩法运行或恢复时，再查触发记录、可区分的实际效果
    和部署版本；没有证据就说明尚未验证。权限或策略拒绝后停止。
@@ -80,9 +80,17 @@ ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。
 
 ### 测试与诊断
 
-诊断优先只读。确需定时或写世界才能验证时，使用受管调度，不传 `deployment_id`，并设置有限次数
-和自停条件；用可区分的读数确认回调确实执行。正式跨轮任务才使用固定 `deployment_id`，不要为了
-保留诊断而升级它。
+玩家说“没用”时，先看上次用了什么工具。`subscribe_js` 的 `active=true` 只在当时有效，
+下轮列表为空符合预期，不能推断玩家退过世界。需要长期绑定时改用持久事件部署。
+
+已有持久绑定就用 `list_js_deployments` 查原 ID。比较同一版本、同一次加载内玩家操作前后的记录：
+
+- `hits` 没增加：没观察到该事件，先核对触发动作和事件语义。缺少计数表示未知，不能当成零。
+- `failures` 增加：看 `last_error`，修正原部署。其他事件能触发，不能证明这个事件也会触发。
+- `successes` 增加：回调可能因玩家或物品不匹配而提前返回。再核对目标玩家和可区分的世界变化。
+
+诊断用途 `purpose="diagnostic"` 禁止持久化，不要改标为正式功能重试。诊断优先只读；确需定时验证时用受管调度，不传 `deployment_id`，
+设置有限次数和自停条件。需要玩家操作时，只保留正式绑定，给出一个动作和预期效果。
 
 ## 多玩家
 
@@ -99,12 +107,10 @@ ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。
 - `key` 幂等：同 key 再次订阅会替换旧订阅；上限 32 个，超出淘汰最老。
 - 回调里事件对象是 `__ev`；注入与 `execute_js` 相同，但没有 `player` / `dimension` 快捷变量。
 - 回调异常会被吞掉并计数，不影响其它事件；重活放到 `ctx.after(0, ...)`。
-- 订阅归当前玩家所有，`playerLeave` 时自动清理；`/reload` 后全部失效。
-- 事件是否触发由游戏版本决定。例如 `world.afterEvents.itemUse` 对没有使用行为的物品
-  （如钻石）可能不触发；不确定时先查 SAPI，再考虑自定义物品组件等静态方案。
-- 事件部署必须过滤目标：`scriptEventReceive` 检查 `__ev.id`，物品事件检查
-  `__ev.source`，需要时再比对 `__ev.sourceEntity` 的玩家名与物品类型。任何桥接事件都
-  直接启动循环，会让无关事件重复开局。
+- 临时订阅归当前玩家所有，本轮结束、`playerLeave` 或重载都会清理。持久部署随世界恢复监听，
+  恢复监听不代表已经触发，也不代表上一局会继续运行。
+- `scriptEventReceive` 必须检查 `__ev.id`，需要时再核对 `__ev.sourceEntity`；
+  不要让无关桥接事件启动循环。物品使用和方块交互的过滤见示例 7。
 - 需要持续循环就用 `ctx.every`：同一 key 再次启动会替换旧循环，状态可用 `ctx.status`
   读取。订阅回调里的裸 `system.run` / `system.runInterval` 会随订阅回收，但 `execute_js`
   里的裸句柄不受部署管理，替换、停用和清理都回收不到。
@@ -184,7 +190,7 @@ return { ok: true, scheduled_ticks: 20 };
 
 ### 6. 订阅玩家加入：向新玩家发送欢迎消息
 
-signal：`world.afterEvents.playerSpawn`
+欢迎后续加入的玩家用 `put_js_deployment`，signal：`world.afterEvents.playerSpawn`。
 
 ```js
 const joined = __ev.player;
@@ -196,7 +202,10 @@ joined.sendMessage("欢迎来到这个世界，" + joined.name + "！");
 
 ### 7. 订阅提问玩家的物品使用事件
 
-signal：`world.afterEvents.itemUse`
+“使用钻石时触发”按物品使用处理：用 `put_js_deployment`，signal：`world.afterEvents.itemUse`，
+读取 `__ev.source` 和 `__ev.itemStack`。钻石可能没有可用的使用动作，不能承诺对空气右键就能触发。
+只有玩家要求与方块交互时才选 `world.afterEvents.playerInteractWithBlock`，取 `__ev.player` 和
+交互前的 `__ev.beforeItemStack`。它要求成功交互，不能把右键任意方块当作等价替代。
 
 先通过只读玩家快照确认提问者名称，并将下面的 `OWNER_NAME` 替换为该确切名称。该过滤只
 证明哪个玩家触发了已提供的事件，不证明物品支持使用事件，也不检测按住时长。
@@ -212,7 +221,7 @@ if (!source || source.name !== "OWNER_NAME") {
 if (!used || used.typeId !== "minecraft:diamond") {
   return;
 }
-ctx.log("owner_item_use", used.typeId);
+source.sendMessage("检测到你使用了钻石");
 ```
 
 ### 8. 给提问玩家弹一个按钮表单
@@ -243,7 +252,7 @@ DDUI 的 `CustomForm` 是另一种形态：构造函数取 `(player, title)`，`
 ### 9. 事件部署：只响应目标事件，并用受管循环重开
 
 signal：`system.afterEvents.scriptEventReceive`；用
-`put_js_deployment(deployment_id="court-game", ...)` 持久化。把 `OWNER_NAME` 与
+`put_js_deployment(deployment_id="court-game", purpose="gameplay", ...)` 持久化。把 `OWNER_NAME` 与
 `court:start` 换成实际值。同一 `deployment_id` 再次成功部署会整体替换旧版。
 
 ```js
@@ -274,7 +283,7 @@ return { started: true };
 ### 10. 回执未知后的只读核对
 
 回执超时或查询失败时，先用原 `deployment_id` / key 核对，不要再部署一次。下面只读，
-返回可用于区分“未部署”“已部署但未触发”的现场读数。
+仅在已知目标方块操作前的状态和预期变化时，用它核对现场效果。
 
 ```js
 const stage = dimension.getBlock({ x: 0, y: 64, z: 0 })?.typeId ?? "missing";
@@ -286,7 +295,7 @@ return {
 };
 ```
 
-这一步不能证明玩法在运行；它只能区分两种状态。仍无新证据时如实报告 unknown。
+读取方块不能区分未部署和已部署但未触发。仍无新证据时如实报告 unknown。
 
 ## 回执超时与未知
 

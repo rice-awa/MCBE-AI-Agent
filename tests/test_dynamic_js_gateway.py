@@ -1163,6 +1163,9 @@ async def test_temporary_subscription_cleanup_is_scoped_to_player_and_request(
     assert outcome.status is DynamicCodeStatus.EXECUTED
     assert bridge.calls[0][2]["temporary"] is True
     assert bridge.calls[0][2]["request_id"] == "turn-123"
+    assert outcome.data and outcome.data["lifetime"] == "turn"
+    assert outcome.data["expires_at"] == "turn_end"
+    assert "put_js_deployment" in outcome.message
     assert bridge.calls[1] == (
         connection_id,
         "eval_cleanup",

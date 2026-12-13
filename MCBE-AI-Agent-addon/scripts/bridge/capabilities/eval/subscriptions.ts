@@ -25,6 +25,7 @@ type Subscription = {
   successes: number;
   failures: number;
   lastError?: string;
+  failureKind?: "HANDLER_RETURNED_FALSE" | "HANDLER_THROW" | "HANDLER_REJECTED";
   lastTriggerTick?: number;
   lastTriggerPlayer?: string;
   asyncTasks: number;
@@ -407,11 +408,13 @@ export async function handleEvalSubscribe(
             (value: unknown) => {
               if (isBusinessFailure(value)) {
                 entry.failures += 1;
+                entry.failureKind = "HANDLER_RETURNED_FALSE";
                 entry.lastError = "handler returned ok:false";
               } else entry.successes += 1;
             },
             (error: unknown) => {
               entry.failures += 1;
+              entry.failureKind = "HANDLER_REJECTED";
               entry.lastError = errorSummary(error);
             }
           )
@@ -422,11 +425,13 @@ export async function handleEvalSubscribe(
       } else {
         if (isBusinessFailure(result)) {
           entry.failures += 1;
+          entry.failureKind = "HANDLER_RETURNED_FALSE";
           entry.lastError = "handler returned ok:false";
         } else entry.successes += 1;
       }
     } catch (error) {
       entry.failures += 1;
+      entry.failureKind = "HANDLER_THROW";
       entry.lastError = errorSummary(error);
     }
     notifyHit(entry);
@@ -492,6 +497,22 @@ export function handleEvalUnsubscribe(payload: Record<string, unknown>): Record<
   const owner = typeof payload.owner === "string" ? payload.owner : "";
   const removed = removeEntry(registryKey(owner, key)) !== undefined;
   return { ok: true, key, owner, removed };
+}
+
+// The world list is shared: never forward event identity or script-controlled error text.
+export function deploymentStats(owner: string, key: string, version: number, signal: string) {
+  const entry = registry.get(registryKey(owner, key));
+  if (!entry || entry.version !== version || entry.signal !== signal || !isCurrentGeneration(entry.generation)) {
+    return undefined;
+  }
+  return {
+    hits: entry.hits,
+    successes: entry.successes,
+    failures: entry.failures,
+    async_tasks: entry.asyncTasks,
+    ...(entry.lastTriggerTick === undefined ? {} : { last_trigger_tick: entry.lastTriggerTick }),
+    ...(entry.failureKind === undefined ? {} : { last_error: entry.failureKind }),
+  };
 }
 
 export function handleEvalRegistry(): Record<string, unknown> {

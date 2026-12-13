@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic_ai import RunContext
 
 from services.agent.contracts import DeploymentTarget, DynamicCodeOutcome, DynamicCodeStatus
@@ -35,6 +37,7 @@ async def execute_js(
 ) -> dict[str, object]:
     """执行一段 @minecraft/server JavaScript（仅管理员，一次性执行）。
 
+    回复后让玩家触发的事件用 put_js_deployment；多文件 TypeScript 工程用工作区工具。
     可用 ``read_skill`` 查阅 dynamic-js Skill。已有与当前版本匹配的可靠示例
     可直接复用；只对不确定且会改变实现的 API 成员用 sapi-docs MCP 核对名称与签名。
 
@@ -46,7 +49,7 @@ async def execute_js(
             ``ctx.repeat(n, fn)``，延时请用 ``ctx.after(ticks, fn)``。
         mode: ``function``（默认，支持 return / await）或 ``expr``（表达式求值）。
         deployment_id: 需要跨轮运行时使用稳定的部署名。省略时调度只在本轮有效。
-            list_js_subscriptions 可查看最近成功 tick；注册不代表实际生效。
+            诊断不传 ID。用 list_js_subscriptions 查看调度的最近成功 tick。
 
     结果包含 ``status``、``value_preview``、可选 ``logs`` / ``frames`` 与失败
     ``message``；``status`` 不是 ``executed`` 时不要声称执行成功。
@@ -76,7 +79,10 @@ async def subscribe_js(
     signal: str,
     code: str,
 ) -> dict[str, object]:
-    """注册（或替换）一个世界事件订阅（仅管理员）。
+    """仅本轮有效的临时事件监听，本轮结束自动清理（仅管理员）。
+
+    只用于本轮内能触发并核对的事件。玩家要绑定动作、稍后测试或反复使用时，
+    直接用 put_js_deployment。active=true 仅表示此刻已注册。
 
     Args:
         key: 幂等键；同一个 key 再次订阅会替换旧订阅。
@@ -85,8 +91,8 @@ async def subscribe_js(
         code: 事件处理函数体。可用 ``world`` / ``system`` 等
             ``@minecraft/server`` 导出、``ctx`` 与事件对象 ``__ev``；不注入
             ``player`` / ``dimension``，玩家信息从 ``__ev`` 里取。
-            回调应自行过滤目标触发玩家；owner 只决定谁能管理该订阅。回调异常只会被记录，
-            不会中断事件派发。
+            临时监听只向回调传递能识别为当前玩家的事件；回调仍应自行过滤目标触发玩家和物品。
+            回调异常只会被记录，不会中断事件派发。
 
     订阅归当前玩家所有，模型不能指定其他 owner。
     """
@@ -137,7 +143,7 @@ async def unsubscribe_js(
 async def list_js_subscriptions(
     ctx: RunContext[AgentDeps],
 ) -> dict[str, object]:
-    """列出当前玩家自己的事件订阅（仅管理员）。
+    """列出当前玩家自己的订阅和调度（仅管理员）。持久事件部署请查 list_js_deployments。
 
     返回 ``size`` 与 ``entries``（``key`` / ``signal`` / ``owner`` / ``hits``）；
     ``hits`` 表示事件派发次数，不代表回调成功或业务效果已发生。不会返回订阅代码，
@@ -151,20 +157,33 @@ async def list_js_subscriptions(
 
 
 async def put_js_deployment(
-    ctx: RunContext[AgentDeps], deployment_id: str, signal: str, code: str
+    ctx: RunContext[AgentDeps], deployment_id: str, signal: str, code: str,
+    purpose: Literal["gameplay", "diagnostic"],
 ) -> dict[str, object]:
-    """创建或更新管理员的世界级持久 JS 部署。
+    """绑定玩家在回复后触发的动作，或更新已有的世界级持久事件部署（仅管理员）。
+
+    不用于诊断探针。ready 仅表示已注册；玩家反馈无效时先用 list_js_deployments
+    核对原部署的触发和失败记录。物品使用用 itemUse，不能把任意右键当成成功交互。
 
     Args:
         deployment_id: 调用方提供的稳定部署 ID，同 ID 更新原部署。
         signal: ``world.afterEvents.*`` 或 ``system.afterEvents.*``。
-        code: 持久事件处理函数体。该代码会在世界就绪时恢复并长期运行。
+        code: 世界就绪时恢复监听，事件到来才执行函数体。持久部署不会自动过滤玩家；
+            itemUse 取 __ev.source 和 __ev.itemStack，方块交互取 __ev.player。
+        purpose: 玩家要求长期保留的功能用 gameplay。诊断用 diagnostic，会拒绝持久化；
+            不要把诊断改标为 gameplay 重试。
     """
 
     normalized_id = deployment_id.strip()
     normalized_signal = signal.strip()
     if not normalized_id or not normalized_signal or not code.strip():
         return _not_executed("deployment_id、signal 和 code 均不能为空。")
+    if purpose != "gameplay":
+        return _not_executed(
+            "事件探针不能持久化。先用 list_js_deployments 查询原部署；本轮诊断用 subscribe_js。"
+            "仅玩家要求保留的正式功能使用 purpose=gameplay。",
+            "TEMPORARY_ONLY",
+        )
     return _result(
         await ctx.deps.dynamic_js.put_deployment(
             ctx.deps.connection_id,
@@ -177,7 +196,11 @@ async def put_js_deployment(
 
 
 async def list_js_deployments(ctx: RunContext[AgentDeps]) -> dict[str, object]:
-    """列出当前世界的持久 JS 部署及恢复状态（仅管理员）。"""
+    """核对世界持久部署的版本、恢复状态和当前监听的运行记录（仅管理员）。
+
+    对比同一版本操作前后的 hits、successes、failures 和 last_error。缺失的计数表示未知。
+    hits 统计事件派发，回调提前返回也可能计入 successes；目标效果需单独验证。
+    """
 
     return _result(
         await ctx.deps.dynamic_js.list_deployments(

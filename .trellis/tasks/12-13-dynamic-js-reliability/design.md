@@ -24,6 +24,12 @@ Host → SDK 分片 → Addon 重组 → 能力处理 → SDK 回包 → Host �
 
 模型以原任务 ID 和已知回执核对状态，新的诊断要能区分至少两种可能原因；没有新证据时报告未知，不另起同用途 ID。不恢复宿主全局门禁或按玩家措辞拦截工具。
 
+## R9：临时回执与持久运行读数
+
+模型调用 `put_js_deployment` 必选 `purpose`：`diagnostic` 在工具层返回 `TEMPORARY_ONLY`，`gameplay` 使用原 Gateway 和 Addon 接口。用途由模型声明，不从名字或代码猜测，不自动清理历史部署。`subscribe_js` 的 `active` 仅描述注册时刻，`lifetime=turn`，本轮结束清理。
+
+部署列表只取当前代、世界 owner、ID、版本和事件一致的注册。`hits` 计派发，`successes` 包括提前返回，`failures` 计异常、Promise 拒绝和 `ok:false`，`async_tasks` 是未结算数。`last_trigger_tick` 可为零，`last_error` 只给分类。停用、未恢复或注册缺失时省略计数；成功替换和恢复从零开始，失败替换保留旧版读数。
+
 ## 兼容与回退
 
 保留 MCBEWS/2、现有工具入口、管理员门禁、显式玩家身份、世界存储 schema 和临时任务清理范围。列表、计时器、传输分别可回退；涉及 SDK 版本时成对回退 Host 依赖与 Addon 源。仅清理本次测试创建的资源，不删除玩家部署。

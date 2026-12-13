@@ -111,7 +111,9 @@ def test_system_prompt_prioritizes_player_outcomes_and_verified_effects() -> Non
         "查世界用只读工具",
         "只用本轮可用的能力",
         "当前上下文已有完整指南就直接用",
-        "注册了事件就请玩家试，看到效果后再说成功",
+        "临时订阅在本轮结束时清理",
+        "持久部署就绪后才请玩家试，看到效果后再说成功",
+        "先查原部署的触发和报错记录",
         "玩家主动要代码、排障或教学时",
         "不使用 Markdown 或 emoji",
     ):

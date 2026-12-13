@@ -367,8 +367,11 @@ class V2DynamicCodeGateway:
         }
         if "evicted" in result:
             data["evicted"] = result["evicted"]
+        if temporary:
+            data.update(lifetime="turn", temporary=True, expires_at="turn_end")
         return DynamicCodeOutcome(
             status=DynamicCodeStatus.EXECUTED,
+            message=("仅本轮有效，轮次结束自动清理；回复后仍需触发请用 put_js_deployment。" if temporary else ""),
             value_preview=_string(data.get("key")),
             value_type="subscription",
             data=data,
@@ -532,6 +535,10 @@ class V2DynamicCodeGateway:
         return DynamicCodeOutcome(
             status=DynamicCodeStatus.EXECUTED,
             value_type="deployment",
+            message={
+                "deployment_put": "仅确认持久化与注册，尚未验证触发或实际效果。请用 list_js_deployments 核对。",
+                "deployment_list": "hits 是事件派发数；回调正常返回也可能只做了过滤，不证明目标效果。",
+            }.get(operation, ""),
             data={key: value for key, value in result.items() if key != "ok"},
             execution_phase="persisted",
             side_effects="deployment_state",

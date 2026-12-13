@@ -23,6 +23,7 @@ from services.agent.tools import (
     disable_js_deployment,
     execute_js,
     list_js_subscriptions,
+    put_js_deployment,
     subscribe_js,
     unsubscribe_js,
 )
@@ -92,6 +93,7 @@ class FakeDynamicCode:
         return self.outcome
 
     async def put_deployment(self, connection_id: UUID, player_name: str, *, deployment_id: str, signal: str, code: str) -> DynamicCodeOutcome:
+        self.calls.append(("put", {"deployment_id": deployment_id, "code": code}))
         return self.outcome
 
     async def list_deployments(self, connection_id: UUID, player_name: str) -> DynamicCodeOutcome:
@@ -165,6 +167,20 @@ def make_ctx(gateway: FakeDynamicCode) -> SimpleNamespace:
         dynamic_js=gateway,
     )
     return SimpleNamespace(deps=deps)
+
+
+@pytest.mark.asyncio
+async def test_only_explicit_gameplay_can_persist_event_recording() -> None:
+    schema = Tool(put_js_deployment).function_schema.json_schema
+    assert "purpose" in schema["required"]
+    gateway = FakeDynamicCode(DynamicCodeOutcome(status=DynamicCodeStatus.EXECUTED))
+    ctx = make_ctx(gateway)
+    code = 'world.setDynamicProperty("last", system.currentTick);'
+    args = (ctx, "probe-spawn", "world.afterEvents.entitySpawn", code)
+    rejected = await put_js_deployment(*args, purpose="diagnostic")
+    assert rejected["reason"] == "TEMPORARY_ONLY" and not gateway.calls
+    assert (await put_js_deployment(*args, purpose="gameplay"))["ok"]
+    assert gateway.calls == [("put", {"deployment_id": "probe-spawn", "code": code})]
 
 
 def test_tool_names_match_functions() -> None:
