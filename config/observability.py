@@ -261,9 +261,10 @@ def _step_payload(request_id: str, payload: Mapping[str, Any]) -> dict[str, Any]
         body["args"] = _limited_field(body["args"], STEP_ARGS_LIMIT)
     if "result" in body:
         body["result"] = _limited_field(body["result"], STEP_RESULT_LIMIT)
-    delta = body.get("delta")
-    if isinstance(delta, str) and len(delta) > STEP_TEXT_LIMIT:
-        body["delta"] = delta[:STEP_TEXT_LIMIT]
+    for field in ("delta", "text"):
+        text = body.get(field)
+        if isinstance(text, str) and len(text) > STEP_TEXT_LIMIT:
+            body[field] = text[:STEP_TEXT_LIMIT]
     body["request_id"] = request_id
     try:
         size = len(json.dumps(body, ensure_ascii=False, default=str))
@@ -271,7 +272,7 @@ def _step_payload(request_id: str, payload: Mapping[str, Any]) -> dict[str, Any]
         size = MAX_EVENT_PAYLOAD_CHARS + 1
     if size > MAX_EVENT_PAYLOAD_CHARS:
         # 兜底：字段级限长后仍然超限（理论上不会发生），丢掉大字段保结构。
-        for key in ("args", "result", "delta"):
+        for key in ("args", "result", "delta", "text"):
             body.pop(key, None)
     return body
 
