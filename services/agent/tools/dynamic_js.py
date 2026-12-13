@@ -35,7 +35,7 @@ async def execute_js(
     mode: str = "function",
     deployment_id: str | None = None,
 ) -> dict[str, object]:
-    """执行一段 @minecraft/server JavaScript（仅管理员，一次性执行）。
+    """执行一段短小的 @minecraft/server JavaScript（仅管理员，一次性调用）。
 
     回复后让玩家触发的事件用 put_js_deployment；多文件 TypeScript 工程用工作区工具。
     可用 ``read_skill`` 查阅 dynamic-js Skill。已有与当前版本匹配的可靠示例
@@ -45,10 +45,11 @@ async def execute_js(
         code: 函数体代码。可用 ``world`` / ``system`` / ``ItemStack`` 等
             ``@minecraft/server`` 导出、``player``、``dimension`` 与 ``ctx``。
             用 ``return`` 返回结果，可 ``await``；不支持 ``import`` / ``export``、
-            ``eval`` / ``Function``、``while`` / ``do`` 与 C 风格 ``for``，循环请用
-            ``ctx.repeat(n, fn)``，延时请用 ``ctx.after(ticks, fn)``。
+            ``eval`` / ``Function``、``while`` / ``do`` 与 C 风格 ``for``。有限同步重复可用
+            ``for...of`` / ``ctx.repeat(n, fn)``；延时、周期和分批分别用
+            ``ctx.after`` / ``ctx.every`` / ``ctx.batch``。
         mode: ``function``（默认，支持 return / await）或 ``expr``（表达式求值）。
-        deployment_id: 需要跨轮运行时使用稳定的部署名。省略时调度只在本轮有效。
+        deployment_id: 需要让本次创建的受管调度跨轮运行时使用稳定 ID；省略时调度只在本轮有效。
             诊断不传 ID。用 list_js_subscriptions 查看调度的最近成功 tick。
 
     结果包含 ``status``、``value_preview``、可选 ``logs`` / ``frames`` 与失败
@@ -92,6 +93,7 @@ async def subscribe_js(
             ``@minecraft/server`` 导出、``ctx`` 与事件对象 ``__ev``；不注入
             ``player`` / ``dimension``，玩家信息从 ``__ev`` 里取。
             临时监听只向回调传递能识别为当前玩家的事件；回调仍应自行过滤目标触发玩家和物品。
+            周期性工作用受管 ``ctx.every``，分批工作用 ``ctx.batch``，不要重复创建裸循环。
             回调异常只会被记录，不会中断事件派发。
 
     订阅归当前玩家所有，模型不能指定其他 owner。

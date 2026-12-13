@@ -29,6 +29,14 @@ logger.info(
 不把密钥、密码、Authorization header、完整工具参数或无界模型正文写入长期文件。原始报文
 日志由 SDK delivery 的 `log_raw` 路径输出，宿主不要另写一份。
 
+## MCBEWS/2 传输元数据诊断
+
+`logging.enable_ws_diagnostics` 默认关闭；启用后 SDK `DiagnosticSettings(full_packets=False)`
+只向 `logging.files.websocket_diagnostics` 输出结构化诊断。可观察 prepared、transport_sent、
+transport_failed、received 等阶段，包含请求/trace ID、帧类型和字节数，不写入帧正文。
+这是按连接生成的低级调试日志，问题复现后应关闭；不要为诊断打开 `enable_ws_raw_log`，后者会写
+原始 WebSocket 报文。
+
 ## 动态 JS 回执审计
 
 `agent.dynamic_js.audit_file` 每行是一条脱敏 JSON。`kind="execute"` 可带

@@ -12,7 +12,7 @@ import asyncio
 from contextlib import suppress
 from typing import Any
 
-from mcbe_ws_sdk import McbeServer, V2Bridge
+from mcbe_ws_sdk import DiagnosticSettings, McbeServer, V2Bridge
 
 from config.logging import get_logger
 from config.settings import Settings
@@ -118,6 +118,11 @@ class HostGatewayServer:
             sink=self._sink,
             registry=self._registry,
             surface=self._surface,
+            diagnostics=(
+                DiagnosticSettings(full_packets=False)
+                if settings.logging.enable_ws_diagnostics
+                else None
+            ),
             v2=self._v2,
         )
         # Native commands need the manager owned by the SDK server, so the

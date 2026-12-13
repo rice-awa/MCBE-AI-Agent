@@ -240,11 +240,13 @@
     "level": "INFO",
     "enable_file_logging": true,
     "enable_ws_raw_log": false,
+    "enable_ws_diagnostics": false,
     "enable_llm_raw_log": false,
     "log_dir": "logs",
     "files": {
       "app": "app.log",
       "websocket_raw": "websocket.log",
+      "websocket_diagnostics": "websocket-diagnostics.log",
       "llm_raw": "llm.log"
     },
     "rotation_when": "midnight",

@@ -2063,6 +2063,15 @@ async def test_host_gateway_server_binds_snapshot_gateway():
 
     assert gateway_server.snapshot_gateway is gateway_server.snapshots
     assert isinstance(gateway_server.world_gateway, V2WorldGateway)
+    assert gateway_server._server._diagnostic_settings is None
+
+    diagnostic_settings = Settings(dev_mode=True)
+    diagnostic_settings.logging.enable_ws_diagnostics = True
+    diagnostic_server = HostGatewayServer(
+        diagnostic_settings, FakeJWT(), FakeAgentApp(), SnapshotBinding(), WorldBinding()
+    )
+    assert diagnostic_server._server._diagnostic_settings is not None
+    assert diagnostic_server._server._diagnostic_settings.full_packets is False
 
     outcome = await binding.fetch_player_snapshot(uuid4(), "Alice")
     assert outcome.status is SnapshotStatus.UNAVAILABLE

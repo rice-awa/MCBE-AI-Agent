@@ -355,6 +355,9 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
   `disabled_tools` 被忽略并记一条 warning；`enabled_tools: []` 表示不注册任何工具。
   未知工具名在启动阶段失败并指出字段与工具名；`python cli.py info` 会打印启用与未启用
   的工具。
+- `logging.enable_ws_diagnostics`：可选 MCBEWS/2 传输元数据诊断，写入
+  `logging.files.websocket_diagnostics`；只记录帧阶段、类型、请求 ID 和字节数，不记录正文。
+  与原始报文开关 `enable_ws_raw_log` 分离，排查结束后建议关闭。
 - `agent.dynamic_js`：管理员动态 JS 执行，默认 `enabled=false`。关闭时四个动态 JS 工具
   强制并入 disabled，且优先于 `enabled_tools`；`guards_file` 与 `audit_file` 的父目录在
   网关构造时无条件校验，缺失会让 `serve` 在监听前退出。`max_code_bytes`（默认 16384）、

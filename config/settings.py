@@ -1045,6 +1045,7 @@ class LoggingFilesConfig(BaseModel):
 
     app: str = "app.log"
     websocket_raw: str = "websocket.log"
+    websocket_diagnostics: str = "websocket-diagnostics.log"
     llm_raw: str = "llm.log"
 
 
@@ -1054,6 +1055,7 @@ class LoggingConfig(BaseModel):
     level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     enable_file_logging: bool = True
     enable_ws_raw_log: bool = False
+    enable_ws_diagnostics: bool = False
     enable_llm_raw_log: bool = False
     log_dir: Path = Path("logs")
     files: LoggingFilesConfig = Field(default_factory=LoggingFilesConfig)
