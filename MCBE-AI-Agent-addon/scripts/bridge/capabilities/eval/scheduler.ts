@@ -8,7 +8,7 @@ export type SystemLike = {
   currentTick?: number;
 };
 
-type Progress = {
+export type Progress = {
   key: string;
   kind: "every" | "after" | "batch";
   status: "scheduled" | "running" | "completed" | "failed" | "stopped";
@@ -27,12 +27,22 @@ export function clearAll(): void {
   for (const task of active) task.clear();
 }
 
+type Observer = {
+  checkCapacity(): void;
+  success(progress: Progress): void;
+  failure(progress: Progress, error: unknown): void;
+};
+
+export function activeSchedules(): number {
+  return active.size;
+}
+
 export class Scheduler {
   private tasks = new Map<string, Schedule>();
   private history = new Map<string, Progress>();
   private sequence = 0;
 
-  constructor(private readonly live: () => boolean, public ready = true) {}
+  constructor(private readonly live: () => boolean, public ready = true, private readonly observer?: Observer) {}
 
   snapshot(): Progress[] {
     return [...this.history.values()].map((item) => ({ ...item }));
@@ -77,11 +87,13 @@ export class Scheduler {
     if (!previous && this.size >= MAX_TIMERS_PER_OWNER) throw new Error("per-execution timer limit reached");
     if (!previous && active.size >= MAX_TIMERS_GLOBAL) throw new Error("global timer limit reached");
 
+    if (!previous) this.observer?.checkCapacity();
     const progress: Progress = {
       key, kind, status: "scheduled", last_success_tick: null, completed: 0, total, error: null,
     };
     let handle: number;
     let busy = false;
+    let fired = false;
     const current = () => this.tasks.get(key) === task && this.live();
     const finish = (status: Progress["status"]) => {
       if (!active.delete(task)) return;
@@ -89,7 +101,7 @@ export class Scheduler {
       progress.status = status;
       try {
         if (kind === "batch") system.clearJob?.(handle);
-        else system.clearRun(handle);
+        else if (!fired) system.clearRun(handle);
       } catch {
         // The engine may already have released a one-shot handle.
       }
@@ -97,8 +109,13 @@ export class Scheduler {
     const task: Schedule = { progress, clear: () => finish("stopped") };
     const fail = (error: unknown) => {
       if (!current()) return;
-      progress.error = String(error).slice(0, 240);
+      try {
+        progress.error = Array.from(String(error).slice(0, 480)).slice(0, 240).join("").replace(/[\p{Cs}]/gu, " ");
+      } catch {
+        progress.error = "step failed";
+      }
       finish("failed");
+      this.observer?.failure(progress, error);
     };
     const success = (value: unknown) => {
       if (!current()) return;
@@ -108,6 +125,7 @@ export class Scheduler {
       }
       progress.last_success_tick = system.currentTick ?? null;
       progress.completed++;
+      this.observer?.success(progress);
       busy = false;
       if (progress.completed === total) finish("completed");
     };
@@ -118,7 +136,7 @@ export class Scheduler {
       try {
         const value = step(progress.completed);
         if (value && typeof (value as PromiseLike<unknown>).then === "function") {
-          void Promise.resolve(value).then(success, fail);
+          void Promise.resolve(value).then(success).catch(fail);
         } else success(value);
       } catch (error) {
         fail(error);
@@ -144,8 +162,13 @@ export class Scheduler {
     } else {
       const timeout = () => {
         if (!current()) return;
-        if (!this.ready) handle = system.runTimeout(timeout, 1);
-        else run();
+        if (!this.ready) {
+          try { handle = system.runTimeout(timeout, 1); } catch (error) { fail(error); }
+        }
+        else {
+          fired = true;
+          run();
+        }
       };
       handle = system.runTimeout(timeout, delay);
     }

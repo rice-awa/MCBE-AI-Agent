@@ -30,8 +30,7 @@ when_to_use: 管理员需要一段短小、当前世界即时执行的 JavaScrip
   修改现有项目，不要把工程反复压成一大段 `execute_js`。若本轮没有工作区运行工具，就说明当前能力
   不能在世界运行工程，不要用动态脚本重建一套工程。
 
-脚本超时或回执未知时，先用对应列表/状态和可区分的只读核验确认已知情况；不原样重放有副作用的脚本，
-不为同一玩法另起 ID。仅在下一步能区分原因时再试；否则说明结果未知并停在安全状态。
+每次下发前 Host 会用锁定的 TypeScript Compiler API 与匹配版本的 SAPI 声明做真实类型检查；`typecheck_status=failed` 时按诊断修源码，不会下发。`unavailable` / `timeout` 表示检查器不可用，不是通过：按 `typecheck_recovery` 准备检查器后重试。类型检查只证明源码符合声明，不证明事件触发或玩法有效。脚本超时或回执未知时，先查对应 ID 的状态和可区分的只读结果；不原样重放有副作用的脚本，也不另起 ID。
 
 ## 工具结果与资料
 
@@ -81,8 +80,8 @@ ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。
 周期用 `ctx.every(key, ticks, step)`；一次延迟用 `ctx.after(ticks, step)`；施工用
 `ctx.batch("court", blocks, (block, index) => place(block))`。单项工作要短，每刻可能处理多项。
 只注册后返回，不等待已部署任务跑完。用 `list_js_subscriptions` 查看 `schedules`：
-`scheduled` 只代表排程，检查 `last_success_tick`、`completed`、`total`、`error` 和实际效果。
-脚本内可按键 `ctx.stop(key)`。外部停止玩家调度用
+`scheduled` 只代表排程，检查 `last_success_tick`、`completed`、`total`、`error` 和实际效果。注册成功、事件命中、过滤通过、首拍成功是不同阶段；只有可区分的游戏状态变化才证明玩法生效。
+订阅事件中只在目标玩家与物品都匹配后启动循环；同一部署内用固定循环 key，开局前 `ctx.stop(key)` 再 `ctx.every(key, ...)` 可重开且不叠加。局末只停循环，保留事件订阅以便下一局。外部停止玩家调度用
 `disable_js_deployment(deployment_id="pong-main", target="schedule")`。
 停用或删除时省略 `target` 表示世界持久事件部署；找不到调度时不要切换目标重试。
 
@@ -100,6 +99,24 @@ ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。
 诊断用途 `purpose="diagnostic"` 禁止持久化，不要改标为正式功能重试。诊断优先只读；确需定时验证时用受管调度，不传 `deployment_id`，
 设置有限次数和自停条件。需要玩家操作时，只保留正式绑定，给出一个动作和预期效果。
 
+## 事件开局、停止与重开
+
+例如“提问玩家使用钻石开局，结束后还能再玩”：用稳定 ID 的持久事件部署；过滤事件后只启动一个受管循环。
+
+```js
+const ev = __ev;
+if (!ev.source || ev.source.name !== "OWNER_NAME" ||
+    !ev.itemStack || ev.itemStack.typeId !== "minecraft:diamond") return;
+ctx.stop("pong-step"); // 同一场新开前清除旧循环
+let ticks = 0;
+ctx.every("pong-step", 1, () => {
+  ticks += 1;
+  // 更新球与挡板；局末：ctx.stop("pong-step")，但不移除事件部署
+});
+```
+
+首次验证先用 `list_js_deployments` 记下 ID/version 和计数，做一次目标动作后再查；`hits` 未变说明尚未观察到事件，`failures` 增加先读 `last_error`，成功计数仍须核实目标效果。Host 收到 `script.runtime_error` 后，下一次相关模型请求会带当前实例的错误反馈；先用 `eval_registry` 按原 `execution_id`/实例补查，再修复同一个部署 ID。过期实例的错误不应用于修复当前版本。
+
 ## 多玩家
 
 同一世界可能有多个玩家。编写会写世界的脚本时：
@@ -114,14 +131,13 @@ ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。
 - `signal` 只接受 `world.afterEvents.*` 与 `system.afterEvents.*`；`beforeEvents` 不支持。
 - `key` 幂等：同 key 再次订阅会替换旧订阅；上限 32 个，超出淘汰最老。
 - 回调里事件对象是 `__ev`；注入与 `execute_js` 相同，但没有 `player` / `dimension` 快捷变量。
-- 回调异常会被吞掉并计数，不影响其它事件；重活放到 `ctx.after(0, ...)`。
+- 回调/受管任务异常会记录为脚本运行时错误并关联当前执行与实例；由工具反馈给 Agent，修复原部署后再验证。不要用 `catch` 吞错或在 `catch` 中启动裸 `system.runInterval` 回退。
 - 临时订阅归当前玩家所有，本轮结束、`playerLeave` 或重载都会清理。持久部署随世界恢复监听，
   恢复监听不代表已经触发，也不代表上一局会继续运行。
 - `scriptEventReceive` 必须检查 `__ev.id`，需要时再核对 `__ev.sourceEntity`；
   不要让无关桥接事件启动循环。物品使用和方块交互的过滤见示例 7。
 - 需要持续循环就用 `ctx.every`：同一 key 再次启动会替换旧循环，状态可用 `ctx.status`
-  读取。订阅回调里的裸 `system.run` / `system.runInterval` 会随订阅回收，但 `execute_js`
-  里的裸句柄不受部署管理，替换、停用和清理都回收不到。
+  读取。所有持续工作都用 `ctx.every/after/batch`，不要创建裸 `system.run`、`system.runInterval` 或递归计时器：这些句柄不受部署所有者管理，替换/停用时可能泄漏并持续报错。
 
 ## 示例
 

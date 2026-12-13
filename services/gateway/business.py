@@ -124,16 +124,31 @@ class HostBusiness:
         # The SDK world gateway is created after ``McbeServer``; bind it later
         # instead of duplicating world-command handling here.
         self._world = world
+        self._script_gateway: Any = None
 
     def bind_world(self, world: WorldGateway) -> None:
         self._world = world
+
+    def bind_script_gateway(self, gateway: Any) -> None:
+        self._script_gateway = gateway
 
     def register(self) -> None:
         """Register capabilities and the ``host.events`` stream."""
         self._registry.register("host.chat.submit", self._handle_chat_submit)
         self._registry.register("host.session.request", self._handle_session_request)
         self._registry.register("host.command.request", self._handle_command_request)
+        self._registry.register("host.script.runtime_error", self._handle_script_runtime_error)
         self._streams.register("host.events", self._handle_events_stream)
+
+    async def _handle_script_runtime_error(self, _name: str, payload: Mapping[str, Any],
+                                          context: CapabilityContext) -> dict[str, Any]:
+        connection_id = _connection_id(context)
+        if connection_id is None or self._sessions.get(connection_id) is None:
+            return _error("UNKNOWN_CONNECTION", "connection is not registered")
+        # Addon 不提交玩家身份。仅由 Host 发布账本中的 execution_id 与
+        # 当前连接/可信世界归属决定接收者。
+        accepted = bool(self._script_gateway and self._script_gateway.receive_runtime_error(connection_id, payload))
+        return {"ok": accepted}
 
     # -- capabilities ---------------------------------------------------------
 

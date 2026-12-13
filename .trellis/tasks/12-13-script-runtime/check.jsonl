@@ -1,0 +1,10 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "生命周期、身份和工具回执的跨层约束"}
+{"file": ".trellis/spec/addon/index.md", "reason": "Addon 入口和构建检查"}
+{"file": ".trellis/spec/backend/index.md", "reason": "Host 工具、Agent 和测试入口"}
+{"file": ".trellis/tasks/12-13-script-runtime/research/session-evidence.md", "reason": "现场回执、原始代码和单变量对照"}
+{"file": ".trellis/tasks/12-13-script-runtime/research/typecheck.md", "reason": "真实类型检查正负例和兼容性"}
+{"file": ".trellis/spec/addon/bridge-protocol.md", "reason": "MCBEWS/2 业务方法和错误边界"}
+{"file": ".trellis/spec/backend/session-and-identity.md", "reason": "明确当前玩家，隔离多人及重连"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "离线回归、静态和 wheel 检查"}
+{"file": ".trellis/spec/addon/state-testing-and-build.md", "reason": "模拟世界与产物验证"}
+{"file": ".trellis/spec/backend/logging-and-observability.md", "reason": "日志与审计脱敏约束"}

@@ -1214,3 +1214,29 @@ def test_legacy_steer_uses_current_turn_text_only() -> None:
     rows = _by_kind(build_trajectory(_request(), spans, messages, events), "user")
     assert [r["text"] for r in rows] == ["我在哪", "只说坐标"]
     assert rows[1]["t0"] == STARTED + 2
+
+
+def test_late_script_fault_is_an_independent_trajectory_step() -> None:
+    from tools.audit.trajectory import build_trajectory
+
+    request = {"id": "publish", "status": "incomplete", "started_at": 10.0,
+               "ended_at": 11.0, "output_text": "已登记"}
+    fault = {"feedback_id": "f1", "origin_request_id": "publish", "target": "world",
+             "deployment_id": "court", "version": 2, "execution_id": "e2", "instance_id": "i2",
+             "name": "TypeError", "message": "落点无效", "phase": "interval", "schedule_key": "ball",
+             "file": "src/pong.ts", "line": 58, "column": 30, "occurrences": 3,
+             "faulted_task_stopped": True, "status": "received"}
+    events = [
+        {"type": "request.finished", "created_at": 11.0, "payload": {}},
+        {"type": "script.runtime_error", "seq": 4, "created_at": 20.0, "payload": fault},
+        {"type": "step.script_feedback", "seq": 7, "created_at": 30.0,
+         "request_id": "consumer", "payload": {"origin_request_id": "publish", "feedback_id": "f1", "status": "delivered"}},
+    ]
+    steps = build_trajectory(request, [], None, events)
+    script = next(step for step in steps if step["kind"] == "script")
+    assert script["id"] == "publish:script:4" and script["kind"] == "script"
+    assert script["status"] == "error" and script["t0"] == script["t1"] == 20
+    assert script["script"]["location"] == "src/pong.ts:58:30"
+    assert script["script"]["occurrences"] == 3
+    assert script["script"]["status"] == "delivered"
+    assert script["script"]["consumer_request_id"] == "consumer"

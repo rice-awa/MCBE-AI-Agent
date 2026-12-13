@@ -24,6 +24,7 @@ from services.agent.workspace_lock import WorkspaceLock
 if TYPE_CHECKING:
     from services.agent.export.service import WorkspaceExporter
     from services.agent.progress import ProgressRun
+    from services.agent.script_feedback import ScriptInbox
     from services.agent.steering import SteerInbox
     from services.agent.workspace import WorkspaceRuntime
 
@@ -47,6 +48,7 @@ class AgentDeps:
     reminder_text: str | None = None
     # harness 的 dynamic reminder 每个 model request 都会调用一次；标记保证一轮只注入一次。
     reminder_taken: bool = False
+    script_inbox: ScriptInbox | None = None
     # 本轮活跃 run 的中途消息入口；为 None 时 SteeringCapability 不注入任何内容。
     steering: SteerInbox | None = None
     # 工作区管理员门禁：非管理员看不到文件工具，也调用不到锁工具。

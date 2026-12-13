@@ -1,13 +1,82 @@
 import { isCurrentGeneration, onWorldReload } from "./lifecycle";
-import { Scheduler, clearAll, type SystemLike } from "./scheduler";
+import { Scheduler, clearAll, activeSchedules, MAX_TIMERS_GLOBAL, MAX_TIMERS_PER_OWNER, type SystemLike } from "./scheduler";
 export { MAX_TIMERS_GLOBAL, MAX_TIMERS_PER_OWNER, type SystemLike } from "./scheduler";
 
-export type TimerOwner = {
-  cancelled: boolean;
-  generation: number;
-  scheduler: Scheduler;
-  cancelWaiters: Set<() => void>;
-};
+import { Health } from "./health";
+
+type Resource = { listener: boolean; running: boolean; clear: () => void };
+const native = new Set<Resource>();
+const published = new Set<TimerOwner>();
+const history = new Map<Health, number>();
+
+export class TimerOwner {
+  cancelled = false;
+  cancelWaiters = new Set<() => void>();
+  resources = new Set<Resource>();
+  rootListener = false;
+  tick: () => number | undefined = () => undefined;
+  scheduler = new Scheduler(() => this.live(), true, {
+    checkCapacity: () => this.checkCapacity(),
+    success: (step) => this.health.success(step.last_success_tick, step.key),
+    failure: (step, error) => this.health.failure({
+      phase: step.kind === "every" ? "interval" : step.kind, schedule_key: step.key,
+    }, error, this.tick()),
+  });
+
+  constructor(readonly generation: number, readonly health: Health) {}
+
+  live() { return !this.cancelled && isCurrentGeneration(this.generation); }
+  get size() { return this.scheduler.size + this.resources.size + Number(this.rootListener); }
+
+  checkCapacity() {
+    if (!this.live()) throw new Error("cancelled");
+    if (this.size >= MAX_TIMERS_PER_OWNER) throw new Error("per-execution timer limit reached");
+    if (native.size + activeSchedules() >= MAX_TIMERS_GLOBAL) throw new Error("global timer limit reached");
+  }
+
+  add(resource: Resource) {
+    this.resources.add(resource);
+    native.add(resource);
+  }
+
+  release(resource: Resource) {
+    if (!this.resources.delete(resource)) return;
+    native.delete(resource);
+    try { resource.clear(); } catch { /* Already released by the engine. */ }
+  }
+
+  summary(shared = false) {
+    const listeners = Number(this.rootListener) + [...this.resources].filter(r => r.listener).length;
+    const running = [...this.resources].some(r => r.running) || this.scheduler.snapshot().some(
+      p => p.status === "running" && p.completed > 0);
+    return this.health.summary(listeners, this.size - listeners, running, shared);
+  }
+
+  activate() {
+    this.scheduler.ready = true;
+    published.add(this);
+  }
+}
+
+export function runtimeRegistry(payload: Record<string, unknown>) {
+  const { player, execution_id, instance_id } = payload;
+  const exact = typeof execution_id === "string" && !!execution_id;
+  const matches = (h: Health) => player && h.player === player && (exact ? h.identity.execution_id === execution_id : h.identity.target !== "world")
+    && (instance_id === undefined || h.instance_id === instance_id);
+  const owners = [...published].filter(o => matches(o.health));
+  const instances = owners.map(o => o.summary());
+  const health = owners.map(o => o.health);
+  if (exact) {
+    for (const [h, expiry] of history) {
+      if (Date.now() >= expiry) history.delete(h);
+      else if (matches(h)) {
+        instances.push(h.summary(0, 0, false));
+        health.push(h);
+      }
+    }
+  }
+  return { instances, errors: exact ? health.flatMap(h => [...h.faults.values()]) : [] };
+}
 
 /** Fallback used when a runtime import omits `system`; timers then fail loudly. */
 export const UNAVAILABLE_SYSTEM: SystemLike = {
@@ -17,14 +86,8 @@ export const UNAVAILABLE_SYSTEM: SystemLike = {
   clearRun: () => {},
 };
 
-export function createTimerOwner(generation: number): TimerOwner {
-  const owner: TimerOwner = {
-    generation,
-    cancelled: false,
-    scheduler: new Scheduler(() => !owner.cancelled && isCurrentGeneration(generation)),
-    cancelWaiters: new Set(),
-  };
-  return owner;
+export function createTimerOwner(generation: number, health = new Health("", { target: "temporary", execution_id: "" })): TimerOwner {
+  return new TimerOwner(generation, health);
 }
 
 export function waitForCancellation(owner: TimerOwner): Promise<void> {
@@ -37,9 +100,17 @@ export function waitForCancellation(owner: TimerOwner): Promise<void> {
   return waiting.finally(() => owner.cancelWaiters.delete(waiter));
 }
 
-export function cancelTimerOwner(owner: TimerOwner, system?: SystemLike): void {
+export function cancelTimerOwner(owner: TimerOwner, system?: SystemLike, reason: "replaced" | "stopped" = "stopped"): void {
   if (!owner.cancelled) {
     owner.cancelled = true;
+    owner.rootListener = false;
+    owner.health.terminal = reason;
+    published.delete(owner);
+    if (owner.health.player && owner.health.identity.execution_id) {
+      history.set(owner.health, Date.now() + 30 * 60_000);
+      if (history.size > 64) history.delete(history.keys().next().value as Health);
+    }
+    for (const resource of owner.resources) owner.release(resource);
     for (const resolve of owner.cancelWaiters) resolve();
     owner.cancelWaiters.clear();
   }
@@ -72,15 +143,15 @@ export function schedules(player: unknown) {
   if (typeof player !== "string" || !player) return [];
   return [...registry].filter((entry) => entry.owner === "player:" + player)
     .flatMap(({ timerOwner, ...ids }) => timerOwner.scheduler.snapshot().map((progress) => ({
-      ...ids, generation: timerOwner.generation, ...progress,
+      ...ids, instance_id: timerOwner.health.instance_id, generation: timerOwner.generation, ...progress,
     })));
 }
 
-export function stopDeployment(player: unknown, id: string): boolean {
+export function stopDeployment(player: unknown, id: string, reason: "replaced" | "stopped" = "stopped"): boolean {
   if (!id || typeof player !== "string") return false;
   for (const entry of registry) {
     if (entry.owner === "player:" + player && entry.deployment_id === id) {
-      cancelTimerOwner(entry.timerOwner);
+      cancelTimerOwner(entry.timerOwner, undefined, reason);
       registry.delete(entry);
       return true;
     }
@@ -119,16 +190,17 @@ export function publishTimers(
   player: string, deploymentId: string, requestId: string, turnId: string, timerOwner: TimerOwner
 ) {
   const progress = timerOwner.scheduler.snapshot();
-  if (!progress.length) return [];
-  stopDeployment(player, deploymentId);
-  timerOwner.scheduler.ready = true;
+  if (!timerOwner.live() || (!deploymentId && turnClosed("player:" + player, turnId))) throw new Error("cancelled");
+  if (!timerOwner.size) return progress;
+  stopDeployment(player, deploymentId, "replaced");
+  timerOwner.activate();
   registry.add({
     owner: "player:" + player, deployment_id: deploymentId, request_id: requestId, turn_id: turnId, timerOwner,
   });
   // Retain bounded completion evidence without evicting live deployments.
   for (const item of registry) {
-    if (registry.size <= 64) break;
-    if (!item.timerOwner.scheduler.size) {
+    if (registry.size <= 128) break;
+    if (!item.timerOwner.size) {
       cancelTimerOwner(item.timerOwner);
       registry.delete(item);
     }
@@ -138,6 +210,8 @@ export function publishTimers(
 
 function resetTimers(): void {
   for (const item of registry) cancelTimerOwner(item.timerOwner);
+  for (const owner of published) cancelTimerOwner(owner);
+  history.clear();
   registry.clear();
   closedTurns.clear();
   clearAll();

@@ -1,7 +1,8 @@
 import type { CapabilityContext } from "../../sdk";
-import { utf8ByteLength } from "../../../../../mcbe-ws-sdk/addon/scripts/bridge/chunking";
+import { utf8ByteLength } from "../../sdk";
 
-import { isCurrentGeneration } from "./lifecycle";
+import { getClient } from "../../hostClient";
+import { currentHostEpoch, isCurrentGeneration } from "./lifecycle";
 import { mapStack } from "./stack";
 import type { SystemLike, TimerOwner } from "./timers";
 
@@ -120,6 +121,7 @@ export type ContextOptions = {
 
 export function buildContext(options: ContextOptions): EvalContext {
   const { timerOwner, logs, grants } = options;
+  const epoch = currentHostEpoch();
   const ctx: EvalContext = {
     request_id: options.requestId,
     ownerName: options.ownerName,
@@ -142,7 +144,7 @@ export function buildContext(options: ContextOptions): EvalContext {
       }
       const trimmed = typeof command === "string" ? command.trim() : "";
       if (!trimmed) return { ok: false, reason: "INVALID_PARAMS" };
-      const client = options.client;
+      const client = epoch === currentHostEpoch() ? options.client : getClient();
       if (!client) return { ok: false, reason: "BRIDGE_NOT_READY" };
 
       const params: Record<string, unknown> = { command: trimmed, request_id: options.requestId };
@@ -173,7 +175,7 @@ export function compileRunner(mc: Record<string, unknown>, code: string, mode: M
   const bindings = `const {${keys}} = __mc; const ctx = __ctx; const player = __env.player; const dimension = __env.dimension;`;
 
   if (mode === "expr") {
-    const expression = code.trim().replace(/;+\s*$/, "");
+    const expression = code.trimEnd().replace(/;+\s*$/, "");
     return new Function(
       "__ctx",
       "__mc",
@@ -214,7 +216,7 @@ export function finalizeResult(result: Record<string, unknown>): Record<string, 
     ticks: typeof result.ticks === "number" ? result.ticks : 0,
   };
   // The SDK validates own properties before JSON.stringify can omit undefined.
-  for (const key of ["queue_ms", "execution_ms", "business_ok", "phase", "side_effects", "reason", "value_type"]) {
+  for (const key of ["queue_ms", "execution_ms", "business_ok", "phase", "side_effects", "reason", "value_type", "runtime"]) {
     if (result[key] !== undefined) minimal[key] = result[key];
   }
 

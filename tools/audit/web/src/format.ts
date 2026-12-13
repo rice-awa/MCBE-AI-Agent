@@ -78,6 +78,7 @@ export const STEP_LABEL: Record<StepKind, string> = {
   answer: "ANSWER",
   error: "ERROR",
   compact: "压缩",
+  script: "脚本",
 };
 
 export const TURN_STATUS_LABEL: Record<TurnStatus, string> = {
@@ -86,6 +87,14 @@ export const TURN_STATUS_LABEL: Record<TurnStatus, string> = {
   error: "ERROR",
   incomplete: "INCOMPLETE",
 };
+
+export function scriptDelivery(step: TrajectoryStep): string {
+  switch (step.script?.status) {
+    case "delivered": return "已送达模型";
+    case "selected": return "已选中，未确认送达";
+    default: return "已收到，未送达模型";
+  }
+}
 
 /** 账本行内容用的单行文本（给搜索 / 无障碍 / harness 断言用，不用于渲染）。 */
 export function stepSearchText(step: TrajectoryStep): string {
@@ -96,6 +105,7 @@ export function stepSearchText(step: TrajectoryStep): string {
   if (step.tool_names?.length) parts.push(...step.tool_names);
   if (step.code) parts.push(step.code);
   if (step.message) parts.push(step.message);
+  if (step.script) parts.push("脚本", scriptDelivery(step), compactJson(step.script));
   if (step.args !== undefined) parts.push(compactJson(step.args));
   if (step.result !== undefined) parts.push(compactJson(step.result));
   return parts.join(" ").toLowerCase();

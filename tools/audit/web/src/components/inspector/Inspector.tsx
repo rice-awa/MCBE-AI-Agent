@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode } from "react";
-import { fmtClock, fmtSeconds, fmtTokens, prettyJson, TURN_STATUS_LABEL } from "../../format";
+import { fmtClock, fmtSeconds, fmtTokens, prettyJson, scriptDelivery, TURN_STATUS_LABEL } from "../../format";
 import { CopyButton, Duration, JsonBlock, KindTag } from "../atoms";
 import { ResizeHandle } from "../ResizeHandle";
 import type {
@@ -79,6 +79,8 @@ function titleOf(step: TrajectoryStep): string {
       return "思考";
     case "answer":
       return "最终回答";
+    case "script":
+      return step.status === "error" ? "脚本运行错误" : "脚本故障提醒";
     case "compact":
       return "压缩";
   }
@@ -226,6 +228,46 @@ function Overview({
             <Row label="轮次">{turnLabel}</Row>
           </dl>
         );
+      case "script": {
+        const script = step.script;
+        if (!script) return null;
+        return (
+          <dl className="audit-insp-kv">
+            <Row label="模型提醒" tone={script.status === "delivered" ? "ok" : "muted"}>{scriptDelivery(step)}</Row>
+            {step.code && <Row label="异常" tone="error">{step.code}</Row>}
+            {step.message && <Row label="消息">{step.message}</Row>}
+            {script.location && <Row label="位置">{script.location}</Row>}
+            {script.mapping_reason && (
+              <Row label="源码映射" tone="muted">
+                {script.mapping_reason === "no_map" ? "缺少映射文件" : "无法定位到源码"}
+              </Row>
+            )}
+            {script.truncated && <Row label="诊断" tone="muted">已截断</Row>}
+            {script.occurrences != null && <Row label="累计次数">{script.occurrences}</Row>}
+            {script.phase && <Row label="阶段">{script.phase}</Row>}
+            {script.schedule_key && <Row label="任务">{script.schedule_key}</Row>}
+            {script.signal && <Row label="事件">{script.signal}</Row>}
+            {script.faulted_task_stopped != null && (
+              <Row label="故障任务">{script.faulted_task_stopped ? "已停止" : "未停止"}</Row>
+            )}
+            {script.key && <Row label="订阅">{script.key}</Row>}
+            {script.target && <Row label="作用域">{script.target}</Row>}
+            {script.deployment_id && <Row label="部署">{script.deployment_id}</Row>}
+            {script.version != null && <Row label="版本">{script.version}</Row>}
+            {script.execution_id && <Row label="执行 ID">{script.execution_id}</Row>}
+            {script.instance_id && <Row label="实例 ID">{script.instance_id}</Row>}
+            <Row label="记录时间">{fmtClock(step.t0, true)}</Row>
+            {script.feedback_at != null && (
+              <Row label={script.status === "delivered" ? "送达时间" : "选中时间"}>
+                {fmtClock(script.feedback_at, true)}
+              </Row>
+            )}
+            <Row label="发布请求">{script.origin_request_id}</Row>
+            {script.consumer_request_id && <Row label="提醒请求">{script.consumer_request_id}</Row>}
+            <Row label="聊天状态">{turn ? TURN_STATUS_LABEL[turn.status] : DASH}</Row>
+          </dl>
+        );
+      }
       case "error":
         return (
           <dl className="audit-insp-kv">

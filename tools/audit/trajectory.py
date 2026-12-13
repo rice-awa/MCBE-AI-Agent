@@ -23,8 +23,9 @@
 6. ``compact`` 行：``events`` 里的 ``step.compaction_started`` /
    ``step.compaction_finished`` / ``step.compaction_failed`` 配对成压缩周期，每个周期
    一条（没有压缩事件时完全不产生）。
-7. 排序：``t0`` 升序，同 ``t0`` 按 kind 优先级
-   ``user < remind < think < model < tool < sub < answer < error < compact``，再按产生顺序稳定排序。
+7. ``script`` 行：异步脚本故障和模型提醒单独计时，不改变聊天或工具终态。
+8. 排序：``t0`` 升序，同 ``t0`` 按 kind 优先级
+   ``user < remind < think < model < tool < sub < answer < error < compact < script``，再按产生顺序稳定排序。
 
 步骤 id 方案（前端按 id 合并 SSE 增量，必须稳定可预测）::
 
@@ -33,7 +34,7 @@
     ${request_id}:tool:${call_id} · ${request_id}:sub:${span_id}
     ${request_id}:sub:setup:${host}
     ${request_id}:model:${span_id} · ${request_id}:error:0
-    ${request_id}:compact:${index}
+    ${request_id}:compact:${index} · ${request_id}:script:${seq}
 
 单请求 trajectory 的 ``turn`` 恒为 1，``n`` 是请求内 1..k 的连续序号；前端按会话
 聚合时自行重新编号。
@@ -56,6 +57,7 @@ KIND_PRIORITY: dict[str, int] = {
     "answer": 6,
     "error": 7,
     "compact": 8,
+    "script": 9,
 }
 
 _HTTP_SCOPE = "opentelemetry.instrumentation.httpx"
@@ -396,6 +398,85 @@ def _event_payload(event: Any) -> dict[str, Any]:
         return {}
     payload = event.get("payload")
     return payload if isinstance(payload, dict) else {}
+
+
+def _script_location(data: dict[str, Any]) -> str | None:
+    line = _int(data.get("line"))
+    if line:
+        source = _string(data.get("file")) or "JS"
+        column = _int(data.get("column"))
+    else:
+        line = _int(data.get("generated_line"))
+        if not line:
+            return None
+        source = "生成代码"
+        column = _int(data.get("generated_column"))
+    return f"{source}:{line}" + (f":{column}" if column else "")
+
+
+def _script_steps(request_id: str, events: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """同一首错合并计数，提醒按消费请求展示。仅明确的 delivered 算送达。"""
+
+    rows: dict[tuple[str, str], dict[str, Any]] = {}
+    feedback: dict[str, dict[str, Any]] = {}
+    for event in events or []:
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind not in ("script.runtime_error", "step.script_feedback"):
+            continue
+        data = _event_payload(event)
+        fault_id = _string(data.get("feedback_id"))
+        origin = _string(data.get("origin_request_id"))
+        stamp = _float(event.get("created_at"))
+        if not fault_id or not origin or stamp is None:
+            continue
+        runtime = kind == "script.runtime_error"
+        key = (kind, fault_id)
+        if runtime:
+            if origin != request_id:
+                continue
+            if key in rows:
+                script = rows[key]["script"]
+                script["occurrences"] = max(script.get("occurrences", 0), _int(data.get("occurrences")) or 0)
+                continue
+        else:
+            consumer = event.get("request_id", request_id)
+            status = data.get("status")
+            if status not in ("selected", "delivered"):
+                continue
+            receipt = {"status": status, "consumer_request_id": consumer, "feedback_at": stamp}
+            if origin == request_id and feedback.get(fault_id, {}).get("status") != "delivered":
+                feedback[fault_id] = receipt
+            if consumer != request_id:
+                continue
+            if key in rows:
+                if rows[key]["script"]["status"] != "delivered":
+                    rows[key]["script"].update(receipt)
+                continue
+
+        script = {
+            name: data[name] for name in (
+                "feedback_id", "origin_request_id", "target", "deployment_id", "execution_id",
+                "instance_id", "version", "phase", "schedule_key", "signal", "key", "tick",
+                "occurrences", "faulted_task_stopped", "mapping_reason", "truncated",
+            ) if isinstance(data.get(name), (str, int))
+        }
+        script["location"] = _script_location(data)
+        if runtime:
+            script["status"] = "received"
+        else:
+            script.update(receipt)
+        rows[key] = _step(
+            request_id=request_id, kind="script", key=str(event["seq"]), t0=stamp, t1=stamp,
+            status="error" if runtime else "ok", script=script,
+            code=_string(data.get("name")), message=_string(data.get("message")),
+        )
+    for fault_id, receipt in feedback.items():
+        row = rows.get(("script.runtime_error", fault_id))
+        if row:
+            row["script"].update(receipt)
+    return list(rows.values())
 
 
 def _think_timings(
@@ -1114,6 +1195,8 @@ def build_trajectory(
                 started_at,
             )
         )
+
+    steps.extend(_script_steps(request_id, events))
 
     order = {id(step): position for position, step in enumerate(steps)}
     steps.sort(

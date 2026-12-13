@@ -143,6 +143,7 @@ class HostGatewayServer:
             log_raw=self._log_raw,
         )
         self._business.bind_world(self._world)
+        self._business.bind_script_gateway(self._dynamic_code)
         self._business.register()
 
         self._task: asyncio.Task[None] | None = None

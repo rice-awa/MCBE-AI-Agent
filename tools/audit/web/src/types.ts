@@ -15,7 +15,8 @@ export type StepKind =
   | "sub"
   | "answer"
   | "error"
-  | "compact";
+  | "compact"
+  | "script";
 export type StepStatus = "ok" | "error" | "running";
 export type TurnStatus = "running" | "ok" | "error" | "incomplete";
 export type ToolChannel = "server" | "addon" | "http" | "mcp";
@@ -73,6 +74,28 @@ export interface TrajectoryStep {
   call_id?: string | null;
   args?: unknown;
   result?: unknown;
+
+  /** 脚本运行故障或提醒记录。故障状态和模型送达状态彼此独立。 */
+  script?: {
+    deployment_id?: string;
+    execution_id?: string;
+    instance_id?: string;
+    version?: string | number;
+    phase?: string;
+    schedule_key?: string;
+    signal?: string;
+    location?: string;
+    occurrences?: number;
+    faulted_task_stopped?: boolean;
+    status: "received" | "selected" | "delivered";
+    origin_request_id: string;
+    consumer_request_id?: string;
+    feedback_at?: number;
+    target?: string;
+    key?: string;
+    mapping_reason?: string;
+    truncated?: boolean;
+  };
 
   // ── compact ────────────────────────────────────────────────────────
   /** 压缩前总轮数 / 压缩后保留原文的轮数（轮次口径，与压缩后保留的逐字尾部一致）。 */
@@ -191,6 +214,8 @@ export type AuditEventType =
   | "step.think_finished"
   | "step.error"
   | "step.error_feedback"
+  | "script.runtime_error"
+  | "step.script_feedback"
   | "step.compaction_started"
   | "step.compaction_finished"
   | "step.compaction_failed";
@@ -213,12 +238,14 @@ export interface StepTextDelta {
  * 时间戳由后端给（epoch 秒），前端不猜时间。
  */
 export interface StepEventPayload {
+  /** step.script_feedback：同时刷新发布轮次。 */
+  origin_request_id?: string;
   /** step.steered：系统提醒也会入队，只有玩家补充才有正文。 */
   enqueue_id?: string;
   text?: string;
   request_id: string;
-  /** epoch 秒。 */
-  t0: number;
+  /** epoch 秒。脚本事件只传刷新用的请求 ID。 */
+  t0?: number;
   /** epoch 秒；仅 tool_finished / think_finished 有。 */
   t1?: number;
   /** 仅 think_*：think part 在本轮内的 0 基序号，与 step id 的 index 一致。 */
@@ -256,7 +283,7 @@ export type StripMode = "equal" | "duration" | "actual";
  * `${request_id}:user:0` · `${request_id}:answer:0` · `${request_id}:think:${index}` ·
  * `${request_id}:tool:${call_id}` · `${request_id}:sub:${span_id}` ·
  * `${request_id}:sub:setup:${host}` ·
- * `${request_id}:model:${span_id}` · `${request_id}:error:0` · `${request_id}:compact:${index}`
+ * `${request_id}:model:${span_id}` · `${request_id}:error:0` · `${request_id}:compact:${index}` · `${request_id}:script:${seq}`
  */
 export type StepId = string;
 

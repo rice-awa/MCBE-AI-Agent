@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pydantic_ai import RunContext
 
+from services.agent.script_preflight import checker_status
 from services.agent.tools.deps import AgentDeps
 from services.agent.workspace_lock import WorkspaceLock
 
@@ -123,6 +124,7 @@ async def workspace_status(ctx: RunContext[AgentDeps]) -> dict[str, object]:
     return {
         "world_id": str(runtime.world_id) if runtime and runtime.world_id else None,
         "entry": runtime.entry if runtime else None,
+        **checker_status(),
         "compiler_available": bool(runtime and runtime.compiler.path),
         "compiler_version": runtime.compiler.version if runtime else None,
         "compiler_error": runtime.compiler.error if runtime else None,

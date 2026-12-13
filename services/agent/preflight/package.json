@@ -1,0 +1,14 @@
+{
+  "name": "mcbe-script-preflight",
+  "private": true,
+  "dependencies": {
+    "@minecraft/common": "1.2.0",
+    "@minecraft/server": "2.8.0",
+    "@minecraft/server-ui": "2.1.0",
+    "@minecraft/vanilla-data": "1.26.13",
+    "typescript": "5.9.3"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.7"
+  }
+}

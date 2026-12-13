@@ -26,7 +26,7 @@ const bundleOptions: BundleTaskParameters = {
   external: ["@minecraft/server", "@minecraft/server-ui"],
   outfile: path.resolve(__dirname, "./dist/scripts/main.js"),
   minifyWhitespace: false,
-  sourcemap: true,
+  sourcemap: "external",
   outputSourcemapPath: path.resolve(__dirname, "./dist/debug"),
   dropLabels: isProduction ? ["dev"] : undefined,
 };

@@ -5,6 +5,9 @@ on:
     branches: [master, dev, beta]
     paths:
       - ".github/workflows/sdk-wheel-contract.yml"
+      - "services/agent/preflight/**"
+      - "services/agent/workspace*.py"
+      - "tests/test_script_preflight.py"
       - "requirements.txt"
       - "tests/**"
       - "tools/check_sdk_wheel.py"
@@ -18,6 +21,9 @@ on:
     branches: [master, dev, beta]
     paths:
       - ".github/workflows/sdk-wheel-contract.yml"
+      - "services/agent/preflight/**"
+      - "services/agent/workspace*.py"
+      - "tests/test_script_preflight.py"
       - "requirements.txt"
       - "tests/**"
       - "tools/check_sdk_wheel.py"
@@ -49,6 +55,15 @@ jobs:
       - name: Checkout Host repository
         uses: actions/checkout@v7
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+          run_install: false
+
       # The SDK is a separate repository and is intentionally not installed
       # from an editable checkout.  The v0.4.3 tag is a release gate: the Host
       # contract must stay red until that artifact is published by the SDK repo.
@@ -58,6 +73,10 @@ jobs:
           repository: rice-awa/mcbe-ws-sdk
           ref: ${{ inputs.sdk_ref || 'refs/tags/v0.4.3' }}
           path: mcbe-ws-sdk
+
+      - name: Install Addon dependencies for offline script replay
+        working-directory: MCBE-AI-Agent-addon
+        run: pnpm install --frozen-lockfile
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -80,6 +99,12 @@ jobs:
           "$CONTRACT_VENV/bin/python" tools/check_sdk_wheel.py \
             --wheel "$SDK_DIST"/*.whl \
             --source-root "$GITHUB_WORKSPACE"
+
+      - name: Prepare script checker
+        run: python services/agent/preflight/prepare.py
+
+      - name: Verify offline checker recovery from npm cache
+        run: python services/agent/preflight/prepare.py --offline
 
       - name: Run Host test suite against the built SDK wheel
         shell: bash

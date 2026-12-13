@@ -26,3 +26,5 @@ export type {
 export { handleRunWorldCommand } from "../../../mcbe-ws-sdk/addon/scripts/bridge/capabilities/runWorldCommand";
 
 export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
+
+export { utf8ByteLength } from "../../../mcbe-ws-sdk/addon/scripts/bridge/chunking";

@@ -45,11 +45,13 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     RetryPromptPart,
+    TextContent,
     ToolCallPart,
+    ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.workspaces import WorkspaceBackend
@@ -58,7 +60,7 @@ from pydantic_ai_harness.system_reminders import SystemReminders
 from config.settings import Settings
 from services.agent.budgets import RunBudget, maintain_lease
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
-from services.agent.reminders import strip_reminder_parts
+from services.agent.reminders import ScriptFaultPart, strip_reminder_parts
 from services.agent.steering import SteeringCapability
 from services.agent.tools import AgentDeps, ToolManager
 
@@ -182,6 +184,40 @@ def _deps_reminder(ctx: RunContext[AgentDeps]) -> str | None:
     return ctx.deps.take_reminder()
 
 
+class ScriptFeedbackCapability(AbstractCapability[AgentDeps]):
+    """只替换本次请求的尾消息；不 enqueue，不触发 redirect，也不写入历史。"""
+
+    async def before_model_request(
+        self, ctx: RunContext[AgentDeps], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        inbox = ctx.deps.script_inbox
+        messages = request_context.messages
+        if inbox and messages and isinstance(tail := messages[-1], ModelRequest):
+            reserved = ctx.deps.reminder_text if not ctx.deps.reminder_taken else None
+            if content := inbox.select(reserved or ""):
+                part = ScriptFaultPart(content=content, source=ToolResultSource(tool_name="eval_registry"))
+                request_context.messages = [*messages[:-1], replace(tail, parts=[*tail.parts, part])]
+        return request_context
+
+    async def after_model_request(
+        self, ctx: RunContext[AgentDeps], *, request_context: ModelRequestContext,
+        response: ModelResponse,
+    ) -> ModelResponse:
+        inbox = ctx.deps.script_inbox
+        # 模型适配器会把 DataCapabilityPart 渲染成 TextContent。只确认实际
+        # 请求里保留的诊断；取消、超时或其他能力裁掉正文都不会误消费。
+        if inbox and inbox.selected:
+            for message in request_context.messages:
+                for part in message.parts:
+                    if isinstance(part, ScriptFaultPart):
+                        inbox.delivered(part.content)
+                    elif isinstance(part, UserPromptPart) and not isinstance(part.content, str):
+                        for item in part.content:
+                            if isinstance(item, TextContent):
+                                inbox.delivered(item.content)
+        return response
+
+
 def build_agent(
     settings: Settings,
     *,
@@ -207,6 +243,7 @@ def build_agent(
         toolsets=list(toolsets) if toolsets else None,
         retries=settings.agent.agent_retries,
         capabilities=[
+            ScriptFeedbackCapability(),
             SystemReminders(dynamic_reminders=[_deps_reminder]),
             SteeringCapability(),
             *(capabilities or ()),

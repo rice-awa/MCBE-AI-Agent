@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import hashlib
 import os
-import re
 import shutil
 import tempfile
 from collections.abc import Iterator, Sequence
@@ -37,11 +36,12 @@ from config.settings import Settings
 from services.agent.dynamic_js.guards import GuardRules, check_code, load_guard_rules
 from services.agent.export.compiler import (
     parse_diagnostics,
-    scan_workspace_imports,
 )
+from services.agent.script_preflight import check_workspace
 from services.agent.tools.deps import AgentDeps
 from services.agent.workspace_compiler import WorkspaceCompiler
 from services.agent.workspace_lock import WORKSPACE_LOCK_TOOL_NAMES, WorkspaceLock
+from services.agent.workspace_maps import SourceMap, WorkspaceCode
 
 #: Harness 默认注册的八个文件工具。
 FILE_TOOL_NAMES: frozenset[str] = frozenset(DEFAULT_TOOL_NAMES)
@@ -81,14 +81,10 @@ class WorkspaceCompileResult:
     code: str | None
     diagnostics: tuple[dict[str, object], ...] = ()
     reason: str | None = None
+    preflight: dict[str, Any] = field(default_factory=dict)
 
 
 _SNAPSHOT_IGNORED_DIRS = frozenset({".git", "build", "node_modules"})
-_SAPI_IMPORT = re.compile(
-    r"import\s*\{([^}]+)\}\s*from\s*['\"](@minecraft/[^'\"]+)['\"]",
-    re.MULTILINE,
-)
-_SAPI_MODULES = {"@minecraft/server", "@minecraft/server-ui", "@minecraft/agent"}
 
 
 def _workspace_digest(root: Path) -> str:
@@ -247,6 +243,7 @@ class WorkspaceRuntime:
     entry: str = "src/main.ts"
     esbuild_path: str = "esbuild"
     compile_timeout_seconds: float = 60.0
+    typecheck_timeout_seconds: float = 15.0
     max_execution_bytes: int = 16384
 
     def snapshot(self) -> Any:
@@ -286,70 +283,21 @@ class WorkspaceRuntime:
                         ),
                         reason="ENTRY_MISSING",
                     )
-                import_scan = scan_workspace_imports(snapshot_root)
-                if import_scan.third_party:
+                report = await check_workspace(snapshot_root, entry.as_posix())
+                api_exports = report.pop("imports", {})
+                sources = set(report.pop("sources", ()))
+                if report["typecheck_status"] != "passed":
                     return WorkspaceCompileResult(
-                        None,
-                        reason="THIRD_PARTY_IMPORT",
-                        diagnostics=(
-                            {
-                                "file": entry.as_posix(),
-                                "line": None,
-                                "column": None,
-                                "message": "不支持第三方依赖: "
-                                + ", ".join(import_scan.third_party),
-                            },
-                        ),
+                        None, tuple(report["diagnostics"]), report["reason"], report,
                     )
-                api_exports: dict[str, set[str]] = {}
-                for source_path in snapshot_root.rglob("*"):
-                    if not source_path.is_file() or source_path.suffix not in {
-                        ".ts",
-                        ".tsx",
-                        ".mts",
-                    }:
-                        continue
-                    relative = source_path.relative_to(snapshot_root)
-                    if any(part in _SNAPSHOT_IGNORED_DIRS for part in relative.parts):
-                        continue
-                    source = source_path.read_text(encoding="utf-8")
-                    for match in _SAPI_IMPORT.finditer(source):
-                        module = match.group(2)
-                        if module not in _SAPI_MODULES:
-                            return WorkspaceCompileResult(
-                                None,
-                                reason="UNSUPPORTED_SAPI_MODULE",
-                                diagnostics=(
-                                    {
-                                        "file": relative.as_posix(),
-                                        "line": source[: match.start()].count("\n") + 1,
-                                        "column": None,
-                                        "message": f"未支持的 Minecraft 模块：{module}",
-                                    },
-                                ),
-                            )
-                        names = []
-                        for item in match.group(1).split(","):
-                            if not item.strip() or item.strip().startswith("type "):
-                                continue
-                            imported_name = re.split(r"\s+as\s+", item.strip(), maxsplit=1)[0]
-                            if not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", imported_name):
-                                return WorkspaceCompileResult(
-                                    None,
-                                    reason="UNSUPPORTED_SAPI_IMPORT",
-                                    diagnostics=(
-                                        {
-                                            "file": relative.as_posix(),
-                                            "line": source[: match.start()].count("\n") + 1,
-                                            "column": None,
-                                            "message": "当前运行目标只支持命名 SAPI 导入。",
-                                        },
-                                    ),
-                                )
-                            names.append(imported_name)
-                        if not names:
-                            continue
-                        api_exports.setdefault(module, set()).update(names)
+                # 只给 esbuild 已检查的可达文件，避免本地 tsconfig、package.json
+                # 或重名 JS 改写类型检查器解析出的依赖图。
+                build = snapshot_root.parent / "bundle"
+                for relative in sources:
+                    target = build / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(snapshot_root / relative, target)
+                snapshot_root = build
                 aliases: dict[str, Path] = {}
                 for module, exports in api_exports.items():
                     shim = (
@@ -380,6 +328,9 @@ class WorkspaceRuntime:
                     "--platform=neutral",
                     "--target=es2022",
                     "--outfile=workspace.js",
+                    "--sourcemap=external",
+                    "--sources-content=false",
+                    "--tsconfig-raw={}",
                     "--log-level=warning",
                     "--log-limit=20",
                     "--color=false",
@@ -448,7 +399,8 @@ class WorkspaceRuntime:
                         None, reason=violation.reason,
                         diagnostics=({"file": culprit, "message": violation.detail},),
                     )
-                return WorkspaceCompileResult(code)
+                source_map = SourceMap.read(snapshot_root / "workspace.js.map", sources)
+                return WorkspaceCompileResult(WorkspaceCode(code, source_map, report))
         except WorkspaceSnapshotConflict as exc:
             return WorkspaceCompileResult(
                 None,

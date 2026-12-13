@@ -805,11 +805,16 @@ async def test_tool_cancellation_sends_an_immediate_targeted_cancel(
 ) -> None:
     bridge = FakeBridge()
     release = asyncio.Event()
+    execute_dispatched = asyncio.Event()
+    cancel_dispatched = asyncio.Event()
 
     async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "eval_execute":
+            execute_dispatched.set()
             await release.wait()
             return {"result": {"ok": True}}
+        if method == "eval_cancel":
+            cancel_dispatched.set()
         return {"result": {"ok": True, "cancelled": True}}
 
     bridge.handler = handler
@@ -818,22 +823,20 @@ async def test_tool_cancellation_sends_an_immediate_targeted_cancel(
     run = asyncio.create_task(
         gateway.execute(uuid4(), "Admin", code="return 1", mode="function")
     )
-    for _ in range(100):
-        if bridge.calls:
-            break
-        await asyncio.sleep(0.001)
-    execution_id = bridge.calls[0][2]["request_id"]
+    await asyncio.wait_for(execute_dispatched.wait(), timeout=5)
+    execution_calls = [call for call in bridge.calls if call[1] == "eval_execute"]
+    assert len(execution_calls) == 1
+    execution_id = execution_calls[0][2]["request_id"]
 
     run.cancel()
     with pytest.raises(asyncio.CancelledError):
         await run
 
-    for _ in range(100):
-        if any(call[1] == "eval_cancel" for call in bridge.calls):
-            break
-        await asyncio.sleep(0.001)
+    await asyncio.wait_for(cancel_dispatched.wait(), timeout=5)
 
-    cancel = next(call for call in bridge.calls if call[1] == "eval_cancel")
+    cancel_calls = [call for call in bridge.calls if call[1] == "eval_cancel"]
+    assert len(cancel_calls) == 1
+    cancel = cancel_calls[0]
     assert cancel[2] == {"id": execution_id, "request_id": execution_id}
 
     release.set()
@@ -1123,7 +1126,10 @@ async def test_deployment_capabilities_use_addon_contract_and_admin_gate(tmp_pat
         "deployment_id": "build_gate",
         "signal": "world.afterEvents.itemUse",
         "code": "ctx.log(__ev)",
+        "player": "Admin",
+        "execution_id": bridge.calls[0][2]["execution_id"],
     }
+    assert bridge.calls[0][2]["execution_id"]
     assert bridge.calls[1][2] == {}
     expected = {"deployment_id": "build_gate", "player": "Admin", "target": "world"}
     assert bridge.calls[2][2] == bridge.calls[3][2] == expected

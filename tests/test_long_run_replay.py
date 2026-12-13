@@ -368,6 +368,7 @@ async def test_resume_old_history_preserves_evidence_not_obsolete_instructions(
 async def test_session_31_temporary_binding_recovers_before_reply(tmp_path: Path) -> None:
     world = str(uuid4())
     calls: list[str] = []
+    runtime_by_execution: dict[str, dict[str, Any]] = {}
     signal = "world.afterEvents.itemUse"
     code = ('const p = __ev.source; if (p?.name !== "Admin" || '
             '__ev.itemStack?.typeId !== "minecraft:diamond") return; '
@@ -379,10 +380,28 @@ async def test_session_31_temporary_binding_recovers_before_reply(tmp_path: Path
         calls.append(method)
         if method == "eval_subscribe":
             assert params["temporary"] and params["owner"] == "player:Admin"
-            return {"result": {"ok": True, "active": True}}
+            assert params["execution_id"]
+            runtime = {"target": "subscription", "execution_id": params["execution_id"],
+                       "key": params["key"], "instance_id": "i-sub", "state": "waiting_event",
+                       "listeners": 1, "active_tasks": 0, "task_failures": 0,
+                       "last_success_tick": None}
+            runtime_by_execution[params["execution_id"]] = runtime
+            return {"result": {"ok": True, "active": True, "key": params["key"],
+                               "signal": params["signal"], "runtime": runtime}}
         if method == "eval_deployment_put":
-            assert params == {"deployment_id": "diamond-creeper", "signal": signal, "code": code}
-            return {"result": {"ok": True, "status": "ready", "version": 1}}
+            assert params["deployment_id"] == "diamond-creeper"
+            assert params["signal"] == signal and params["code"] == code
+            assert params["player"] == "Admin" and params["execution_id"]
+            runtime = {"target": "world", "execution_id": params["execution_id"],
+                "deployment_id": "diamond-creeper", "version": 1, "instance_id": "i-world",
+                "state": "waiting_event", "listeners": 1, "active_tasks": 0,
+                "task_failures": 0, "last_success_tick": None}
+            runtime_by_execution[params["execution_id"]] = runtime
+            return {"result": {"ok": True, "status": "ready", "version": 1,
+                "deployment_id": "diamond-creeper", "runtime": runtime}}
+        if method == "eval_registry":
+            runtime = runtime_by_execution.get(params["execution_id"])
+            return {"result": {"ok": True, "instances": [runtime] if runtime else [], "errors": []}}
         if method == "eval_deployment_list":
             return {"result": {"ok": True, "deployments": [{
                 "deployment_id": "diamond-creeper", "runtime_status": "ready",
@@ -429,7 +448,8 @@ async def test_session_31_temporary_binding_recovers_before_reply(tmp_path: Path
         assert isinstance(terminal, RunCompleted)
         assert "未验证" in terminal.text and "绑定好了" not in terminal.text
         await _wait_until(lambda: "eval_cleanup" in calls)
-        assert calls == ["eval_subscribe", "eval_deployment_put", "eval_deployment_list", "eval_cleanup"]
+        assert calls == ["eval_subscribe", "eval_deployment_put", "eval_deployment_list",
+                         "eval_registry", "eval_registry", "eval_cleanup"]
     finally:
         await app.shutdown()
 
@@ -625,7 +645,17 @@ async def test_temporary_test_schedule_is_cleaned_without_global_wipe(
 
     overrides: dict[str, Any] = {"dynamic_js": {"enabled": True}}
     if ending == "timeout":
-        overrides["run_timeout"] = 0.2
+        # Keep checker startup out of this timeout scenario, while leaving a
+        # finite Agent deadline that expires during the model's follow-up wait.
+        overrides["run_timeout"] = 3.0
+        from services.agent.script_preflight import check_js
+
+        for code, mode, signal in (
+            ('if (!__ev.source) { return; } ctx.log("used");', "function", "world.afterEvents.itemUse"),
+            (finite, "function", None),
+        ):
+            checked = await check_js(code, mode=mode, signal=signal, grants=["world_write"])
+            assert checked.get("typecheck_status") == "passed", checked
     settings = _settings(tmp_path, **overrides)
     settings.auth.admins = ["Admin"]
     bridge: Any = FakeBridge()

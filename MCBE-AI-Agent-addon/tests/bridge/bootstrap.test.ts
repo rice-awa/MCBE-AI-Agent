@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("../../scripts/bridge/sdk", () => ({
+  utf8ByteLength: (text: string) => new TextEncoder().encode(text).length,
   registerCapability: (name: string, handler: (...args: unknown[]) => unknown, options?: { replace?: boolean }) => {
     mocks.registrations.set(name, { handler, options });
     return { name };

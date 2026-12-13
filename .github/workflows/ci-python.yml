@@ -5,6 +5,9 @@ on:
     branches: [master, dev, beta]
     paths:
       - '**.py'
+      - 'services/agent/preflight/**'
+      - 'config/templates/addon/compat.json'
+      - 'MCBE-AI-Agent-addon/**'
       - 'requirements.txt'
       - 'pyproject.toml'
       - '.github/workflows/ci-python.yml'
@@ -12,6 +15,9 @@ on:
     branches: [master, dev, beta]
     paths:
       - '**.py'
+      - 'services/agent/preflight/**'
+      - 'config/templates/addon/compat.json'
+      - 'MCBE-AI-Agent-addon/**'
       - 'requirements.txt'
       - 'pyproject.toml'
   workflow_dispatch:
@@ -40,6 +46,32 @@ jobs:
 
       - name: Install dependencies
         run: pip install -r requirements.txt ruff
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Prepare isolated script checker before Addon dependencies
+        run: python services/agent/preflight/prepare.py
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+          run_install: false
+
+      - name: Checkout SDK sources for Addon runtime fixtures
+        uses: actions/checkout@v4
+        with:
+          repository: rice-awa/mcbe-ws-sdk
+          ref: refs/tags/v0.4.3
+          path: mcbe-ws-sdk
+
+      - name: Prepare offline Addon replay fixtures
+        working-directory: MCBE-AI-Agent-addon
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify checker preparation from seeded npm cache
+        run: python services/agent/preflight/prepare.py --offline
 
       # 仓库里没有 .env，也不注入任何密钥：离线测试必须自己造配置
       # （Settings 默认值 + FunctionModel），不能依赖真实 provider。

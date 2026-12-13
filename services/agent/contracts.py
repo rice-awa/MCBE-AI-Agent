@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from services.agent.script_feedback import ScriptInbox
 
 
 class SnapshotStatus(StrEnum):
@@ -214,6 +217,9 @@ class DynamicCodeOutcome:
             result["frames"] = list(self.frames)
         if self.data is not None:
             result["data"] = self.data
+            for key in ("typecheck_status", "diagnostics", "type_profile", "truncated"):
+                if key in self.data:
+                    result[key] = self.data[key]
         return result
 
 
@@ -222,6 +228,11 @@ DeploymentTarget = Literal["world", "schedule"]
 
 class DynamicCodeGateway(Protocol):
     """宿主实现的动态 JS 执行与订阅能力。"""
+
+    async def script_inbox(
+        self, connection_id: UUID, world_id: str | None, player_name: str, request_id: str,
+        budget: int,
+    ) -> ScriptInbox | None: ...
 
     async def execute(
         self,
@@ -257,6 +268,7 @@ class DynamicCodeGateway(Protocol):
         deployment_id: str,
         signal: str,
         code: str,
+        request_id: str = "",
     ) -> DynamicCodeOutcome: ...
 
     async def list_deployments(
@@ -291,6 +303,14 @@ class DynamicCodeBinding:
 
     def __init__(self) -> None:
         self._gateway: DynamicCodeGateway | None = None
+
+    async def script_inbox(
+        self, connection_id: UUID, world_id: str | None, player_name: str, request_id: str,
+        budget: int,
+    ) -> ScriptInbox | None:
+        if self._gateway is None:
+            return None
+        return await self._gateway.script_inbox(connection_id, world_id, player_name, request_id, budget)
 
     def bind(self, gateway: DynamicCodeGateway) -> None:
         self._gateway = gateway
@@ -360,6 +380,7 @@ class DynamicCodeBinding:
         deployment_id: str,
         signal: str,
         code: str,
+        request_id: str = "",
     ) -> DynamicCodeOutcome:
         gateway = self._gateway
         if gateway is None:
@@ -370,6 +391,7 @@ class DynamicCodeBinding:
             deployment_id=deployment_id,
             signal=signal,
             code=code,
+            request_id=request_id,
         )
 
     async def list_deployments(

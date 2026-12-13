@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+from uuid import uuid4
 
 from pydantic_ai import RunContext
 
 from services.agent.tools.deps import AgentDeps
+from services.agent.workspace_maps import WorkspaceCode
 
 
 async def prepare_workspace(ctx: RunContext[AgentDeps]) -> str | dict[str, object]:
@@ -46,6 +48,7 @@ async def prepare_workspace(ctx: RunContext[AgentDeps]) -> str | dict[str, objec
             "run_status": "not_started",
             "diagnostics": list(compiled.diagnostics),
             "message": "工作区预检未通过，代码没有下发执行。",
+            **compiled.preflight,
         }
 
     return compiled.code
@@ -67,13 +70,14 @@ async def run_workspace(
     """
     run = ctx.deps.progress
     code = run.workspace_code if run and not check_only else None
-    if code is None:
+    if not isinstance(code, WorkspaceCode):
         prepared = await prepare_workspace(ctx)
         if isinstance(prepared, dict):
             return prepared
         code = prepared
 
     checked: dict[str, object] = {
+        **(code.preflight if isinstance(code, WorkspaceCode) else {}),
         "compile_status": "succeeded",
         "preflight_status": "succeeded",
         "code_bytes": len(code.encode("utf-8")),
@@ -97,7 +101,7 @@ async def run_workspace(
         code=code,
         mode="function",
         turn_id=ctx.deps.request_id,
-        execution_id=run.execution_id if run else "",
+        execution_id=(run.execution_id if run else "") or uuid4().hex,
         **({"deployment_id": deployment_id} if deployment_id is not None else {}),
     )
     result = outcome.as_tool_result()

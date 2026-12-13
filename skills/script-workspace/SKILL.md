@@ -14,9 +14,9 @@ when_to_use: 玩家要求维护现有脚本工程、拆分模块、处理编译�
 
 ## 编辑与验证
 
-- `workspace_status` 可查看编译器状态和入口（默认 `src/main.ts`）。按需查看已有代码，保留项目约定。
+- `workspace_status` 可查看入口（默认 `src/main.ts`）及预检器准备状态。Host 使用锁定的 TypeScript Compiler API 与项目锁定的 Bedrock SAPI 声明对源码做语义检查；这不是仅打包。若预检器未准备，读取 `typecheck_recovery` 并按指引恢复，不能把 unavailable 当通过或绕过检查。按需查看已有代码，保留项目约定。
 - 只改满足请求所需的文件。写入遇到版本冲突时，合并当前文件的改动，不用旧快照覆盖新内容。
-- 编译失败时根据诊断修正。运行超时或取消时，代码可能已经生效；文件、订阅和现场效果可提供不同证据。
+- 真实类型诊断在下发前阻止运行；修正诊断后再调用。`run_workspace` 成功回执只证明已提交执行，事件等待、过滤命中、首拍成功和可观察玩法效果分别核验。运行超时/取消或未知回执时先查同一部署状态，不换 ID、不盲目重放；运行时脚本错误随 `script.runtime_error` 回到相关模型请求，可用 `eval_registry` 补查当前执行/实例。
 - 要在当前世界游玩时验证实际行为；要交付工程时参照 addon-export 指南。
 
 ## 模块与运行
@@ -42,7 +42,7 @@ ctx.batch("floor", blocks, (block) => place(block));
 
 这里只示范三种用法；分批施工完成、核实场地后再启动游戏。每项保持短小，用
 `ctx.status("floor")` 查看进度，`ctx.stop("ball")` 停指定循环。单次延迟和周期的单位是游戏刻。
-正式游戏用 `run_workspace` 传稳定 `deployment_id`，成功注册后整体替换该部署；临时任务随整轮清理。
+正式游戏用 `run_workspace` 传稳定 `deployment_id`，成功注册后整体替换该部署；事件触发后再启动受管循环，局末停止循环但保留监听，以允许下一局重开。临时任务随整轮清理。
 停用该游戏用 `disable_js_deployment` 并显式指定 `target="schedule"`；默认目标是世界持久事件部署。
 查询 `list_js_subscriptions` 的 `schedules`，核实最近成功 tick 与实际玩法。注册成功不代表游戏已可玩。
 导出时调度器随包交付，不需要宿主或安装名为 `@minecraft/agent` 的依赖。
