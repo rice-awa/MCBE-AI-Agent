@@ -185,6 +185,7 @@ export type AuditEventType =
   | "request.failed"
   | "step.tool_started"
   | "step.tool_finished"
+  | "step.steered"
   | "step.text"
   | "step.think_started"
   | "step.think_finished"
@@ -212,6 +213,9 @@ export interface StepTextDelta {
  * 时间戳由后端给（epoch 秒），前端不猜时间。
  */
 export interface StepEventPayload {
+  /** step.steered：系统提醒也会入队，只有玩家补充才有正文。 */
+  enqueue_id?: string;
+  text?: string;
   request_id: string;
   /** epoch 秒。 */
   t0: number;

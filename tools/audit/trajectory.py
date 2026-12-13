@@ -28,7 +28,7 @@
 
 步骤 id 方案（前端按 id 合并 SSE 增量，必须稳定可预测）::
 
-    ${request_id}:user:0 · ${request_id}:answer:0 · ${request_id}:think:${index}
+    ${request_id}:user:0 · ${request_id}:user:${enqueue_id} · ${request_id}:answer:0 · ${request_id}:think:${index}
     ${request_id}:remind:${index}
     ${request_id}:tool:${call_id} · ${request_id}:sub:${span_id}
     ${request_id}:sub:setup:${host}
@@ -608,7 +608,7 @@ def build_trajectory(
         spans: 该 trace 的 span 行（``store.get_spans`` 的结果，已解析 attributes）。
         messages: ``input_messages_json``（list 或原始 JSON 文本）；非法 / 缺失时
             回落到 spans-only，仍会产出 model / tool / sub / error 行。
-        events: ``store.get_events`` 的结果；读取 ``step.think_*``（思考块时钟）与
+        events: ``store.get_events`` 的结果；读取 ``step.steered``、``step.think_*``（思考块时钟）与
             ``step.compaction_*``（压缩周期）。缺省 / 没有对应事件时回落到时间轴兜底
             与旧行为（不产生 ``compact`` 行）。
     """
@@ -1003,6 +1003,38 @@ def build_trajectory(
         )
 
     # ── user / answer 行 ─────────────────────────────────────────────────
+    # 每次 steer 入队一条玩家消息。终态 messages 也包含这些正文，按 FIFO
+    # 从首条输入之后拆出，不能按内容去重（玩家可能连续发相同的话）。
+    next_part = 1
+    for event in events or []:
+        if not isinstance(event, dict) or event.get("type") != "step.steered":
+            continue
+        payload = _event_payload(event)
+        enqueue_id = _string(payload.get("enqueue_id"))
+        text = _string(payload.get("text"))
+        size = _int(payload.get("text_chars"))
+        if not enqueue_id or not (text or size):
+            continue  # 系统提醒也会产生入队事件
+        # 旧事件只有字符数，正文取自本轮消息；新事件在根 span 落库前即可展示。
+        candidate = user_parts[next_part] if next_part < len(user_parts) else None
+        if candidate and len(candidate) == size and (not text or candidate.startswith(text)):
+            text = candidate
+            next_part += 1
+        if not text:
+            continue
+        t0 = _float(payload.get("t0")) or _float(event.get("created_at")) or started_at
+        steps.append(
+            _step(
+                request_id=request_id,
+                kind="user",
+                key=enqueue_id,
+                t0=t0,
+                t1=t0,
+                status="ok",
+                text=text,
+            )
+        )
+    user_parts = user_parts[:1] + user_parts[next_part:]
     user_text = "\n".join(part for part in user_parts if part)
     if not user_text:
         preview = request.get("input_preview")

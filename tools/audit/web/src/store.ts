@@ -215,6 +215,19 @@ function resultOk(result: unknown): boolean | null {
 }
 
 function applyStepEvent(turn: TrajectoryTurn, payload: StepEventPayload, event: AuditEventType, createdAt: number): TrajectoryTurn {
+  if (event === "step.steered" && payload.enqueue_id && payload.text) {
+    const t0 = payload.t0 ?? createdAt;
+    return upsertStep(turn, {
+      id: `${turn.request_id}:user:${payload.enqueue_id}`,
+      n: 0,
+      kind: "user",
+      status: "ok",
+      t0,
+      t1: t0,
+      turn: 1,
+      text: payload.text,
+    });
+  }
   if (event === "step.error") {
     const t0 = payload.t0 ?? createdAt;
     const step: TrajectoryStep = {
