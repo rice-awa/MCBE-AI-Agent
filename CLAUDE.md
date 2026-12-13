@@ -367,8 +367,9 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
 - `agent.workspace`：世界级工作区文件工具与写锁，默认 `enabled=false`。关闭时
   `workspace_lock` / `workspace_unlock` / `workspace_status` 强制并入 disabled（优先于
   `enabled_tools`），并且不构造 Harness `FileSystem`、不挂载 workspace、不创建工作区目录。
-  `root_dir`（默认 `data/workspaces/default`）是所有玩家共享的单根目录，多玩家隔离只是提示词
-  里的目录约定；`lock_lease_seconds`（默认 300）控制写锁租约；`max_read_lines` /
+  `root_dir`（默认 `data/workspaces`）是父目录。`WorkspaceManager` 复用任务进度的世界 UUID，
+  按 `<root_dir>/<world_id>/` 绑定文件、编译和写锁。同世界管理员共享，身份缺失时不挂载；
+  `lock_lease_seconds`（默认 300）控制写锁租约；`max_read_lines` /
   `max_read_chars` / `max_list_results` / `max_search_results` 透传给 `FileSystem`。文件工具
   只对管理员可见（`dev_mode` 或 `auth.admins`），`write_file` / `edit_file` /
   `create_directory` 未持锁时返回 `ToolFailed`。锁状态只在进程内，断线释放，重启清空。
@@ -377,7 +378,7 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
   产物目录、也不校验模板；`enabled=true` 要求 `agent.workspace.enabled=true`，否则启动失败。
   `template_dir`（默认 `config/templates/addon`，必须含 `runtime/` 与 `dev/`）、
   `output_dir`（默认 `data/exports`）、`server_id`（默认 `default`，产物落在
-  `<output_dir>/<server_id>/`）、`entry`（默认 `src/main.ts`，必须是工作区内相对路径）、
+  `<output_dir>/<server_id>/<world_id>/`）、`entry`（默认 `src/main.ts`，必须是工作区内相对路径）、
   `esbuild_path`（默认按 PATH 查找）、`compile_timeout_seconds`、`max_export_bytes`、
   `keep_exports`、`include_pack_icon`、`script_eval`、`pack_name_prefix` 控制导出。`runtime`
   模式找不到 esbuild 返回 `ESBUILD_MISSING` 且不产出目录；`dev` 模式照常导出源码，并在

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic_ai.models.function import FunctionModel
@@ -169,18 +169,29 @@ async def test_status_reports_remaining_lease_and_clear_resets() -> None:
     assert (await lock.status()).held is False
 
 
+async def _bind_workspace(app: AgentApplication) -> tuple[UUID, WorkspaceLock]:
+    assert app._workspaces is not None
+    connection_id = uuid4()
+    world_id = str(uuid4())
+    app._world_ids[connection_id] = world_id
+    binding = await app._workspaces.bind(world_id)
+    assert binding is not None
+    return connection_id, binding.runtime.lock
+
+
 @pytest.mark.asyncio
 async def test_cancel_player_releases_only_that_players_lock(tmp_path: Path) -> None:
     app = _app(tmp_path)
     await app.start()
-    assert app._workspace is not None
-    lock = app._workspace.lock
+    connection_id, lock = await _bind_workspace(app)
     await lock.acquire("Alice")
 
-    await app.cancel_player(uuid4(), "Bob")
+    await app.cancel_player(connection_id, "Bob")
     assert await lock.held_by("Alice") is True
 
     await app.cancel_player(uuid4(), "Alice")
+    assert await lock.held_by("Alice")
+    await app.cancel_player(connection_id, "Alice")
     assert await lock.held_by("Alice") is False
     await app.shutdown()
 
@@ -189,9 +200,7 @@ async def test_cancel_player_releases_only_that_players_lock(tmp_path: Path) -> 
 async def test_cancel_connection_releases_the_players_lock(tmp_path: Path) -> None:
     app = _app(tmp_path)
     await app.start()
-    assert app._workspace is not None
-    lock = app._workspace.lock
-    connection_id = uuid4()
+    connection_id, lock = await _bind_workspace(app)
 
     # 让应用记住该连接下的玩家，再模拟断线。
     app._active[(connection_id, "Alice")] = "c-test"
@@ -207,8 +216,7 @@ async def test_cancel_connection_releases_the_players_lock(tmp_path: Path) -> No
 async def test_shutdown_clears_the_lock(tmp_path: Path) -> None:
     app = _app(tmp_path)
     await app.start()
-    assert app._workspace is not None
-    lock = app._workspace.lock
+    connection_id, lock = await _bind_workspace(app)
     await lock.acquire("Alice")
 
     await app.shutdown()

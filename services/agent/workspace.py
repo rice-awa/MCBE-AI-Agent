@@ -3,7 +3,7 @@
 文件能力完全来自 ``pydantic_ai_harness.file_system.FileSystem``，本模块只负责：
 
 * 解析并创建世界级单根目录；
-* 把同一个根目录挂成每次运行的 workspace backend；
+* 将当前世界的根目录挂成本轮 workspace backend；
 * 非管理员看不到文件工具与锁工具；
 * 写类文件工具在未持有 ``WorkspaceLock`` 时返回 ``ToolFailed``。
 
@@ -24,6 +24,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ToolFailed
@@ -234,13 +235,14 @@ class WorkspaceFileSystem(FileSystem[AgentDeps]):
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceRuntime:
-    """一次启动构造出的工作区：根目录、backend、文件能力与写锁。"""
+    """每个世界独立的工作区：根目录、backend、文件能力与写锁。"""
 
     root: Path
     backend: LocalWorkspaceBackend
     filesystem: WorkspaceFileSystem
     lock: WorkspaceLock
     rules: GuardRules
+    world_id: UUID | None = None
     compiler: WorkspaceCompiler = field(default_factory=WorkspaceCompiler)
     entry: str = "src/main.ts"
     esbuild_path: str = "esbuild"
@@ -477,7 +479,7 @@ class WorkspaceRuntime:
     def capabilities(self) -> Sequence[AbstractCapability[AgentDeps]]:
         return (self.filesystem, WorkspaceAccessCapability(lock=self.lock))
 
-    def ensure_root(self) -> None:
+    def ensure_root(self, *, prepare_compiler: bool = True) -> None:
         """创建根目录；失败时抛出 ``WorkspaceConfigurationError`` 让 ``serve`` 退出。"""
 
         try:
@@ -492,10 +494,14 @@ class WorkspaceRuntime:
             ) from exc
         if not self.root.is_dir():
             raise WorkspaceConfigurationError(f"工作区路径不是目录: {self.root}")
-        self.compiler.prepare(self.esbuild_path, self.root)
+        if prepare_compiler:
+            self.compiler.prepare(self.esbuild_path, self.root)
 
 
-def build_workspace(settings: Settings) -> WorkspaceRuntime | None:
+def build_workspace(
+    settings: Settings, *, world_id: UUID | None = None,
+    compiler: WorkspaceCompiler | None = None, rules: GuardRules | None = None,
+) -> WorkspaceRuntime | None:
     """按配置构造工作区；关闭时不建目录、不构造任何能力。"""
 
     config = settings.agent.workspace
@@ -503,6 +509,10 @@ def build_workspace(settings: Settings) -> WorkspaceRuntime | None:
         return None
 
     root = resolve_workspace_root(config.root_dir)
+    if world_id is not None:
+        root = root / str(world_id)
+        if root.is_symlink():
+            raise WorkspaceConfigurationError("世界工作区不能是符号链接")
     filesystem = WorkspaceFileSystem(
         root_dir=root,
         read_only=False,
@@ -514,10 +524,12 @@ def build_workspace(settings: Settings) -> WorkspaceRuntime | None:
     )
     return WorkspaceRuntime(
         root=root,
+        world_id=world_id,
+        compiler=compiler or WorkspaceCompiler(),
         backend=LocalWorkspaceBackend(root),
         filesystem=filesystem,
         lock=WorkspaceLock(config.lock_lease_seconds),
-        rules=load_guard_rules(settings.agent.dynamic_js.guards_file),
+        rules=rules or load_guard_rules(settings.agent.dynamic_js.guards_file),
         entry=config.export.entry,
         esbuild_path=config.export.esbuild_path,
         compile_timeout_seconds=config.export.compile_timeout_seconds,

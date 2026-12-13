@@ -116,8 +116,15 @@ def _directory_stats(root: Path) -> tuple[int, int]:
     return file_count, byte_count
 
 
+def export_templates(config: ExportConfig) -> AddonTemplates:
+    try:
+        return load_templates(config.template_dir)
+    except ExportTemplateError as exc:
+        raise ExportConfigurationError(str(exc)) from exc
+
+
 class WorkspaceExporter:
-    """一次启动构造出的导出服务；配置关闭时不会存在实例。"""
+    """绑定单个工作区的导出服务；配置关闭时不会存在实例。"""
 
     def __init__(
         self,
@@ -126,6 +133,8 @@ class WorkspaceExporter:
         root: Path,
         lock: WorkspaceLock,
         audit_file: Path | str,
+        world_id: UUID | None = None,
+        templates: AddonTemplates | None = None,
         snapshot: Callable[[], AbstractContextManager[Path]] | None = None,
         compiler_path: Callable[[], str | None] | None = None,
     ) -> None:
@@ -135,11 +144,12 @@ class WorkspaceExporter:
         self._snapshot_factory = snapshot
         self._compiler_path = compiler_path
         self._audit_file = Path(audit_file)
-        try:
-            self._templates: AddonTemplates = load_templates(config.template_dir)
-        except ExportTemplateError as exc:
-            raise ExportConfigurationError(str(exc)) from exc
+        self._templates = templates or export_templates(config)
         self._output_root = _resolve_path(config.output_dir) / config.server_id
+        if world_id is not None:
+            self._output_root /= str(world_id)
+            if self._output_root.is_symlink():
+                raise ExportConfigurationError("世界导出目录不能是符号链接")
 
     @property
     def enabled(self) -> bool:
@@ -674,7 +684,8 @@ class WorkspaceExporter:
 
 
 def build_exporter(
-    settings: Settings, workspace: WorkspaceRuntime | None
+    settings: Settings, workspace: WorkspaceRuntime | None, *,
+    templates: AddonTemplates | None = None,
 ) -> WorkspaceExporter | None:
     """按配置构造导出服务；关闭或工作区缺失时返回 ``None``。"""
 
@@ -688,6 +699,8 @@ def build_exporter(
     return WorkspaceExporter(
         config,
         root=workspace.root,
+        world_id=workspace.world_id,
+        templates=templates,
         lock=workspace.lock,
         audit_file=settings.agent.dynamic_js.audit_file,
         snapshot=getattr(workspace, "snapshot", None),

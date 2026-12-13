@@ -175,7 +175,11 @@ A timeout means the result is unknown. The operation may already have taken effe
 
 ### Workspaces and scheduling
 
-With `agent.workspace.enabled` on, startup creates the entry directory (keeping existing files) and prepares esbuild: `agent.workspace.export.esbuild_path` first (by default a lookup on `PATH`), then the cache at `~/.cache/mcbe-ai-agent/esbuild/0.27.7/`, then an npm install of the pinned 0.27.7 with a version check. Installation happens in a cache outside the workspace, and install scripts inside the workspace are never run.
+With `agent.workspace.enabled` on, the first admin chat in a world creates a project under `<root_dir>/<world_id>/`. Admins in that world share the source and write lock across connections. Exports are kept separately under `<output_dir>/<server_id>/<world_id>/`. If the Addon cannot provide a world UUID, chat remains available without workspace tools.
+
+**Upgrading:** Change `root_dir` from `data/workspaces/default` to `data/workspaces`. Ask the Agent to call `workspace_status` in the target world to find its `world_id`. Stop the service and copy the old sources and project configuration into that UUID directory, skipping `build/` and existing files. There is no automatic migration. Keeping the old setting creates UUID directories inside `default/`. Copied saves with identical UUIDs still share a project.
+
+Startup prepares esbuild once: `agent.workspace.export.esbuild_path` first (by default a lookup on `PATH`), then the cache at `~/.cache/mcbe-ai-agent/esbuild/0.27.7/`, then an npm install of the pinned 0.27.7 with a version check. Installation happens in a cache outside the workspace, and install scripts inside the workspace are never run.
 
 Offline with no cache, startup still succeeds: `workspace_status` reports `compiler_available: false` with the reason, so the model sees it before writing code. Chat, source editing, and `dev` exports keep working; `run_workspace` and `runtime` exports return `ESBUILD_MISSING`. Restore the network, or point `agent.workspace.export.esbuild_path` at an existing esbuild, then restart.
 

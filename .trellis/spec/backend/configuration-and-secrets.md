@@ -146,15 +146,13 @@
 - `agent.workspace.enabled` 默认 `false`。关闭时不构造 Harness `FileSystem`、不挂载
   workspace、不创建工作区目录，`workspace_lock` / `workspace_unlock` / `workspace_status`
   强制并入 disabled（优先于 `enabled_tools`）。
-- `root_dir` 默认 `data/workspaces/default`，是**世界级单根目录**；所有玩家共享，多玩家
-  隔离只是提示词里的目录约定，不是 harness 沙箱。相对路径按当前工作目录解析，启动时
-  `mkdir(parents=True, exist_ok=True)`；创建失败 `serve` 在监听前退出。
+- `root_dir` 默认 `data/workspaces`，相对当前工作目录。服务启动时创建父目录，失败则退出。
+  管理员首次使用时在其下按持久 UUID 创建世界目录和入口父目录。同世界共享，不自动迁移旧目录。
 - `lock_lease_seconds` 默认 `300`；`max_read_lines` / `max_read_chars` /
   `max_list_results` / `max_search_results` 透传给 `FileSystem`（默认沿用 Harness 值）。
 - 文件工具来自 capability，不在 `TOOL_REGISTRY`；只对管理员可见（`dev_mode` 或
   `auth.admins`）。写锁状态只在进程内，断线与玩家离开释放，重启清空。
-- 启用工作区时 `AgentApplication.start()` 调 `WorkspaceRuntime.ensure_root()`：创建根目录与
-  入口父目录（保留已有文件），再 `WorkspaceCompiler.prepare(esbuild_path, root)`。显式路径
+- 启动时 `WorkspaceManager.ensure_roots()` 只准备一次编译器，所有世界共用可执行文件。显式路径
   必须存在、可执行、位于工作区之外且 `--version` 可解析；只有默认值 `esbuild` 才回落到
   `PATH` → 缓存 `~/.cache/mcbe-ai-agent/esbuild/0.27.7/` → `npm install --ignore-scripts`
   安装固定 `0.27.7` 并校验。为什么：首次启用不该让模型写完代码才发现没有编译器，也不该在
@@ -175,8 +173,8 @@
   的 `version` 覆盖，非法值忽略。`min_engine_version` 始终来自 `compat.json`，并与产品
   addon 保持同一引擎基线（`tests/test_export_config.py` 的对齐断言兜底）。
 - `output_dir` 默认 `data/exports`，产物落在
-  `<output_dir>/<server_id>/<yyyymmdd-hhmmss>-<4hex>/`（`server_id` 默认 `default`）；启动时
-  创建，失败即退出。`keep_exports` 只清理匹配导出 id 的旧目录，其他文件不动。
+  `<output_dir>/<server_id>/<world_id>/<yyyymmdd-hhmmss>-<4hex>/`（`server_id` 默认 `default`）。
+  `keep_exports` 只清理本世界中匹配导出 id 的旧目录，其他文件不动。
 - `entry` 默认 `src/main.ts`，必须是工作区内相对路径；绝对路径、`..` 越界或文件不存在返回
   `INVALID_PARAMS`。`esbuild_path` 含路径分隔符时按文件校验，否则按 `PATH` 查找，启动不校验。
 - `compile_timeout_seconds` 默认 `60`；`max_export_bytes` 默认 8388608（payload 字节总和）；
