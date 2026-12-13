@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __resetMinecraftServerMock, __setMockPlayers, system, world } from "@minecraft/server";
 import { V2RequestCancellation } from "../../../mcbe-ws-sdk/addon/scripts/bridge/capabilityRegistry";
 import { utf8ByteLength } from "../../../mcbe-ws-sdk/addon/scripts/bridge/chunking";
+import { encode } from "../../../mcbe-ws-sdk/addon/scripts/bridge/v2/codec";
 
 import {
   activeExecutions,
@@ -13,6 +14,7 @@ import {
 } from "../../scripts/bridge/capabilities/eval/execute";
 import { markWorldReady, resetLifecycleForTests } from "../../scripts/bridge/capabilities/eval/lifecycle";
 import { resetProbeForTests } from "../../scripts/bridge/capabilities/eval/probe";
+import { finalizeResult, MAX_RESULT_BYTES } from "../../scripts/bridge/capabilities/eval/runtime";
 import { mapStack } from "../../scripts/bridge/capabilities/eval/stack";
 import { resetTimersForTests, schedules, stopDeployment } from "../../scripts/bridge/capabilities/eval/timers";
 import type { CapabilityContext } from "../../scripts/bridge/sdk";
@@ -193,8 +195,25 @@ describe("eval_execute", () => {
     expect(runtime).toMatchObject({ ok: false, reason: "RUNTIME_ERROR", error: { code: "RUNTIME_ERROR" } });
     expect(Array.isArray(runtime.frames)).toBe(true);
 
-    const syntax = await handleEvalExecute({ code: "return (" }, makeContext());
-    expect(syntax).toMatchObject({ ok: false, reason: "SYNTAX_ERROR", error: { code: "SYNTAX_ERROR" } });
+    const syntax = await handleEvalExecute({ code: "return >= 3" }, makeContext());
+    expect(syntax).toMatchObject({
+      ok: false, reason: "SYNTAX_ERROR", error: { code: "SYNTAX_ERROR", message: expect.stringContaining(">=") },
+    });
+  });
+
+  it("keeps a wire-safe syntax error when the diagnostic exceeds the result budget", () => {
+    const message = '语法错误：意外的“>=”' + '😀"\n\\'.repeat(1000);
+    const result = finalizeResult({
+      ok: false, reason: "SYNTAX_ERROR", error: { code: "SYNTAX_ERROR", message },
+      ticks: 0, queue_ms: 0, execution_ms: 1,
+    });
+    expect(result).toMatchObject({
+      ok: false, reason: "SYNTAX_ERROR", error: { code: "SYNTAX_ERROR", message: expect.stringContaining("语法错误：意外的“>=”") },
+      ticks: 0, queue_ms: 0, execution_ms: 1,
+    });
+    expect(message.startsWith((result.error as { message: string }).message)).toBe(true);
+    expect(utf8ByteLength(JSON.stringify(result))).toBeLessThanOrEqual(MAX_RESULT_BYTES);
+    expect(() => encode({ v: "MCBEWS/2", kind: "response", id: "p.test.1", result })).not.toThrow();
   });
 
   it("rejects oversized code and guarded code before execution", async () => {
@@ -240,6 +259,7 @@ describe("eval_execute", () => {
     expect(result.logs).toBeUndefined();
     expect(result.value_preview).toBe(JSON.stringify("y".repeat(2000)));
     expect(utf8ByteLength(JSON.stringify(result))).toBeLessThanOrEqual(4096);
+    expect(() => encode({ v: "MCBEWS/2", kind: "response", id: "p.test.1", result })).not.toThrow();
   });
 
   it("only injects ctx.cmd when the command grant is present", async () => {

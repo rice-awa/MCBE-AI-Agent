@@ -204,7 +204,7 @@ async function execute(
 
   try {
     if (timerOwner.cancelled) {
-      return finalizeResult({
+      return {
         ok: false,
         reason: "CANCELLED",
         error: { code: "CANCELLED", message: "cancelled" },
@@ -212,7 +212,7 @@ async function execute(
         side_effects: "possible",
         frames: [],
         ticks: 0,
-      });
+      };
     }
 
     let mc: Record<string, unknown>;
@@ -283,7 +283,7 @@ async function execute(
         ticks: 0,
       };
       if (details.stack_preview) result.stack_preview = details.stack_preview;
-      return finalizeResult(result);
+      return result;
     }
 
     try {
@@ -297,7 +297,7 @@ async function execute(
       const ticks = elapsedTicks(mc, startTick);
       if (Date.now() - started >= timeout || expired) throw new Error("execution timeout");
       if (timerOwner.cancelled) {
-        return finalizeResult({
+        return {
           ok: false,
           reason: "CANCELLED",
           error: { code: "CANCELLED", message: "cancelled" },
@@ -305,7 +305,7 @@ async function execute(
           side_effects: "possible",
           frames: [],
           ticks,
-        });
+        };
       }
 
       const preview = describeValue(value);
@@ -325,7 +325,7 @@ async function execute(
         frames: [],
       };
       if (preview.truncated) result.truncated = true;
-      return finalizeResult(result);
+      return result;
     } catch (error) {
       const ticks = elapsedTicks(mc, startTick);
       const details = describeFailure(error, timerOwner.cancelled, mode);
@@ -343,7 +343,7 @@ async function execute(
         ticks,
       };
       if (details.stack_preview) result.stack_preview = details.stack_preview;
-      return finalizeResult(result);
+      return result;
     }
   } finally {
     if (!expired && watchdog !== undefined) execution.system?.clearRun(watchdog);

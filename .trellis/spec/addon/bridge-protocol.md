@@ -153,6 +153,13 @@ export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
 
 ## 超时分层与列表编码
 
+- `eval_execute` 的 `SYNTAX_ERROR` 是业务回执，保留 `result.error.code` 和 `message`。
+  `finalizeResult` 在补齐耗时后按 JSON 字节预算裁剪，先丢可选详情，不丢错误码。
+  测试既要覆盖 `return >= 3`，也要用 SDK `encode` 验证超长错误和结果。
+- 比较符可能同时出现在下行脚本和上行 `value_preview`、错误原文中。由 SDK 在分片前
+  对两端统一转义；不要替换业务文本。下行状态码全为 0 时，仍需核对 `tell` 是否成功。
+  若收到 `HANDLER_FAILED` 且消息为 `tell CommandError: …`，记录已收到错误回执，
+  不据此判断脚本未执行，也不自动重放。
 - 动态 JS 的等待由 Host 网关截止（`services/gateway/dynamic_code.py` 的
   `DEADLINE_SECONDS`）负责：到期先发一次定向 `eval_cancel`，再返回 `UNKNOWN/TIMEOUT`。
   `V2Bridge.timeout_seconds` 必须比它多出一次取消往返（`CANCEL_MARGIN_SECONDS`），
