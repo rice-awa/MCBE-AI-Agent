@@ -22,7 +22,7 @@ from config.settings import Settings
 from services.agent import agent_core
 from services.agent.application import AgentApplication
 from services.agent.contracts import PlayerSnapshotOutcome, SnapshotStatus
-from services.agent.events import RunCompleted
+from services.agent.events import RunCompleted, ToolStatus
 from tools.audit.store import AuditStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -243,20 +243,31 @@ def test_agent_application_records_running_then_finished(
         store.close()
 
 
-async def _exercise_tool_run(app: AgentApplication, store: AuditStore) -> str:
+async def _exercise_tool_run(app: AgentApplication, store: AuditStore, *, steer: bool = False) -> str:
     await app.start()
     finished = asyncio.Event()
 
+    connection_id = uuid4()
+    conversation_id = f"conv-step-{uuid4().hex[:8]}"
+
     async def sink(event) -> None:
+        if steer and isinstance(event, ToolStatus) and event.state == "started":
+            app.submit(
+                connection_id=connection_id,
+                player_name="Alex",
+                conversation_id=conversation_id,
+                text="只说坐标",
+                sink=sink,
+            )
         if isinstance(event, RunCompleted):
             finished.set()
 
     try:
         result = app.submit(
-            connection_id=uuid4(),
+            connection_id=connection_id,
             player_name="Alex",
             # 每次用新会话：历史里已有工具结果时，模型不会再调用工具。
-            conversation_id=f"conv-step-{uuid4().hex[:8]}",
+            conversation_id=conversation_id,
             text="我在哪",
             sink=sink,
         )
@@ -282,7 +293,7 @@ def test_agent_application_writes_step_events_during_run(
                 stream_function=_stream_with_tool, model_name="app-model"
             ),
         )
-        request_id = asyncio.run(_exercise_tool_run(app, store))
+        request_id = asyncio.run(_exercise_tool_run(app, store, steer=True))
 
         events = store.get_events(request_id)
         types = [event["type"] for event in events]
@@ -290,6 +301,11 @@ def test_agent_application_writes_step_events_during_run(
         assert "step.tool_started" in types
         assert "step.tool_finished" in types
         assert "step.text" in types
+        prompts = [
+            e["payload"]["text"] for e in events
+            if e["type"] == "step.steered" and e["payload"].get("text")
+        ]
+        assert prompts == ["只说坐标"]
         # 事件按产生顺序排列，工具开始早于工具结束。
         assert types.index("step.tool_started") < types.index("step.tool_finished")
 

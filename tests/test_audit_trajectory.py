@@ -1179,3 +1179,38 @@ def test_empty_request_yields_no_steps() -> None:
     assert build_trajectory({}, [], None) == []
     response = build_trajectory_response({}, [], None)
     assert response == {"steps": [], "turn_count": 1, "has_new_message_index": False}
+
+
+def test_steer_keeps_distinct_live_and_replayed_user_rows() -> None:
+    events = [
+        {
+            "type": "step.steered",
+            "created_at": STARTED + i,
+            "payload": {"enqueue_id": str(i), "text": text, "text_chars": len(text)},
+        }
+        for i, text in enumerate(["", "跟随玩家", "跟随玩家"], 1)
+    ]
+    request = _request(input_preview="开始")
+    messages = [
+        {"role": "user", "parts": [{"type": "text", "content": text}]}
+        for text in ["开始", "跟随玩家", "跟随玩家"]
+    ]
+    for history in (None, messages):
+        rows = _by_kind(build_trajectory(request, [], history, events), "user")
+        assert [r["text"] for r in rows] == ["开始", "跟随玩家", "跟随玩家"]
+        assert [r["id"] for r in rows] == ["req-1:user:0", "req-1:user:2", "req-1:user:3"]
+        assert rows[1]["t0"] == rows[1]["t1"] == STARTED + 2
+
+
+def test_legacy_steer_uses_current_turn_text_only() -> None:
+    messages = _messages()
+    messages.insert(-1, {"role": "user", "parts": [{"type": "text", "content": "只说坐标"}]})
+    events = [{
+        "type": "step.steered",
+        "created_at": STARTED + 2,
+        "payload": {"enqueue_id": "extra", "text_chars": 4},
+    }]
+    spans = [_root({"pydantic_ai.new_message_index": 2})]
+    rows = _by_kind(build_trajectory(_request(), spans, messages, events), "user")
+    assert [r["text"] for r in rows] == ["我在哪", "只说坐标"]
+    assert rows[1]["t0"] == STARTED + 2

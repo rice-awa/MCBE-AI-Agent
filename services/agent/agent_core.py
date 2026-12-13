@@ -602,17 +602,19 @@ async def run_agent(
                         for message in event.messages
                         for part in getattr(message, "parts", ())
                     )
+                    prompts = [
+                        part.content
+                        for part in parts
+                        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+                    ]
                     _audit_emit(
                         audit,
                         "step.steered",
                         {
                             "enqueue_id": event.enqueue_id,
-                            "text_chars": sum(
-                                len(part.content)
-                                for part in parts
-                                if isinstance(part, UserPromptPart)
-                                and isinstance(part.content, str)
-                            ),
+                            "text_chars": sum(map(len, prompts)),
+                            "text": "\n".join(prompts),
+                            "t0": time.time(),
                         },
                     )
                 elif isinstance(event, AgentRunResultEvent):
