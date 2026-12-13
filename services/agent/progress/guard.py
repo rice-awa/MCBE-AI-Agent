@@ -13,6 +13,7 @@ from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 
 from services.agent.progress.store import ProgressRun, summary
+from services.agent.tool_feedback import ToolTiming
 from services.agent.tools.deps import AgentDeps
 from services.agent.tools.run_workspace import artifact_version, prepare_workspace
 
@@ -130,9 +131,14 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
                 async with run.dispatch_lock:
                     await _observe(run, result)
             return result
+        timing = ctx.deps.tool_timings.get(ctx.tool_call_id or "")
+        if timing:
+            timing.mark("dispatch")
         async with run.dispatch_lock:
+            if timing:
+                timing.mark("lock_wait")
             try:
-                return await self._dispatch(run, name, tool_args, ctx, tool)
+                return await self._dispatch(run, name, tool_args, ctx, tool, timing)
             finally:
                 run.workspace_code = None
                 run.execution_id = ""
@@ -140,11 +146,14 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
     async def _dispatch(
         self, run: ProgressRun, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDeps],
         tool: ToolsetTool[AgentDeps],
+        timing: ToolTiming | None,
     ) -> Any:
         intent = _intent(name, tool_args)
         intent["turn_id"] = ctx.deps.request_id
         if name == "run_workspace":
             prepared = await prepare_workspace(ctx)
+            if timing:
+                timing.mark("preflight")
             if isinstance(prepared, dict):
                 await run.try_record(_receipt(intent, prepared), "preflight")
                 return prepared
@@ -153,14 +162,20 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
         if name in ("execute_js", "run_workspace"):
             run.execution_id = intent["execution_id"] = intent["id"]
         await run.try_record(intent, "intent")
+        if timing:
+            timing.mark("intent")
         try:
             result = await super().call_tool(name, tool_args, ctx, tool)
         except (ToolFailed, ModelRetry):
             if name in _FILES:
                 await run.try_record({**intent, "state": "not_sent"}, "receipt")
             raise
+        if timing:
+            timing.mark("tool_return")
         receipt = _receipt(intent, result)
         await run.try_record(receipt, "receipt")
+        if timing:
+            timing.mark("receipt")
         notify = ctx.deps.notify_execution if name in _WORLD else None
         state = receipt["state"]
         if notify:
@@ -172,6 +187,8 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
                 await notify("failed")
             elif receipt.get("execution_phase") == "registered":
                 await notify("scheduled")
+            if timing:
+                timing.mark("notify")
         return result
 
 

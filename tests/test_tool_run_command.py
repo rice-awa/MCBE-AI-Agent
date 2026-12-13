@@ -64,7 +64,7 @@ def make_ctx(world: FakeWorld, denylist: tuple[str, ...] = ()) -> SimpleNamespac
         wiki=UnavailableWikiGateway(),
         command_denylist=denylist,
     )
-    return SimpleNamespace(deps=deps)
+    return SimpleNamespace(deps=deps, tool_call_id="test")
 
 
 @pytest.mark.asyncio

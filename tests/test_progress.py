@@ -27,8 +27,9 @@ async def _run(
 
 def _ctx(run: ProgressRun) -> Any:
     return SimpleNamespace(
+        tool_call_id="test",
         deps=SimpleNamespace(
-            progress=run, request_id="turn", notify_execution=None,
+            tool_timings={}, progress=run, request_id="turn", notify_execution=None,
             is_admin=True, workspace_lock=object(), workspace_runtime=SimpleNamespace(
                 compile_execution_target=AsyncMock(return_value=SimpleNamespace(code=None, preflight={},
                     reason="COMPILE_FAILED", diagnostics=[]))

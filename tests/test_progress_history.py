@@ -53,7 +53,8 @@ def _call(run: Any, mock: AsyncMock, name: str, **kwargs: Any) -> Any:
     from services.agent.progress.guard import ProgressGuard
 
     ctx = SimpleNamespace(
-        deps=SimpleNamespace(progress=run, request_id="turn", notify_execution=None)
+        tool_call_id="test",
+        deps=SimpleNamespace(tool_timings={}, progress=run, request_id="turn", notify_execution=None)
     )
     return ProgressGuard(wrapped=cast(Any, SimpleNamespace(call_tool=mock))).call_tool(
         name, kwargs, ctx, cast(Any, None)

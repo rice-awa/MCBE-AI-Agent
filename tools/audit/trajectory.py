@@ -887,7 +887,8 @@ def build_trajectory(
                 entry[field] = payload.get(field)
         if event["type"] == "step.tool_finished":
             entry["finished"] = True
-            entry["outcome"] = payload.get("outcome")
+            for field in ("outcome", "call_outcome", "business_status", "timings_ms"):
+                entry[field] = payload.get(field)
             entry["t1"] = _float(payload.get("t1"), event.get("created_at"))
 
     # ── tool 行：message part ↔ execute_tool span ────────────────────────
@@ -934,13 +935,16 @@ def build_trajectory(
             t0 = _float(entry.get("t0")) or started_at
             t1 = _float(entry.get("t1"))
             raw_status = None
-        if entry.get("outcome") == "failed":
-            raw_status = "ERROR"
+        if entry.get("timings_ms"):
+            # 阶段覆盖整个工具调用，不能用更短的 execute_tool span 作为总耗时。
+            t0 = _float(entry.get("t0")) or t0
+            t1 = _float(entry.get("t1")) or t1
         if t1 is None and not entry.get("finished") and request_status == "running":
             status = "running"
         elif t1 is not None or entry.get("finished") or result is not None:
             t1 = t1 if t1 is not None else t0
-            status = "error" if str(tool_status(raw_status, result)).upper() == "ERROR" else "ok"
+            failed = entry.get("outcome") == "failed" or str(tool_status(raw_status, result)).upper() == "ERROR"
+            status = "error" if failed else "ok"
         else:
             # 请求已终止却没有工具终态，不能推断执行成功。
             t1 = _float(request.get("ended_at")) or t0
@@ -955,6 +959,11 @@ def build_trajectory(
             tool=name if isinstance(name, str) else None,
             channel=tool_channel(name, args, result) or entry.get("channel"),
             call_id=key or None,
+            call_outcome=entry.get("call_outcome"),
+            business_status=entry.get("business_status") or (
+                _string(result.get("status")) if isinstance(result, dict) else None
+            ),
+            timings_ms=entry.get("timings_ms"),
             args=args,
             result=result,
             span_id=span_id,
@@ -1092,7 +1101,7 @@ def build_trajectory(
             continue
         payload = _event_payload(event)
         enqueue_id = _string(payload.get("enqueue_id"))
-        text = _string(payload.get("text"))
+        text = _string(payload.get("text")) or ""
         size = _int(payload.get("text_chars"))
         if not enqueue_id or not (text or size):
             continue  # 系统提醒也会产生入队事件

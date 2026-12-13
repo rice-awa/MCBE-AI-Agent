@@ -48,6 +48,7 @@ JSONL 会话存储。
   "channel": "server",         // server|addon|http
   "call_id": "call_00_...",
   "args": {}, "result": null,
+  "call_outcome": "success", "business_status": "ok", "timings_ms": null, // 可选；阶段耗时单位为毫秒
   "model": null, "provider": null, "ttft": null,
   "tokens": {"in": 0, "out": 0, "reasoning": 0},
   "cost": null, "finish": null, "response_id": null,
@@ -118,7 +119,7 @@ data: {"seq":512,"event":"request.updated","request":{…精简行…},"span":{"
 | type | payload | 产生点 |
 |------|---------|--------|
 | `step.tool_started` | `{request_id, tool, call_id, channel, args, t0}` | `FunctionToolCallEvent` |
-| `step.tool_finished` | `{request_id, tool, call_id, outcome, duration_ms, t0, t1}` | `FunctionToolResultEvent` |
+| `step.tool_finished` | `{request_id, tool, call_id, outcome, call_outcome?, business_status?, timings_ms?, duration_ms, t0, t1}` | `FunctionToolResultEvent` |
 | `step.text` | `{request_id, kind: "text"\|"thinking", index, delta, seq}` | `PartStartEvent` / `PartDeltaEvent`，按 ~150ms 合并 |
 | `step.error` | `{request_id, code, message, t0}` | 终态 |
 

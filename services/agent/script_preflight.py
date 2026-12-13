@@ -12,16 +12,16 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-_ROOT = Path(__file__).with_name('preflight')
-_NODE = _ROOT / 'node_modules' / ('node.exe' if os.name == 'nt' else 'node')
-_RECOVERY = '请运行 python services/agent/preflight/prepare.py（有 npm 缓存可加 --offline），再重试。'
+from services.agent.preflight.prepare import NODE, RECOVERY, ROOT
+
+_NODE = ROOT / "node_modules" / NODE
 _LIMIT = 8 * 1024 * 1024
 _TIMEOUT = 15.0
 
 
 def checker_status() -> dict[str, Any]:
     ready = _NODE.is_file() and (_NODE.parent / '.verified').is_file()
-    return {'typecheck_prepared': ready, 'typecheck_recovery': None if ready else _RECOVERY}
+    return {'typecheck_prepared': ready, 'typecheck_recovery': None if ready else RECOVERY}
 
 
 def _failure(reason: str, message: str, *, unavailable: bool = True) -> dict[str, Any]:
@@ -38,6 +38,7 @@ class _Checker:
 
     def __init__(self) -> None:
         self.process: asyncio.subprocess.Process | None = None
+        self.stamp: int | None = None
         self.lock = asyncio.Lock()
         self.loop: asyncio.AbstractEventLoop | None = None
         self.pending = 0
@@ -66,14 +67,6 @@ class _Checker:
         if self.pending >= 8:
             return _failure('TYPECHECK_BUSY', '预检队列已满，请稍后重试。')
         started = time.monotonic()
-        loop = asyncio.get_running_loop()
-        if self.loop is not loop:
-            # asyncio subprocess pipes belong to the loop that created them;
-            # test hosts and embedded runtimes may create a fresh loop per run.
-            if self.process is not None:
-                self.close()
-            self.loop = loop
-            self.lock = asyncio.Lock()
         self.pending += 1
         try:
             async with self.lock:
@@ -88,7 +81,7 @@ class _Checker:
                     return _failure('TYPECHECK_TIMEOUT', '类型检查超时，请缩小入口依赖后重试。')
                 except (OSError, ValueError, KeyError):
                     await self.close_async()
-                    return _failure('TYPECHECK_UNAVAILABLE', _RECOVERY)
+                    return _failure('TYPECHECK_UNAVAILABLE', RECOVERY)
         finally:
             self.pending -= 1
 
@@ -105,7 +98,7 @@ class _Checker:
         if not self.process:
             self.stamp = stamp
             self.process = await asyncio.create_subprocess_exec(
-                str(_NODE), '--max-old-space-size=384', 'checker.cjs', cwd=_ROOT,
+                str(_NODE), '--max-old-space-size=384', 'checker.cjs', cwd=ROOT,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
                 env={k: v for k, v in os.environ.items() if k in ('SystemRoot', 'SYSTEMROOT')},
@@ -115,7 +108,7 @@ class _Checker:
         self.process.stdin.write(payload)
         await self.process.stdin.drain()
         response = json.loads(await self.process.stdout.readline())
-        if response.pop('id') != request_id:
+        if not isinstance(response, dict) or response.pop('id') != request_id:
             raise ValueError('mismatched response')
         if reason := response.get('reason'):
             response = {**_failure(reason, '请按诊断修正脚本，未下发执行。', unavailable=False), **response}

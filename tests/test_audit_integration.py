@@ -441,3 +441,53 @@ def test_audit_callback_failures_never_break_the_run(
         assert store.get_request(request_id)["status"] == "ok"
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("status", ["ok", "unknown", "failed", "denied"])
+async def test_command_receipt_and_stage_timings(tmp_path, monkeypatch, status):
+    from services.agent.contracts import CommandOutcome, CommandStatus
+
+    class Snapshots(_Snapshots):
+        async def world_identity(self, connection_id):
+            return "world-1"
+
+    class World:
+        async def run_command(self, connection_id, player_name, *, command, executor):
+            assert player_name == "Alex"
+            assert status != "denied"
+            await asyncio.sleep(0.012)
+            return CommandOutcome(CommandStatus(status), executor, command)
+
+    async def stream(messages, info):
+        if any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
+            yield "收到。"
+            return
+        yield {0: DeltaToolCall(name="run_command", json_args='{"command":"list"}',
+                                tool_call_id="cmd")}
+
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    monkeypatch.setattr(observability, "_audit_store", store)
+    settings = Settings.model_validate({
+        "agent": {"mcp": {"enabled": False}, "command_denylist": ["list"] if status == "denied" else []},
+        "storage": {"conversations_dir": str(tmp_path / "history")},
+    })
+    app = AgentApplication(settings, Snapshots(), world=World(),
+                           model_factory=lambda config: FunctionModel(stream_function=stream))
+    try:
+        request = await _exercise_tool_run(app, store)
+        events = {e["type"]: e["payload"] for e in store.get_events(request)}
+        assert events["step.tool_started"]["channel"] == "server"
+        step = events["step.tool_finished"]
+        assert step["result"]["status"] == status
+        assert step["outcome"] == ("success" if status == "ok" else "failed")
+        assert step["business_status"] == status
+        assert step["call_outcome"] == "success"
+        stages = step["timings_ms"]
+        assert {"lock_wait", "intent", "receipt"} <= stages.keys()
+        assert sum(stages.values()) == pytest.approx(step["duration_ms"], abs=0.1)
+        if status == "denied":
+            assert "gateway" not in stages
+        else:
+            assert stages["gateway"] >= 10
+    finally:
+        store.close()

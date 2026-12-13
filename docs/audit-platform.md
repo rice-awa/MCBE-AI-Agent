@@ -170,7 +170,7 @@ SSE 每 150ms 轮询 `events` 表，心跳 10 秒；事件帧带自增 `id`，�
 |------|------|
 | `request.started` / `request.finished` / `request.failed` | 精简请求行（不含 `input_messages_json` / `attributes_json` / `system_prompt`，单帧可达数百 KB） |
 | `request.updated` | 精简请求行 + span 增量（`scope` / `call_id` 用于把 span 并回已有步骤） |
-| `step.tool_started` / `step.tool_finished` / `step.error` | `{request_id, t0, t1?, tool?, call_id?, channel?, args?, outcome?, duration_ms?, result?, code?, message?}` |
+| `step.tool_started` / `step.tool_finished` / `step.error` | `{request_id, t0, t1?, tool?, call_id?, channel?, args?, outcome?, call_outcome?, business_status?, duration_ms?, timings_ms?, result?, code?, message?}` |
 | `step.compaction_started` / `step.compaction_finished` / `step.compaction_failed` | `{request_id, t0, t1?, threshold?, keep_tokens?, kept_turns?, from_turns?, kept_messages?, covered_turns?, provider?, model?, duration_ms?, summary_chars?, usage?, ok?, skipped?, code?, message?, fallback?}`；`started` 报阈值口径 `threshold` / `keep_tokens`，`finished` 带 `kept_turns` / `kept_messages`（`skipped` 表示没有可折叠内容）；失败紧急裁剪时 `fallback: "emergency_trim"` |
 | `step.text` | 思考/正文增量 `{request_id, kind, index, delta, seq}`，后端按 ~150ms 合并 |
 
@@ -178,6 +178,10 @@ SSE 每 150ms 轮询 `events` 表，心跳 10 秒；事件帧带自增 `id`，�
 由 `services/agent/agent_core.py` 的 `run_stream_events` 循环直接发出，`step.compaction_*`
 由 `AgentApplication._run` 在压缩前后发出，因此它们在 span 结束前就可见；审计关闭时
 recorder 为 `None`，事件循环直接跳过。
+
+在轨迹中点开 `run_command`，查看「命令耗时」。`timings_ms` 按实际经过的阶段记录毫秒数，包括调度、等待写锁、记录意图、网关调用和记录回执。网关调用包含 SDK 发送与等待响应，不等于网络 RTT。命令总耗时达到 1 秒或回执未知时，应用日志也会记录 `agent_tool_timing`。
+
+`call_outcome` 表示工具函数是否正常返回，`outcome` 表示是否确认成功。即使函数正常返回，`ok: false` 也会记为 `failed`。若 `business_status` 为 `unknown`，世界操作可能已生效，应先核实再决定是否重试。旧记录没有分段计时。
 
 ## 前端
 
