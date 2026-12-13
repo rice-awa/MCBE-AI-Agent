@@ -122,9 +122,15 @@ async def test_real_snapshot_through_both_guards(
     module = ADDON / "scripts/bridge/capabilities/eval"
     for name in ("guards", "runtime"):
         subprocess.run(
-            [str(binary), str(module / f"{name}.ts"), "--bundle", "--format=cjs",
-             f"--outfile={tmp_path / name}.cjs"], check=True, cwd=tmp_path,
+            [str(binary), str(module / f"{name}.ts"), "--bundle", "--format=cjs", "--external:@minecraft/server",
+             "--external:@minecraft/server-gametest", f"--outfile={tmp_path / name}.cjs"], check=True, cwd=tmp_path,
         )
+    # Engine module tarballs intentionally ship declarations only. Keep them external
+    # like the live Addon imports, then provide empty host-side stubs to load the bundle.
+    for module in ("server", "server-gametest"):
+        package = tmp_path / "node_modules" / "@minecraft" / module
+        package.mkdir(parents=True)
+        (package / "index.js").write_text("module.exports = {};\n", encoding="utf-8")
     subprocess.run(
         [node, "-e", """
         const code = require('fs').readFileSync(0, 'utf8');
