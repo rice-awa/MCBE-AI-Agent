@@ -193,4 +193,16 @@ python cli.py serve
 
 欢迎[反馈问题](https://github.com/rice-awa/MCBE-AI-Agent/issues)。参与开发请读[开发指南](docs/dev/development.md)和[贡献规范](AGENTS.md)，PR 提交到 `dev`。
 
+## 致谢
+
+本项目的设计和部分实现参考了下面这些开源项目，具体使用范围与许可全文见 [NOTICE](NOTICE)。
+
+| 项目 | 用在哪里 | 许可证 |
+| --- | --- | --- |
+| [JaylyDev/interpreter](https://github.com/JaylyDev/interpreter) | Addon 动态 JS 执行器：`eval` 能力、错误栈映射、按刻调度 | [GPL-3.0](https://github.com/JaylyDev/interpreter/blob/main/LICENSE) |
+| [JaylyDev/GametestDB](https://github.com/JaylyDev/GametestDB) 的 `timers.ts` | 按刻计时映射 | [MIT](https://github.com/JaylyDev/GametestDB/blob/main/LICENSE) |
+| [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) | 审计前端轨迹界面（紧凑账本、时间概览条、右侧 inspector），参考 `packages/client/ui-trajectory` | [MIT](https://github.com/deepseek-ai/deepseek-harness/blob/master/LICENSE) |
+
+GPL-3.0 与 AGPL-3.0-or-later 的组合同 GPLv3 第 13 条允许；本仓库新增代码仍按 AGPL-3.0-or-later 发布。
+
 源自 [MCBE WebSocket GPT](https://github.com/rice-awa/MCBE_WebSocket_gpt)。自 v2.7.0 起采用 [AGPL-3.0-or-later](LICENSE)，此前版本沿用 MIT。

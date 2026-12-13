@@ -193,4 +193,16 @@ In Chinese: [Commands](docs/commands.md) · [Configuration](docs/configuration.m
 
 [Report an issue](https://github.com/rice-awa/MCBE-AI-Agent/issues) or see the [developer guide](docs/dev/development.md) and [contribution guidelines](AGENTS.md). Target `dev` for pull requests.
 
+## Acknowledgements
+
+The design and parts of this project draw on the open-source projects below. Their exact use and full license texts are recorded in [NOTICE](NOTICE).
+
+| Project | Used for | License |
+| --- | --- | --- |
+| [JaylyDev/interpreter](https://github.com/JaylyDev/interpreter) | Addon dynamic JS executor: `eval` capability, stack mapping, tick scheduling | [GPL-3.0](https://github.com/JaylyDev/interpreter/blob/main/LICENSE) |
+| `timers.ts` from [JaylyDev/GametestDB](https://github.com/JaylyDev/GametestDB) | Tick timer mapping | [MIT](https://github.com/JaylyDev/GametestDB/blob/main/LICENSE) |
+| [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) | Audit frontend trajectory view (compact ledger, timeline strip, inspector), following `packages/client/ui-trajectory` | [MIT](https://github.com/deepseek-ai/deepseek-harness/blob/master/LICENSE) |
+
+GPL-3.0 and AGPL-3.0-or-later may be combined under GPLv3 section 13; new code in this repository stays AGPL-3.0-or-later.
+
 Based on [MCBE WebSocket GPT](https://github.com/rice-awa/MCBE_WebSocket_gpt). [AGPL-3.0-or-later](LICENSE) since v2.7.0. Earlier versions remain under MIT.
