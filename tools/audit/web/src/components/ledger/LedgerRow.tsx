@@ -1,5 +1,5 @@
 import { memo, type KeyboardEvent, type ReactNode } from "react";
-import { compactJson, fmtClock, fmtSeconds, fmtTokens } from "../../format";
+import { compactJson, fmtClock, fmtSeconds, fmtTokens, scriptDelivery } from "../../format";
 import type { TrajectoryStep } from "../../types";
 import { Duration, KindTag, LiveDuration } from "../atoms";
 import { ThinkBlock } from "./ThinkBlock";
@@ -131,6 +131,21 @@ function rowContent(
         </>
       );
 
+    case "script": {
+      const script = step.script;
+      const title = step.status === "error" ? step.code || "运行错误" : "故障提醒";
+      return (
+        <>
+          <span className="audit-row__name">{title}</span>
+          <span className="audit-row__dim"> · {scriptDelivery(step)}</span>
+          {script?.deployment_id && <span> · {script.deployment_id}</span>}
+          {script?.version != null && <span> v{script.version}</span>}
+          {script?.location && <span className="audit-row__args"> · {script.location}</span>}
+          {script?.occurrences != null && <span> ×{script.occurrences}</span>}
+        </>
+      );
+    }
+
     case "error":
       return (
         <>
@@ -164,6 +179,7 @@ function rowMetrics(step: TrajectoryStep, running: boolean): ReactNode {
     case "user":
     case "answer":
     case "remind":
+    case "script":
     case "error":
       return fmtClock(step.t0);
 

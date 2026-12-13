@@ -575,6 +575,11 @@ class AgentApplication:
                 self._steer_inboxes[player_key] = steer_inbox
                 self._active_responses[player_key] = response_id
 
+                inbox = None
+                if run_is_admin and agent_cfg.dynamic_js.enabled:
+                    inbox = await self._dynamic_code.script_inbox(
+                        connection_id, world_id, player_name, response_id, agent_cfg.reminder_max_tokens
+                    )
                 run_deps = AgentDeps(
                     connection_id=connection_id,
                     player_name=player_name,
@@ -587,6 +592,7 @@ class AgentApplication:
                         self._settings.agent.command_denylist
                     ),
                     reminder_text=reminder_text,
+                    script_inbox=inbox,
                     steering=steer_inbox,
                     progress=progress,
                     notify_execution=notify_execution,

@@ -5,7 +5,7 @@
  *  - reducer 只做纯状态变换，并保持结构共享：没变的 turn / step 必须是同一个对象引用，
  *    这样 LedgerRow 靠 React.memo 只重渲染真正变化的那一行。
  *  - 网络副作用都在 useAuditStore 里，通过 ref 读最新 state，避免闭包陈旧。
- *  - SSE 增量按 step id 合并（见 types.ts 的 StepId 方案）；只在「终态」「span 无法映射
+ *  - SSE 增量按 step id 合并（见 types.ts 的 StepId 方案）；只在「终态」「脚本事件」「span 无法映射
  *    到已有 step」「断线重连」「手动刷新」时重取**那一轮**的 trajectory，不重取整份 detail。
  */
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
@@ -103,6 +103,7 @@ const KIND_ORDER: Record<StepKind, number> = {
   answer: 6,
   error: 7,
   compact: 8,
+  script: 9,
 };
 
 /** 后端把 NULL / '' / '(default)' 归一成 '(default)'。 */
@@ -719,6 +720,11 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
       if (started || terminal) scheduleListRefresh();
       if (!requestId || !before.target) return;
 
+      const origin = frame.step?.origin_request_id;
+      if (frame.event === "step.script_feedback" && origin && origin !== requestId &&
+          before.turns.some((t) => t.request_id === origin)) {
+        scheduleRefetch(origin);
+      }
       const inSession =
         before.turns.some((t) => t.request_id === requestId) ||
         (!!frame.request &&
@@ -728,6 +734,9 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
 
       if (terminal) {
         scheduleRefetch(requestId, true);
+      } else if (frame.event === "script.runtime_error" || frame.event === "step.script_feedback") {
+        // 脚本运行期可超出发布轮次，结束后仍要接收故障和提醒回执。
+        scheduleRefetch(requestId);
       } else if (frame.event === "request.updated" && frame.span && !hasStepForSpan(before, frame.span)) {
         scheduleRefetch(requestId);
       }

@@ -193,6 +193,7 @@ async def put_js_deployment(
             deployment_id=normalized_id,
             signal=normalized_signal,
             code=code,
+            **({"request_id": ctx.deps.request_id} if ctx.deps.request_id else {}),
         )
     )
 

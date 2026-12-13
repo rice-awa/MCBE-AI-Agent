@@ -233,6 +233,13 @@ def event_frame(store: AuditStore, event: dict[str, Any]) -> dict[str, Any]:
         "step": None,
         "delta": None,
     }
+    if event_type in ("script.runtime_error", "step.script_feedback"):
+        # 全局 SSE 只通知轨迹失效。脚本详情留在对应请求，不广播错误正文和位置。
+        frame["step"] = {"request_id": event["request_id"]}
+        origin = payload.get("origin_request_id")
+        if event_type == "step.script_feedback" and isinstance(origin, str) and origin:
+            frame["step"]["origin_request_id"] = origin
+        return frame
     if event_type.startswith("step."):
         if event_type == "step.text":
             frame["delta"] = {
@@ -258,7 +265,7 @@ def build_trajectory(store: AuditStore, request_id: str) -> dict[str, Any] | Non
     if request is None:
         return None
     spans = store.get_spans(str(request.get("trace_id") or ""))
-    events = store.get_events(request_id)
+    events = store.trajectory_events(request_id)
     payload = build_trajectory_response(
         request, spans, request.get("input_messages_json"), events
     )
