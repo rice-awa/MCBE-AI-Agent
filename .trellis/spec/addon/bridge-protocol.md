@@ -151,6 +151,22 @@ export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
   `UNAVAILABLE`（未就绪/不支持）、`FAILED`（明确失败）分开；Addon 不应把失败当作空快照。
 - 错误消息面向玩家时要简短可行动，不泄露内部堆栈或凭据。
 
+## 超时分层与列表编码
+
+- 动态 JS 的等待由 Host 网关截止（`services/gateway/dynamic_code.py` 的
+  `DEADLINE_SECONDS`）负责：到期先发一次定向 `eval_cancel`，再返回 `UNKNOWN/TIMEOUT`。
+  `V2Bridge.timeout_seconds` 必须比它多出一次取消往返（`CANCEL_MARGIN_SECONDS`），
+  SDK 超时只做兜底，不能先于网关触发。
+- 同一 `V2Bridge` 上的快照/世界查询/命令调用另带 5s 自有截止
+  （`services/gateway/agent_gateway.py` 的 `_bounded_request`），不要因为它们共享
+  桥接超时而让失败等待变长。
+- Addon 返回的能力信封会被 MCBEWS/2 `encode()` 校验：`undefined` 自有属性直接判
+  `INVALID_MESSAGE`，而 `JSON.stringify` 丢弃 undefined 的行为在此之前不生效。列表类响应
+  必须显式投影字段，可选值缺失时省略，保留有效 `0`/`false`/契约允许的 `null`；不要把
+  存储记录原样展开再用 `code: undefined` 隐藏字段。
+- 订阅 handler 通过 per-subscription `system` 视图获得 `runInterval` / `runTimeout` /
+  `runJob` 跟踪；取消后的调度调用返回 0 且不再注册，避免迟到回调重新派生循环。
+
 ## 真实 MCBE smoke
 
 自动化测试不等于实机通过。发布前至少验证：`READY_V2` 后业务才执行、共享连接下两名玩家、

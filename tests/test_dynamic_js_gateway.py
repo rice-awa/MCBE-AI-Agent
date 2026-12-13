@@ -27,6 +27,7 @@ from services.agent.contracts import (
     DynamicCodeStatus,
 )
 from services.agent.dynamic_js.guards import GuardRulesError
+from services.gateway import dynamic_code
 from services.gateway.business import HostBusiness
 from services.gateway.dynamic_code import V2DynamicCodeGateway
 from services.gateway.events import EventBusRegistry
@@ -596,7 +597,7 @@ async def test_outer_deadline_returns_unknown_and_cancels_by_correlation(
     bridge.handler = handler
     audit_path = tmp_path / "dynamic_js_audit.jsonl"
     gateway = _gateway(bridge, tmp_path)
-    monkeypatch.setattr(gateway, "_deadline_seconds", lambda: 0.01)
+    monkeypatch.setattr(dynamic_code, "DEADLINE_SECONDS", 0.01)
 
     outcome = await gateway.execute(uuid4(), "Admin", code="return 1", mode="function")
 
@@ -610,6 +611,192 @@ async def test_outer_deadline_returns_unknown_and_cancels_by_correlation(
     assert cancels[0][2] == {"id": execution_id, "request_id": execution_id}
     kinds = [line["kind"] for line in _audit(audit_path)]
     assert set(kinds) == {"execute", "cancel"}
+
+
+@pytest.mark.asyncio
+async def test_missing_receipt_is_audited_as_timeout_with_one_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_execute":
+            await asyncio.sleep(0.2)
+            return {"result": {"ok": True}}
+        return {"result": {"ok": True, "cancelled": False}}
+
+    bridge.handler = handler
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path)
+    monkeypatch.setattr(dynamic_code, "DEADLINE_SECONDS", 0.02)
+
+    outcome = await gateway.execute(uuid4(), "Admin", code="return 1", mode="function")
+
+    assert outcome.status is DynamicCodeStatus.UNKNOWN
+    assert outcome.reason == "TIMEOUT"
+    assert outcome.execution_phase == "unknown"
+    assert outcome.side_effects == "possible"
+
+    [execute] = [line for line in _audit(audit_path) if line["kind"] == "execute"]
+    assert execute["receipt"] == "timeout"
+    assert execute["status"] == "unknown"
+    assert execute["cancel_outcome"] == "miss"
+    assert isinstance(execute["cancel_ms"], float)
+    assert isinstance(execute["request_bytes"], int) and execute["request_bytes"] > 0
+    assert "response_bytes" not in execute
+
+    execution_id = bridge.calls[0][2]["request_id"]
+    cancels = [call for call in bridge.calls if call[1] == "eval_cancel"]
+    assert len(cancels) == 1
+    assert cancels[0][2] == {"id": execution_id, "request_id": execution_id}
+    # A miss is not treated as a hit: the timeout watcher may still retry it.
+    assert execution_id not in gateway._cancelled_executions
+
+    await asyncio.sleep(0.25)
+
+
+@pytest.mark.asyncio
+async def test_late_receipt_before_the_deadline_is_executed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_execute":
+            await asyncio.sleep(0.05)
+            return {
+                "result": {
+                    "ok": True,
+                    "value_preview": "1",
+                    "value_type": "number",
+                }
+            }
+        return {"result": {"ok": True, "cancelled": True}}
+
+    bridge.handler = handler
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path)
+    monkeypatch.setattr(dynamic_code, "DEADLINE_SECONDS", 0.5)
+
+    outcome = await gateway.execute(uuid4(), "Admin", code="return 1", mode="function")
+
+    assert outcome.status is DynamicCodeStatus.EXECUTED
+    assert outcome.value_preview == "1"
+    [execute] = _audit(audit_path)
+    assert execute["kind"] == "execute"
+    assert execute["receipt"] == "handled"
+    assert execute["ok"] is True
+    assert execute["round_trip_ms"] >= 40
+    assert isinstance(execute["response_bytes"], int) and execute["response_bytes"] > 0
+    assert "cancel_outcome" not in execute
+    assert not any(call[1] == "eval_cancel" for call in bridge.calls)
+
+
+@pytest.mark.asyncio
+async def test_execution_timeout_receipt_is_unknown_and_not_replayed(
+    tmp_path: Path,
+) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "result": {
+                "ok": False,
+                "reason": "EXECUTION_TIMEOUT",
+                "phase": "running",
+                "error": {"code": "EXECUTION_TIMEOUT", "message": "execution timed out"},
+            }
+        }
+
+    bridge.handler = handler
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path)
+
+    outcome = await gateway.execute(uuid4(), "Admin", code="return 1", mode="function")
+
+    assert outcome.status is DynamicCodeStatus.UNKNOWN
+    assert outcome.reason == "EXECUTION_TIMEOUT"
+    assert outcome.execution_phase == "unknown"
+    assert outcome.side_effects == "possible"
+    assert "不要原样重放写操作" in outcome.message
+
+    [execute] = _audit(audit_path)
+    assert execute["receipt"] == "handled"
+    assert execute["status"] == "unknown"
+    assert execute["ok"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("acknowledged", "expected"), [(True, "hit"), (False, "miss")]
+)
+async def test_cancel_hit_and_miss_are_recorded_separately(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    acknowledged: bool,
+    expected: str,
+) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_execute":
+            await asyncio.sleep(0.2)
+            return {"result": {"ok": True}}
+        return {"result": {"ok": True, "cancelled": acknowledged}}
+
+    bridge.handler = handler
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path)
+    monkeypatch.setattr(dynamic_code, "DEADLINE_SECONDS", 0.02)
+
+    outcome = await gateway.execute(uuid4(), "Admin", code="return 1", mode="function")
+    assert outcome.status is DynamicCodeStatus.UNKNOWN
+
+    lines = _audit(audit_path)
+    [execute] = [line for line in lines if line["kind"] == "execute"]
+    [cancel] = [line for line in lines if line["kind"] == "cancel"]
+    assert execute["cancel_outcome"] == expected
+    assert cancel["cancel_outcome"] == expected
+    assert cancel["cancelled"] is acknowledged
+    assert cancel["ok"] is True
+    assert isinstance(cancel["cancel_ms"], float)
+
+    execution_id = bridge.calls[0][2]["request_id"]
+    assert (execution_id in gateway._cancelled_executions) is acknowledged
+
+    await asyncio.sleep(0.25)
+
+
+@pytest.mark.asyncio
+async def test_cancel_request_failure_is_audited_as_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_execute":
+            await asyncio.sleep(0.2)
+            return {"result": {"ok": True}}
+        raise RuntimeError("cancel transport gone")
+
+    bridge.handler = handler
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path)
+    monkeypatch.setattr(dynamic_code, "DEADLINE_SECONDS", 0.02)
+
+    outcome = await gateway.execute(uuid4(), "Admin", code="return 1", mode="function")
+    assert outcome.status is DynamicCodeStatus.UNKNOWN
+
+    lines = _audit(audit_path)
+    [execute] = [line for line in lines if line["kind"] == "execute"]
+    [cancel] = [line for line in lines if line["kind"] == "cancel"]
+    assert execute["cancel_outcome"] == "failed"
+    assert cancel["cancel_outcome"] == "failed"
+    assert cancel["ok"] is False
+    assert cancel["reason"] == "RuntimeError"
+    assert "cancelled" not in cancel
+
+    await asyncio.sleep(0.25)
 
 
 @pytest.mark.asyncio

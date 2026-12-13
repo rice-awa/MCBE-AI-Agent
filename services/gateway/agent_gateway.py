@@ -8,6 +8,7 @@ outcome instead of leaking SDK exceptions into the model tool layer.
 
 from __future__ import annotations
 
+import asyncio
 from uuid import UUID
 
 from mcbe_ws_sdk import (
@@ -38,6 +39,29 @@ from services.agent.contracts import (
 logger = get_logger(__name__)
 
 _SNAPSHOT_METHOD = "get_player_snapshot"
+#: Snapshot, query and command calls keep their original fast-failure deadline.
+#: The SDK bridge timeout is shared with dynamic JS (which needs the longer
+#: gateway deadline), so these callers bound their own wait instead.
+_REQUEST_TIMEOUT_SECONDS = 5.0
+
+
+async def _bounded_request(
+    bridge: V2Bridge, connection_id: UUID, method: str, params: dict[str, object]
+) -> dict[str, object]:
+    """Bound one snapshot-side call to the original 5s wait.
+
+    The shared ``V2Bridge`` timeout sits above the dynamic-JS gateway deadline,
+    so these calls carry their own shorter deadline and map the wait expiry
+    onto the SDK timeout the callers already classify.
+    """
+
+    try:
+        return await asyncio.wait_for(
+            bridge.request(connection_id, method, params),
+            timeout=_REQUEST_TIMEOUT_SECONDS,
+        )
+    except TimeoutError as exc:
+        raise RequestTimeoutError(method, _REQUEST_TIMEOUT_SECONDS) from exc
 _ADDON_TIMEOUT_CODE = "TIMEOUT"
 _ADDON_NOT_EXECUTED_CODES = frozenset(
     {"INVALID_PARAMS", "INVALID_REQUEST", "LIMIT_EXCEEDED"}
@@ -100,7 +124,9 @@ class V2SnapshotGateway:
     async def world_identity(self, connection_id: UUID) -> str | None:
         """Bind recovery only to an identity returned by the negotiated Addon."""
         try:
-            response = await self._bridge.request(connection_id, "get_world_identity", {})
+            response = await _bounded_request(
+                self._bridge, connection_id, "get_world_identity", {}
+            )
             result = response.get("result")
             if isinstance(result, dict) and result.get("ok") is True:
                 value = result.get("world_id")
@@ -128,8 +154,8 @@ class V2SnapshotGateway:
                 message="玩家身份为空，未请求世界快照。",
             )
         try:
-            response = await self._bridge.request(
-                connection_id, _SNAPSHOT_METHOD, {"target": target}
+            response = await _bounded_request(
+                self._bridge, connection_id, _SNAPSHOT_METHOD, {"target": target}
             )
         except RequestTimeoutError:
             return PlayerSnapshotOutcome(
@@ -324,7 +350,9 @@ class V2WorldGateway:
                 message="玩家身份为空，未请求世界数据。",
             )
         try:
-            response = await self._bridge.request(connection_id, method, params)
+            response = await _bounded_request(
+                self._bridge, connection_id, method, params
+            )
         except RequestTimeoutError:
             return WorldQueryOutcome(
                 status=SnapshotStatus.UNKNOWN,
@@ -487,7 +515,8 @@ class V2WorldGateway:
         self, connection_id: UUID, player_name: str, command: str
     ) -> CommandOutcome:
         try:
-            response = await self._bridge.request(
+            response = await _bounded_request(
+                self._bridge,
                 connection_id,
                 "run_world_command",
                 {"command": command, "player": player_name},

@@ -18,8 +18,18 @@ import {
 } from "../../scripts/bridge/capabilities/eval/subscriptions";
 import { resetTimersForTests } from "../../scripts/bridge/capabilities/eval/timers";
 import type { CapabilityContext } from "../../scripts/bridge/sdk";
+import { encode } from "../../../mcbe-ws-sdk/addon/scripts/bridge/v2/codec";
 
 type Harness = { context: CapabilityContext; notify: ReturnType<typeof vi.fn> };
+
+/** Encode a capability result exactly as the MCBEWS/2 response path does. */
+function encodeResult(result: Record<string, unknown>): string {
+  return encode({ v: "MCBEWS/2", kind: "response", id: "p.test.1", result });
+}
+
+function decodeResult(wire: string): Record<string, unknown> {
+  return (JSON.parse(wire) as { result: Record<string, unknown> }).result;
+}
 
 function makeHarness(): Harness {
   const notify = vi.fn(async () => {});
@@ -363,5 +373,226 @@ describe("eval subscriptions", () => {
     __emitAfterEvent("playerLeave", { playerName: "rice" });
 
     expect(handleEvalRegistry().size).toBe(1);
+  });
+
+  it("encodes an empty registry through the real codec", () => {
+    const wire = encodeResult(handleEvalRegistry());
+    expect(() => decodeResult(wire)).not.toThrow();
+    expect(decodeResult(wire)).toMatchObject({ ok: true, size: 0, entries: [] });
+  });
+
+  it("omits unrecorded optional fields instead of encoding undefined", async () => {
+    const harness = makeHarness();
+    await subscribe(harness, "fresh", "return { ok: true }; // SOURCE_MARKER");
+
+    const wire = encodeResult(handleEvalRegistry());
+    expect(wire).not.toContain("SOURCE_MARKER");
+    const [row] = decodeResult(wire).entries as Array<Record<string, unknown>>;
+    expect(row).toMatchObject({
+      key: "fresh",
+      signal: "world.afterEvents.itemUse",
+      owner: "player:rice",
+      owner_only: true,
+      hits: 0,
+      successes: 0,
+      failures: 0,
+      async_tasks: 0,
+      version: 1,
+    });
+    for (const key of ["last_error", "last_trigger_tick", "last_trigger_player", "temporary_request_id", "code"]) {
+      expect(row).not.toHaveProperty(key);
+    }
+  });
+
+  it("keeps measured zeros, trigger identity and temporary ids encodable", async () => {
+    const harness = makeHarness();
+    await subscribe(harness, "ok", "return { ok: true }; // SOURCE_MARKER");
+    await subscribe(harness, "bad", 'throw new Error("bad callback"); // SOURCE_MARKER');
+    await handleEvalSubscribe(
+      {
+        key: "temp",
+        signal: "world.afterEvents.itemUse",
+        code: "",
+        owner: "player:rice",
+        temporary: true,
+        request_id: "round-9",
+      },
+      harness.context
+    );
+    system.currentTick = 7;
+    __emitAfterEvent("itemUse", { source: { name: "rice" } });
+
+    const wire = encodeResult(handleEvalRegistry());
+    expect(wire).not.toContain("SOURCE_MARKER");
+    const entries = decodeResult(wire).entries as Array<Record<string, unknown>>;
+    expect(entries.find((entry) => entry.key === "ok")).toMatchObject({
+      hits: 1,
+      successes: 1,
+      failures: 0,
+      last_trigger_tick: 7,
+      last_trigger_player: "rice",
+    });
+    expect(entries.find((entry) => entry.key === "ok")).not.toHaveProperty("last_error");
+    expect(entries.find((entry) => entry.key === "ok")).not.toHaveProperty("temporary_request_id");
+    expect(entries.find((entry) => entry.key === "bad")).toMatchObject({
+      hits: 1,
+      successes: 0,
+      failures: 1,
+      last_error: "bad callback",
+    });
+    expect(entries.find((entry) => entry.key === "temp")).toMatchObject({
+      temporary_request_id: "round-9",
+    });
+  });
+
+  it("starts one native loop per target event instead of per bridge event", async () => {
+    const runInterval = vi.spyOn(system, "runInterval");
+    const harness = makeHarness();
+    await subscribe(
+      harness,
+      "loop",
+      ['if (__ev.id !== "game:start") return;', "system.runInterval(() => {}, 1);"].join("\n")
+    );
+
+    __emitAfterEvent("itemUse", { id: "game:start", source: { name: "rice" } });
+    __emitAfterEvent("itemUse", { id: "bridge:noise", source: { name: "rice" } });
+    __emitAfterEvent("itemUse", { id: "bridge:noise", source: { name: "rice" } });
+
+    expect(runInterval).toHaveBeenCalledTimes(1);
+  });
+
+  it("reclaims native runs on unsubscribe and refuses late re-scheduling", async () => {
+    const runInterval = vi.spyOn(system, "runInterval");
+    const clearRun = vi.spyOn(system, "clearRun");
+    const harness = makeHarness();
+    await subscribe(
+      harness,
+      "loop",
+      [
+        'if (__ev.id !== "go") return;',
+        "system.runInterval(() => { system.runInterval(() => {}, 1); }, 1);",
+      ].join("\n")
+    );
+
+    __emitAfterEvent("itemUse", { id: "go", source: { name: "rice" } });
+    expect(runInterval).toHaveBeenCalledTimes(1);
+    const handle = runInterval.mock.results[0].value as number;
+    const lateCallback = runInterval.mock.calls[0][0] as () => void;
+
+    expect(handleEvalUnsubscribe({ key: "loop", owner: "player:rice" })).toMatchObject({ removed: true });
+    expect(clearRun).toHaveBeenCalledWith(handle);
+
+    lateCallback();
+    expect(runInterval).toHaveBeenCalledTimes(1);
+  });
+
+  it("reclaims the replaced registration's native loop", async () => {
+    const runInterval = vi.spyOn(system, "runInterval");
+    const clearRun = vi.spyOn(system, "clearRun");
+    const harness = makeHarness();
+    const code = 'if (__ev.id !== "go") return; system.runInterval(() => {}, 1);';
+
+    await subscribe(harness, "loop", code);
+    __emitAfterEvent("itemUse", { id: "go", source: { name: "rice" } });
+    const first = runInterval.mock.results[0].value as number;
+
+    await subscribe(harness, "loop", code);
+    expect(clearRun).toHaveBeenCalledWith(first);
+
+    __emitAfterEvent("itemUse", { id: "go", source: { name: "rice" } });
+    expect(runInterval).toHaveBeenCalledTimes(2);
+    expect(handleEvalRegistry()).toMatchObject({ size: 1, entries: [{ key: "loop" }] });
+  });
+
+  it("reclaims runTimeout and runJob handles created by the handler", async () => {
+    const runTimeout = vi.spyOn(system, "runTimeout");
+    const runJob = vi.spyOn(system, "runJob");
+    const clearRun = vi.spyOn(system, "clearRun");
+    const clearJob = vi.spyOn(system, "clearJob");
+    const harness = makeHarness();
+    await subscribe(
+      harness,
+      "handles",
+      [
+        'if (__ev.id !== "go") return;',
+        "system.runTimeout(() => {}, 5);",
+        "system.runJob((function* () { yield; })());",
+      ].join("\n")
+    );
+
+    __emitAfterEvent("itemUse", { id: "go", source: { name: "rice" } });
+    const timeoutId = runTimeout.mock.results[0].value as number;
+    const jobId = runJob.mock.results[0].value as number;
+
+    handleEvalUnsubscribe({ key: "handles", owner: "player:rice" });
+    expect(clearRun).toHaveBeenCalledWith(timeoutId);
+    expect(clearJob).toHaveBeenCalledWith(jobId);
+  });
+
+  it("keeps other owners' native loops when one subscription is removed", async () => {
+    const runInterval = vi.spyOn(system, "runInterval");
+    const clearRun = vi.spyOn(system, "clearRun");
+    const harness = makeHarness();
+    const code = 'if (__ev.id !== "go") return; system.runInterval(() => {}, 1);';
+
+    await subscribe(harness, "loop", code, "player:rice");
+    await subscribe(harness, "loop", code, "player:alex");
+    __emitAfterEvent("itemUse", { id: "go", source: { name: "rice" } });
+    __emitAfterEvent("itemUse", { id: "go", source: { name: "alex" } });
+    expect(runInterval).toHaveBeenCalledTimes(2);
+    const [riceHandle, alexHandle] = runInterval.mock.results.map((result) => result.value as number);
+
+    expect(handleEvalUnsubscribe({ key: "loop", owner: "player:rice" })).toMatchObject({ removed: true });
+    expect(clearRun.mock.calls.map((call) => call[0])).toEqual([riceHandle]);
+    expect(clearRun).not.toHaveBeenCalledWith(alexHandle);
+    expect(handleEvalRegistry().entries).toMatchObject([{ owner: "player:alex" }]);
+  });
+
+  it("tracks system.run callbacks and suppresses a queued recursion after cancel", async () => {
+    const queued: Array<() => void> = [];
+    const run = vi.spyOn(system, "run").mockImplementation((callback: () => void) => {
+      queued.push(callback);
+      return 900 + queued.length;
+    });
+    const clearRun = vi.spyOn(system, "clearRun");
+    const harness = makeHarness();
+    await subscribe(
+      harness,
+      "run-loop",
+      [
+        'if (__ev.id !== "go") return;',
+        'system.run(() => { throw new Error("must not run after cancel"); });',
+      ].join("\n")
+    );
+
+    __emitAfterEvent("itemUse", { id: "go", source: { name: "rice" } });
+    expect(run).toHaveBeenCalledTimes(1);
+    const handle = run.mock.results[0].value as number;
+
+    handleEvalUnsubscribe({ key: "run-loop", owner: "player:rice" });
+    expect(clearRun).toHaveBeenCalledWith(handle);
+    // The engine may fire an already-queued callback once after unsubscribing;
+    // the view must swallow it instead of letting user code write the world.
+    expect(() => queued[0]()).not.toThrow();
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("delegates currentTick and afterEvents to the engine object", async () => {
+    const harness = makeHarness();
+    await subscribe(
+      harness,
+      "delegate",
+      [
+        'if (__ev.id !== "go") return;',
+        "if (system.currentTick !== 11) throw new Error('currentTick lost');",
+        "if (!system.afterEvents) throw new Error('afterEvents lost');",
+      ].join("\n")
+    );
+
+    system.currentTick = 11;
+    __emitAfterEvent("itemUse", { id: "go", source: { name: "rice" } });
+    const [entry] = handleEvalRegistry().entries as Array<Record<string, unknown>>;
+    expect(entry.successes).toBe(1);
+    expect(entry.failures).toBe(0);
   });
 });

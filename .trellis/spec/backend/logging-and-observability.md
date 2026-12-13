@@ -29,6 +29,15 @@ logger.info(
 不把密钥、密码、Authorization header、完整工具参数或无界模型正文写入长期文件。原始报文
 日志由 SDK delivery 的 `log_raw` 路径输出，宿主不要另写一份。
 
+## 动态 JS 回执审计
+
+`agent.dynamic_js.audit_file` 每行是一条脱敏 JSON。`kind="execute"` 可带
+`request_bytes` / `response_bytes` / `receipt`（`handled`/`timeout`/`closed`/`invalid`）/
+`cancel_outcome`（`hit`/`miss`/`failed`/`not_sent`）/ `cancel_ms` / `queue_ms` /
+`execution_ms` / `round_trip_ms` / `transport_estimate_ms`。只记录实际观测到的阶段：
+没有回执就不写 `response_bytes`，没发取消就写 `not_sent`。`kind="cancel"` 另带 addon 返回的
+`cancelled` 布尔值。不要记录源码正文、密钥或原始报文；`code_hash` 与字节数足够定位。
+
 ## 流式可观察性
 
 - 一次提交有稳定的 `response_id`；文本增量、工具状态、完成/失败事件都携带

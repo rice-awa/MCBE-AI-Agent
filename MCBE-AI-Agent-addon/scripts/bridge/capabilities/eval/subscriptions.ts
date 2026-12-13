@@ -78,6 +78,108 @@ function systemOf(mc: Record<string, unknown>): SystemLike {
   return system as SystemLike;
 }
 
+type OwnedSystem = { system: SystemLike; clear: () => void };
+
+/**
+ * Per-subscription view of `system`. Native `run` / `runInterval` /
+ * `runTimeout` / `runJob` handles created by the handler are otherwise owned by
+ * the engine and survive unsubscribe, replacement or deletion, so the view
+ * tracks them and reclaims them with the timer owner.
+ *
+ * After the subscription is cancelled every scheduling call returns 0 and its
+ * already-scheduled callbacks stop running inline: a late engine callback that
+ * runs one more time cannot write the world or start a new loop.
+ *
+ * Members this view does not replace are read from and called on the engine
+ * object itself. Native accessors and methods may reject a foreign receiver, so
+ * inheriting them through `Object.create` is not enough.
+ */
+function ownedSystem(base: SystemLike, live: () => boolean): OwnedSystem {
+  const runs = new Set<number>();
+  const jobs = new Set<number>();
+  const members = base as unknown as Record<string, unknown>;
+  const wrapper = Object.create(base) as Record<string, unknown>;
+
+  const trackRun = (schedule: (callback: () => void) => number, callback: () => void): number => {
+    if (!live()) return 0;
+    const id = schedule(() => {
+      runs.delete(id);
+      if (live()) callback();
+    });
+    runs.add(id);
+    return id;
+  };
+
+  wrapper.runTimeout = (callback: () => void, ticks: number): number =>
+    trackRun((next) => base.runTimeout(next, ticks), callback);
+  if (typeof members.run === "function") {
+    wrapper.run = (callback: () => void): number =>
+      trackRun((next) => (members.run as (next: () => void) => number).call(base, next), callback);
+  }
+  wrapper.clearRun = (id: number): void => {
+    runs.delete(id);
+    base.clearRun(id);
+  };
+  if (typeof base.runInterval === "function") {
+    wrapper.runInterval = (callback: () => void, ticks: number): number => {
+      if (!live()) return 0;
+      const id = base.runInterval!(() => {
+        if (live()) callback();
+      }, ticks);
+      runs.add(id);
+      return id;
+    };
+  }
+  if (typeof base.runJob === "function") {
+    wrapper.runJob = (job: Generator<void, void, void>): number => {
+      if (!live()) return 0;
+      const id = base.runJob!(job);
+      jobs.add(id);
+      return id;
+    };
+  }
+  if (typeof base.clearJob === "function") {
+    wrapper.clearJob = (id: number): void => {
+      jobs.delete(id);
+      base.clearJob!(id);
+    };
+  }
+
+  for (const name of ["afterEvents", "beforeEvents", "currentTick", "isEditorWorld", "serverSystemInfo"]) {
+    if (!(name in members)) continue;
+    Object.defineProperty(wrapper, name, {
+      get: () => members[name],
+      configurable: true,
+    });
+  }
+  for (const name of ["waitTicks", "wait"]) {
+    if (typeof members[name] !== "function") continue;
+    wrapper[name] = (...args: unknown[]) =>
+      (members[name] as (...args: unknown[]) => unknown).apply(base, args);
+  }
+
+  const clear = (): void => {
+    for (const id of runs) {
+      try {
+        base.clearRun(id);
+      } catch {
+        // The engine may already have released the handle.
+      }
+    }
+    runs.clear();
+    for (const id of jobs) {
+      try {
+        base.clearJob?.(id);
+      } catch {
+        // Same for jobs.
+      }
+    }
+    jobs.clear();
+  };
+
+  return { system: wrapper as unknown as SystemLike, clear };
+}
+
 function resolveSignal(mc: Record<string, unknown>, signal: string): { event: EventLike } | { reason: string } {
   if (signal.startsWith("world.beforeEvents") || signal.startsWith("system.beforeEvents")) {
     return { reason: "BEFORE_EVENTS_UNSUPPORTED" };
@@ -230,8 +332,15 @@ export async function handleEvalSubscribe(
   }
 
   let handler: ReturnType<typeof compileHandler>;
+  const composite = registryKey(owner, key);
+  const generation = currentGeneration();
+  const timerOwner = createTimerOwner(generation);
+  const system = systemOf(mc);
+  const owned = ownedSystem(system, () => !timerOwner.cancelled && isCurrentGeneration(generation));
+  // The handler sees the tracked system view; the rest of the module is unchanged.
+  const handlerModule: Record<string, unknown> = { ...mc, system: owned.system };
   try {
-    handler = compileHandler(mc, code);
+    handler = compileHandler(handlerModule, code);
   } catch (error) {
     return {
       ok: false,
@@ -240,10 +349,6 @@ export async function handleEvalSubscribe(
     };
   }
 
-  const composite = registryKey(owner, key);
-  const generation = currentGeneration();
-  const timerOwner = createTimerOwner(generation);
-  const system = systemOf(mc);
   const ctx = buildContext({
     requestId: `subscribe:${key}`,
     ownerName: owner.startsWith("player:") ? owner.slice("player:".length) : undefined,
@@ -294,7 +399,7 @@ export async function handleEvalSubscribe(
     entry.lastTriggerPlayer = typeof triggerPlayer === "string" ? triggerPlayer : undefined;
     if (entry.ownerOnly && entry.lastTriggerPlayer !== entry.owner.slice("player:".length)) return;
     try {
-      const result = handler(mc, event, ctx);
+      const result = handler(handlerModule, event, ctx);
       if (result && typeof (result as PromiseLike<unknown>).then === "function") {
         entry.asyncTasks += 1;
         void Promise.resolve(result)
@@ -350,6 +455,7 @@ export async function handleEvalSubscribe(
       // A closed request must not leave its late registration active.
     }
     cancelTimerOwner(timerOwner, system);
+    owned.clear();
     return {
       ok: false,
       reason: "REQUEST_CLOSED",
@@ -364,6 +470,7 @@ export async function handleEvalSubscribe(
     } catch {
       // Already removed by the engine, for example after /reload.
     }
+    owned.clear();
     cancelTimerOwner(entry.timerOwner, entry.system);
   };
 
@@ -391,22 +498,32 @@ export function handleEvalRegistry(): Record<string, unknown> {
   return {
     ok: true,
     size: registry.size,
-    entries: [...registry.values()].map((entry) => ({
-      key: entry.key,
-      signal: entry.signal,
-      owner: entry.owner,
-      owner_only: entry.ownerOnly,
-      hits: entry.hits,
-      successes: entry.successes,
-      failures: entry.failures,
-      last_error: entry.lastError,
-      last_trigger_tick: entry.lastTriggerTick,
-      last_trigger_player: entry.lastTriggerPlayer,
-      async_tasks: entry.asyncTasks,
-      temporary_request_id: entry.temporaryRequestId,
-      version: entry.version,
-    })),
+    entries: [...registry.values()].map((entry) => registryRow(entry)),
   };
+}
+
+/**
+ * Build the public entry explicitly. MCBEWS/2 rejects `undefined` values during
+ * encoding, so optional fields are added only when the subscription actually
+ * recorded them; measured zeros, `false` and contract-level `null` stay intact.
+ */
+function registryRow(entry: Subscription): Record<string, unknown> {
+  const row: Record<string, unknown> = {
+    key: entry.key,
+    signal: entry.signal,
+    owner: entry.owner,
+    owner_only: entry.ownerOnly,
+    hits: entry.hits,
+    successes: entry.successes,
+    failures: entry.failures,
+    async_tasks: entry.asyncTasks,
+    version: entry.version,
+  };
+  if (entry.lastError !== undefined) row.last_error = entry.lastError;
+  if (entry.lastTriggerTick !== undefined) row.last_trigger_tick = entry.lastTriggerTick;
+  if (entry.lastTriggerPlayer !== undefined) row.last_trigger_player = entry.lastTriggerPlayer;
+  if (entry.temporaryRequestId !== undefined) row.temporary_request_id = entry.temporaryRequestId;
+  return row;
 }
 
 export function clearSubscriptionsForOwner(owner: string): number {

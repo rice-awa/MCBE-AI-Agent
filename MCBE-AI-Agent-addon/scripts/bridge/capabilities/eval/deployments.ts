@@ -233,19 +233,36 @@ export async function listWorldDeployments(): Promise<Record<string, unknown>> {
   try {
     const store = storageOf(mc.world as unknown as WorldStorage);
     const storageBytes = (mc.world as unknown as WorldStorage).getDynamicPropertyTotalByteCount?.();
-    return {
+    const result: Record<string, unknown> = {
       ok: true,
       schema: store.schema,
-      deployments: store.deployments.map((item) => ({
-        ...item,
-        code: undefined,
-        runtime_status: runtimeStatus.get(item.deployment_id) ?? (item.enabled ? "not-restored" : "disabled"),
-      })),
-      storage_bytes: storageBytes,
+      deployments: store.deployments.map((item) => listRow(item)),
     };
+    if (typeof storageBytes === "number") result.storage_bytes = storageBytes;
+    return result;
   } catch (error) {
     return { ok: false, reason: "STORAGE_INVALID", error: error instanceof Error ? error.message : String(error) };
   }
+}
+
+/**
+ * Project only the public fields. The stored record keeps `code`, but the wire
+ * value must never carry it, and MCBEWS/2 rejects `undefined` properties before
+ * serialization, so optional fields are omitted instead of spread through.
+ */
+function listRow(item: WorldDeployment): Record<string, unknown> {
+  const row: Record<string, unknown> = {
+    deployment_id: item.deployment_id,
+    schema: item.schema,
+    version: item.version,
+    signal: item.signal,
+    enabled: item.enabled,
+    status: item.status,
+    updated_at: item.updated_at,
+    runtime_status: runtimeStatus.get(item.deployment_id) ?? (item.enabled ? "not-restored" : "disabled"),
+  };
+  if (typeof item.error === "string" && item.error) row.error = item.error;
+  return row;
 }
 
 export async function restoreWorldDeployments(): Promise<void> {
