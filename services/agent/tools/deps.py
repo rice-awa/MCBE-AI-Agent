@@ -61,7 +61,7 @@ class AgentDeps:
     # 启动期解析出的 Skill 正文（名称 → 已渲染文本）；read_skill 只读这里。
     skills: Mapping[str, str] = field(default_factory=dict)
     progress: ProgressRun | None = None
-    before_world_write: Callable[[str], Awaitable[None]] | None = None
+    notify_execution: Callable[[str], Awaitable[None]] | None = None
 
     def take_reminder(self) -> str | None:
         """取走本轮的提醒文本：第一次调用返回内容，之后一律 ``None``。"""

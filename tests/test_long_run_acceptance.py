@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 from pydantic_ai.models.function import DeltaToolCall
-from test_agent_minimal import Collector, _last_tool_return, _model_factory, _settings
+from test_agent_minimal import Collector, _last_tool_return, _model_factory, _settings, _wait_until
 from test_dynamic_js_gateway import FakeBridge, _audit, _gateway
 
 from services.agent.application import AgentApplication
@@ -129,7 +129,7 @@ async def test_player_execution_notices(tmp_path: Path, case: str, notice: str) 
         await sink.wait_terminal(1)
         assert not isinstance(sink.terminals()[0], RunFailed)
         notices = [e.text for e in sink.events if isinstance(e, Notice)]
-        assert len(notices) == 2 and notice in notices[-1], notices
+        assert len(notices) == 1 and notice in notices[0], notices
         audit = _audit(tmp_path / "dynamic_js_audit.jsonl")[-1]
         assert results[0]["ok"] == audit["ok"] == (case == "success")
         assert results[0]["status"] == audit["status"]
@@ -137,22 +137,24 @@ async def test_player_execution_notices(tmp_path: Path, case: str, notice: str) 
         await app.shutdown()
 
 
-async def test_failed_steer_blocks_dispatch(
+async def test_failed_steer_checkpoint_still_delivers_and_dispatches_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     entered = asyncio.Event()
     release = asyncio.Event()
     monkeypatch.setattr(ProgressRun, "steer", lambda self, text: False)
+    seen: list[str] = []
 
     async def stream(messages: Any, info: Any) -> AsyncIterator[Any]:
-        if _last_tool_return(messages) is None:
+        seen.append(str(messages))
+        if len(seen) == 1:
             entered.set()
             await release.wait()
             yield {0: DeltaToolCall(
                 name="execute_js", tool_call_id="write", json_args='{"code":"return 1"}'
             )}
         else:
-            yield "停止。"
+            yield "改为 5 分。"
 
     async def respond(method: str, params: dict[str, Any]) -> dict[str, Any]:
         return {"result": {"ok": True, "world_id": str(uuid4())}}
@@ -177,7 +179,13 @@ async def test_failed_steer_blocks_dispatch(
         release.set()
         await sink.wait_terminal(1)
         terminal = sink.terminals()[0]
-        assert isinstance(terminal, RunFailed) and terminal.code == "CHECKPOINT_UNAVAILABLE"
-        assert not any(method == "eval_execute" for _, method, _ in bridge.calls)
+        assert isinstance(terminal, RunCompleted)
+        assert len(seen) == 2 and seen[-1].count("改成先得 5 分") == 1
+        assert "executed" in seen[-1]
+        assert [p["code"] for _, m, p in bridge.calls if m == "eval_execute"] == ["return 1"]
+        await _wait_until(lambda: not app._tasks.get((connection, "Admin")))
+        notices = [e.text for e in sink.events if isinstance(e, Notice)]
+        assert any("补充指令未能保存" in text for text in notices)
+        assert not any("进度已保存" in text for text in notices)
     finally:
         await app.shutdown()

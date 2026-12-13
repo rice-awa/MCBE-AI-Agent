@@ -25,11 +25,11 @@ async def todo(
     expected_revision: int | None = None,
     steps: list[TodoStep] | None = None,
 ) -> dict[str, object]:
-    """读写本对话当前任务。多步工作先读计划和宿主证据；简单问答无需调用。
+    """按需查看本对话的操作回执或维护任务计划。
 
     Args:
         action: read 读取目标、补充、计划、未决操作和最近回执；update 合并步骤。
-        expected_revision: update 必填，取自最近读取的 revision，冲突时按返回版本合并。
+        expected_revision: update 必填，初始为 0，冲突时按返回的 revision 合并。
         steps: 按 id 新增或替换步骤，按提交顺序排在前面，未提交项保留。可拆分、
             重排和重新打开。next_step 写下一步，evidence 引用操作 ID 或简短验证依据，
             不填写源码、凭据、思考过程。done 不能消除未知结果，收到回执不等于效果通过。

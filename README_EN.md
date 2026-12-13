@@ -144,7 +144,7 @@ When you're done, send `@ai Unsubscribe me from rainbow`. To let friends play or
 
 ## Long-running tasks and recovery
 
-Multi-step builds are no longer cut off by the old 180-second turn limit. There are no new commands: after an interruption, return to the same conversation and say “continue”.
+After a script times out, tell the assistant what to do next in the same conversation. For example: “Use fill instead to lay stone between these two corners.” You can change the area or ask for a progress report without saying “continue” first.
 
 ### Budgets
 
@@ -159,13 +159,11 @@ Multi-step builds are no longer cut off by the old 180-second turn limit. There 
 
 Upgrades do not overwrite your config: explicit values in `config.json` keep working, so a config that still says `"run_timeout": 180.0` stays at 180 seconds. To use the new defaults, delete `run_timeout` / `request_limit` / `tool_calls_limit` from `config.json` and restart. For a provider with no `timeout`, the single-request timeout moves from the old 60-second default to `agent.request_timeout`.
 
-### Say “continue” to resume
+### Picking up after an interruption
 
-A multi-step task keeps its goal, steps, and the intent and receipt of every write, by default in `data/conversations_v2/progress.sqlite3`.
+After reconnecting or restarting the service, use `AI 对话 list` to find your conversation and `AI 对话 resume <number>` to reopen it. Conversation history contains only successful turns. The assistant can use `todo` to look up plans, follow-up instructions, and tool receipts as needed. Progress defaults to `data/conversations_v2/progress.sqlite3` and is scoped to the world, player, and conversation. A change in admin privileges blocks access to the old progress record.
 
-- After `#stop`, a disconnect, or a service restart, say “continue” in the same conversation. The assistant reads the plan back, checks file versions, the built area, and the latest successful tick of the same deployment, then fills only the gaps. A court it already confirmed is not rebuilt; a write with an unknown result is verified read-only first.
-- Asking “how far did you get?” answers with progress only and does not resume building. Small talk does not resume anything either.
-- Progress is scoped by world, player, and conversation. Switching conversations or worlds, or a permission change, means an old task will not resume automatically. Conversation history still records successful turns only.
+A timeout means the result is unknown. The operation may already have taken effect. The host never resends it automatically. The assistant chooses the next step based on your latest instructions and the available evidence. Repeating an operation can duplicate its effects. A failure to save progress is reported separately and does not change the tool result.
 
 ### Workspaces and scheduling
 

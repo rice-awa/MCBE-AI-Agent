@@ -19,7 +19,10 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import ModelRequestContext
 
+from config.logging import get_logger
 from services.agent.tools.deps import AgentDeps
+
+logger = get_logger(__name__)
 
 
 class SteerInbox:
@@ -34,13 +37,13 @@ class SteerInbox:
         self._items: deque[str] = deque()
         self._checkpoint = checkpoint
         self._unsaved: deque[str] = deque()
-        self._writer: asyncio.Task[bool] | None = None
-        self.failed = False
+        self._writer: asyncio.Task[None] | None = None
+        self._saved = True
 
     def push(self, text: str) -> bool:
         """入队一条消息；队列已满时返回 ``False`` 且不改变队列。"""
 
-        if self.failed or len(self._items) >= self._capacity:
+        if len(self._items) >= self._capacity:
             return False
         self._items.append(text)
         if self._checkpoint is not None:
@@ -49,18 +52,21 @@ class SteerInbox:
                 self._writer = asyncio.create_task(self._save(self._checkpoint))
         return True
 
-    async def _save(self, checkpoint: Callable[[str], bool]) -> bool:
+    async def _save(self, checkpoint: Callable[[str], bool]) -> None:
         while self._unsaved:
-            if not await asyncio.to_thread(checkpoint, self._unsaved.popleft()):
-                self.failed = True
-                return False
-        return True
+            text = self._unsaved.popleft()
+            try:
+                if not await asyncio.to_thread(checkpoint, text):
+                    self._saved = False
+            except Exception as exc:
+                self._saved = False
+                logger.warning("steer_checkpoint_error", error_type=type(exc).__name__)
 
     async def flush(self) -> bool:
-        """等待已受理的补充指令落盘；取消模型请求不取消正在提交的事务。"""
-        while self._writer is not None and not self._writer.done():
+        """收尾时等待后台事务。写入失败只影响进度记录，不影响消息交付。"""
+        if self._writer is not None:
             await asyncio.shield(self._writer)
-        return self._writer is None or self._writer.result()
+        return self._saved
 
     def drain(self) -> list[str]:
         """取出并清空全部消息，保证每条只注入一次。"""
@@ -79,7 +85,7 @@ class SteeringCapability(AbstractCapability[AgentDeps]):
     async def before_model_request(
         self, ctx: RunContext[AgentDeps], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        await self._drain(ctx)
+        self._drain(ctx)
         return request_context
 
     async def after_model_request(
@@ -89,13 +95,13 @@ class SteeringCapability(AbstractCapability[AgentDeps]):
         request_context: ModelRequestContext,
         response: ModelResponse,
     ) -> ModelResponse:
-        await self._drain(ctx)
+        self._drain(ctx)
         return response
 
     @staticmethod
-    async def _drain(ctx: RunContext[AgentDeps]) -> None:
+    def _drain(ctx: RunContext[AgentDeps]) -> None:
         inbox = ctx.deps.steering
-        if inbox is None or not await inbox.flush():
+        if inbox is None:
             return
         for text in inbox.drain():
             # 模型会在下一次 model request（通常是下一次工具调用之后）看到；

@@ -1,4 +1,4 @@
-"""Session 24: acknowledge the court, lose the loop receipt, reconnect and inspect."""
+"""第 24、25 号会话离线回放：中断、回执丢失与模型主动换用命令。"""
 
 import asyncio
 import json
@@ -8,12 +8,21 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from mcbe_ws_sdk import RequestClosedError
+from mcbe_ws_sdk import RequestClosedError, RequestTimeoutError
+from pydantic_ai.messages import (
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import DeltaToolCall
-from test_agent_minimal import Collector, _model_factory, _settings
+from test_agent_minimal import Collector, _last_tool_return, _model_factory, _settings
 from test_dynamic_js_gateway import FakeBridge, _audit, _gateway
 
 from services.agent.application import AgentApplication
+from services.agent.contracts import CommandExecutor, CommandOutcome, CommandStatus, WorldBinding
 from services.agent.events import Notice, RunCompleted
 from services.gateway.agent_gateway import V2SnapshotGateway
 
@@ -52,7 +61,7 @@ async def test_reconnect_after_court(tmp_path: Path, lost: bool) -> None:
         if n == 3:
             reached.set()
             await asyncio.Event().wait()
-        elif n == 7:
+        elif n == 6:
             yield "循环已在运行，还需要实际移动球拍。"
         else:
             name, args = {
@@ -60,7 +69,6 @@ async def test_reconnect_after_court(tmp_path: Path, lost: bool) -> None:
                 2: ("execute_js", loop),
                 4: ("todo", {"action": "read"}),
                 5: ("list_js_subscriptions", {}),
-                6: ("execute_js", loop),  # stale plan tries to register twice
             }[n]
             yield {0: DeltaToolCall(name=name, json_args=json.dumps(args), tool_call_id=str(n))}
 
@@ -83,7 +91,9 @@ async def test_reconnect_after_court(tmp_path: Path, lost: bool) -> None:
     try:
         await asyncio.wait_for(reached.wait(), 8)
         assert len(calls) == 2, messages_seen[-1][-1800:]
-        assert any(isinstance(e, Notice) and "修改当前世界" in e.text for e in sink.events)
+        notices = [e.text for e in sink.events if isinstance(e, Notice)]
+        assert not any("修改当前世界" in text for text in notices)
+        assert any("尚未收到确切结果" in text for text in notices) == lost
         await app.cancel_connection(connection)
         assert not app._store.load("Admin", conversation)
     finally:
@@ -99,9 +109,10 @@ async def test_reconnect_after_court(tmp_path: Path, lost: bool) -> None:
                    text="继续刚才的游戏", sink=sink)
         await sink.wait_terminal(1)
         assert isinstance(sink.terminals()[0], RunCompleted)
-        assert "搭乒乓球场" in messages_seen[3]
+        # 调用 todo 后才能看到中断轮的目标；只查询运行证据不会触发重注册。
+        assert "搭乒乓球场" not in messages_seen[3]
+        assert "搭乒乓球场" in messages_seen[4]
         assert "last_success_tick" in messages_seen[5]
-        assert "blocked" in messages_seen[6]
         assert len(calls) == 2
     finally:
         await app.shutdown()
@@ -138,7 +149,7 @@ async def test_execution_evidence(tmp_path: Path, case: str) -> None:
 
 
 @pytest.mark.parametrize("failure", ["closed", "invalid", "missing_ok", "bare_failure"])
-async def test_lost_or_malformed_receipt_cannot_repeat_write(
+async def test_new_model_call_after_lost_or_malformed_receipt(
     tmp_path: Path, failure: str,
 ) -> None:
     calls: list[dict[str, Any]] = []
@@ -179,9 +190,165 @@ async def test_lost_or_malformed_receipt_cannot_repeat_write(
                    text="搭球场", sink=sink)
         await sink.wait_terminal(1)
         assert isinstance(sink.terminals()[0], RunCompleted)
-        assert "unknown" in seen[1] and "blocked" in seen[2]
-        assert len(calls) == 1
-        audit = _audit(tmp_path / "dynamic_js_audit.jsonl")[-1]
-        assert audit["status"] == "unknown" and audit["execution_id"] == calls[0]["request_id"]
+        assert "unknown" in seen[1] and "blocked" not in seen[2]
+        assert len(calls) == 2 and calls[0]["request_id"] != calls[1]["request_id"]
+        audits = _audit(tmp_path / "dynamic_js_audit.jsonl")
+        assert [row["status"] for row in audits] == ["unknown", "unknown"]
+        assert [row["execution_id"] for row in audits] == [call["request_id"] for call in calls]
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.parametrize(("probe", "instruction"), [
+    (True, "继续"),
+    (False, "直接用fill命令，角点改为 -18 -61 2 和 0 -61 -11"),
+])
+async def test_session_25_timeout_then_fill(
+    tmp_path: Path, probe: bool, instruction: str,
+) -> None:
+    world_id = str(uuid4())
+    floor = "dimension.getBlock({x:-18,y:-61,z:2})?.setType('minecraft:stone')"
+    lookup = "return dimension.getBlock({x:-18,y:-61,z:2})?.typeId"
+    check = "testforblock -18 -61 2 stone"
+    fill = "fill -18 -61 2 0 -61 -11 stone"
+    dispatched: list[str] = []
+    requests: list[str] = []
+    receipts: list[dict[str, Any]] = []
+    actions = [("execute_js", {"code": floor})]
+    if probe:
+        actions.extend([("execute_js", {"code": lookup}), ("run_command", {"command": check})])
+
+    async def respond(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "get_world_identity":
+            return {"result": {"ok": True, "world_id": world_id}}
+        if method == "eval_execute":
+            dispatched.append(params["code"])
+            if params["code"] == floor:
+                raise RequestTimeoutError("p.test.25")
+        return {"result": {"ok": True, "phase": "completed"}}
+
+    class World(WorldBinding):
+        async def run_command(
+            self, connection_id: UUID, player_name: str, *, command: str, executor: CommandExecutor,
+        ) -> CommandOutcome:
+            assert player_name == "Admin" and executor == CommandExecutor.SERVER
+            dispatched.append(command)
+            return CommandOutcome(CommandStatus.OK, executor, command, success_count=1)
+
+    async def stream(messages: Any, info: Any) -> AsyncIterator[Any]:
+        requests.append(str(messages))
+        if part := _last_tool_return(messages):
+            assert isinstance(part.content, dict)
+            receipts.append(part.content)
+        if actions:
+            name, args = actions.pop(0)
+            yield {0: DeltaToolCall(
+                name=name, json_args=json.dumps(args), tool_call_id=str(len(requests)),
+            )}
+        else:
+            yield "脚本效果未知。"
+
+    settings = _settings(tmp_path, dynamic_js={"enabled": True})
+    settings.auth.admins = ["Admin"]
+    bridge: Any = FakeBridge()
+    bridge.handler = respond
+
+    def start() -> AgentApplication:
+        return AgentApplication(
+            settings, V2SnapshotGateway(bridge), model_factory=_model_factory(stream),
+            dynamic_code=_gateway(bridge, tmp_path), world=World(),
+        )
+
+    async def turn(text: str) -> None:
+        sink = Collector()
+        app.submit(connection_id=connection, player_name="Admin", conversation_id=conversation,
+                   text=text, sink=sink)
+        await sink.wait_terminal(1)
+        assert isinstance(sink.terminals()[0], RunCompleted)
+
+    app = start()
+    connection = uuid4()
+    conversation = await app.ensure_session(connection, "Admin")
+    try:
+        await turn("铺地，角点 -18 -61 2 和 0 -61 -11" if probe else "把旧场地铺成石头")
+        timeout = receipts[0]
+        assert timeout["ok"] is False and timeout["status"] == "unknown"
+        assert timeout["reason"] == "TIMEOUT" and timeout["side_effects"] == "possible"
+    finally:
+        await app.shutdown()
+
+    before_fill = [floor, lookup, check] if probe else [floor]
+    assert dispatched == before_fill
+    cancels = [params for _, method, params in bridge.calls if method == "eval_cancel"]
+    assert cancels == [{"id": "p.test.25", "request_id": timeout["data"]["execution_id"]}]
+    app = start()
+    connection = uuid4()
+    try:
+        assert (await app.session(
+            connection_id=connection, player_name="Admin", action="resume",
+            conversation_id=conversation,
+        )).ok
+        await turn("进度如何？")
+        assert dispatched == before_fill
+        actions.append(("run_command", {"command": fill}))
+        await turn(instruction)
+        assert dispatched == [*before_fill, fill]
+        assert receipts[-1]["ok"] and receipts[-1]["command"] == fill
+        assert not any("待续目标" in req or "先读 todo" in req for req in requests)
+    finally:
+        await app.shutdown()
+
+    run = await app._progress.bind(
+        world_id=world_id, player_name="Admin", conversation_id=conversation,
+        is_admin=True, prompt="查进度",
+    )
+    assert [op["state"] for op in run.task.operations] == [
+        "unknown", *(["acknowledged"] * (len(dispatched) - 1)),
+    ]
+
+
+async def test_resume_old_history_preserves_evidence_not_obsolete_instructions(
+    tmp_path: Path,
+) -> None:
+    seen: list[str] = []
+
+    async def stream(messages: Any, info: Any) -> AsyncIterator[Any]:
+        seen.append(str(messages))
+        yield "上次脚本效果未知，后面的命令未下发。"
+
+    settings = _settings(tmp_path)
+    app = AgentApplication(settings, V2SnapshotGateway(FakeBridge()), model_factory=_model_factory(stream))
+    connection = uuid4()
+    conversation = await app.ensure_session(connection, "Admin")
+    old = "未确认续做，本轮只读。"
+    returns = [
+        ToolReturnPart("read_skill", {
+            "ok": True, "status": "loaded", "name": "dynamic-js", "instructions": "无法确认就停止写入",
+        }, tool_call_id="skill"),
+        ToolReturnPart("execute_js", {
+            "ok": False, "status": "unknown", "reason": "TIMEOUT", "side_effects": "possible",
+        }, tool_call_id="js"),
+        ToolReturnPart("run_command", {
+            "ok": False, "status": "blocked", "message": old,
+        }, tool_call_id="cmd"),
+    ]
+    app._store.append_turn(
+        "Admin", conversation, run_id="previous", user="铺地", assistant="效果未知", usage={},
+        messages=[
+            ModelRequest([UserPromptPart("铺地")], instructions="玩家说继续时先读 todo"),
+            ModelResponse([ToolCallPart(p.tool_name, {}, tool_call_id=p.tool_call_id) for p in returns]),
+            ModelRequest(returns),
+            ModelResponse([TextPart("效果未知")]),
+        ],
+    )
+    sink = Collector()
+    try:
+        app.submit(connection_id=connection, player_name="Admin", conversation_id=conversation,
+                   text="刚才做到哪了？", sink=sink)
+        await sink.wait_terminal(1)
+        assert isinstance(sink.terminals()[0], RunCompleted)
+        assert old not in seen[0] and "先读 todo" not in seen[0] and "无法确认就停止写入" not in seen[0]
+        assert "TIMEOUT" in seen[0] and "possible" in seen[0] and "未下发" in seen[0]
+        assert old in str(app._store.load("Admin", conversation))
     finally:
         await app.shutdown()

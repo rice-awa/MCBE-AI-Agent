@@ -1,0 +1,2 @@
+{"file":".trellis/spec/backend/session-and-identity.md","reason":"核对玩家、世界、会话隔离和恢复旧记录的行为。"}
+{"file":".trellis/tasks/12-13-long-running-agent/research/session-24-replay.md","reason":"对照既有断线回放，区分宿主自动重放与模型主动调用。"}

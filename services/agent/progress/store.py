@@ -12,23 +12,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
-from services.agent.reminders import Reminder
+from config.logging import get_logger
 
+logger = get_logger(__name__)
 _ERRORS = (sqlite3.Error, OSError, ValueError, TypeError)
-_UNAVAILABLE = "无法保存任务检查点，已暂停写入。"
-_RESUME = re.compile(
-    r"^(?:(?:好[的啊]?|现在|请|麻烦|帮我|你|我们|可以|那就|那)[，,、\s]*)*"
-    r"(?:继续|接着|续做|接上|完成刚才|恢复任务|接续|(?:please\s+)?(?:continue|resume)\b)",
-    re.I,
-)
-_QUERY = re.compile(
-    r"做到哪|进度如何|查进度|进展如何|状态如何|怎么样了|完成了[吗没]|先别|暂停|"
-    r"(?:不|别|勿|禁止|无需|停止)[^，,。！？!?]{0,8}(?:继续|接着|续做|恢复|施工|写入|修改|执行)|"
-    r"(?:继续|接着|续做|恢复任务).*(?:[吗么？?]|还剩|能否|是否|如何|进度|状态)|"
-    r"停下|只[问看读]|可以继续吗|能继续吗|^(?:你好|在吗|嗨|谢谢|hi|hello|thanks)[！!。？，? ]*$|"
-    r"\b(?:status|progress|stop|pause|don't|do not|not|never)\b.*\b(?:continue|resume)\b|"
-    r"\b(?:status|progress|stop|pause)\b|(?:continue|resume).*[?？]", re.I,
-)
+_UNAVAILABLE = "任务进度存储不可用。"
 _SENSITIVE = re.compile(
     r"密码|密钥|凭据|口令|#登录|token\b|password|secret|api[_-]?key|bearer\s|sk-[\w-]+|"
     r"eyJ[\w-]+\.[\w-]+\.|\x60{3}|<think>|=>|[{};]|\b(?:import|function|const|let|var|class|def)\s",
@@ -89,20 +77,17 @@ class ProgressStore:
         self, *, world_id: str | None, player_name: str, conversation_id: str,
         is_admin: bool, prompt: str,
     ) -> ProgressRun:
-        text = prompt.strip()
-        query = bool(_QUERY.search(text))
         run = ProgressRun(
             self, (world_id or "", player_name, conversation_id),
-            Task(summary(prompt, 512), is_admin), query,
-            not query and bool(_RESUME.match(text)),
+            Task(summary(prompt, 512), is_admin),
         )
         if not all(run.scope):
-            run.blocked = "当前世界或会话身份不明，不能恢复或写入。"
+            run.blocked = "当前世界或会话身份不明，无法读写任务进度。"
         else:
             try:
                 await asyncio.to_thread(run.claim)
-            except _ERRORS:
-                run.blocked = _UNAVAILABLE
+            except _ERRORS as exc:
+                run._storage_error(exc)
         return run
 
 
@@ -111,13 +96,11 @@ class ProgressRun:
     store: ProgressStore
     scope: tuple[str, str, str]
     task: Task
-    query: bool
-    resume: bool
     owner: str = field(default_factory=lambda: uuid4().hex)
     blocked: str = ""
     restored: bool = False
     touched: bool = False
-    reads: set[str] = field(default_factory=set)
+    record_failed: bool = False
     dispatch_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # 单个写调用的宿主绑定信息，仅在 dispatch_lock 内使用，不由模型传参。
     execution_id: str = ""
@@ -130,8 +113,6 @@ class ProgressRun:
                 self.scope,
             ).fetchone()
             if not row:
-                if self.resume:
-                    self.blocked = "当前世界与对话没有可续做的任务，请先确认目标。"
                 return
             task = Task(**json.loads(row[0]))
             if task.admin != self.task.admin:
@@ -144,25 +125,11 @@ class ProgressRun:
             self.task = task
             self.restored = True
 
-    def reminder(self) -> Reminder | None:
-        if self.blocked:
-            if not self.scope[0] and not self.resume:
-                return None
-            return Reminder("progress", self.blocked, priority=100)
-        if not self.restored:
-            return None
-        task = self.task
-        recent = "；".join(
-            f"{op['tool']} {op.get('target', '')[:48]} {op['state']}"
-            for op in task.operations[-4:]
-        )
-        return Reminder(
-            "progress",
-            f"待续目标：{task.goal}。最新补充：{'；'.join(task.instructions[-2:])}。"
-            f"最近操作：{recent}。未决 {len(task.pending())} 项。"
-            "先读 todo；查询或闲聊只回答，不恢复施工。明确续做时先只读核实文件版本、"
-            "同键部署和世界效果，仅补缺口。未知或部分生效不可重放，回执不是效果验证。",
-            priority=100,
+    def _storage_error(self, exc: Exception) -> None:
+        self.blocked = _UNAVAILABLE
+        logger.warning(
+            "checkpoint_store_failed", error_type=type(exc).__name__,
+            player_name=self.scope[1], conversation_id=self.scope[2],
         )
 
     def _change(
@@ -201,14 +168,11 @@ class ProgressRun:
                 self.task = task
                 self.touched = True
                 return result
-        except _ERRORS:
-            self.blocked = _UNAVAILABLE
+        except _ERRORS as exc:
+            self._storage_error(exc)
             return error(self.blocked)
 
     def steer(self, text: str) -> bool:
-        if not self.scope[0]:
-            return not self.resume
-
         def append(task: Task) -> dict[str, object]:
             task.instructions.append(summary(text))
             return {"ok": True}
@@ -232,8 +196,6 @@ class ProgressRun:
             task.revision += 1
             return task.view()
 
-        if self.query or (self.restored and not self.resume):
-            return error("未确认续做，本轮只读。")
         return await asyncio.to_thread(self._change, merge)
 
     async def record(self, operation: dict[str, str]) -> dict[str, object]:
@@ -249,7 +211,24 @@ class ProgressRun:
 
         return await asyncio.to_thread(self._change, save)
 
+    async def try_record(self, operation: dict[str, str], stage: str) -> None:
+        """工具的检查点独立于执行结果；只对外报告本轮首个记录故障。"""
+        try:
+            result = await self.record(operation)
+            if result["ok"]:
+                return
+        except Exception as exc:
+            self._storage_error(exc)
+        if not self.record_failed:
+            self.record_failed = True
+            logger.warning(
+                "checkpoint_record_failed", stage=stage, tool=operation["tool"],
+                response_id=operation.get("turn_id"), operation_id=operation["id"],
+            )
+
     async def finish(self, *, success: bool) -> str | None:
+        if self.record_failed:
+            return "本轮部分进度未能保存。"
         if not self.touched:
             return None
         if self.blocked:
@@ -269,5 +248,5 @@ class ProgressRun:
         done = [s["title"] for s in task.steps if s["status"] == "done"]
         text = f"计划已完成：{'、'.join(done[-2:])}。" if done and not unresolved else ""
         if unresolved:
-            text += f"有 {len(unresolved)} 项操作尚未确认效果，需先核实。"
-        return text + "进度已保存。回到这段对话说“继续”就能接着做。"
+            text += f"有 {len(unresolved)} 项操作尚未确认效果。"
+        return text + "进度已保存。"

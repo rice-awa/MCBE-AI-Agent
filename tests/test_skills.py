@@ -77,7 +77,7 @@ async def test_skill_body_covers_constraints() -> None:
         "playerLeave",
         "sapi-docs",
         "只查会改变实现的 API 疑点",
-        "不自动重试可能已生效的代码",
+        "结合最新指令和重复执行的风险选择下一步",
         "没有 `player`、`dimension` 快捷变量或 `ctx.cmd`",
         "订阅 owner 只决定谁能管理订阅",
         "延时后执行不能证明",
