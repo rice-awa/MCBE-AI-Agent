@@ -24,6 +24,6 @@
   ],
   "parent": null,
   "relatedFiles": [],
-  "notes": "",
+  "notes": "离线验收完成；实机项因测试设备 MCBE 1.21.132.1 低于 1.26.30 基线保持未勾选。",
   "meta": {}
 }
