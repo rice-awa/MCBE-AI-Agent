@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "生命周期、身份和工具回执的跨层约束"}
+{"file": ".trellis/spec/addon/index.md", "reason": "Addon 入口和构建检查"}
+{"file": ".trellis/spec/backend/index.md", "reason": "Host 工具、Agent 和测试入口"}
+{"file": ".trellis/tasks/12-13-script-runtime/research/session-evidence.md", "reason": "现场回执、原始代码和单变量对照"}
+{"file": ".trellis/tasks/12-13-script-runtime/research/typecheck.md", "reason": "真实类型检查正负例和兼容性"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "保留 unknown 与原有调用结果语义"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "复用现有边界"}

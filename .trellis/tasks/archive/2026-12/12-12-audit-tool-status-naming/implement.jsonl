@@ -1,0 +1,3 @@
+{"file": ".trellis/spec/backend/runtime-architecture.md", "reason": "Agent 装配、能力与工具集接入方式"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Python 风格与测试要求"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "工具失败语义与结构化结果约定"}

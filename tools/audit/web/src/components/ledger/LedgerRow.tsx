@@ -1,7 +1,7 @@
 import { memo, type KeyboardEvent, type ReactNode } from "react";
-import { compactJson, fmtClock, fmtSeconds, fmtTokens } from "../../format";
+import { compactJson, fmtClock, fmtSeconds, fmtTokens, scriptDelivery } from "../../format";
 import type { TrajectoryStep } from "../../types";
-import { Duration, KindTag } from "../atoms";
+import { Duration, KindTag, LiveDuration } from "../atoms";
 import { ThinkBlock } from "./ThinkBlock";
 
 interface LedgerRowProps {
@@ -12,17 +12,24 @@ interface LedgerRowProps {
   /** 仅 think 行有意义：正文是否展开（Ledger 内部管理）。 */
   thinkOpen: boolean;
   onActivate: (step: TrajectoryStep) => void;
+  /** 挂在父行下的 sub 行数；0 / 不传 = 不是父行。 */
+  childCount?: number;
+  /** 子行是否展开（Ledger 内部管理）。 */
+  childrenOpen?: boolean;
+  onToggleChildren?: () => void;
+  /** 作为父行的子行渲染：层级由缩进表达，sub 标签不再重复 host。 */
+  nested?: boolean;
 }
 
 /**
  * 运行中的行：`status === "running"`，或没有结束时刻。
  *
- * think 是例外——它没有 block 级时钟（prd R2），后端给的 `t1` 为 null 不代表还在跑，
- * 所以 think 只认 `status === "running"`，否则已完成的思考会永远脉动。
+ * think 与其它行一样有 block 级时钟（`step.think_started` / `step.think_finished`）；
+ * 只有没收到完成事件时 `t1` 才为 null。
  */
 function isRunning(step: TrajectoryStep): boolean {
   if (step.status === "running") return true;
-  return step.t1 === null && step.kind !== "think";
+  return step.t1 === null;
 }
 
 function resultNode(step: TrajectoryStep, running: boolean): ReactNode {
@@ -47,9 +54,13 @@ function resultNode(step: TrajectoryStep, running: boolean): ReactNode {
   );
 }
 
-/** httpx 子调用的 span 名只有 GET / POST；补上 host，行首才看得出打的是谁。 */
-function subLabel(step: TrajectoryStep): string {
+/**
+ * httpx 子调用的 span 名只有 GET / POST。
+ * 平铺时补上 host，行首才看得出打的是谁；挂在父行下时父行已经表明了工具，只留方法。
+ */
+function subLabel(step: TrajectoryStep, nested: boolean): string {
   const method = step.tool ?? "—";
+  if (nested) return method;
   const url = (step.args as { "http.url"?: unknown } | null | undefined)?.["http.url"];
   if (typeof url !== "string") return method;
   try {
@@ -59,11 +70,19 @@ function subLabel(step: TrajectoryStep): string {
   }
 }
 
-function rowContent(step: TrajectoryStep, running: boolean, thinkOpen: boolean): ReactNode {
+function rowContent(
+  step: TrajectoryStep,
+  running: boolean,
+  thinkOpen: boolean,
+  nested: boolean,
+): ReactNode {
   switch (step.kind) {
     case "user":
     case "answer":
       return <span className="audit-row__text">{step.text ?? ""}</span>;
+
+    case "remind":
+      return <span className="audit-row__dim">{step.text ?? ""}</span>;
 
     case "think": {
       const text = step.text ?? "";
@@ -103,12 +122,29 @@ function rowContent(step: TrajectoryStep, running: boolean, thinkOpen: boolean):
     case "sub":
       return (
         <>
-          <span className="audit-row__name">{step.kind === "sub" ? subLabel(step) : (step.tool ?? "—")}</span>
+          <span className="audit-row__name">
+            {step.kind === "sub" ? subLabel(step, nested) : (step.tool ?? "—")}
+          </span>
           <span className="audit-row__args"> {compactJson(step.args ?? {})}</span>
           <span className="audit-row__arrow">→</span>
           {resultNode(step, running)}
         </>
       );
+
+    case "script": {
+      const script = step.script;
+      const title = step.status === "error" ? step.code || "运行错误" : "故障提醒";
+      return (
+        <>
+          <span className="audit-row__name">{title}</span>
+          <span className="audit-row__dim"> · {scriptDelivery(step)}</span>
+          {script?.deployment_id && <span> · {script.deployment_id}</span>}
+          {script?.version != null && <span> v{script.version}</span>}
+          {script?.location && <span className="audit-row__args"> · {script.location}</span>}
+          {script?.occurrences != null && <span> ×{script.occurrences}</span>}
+        </>
+      );
+    }
 
     case "error":
       return (
@@ -142,12 +178,17 @@ function rowMetrics(step: TrajectoryStep, running: boolean): ReactNode {
   switch (step.kind) {
     case "user":
     case "answer":
+    case "remind":
+    case "script":
     case "error":
       return fmtClock(step.t0);
 
     case "think":
-      // 没有 block 级时钟：不显示耗时，也不画 `—`（prd R2）。
-      return null;
+      return (
+        <LiveDuration
+          ms={running || step.t1 == null ? null : (step.t1 - step.t0) * 1000}
+        />
+      );
 
     case "model": {
       if (running) return <Duration ms={null} />;
@@ -179,9 +220,20 @@ function rowMetrics(step: TrajectoryStep, running: boolean): ReactNode {
  * 账本行：序号 · kind 标签 · 单行截断内容 · 尾部指标。
  * hover / 选行 / 展开都**不做动画**；只有 `.audit-row--fresh` 带进入动效。
  */
-function LedgerRowImpl({ step, selected, fresh, thinkOpen, onActivate }: LedgerRowProps) {
+function LedgerRowImpl({
+  step,
+  selected,
+  fresh,
+  thinkOpen,
+  onActivate,
+  childCount,
+  childrenOpen = false,
+  onToggleChildren,
+  nested = false,
+}: LedgerRowProps) {
   const running = isRunning(step);
   const thinkId = `think-${step.id}`;
+  const hasChildren = childCount !== undefined && childCount > 0;
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Enter" || event.key === " ") {
@@ -194,6 +246,8 @@ function LedgerRowImpl({ step, selected, fresh, thinkOpen, onActivate }: LedgerR
     "audit-row",
     `audit-row--${step.kind}`,
     step.kind === "sub" ? "audit-row--sub" : "",
+    nested ? "audit-row--nested" : "",
+    step.status === "error" ? "audit-row--error" : "",
     running ? "audit-row--running" : "",
     selected ? "audit-row--on" : "",
     fresh ? "audit-row--fresh" : "",
@@ -218,7 +272,25 @@ function LedgerRowImpl({ step, selected, fresh, thinkOpen, onActivate }: LedgerR
         <span className="audit-row__kind">
           <KindTag kind={step.kind} pulsing={running} />
         </span>
-        <span className="audit-row__content">{rowContent(step, running, thinkOpen)}</span>
+        <span className="audit-row__content">
+          <span className="audit-row__content-main">{rowContent(step, running, thinkOpen, nested)}</span>
+          {hasChildren ? (
+            <button
+              type="button"
+              className="audit-row__badge"
+              aria-expanded={childrenOpen}
+              aria-label={`${childrenOpen ? "收起" : "展开"} ${childCount} 个子调用`}
+              onClick={(event) => {
+                // 徽标只切子行，不改变整行的选中
+                event.stopPropagation();
+                onToggleChildren?.();
+              }}
+              onKeyDown={(event) => event.stopPropagation()}
+            >
+              {childCount} 个子调用
+            </button>
+          ) : null}
+        </span>
         <span className="audit-row__metrics">{rowMetrics(step, running)}</span>
       </div>
       {step.kind === "think" && thinkOpen ? <ThinkBlock id={thinkId} text={step.text ?? ""} /> : null}

@@ -1,12 +1,16 @@
 # Core dependencies
 click>=8.0
 # MCBEWS/2 transport; consume the released wheel, not a nested editable checkout.
-mcbe-ws-sdk==0.4.1
+mcbe-ws-sdk==0.4.3
 pydantic>=2.0
-# Pydantic AI 2.x。只使用 harness 的 compaction 子模块（上下文自动压缩）；
-# harness 与 pydantic-ai 严格同版本配对：0.77.x ↔ 2.77.x，升级必须同步。
+# Pydantic AI 与 Harness 配套升级，保持次版本号与补丁号一致。
 pydantic-ai==2.77.0
 pydantic-ai-harness==0.77.0
+# MCP：pydantic-ai 的 MCPToolset 依赖 fastmcp client（HTTP streamable 与 stdio）。
+# pydantic-ai-slim[mcp] 的等价显式声明；版本与本仓库测试过的安装一致。
+fastmcp==3.4.2
+# Agent Skills 的 SKILL.md frontmatter 使用 PyYAML；harness 的基础依赖不包含它。
+pyyaml>=6.0.2
 httpx>=0.27
 # Pydantic AI 2.x providers use httpx2; providers.py passes an explicit client.
 httpx2>=2.17.0

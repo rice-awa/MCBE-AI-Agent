@@ -85,6 +85,8 @@
 /* ── Duration ────────────────────────────────────────────────────────── */
 .audit-dur {
   font-family: var(--mono);
+  /* 实时计时每 100ms 变一次，等宽数字避免尾部指标左右抖动。 */
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 

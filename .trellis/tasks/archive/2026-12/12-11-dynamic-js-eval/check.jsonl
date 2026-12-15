@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "离线测试、类型与交付检查"}
+{"file": ".trellis/spec/backend/configuration-and-secrets.md", "reason": "核对 dynamic_js 配置默认值、校验与 config.example.json 同步"}
+{"file": ".trellis/spec/backend/session-and-identity.md", "reason": "管理员判定只能用显式 player_name，不能依赖连接状态"}
+{"file": ".trellis/spec/addon/bridge-protocol.md", "reason": "核对能力信封、reason 字段与流/通知语义"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "检查 Host 与 Addon 双端准入规则是否一致"}

@@ -5,13 +5,14 @@
  *  - reducer 只做纯状态变换，并保持结构共享：没变的 turn / step 必须是同一个对象引用，
  *    这样 LedgerRow 靠 React.memo 只重渲染真正变化的那一行。
  *  - 网络副作用都在 useAuditStore 里，通过 ref 读最新 state，避免闭包陈旧。
- *  - SSE 增量按 step id 合并（见 types.ts 的 StepId 方案）；只在「终态」「span 无法映射
+ *  - SSE 增量按 step id 合并（见 types.ts 的 StepId 方案）；只在「终态」「脚本事件」「span 无法映射
  *    到已有 step」「断线重连」「手动刷新」时重取**那一轮**的 trajectory，不重取整份 detail。
  */
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import { api } from "./api";
 import type {
   AuditEventFrame,
+  AuditEventType,
   RequestRecord,
   SessionSummary,
   SessionTurnRecord,
@@ -94,13 +95,15 @@ type Action =
 
 const KIND_ORDER: Record<StepKind, number> = {
   user: 0,
-  think: 1,
-  model: 2,
-  tool: 3,
-  sub: 4,
-  answer: 5,
-  error: 6,
-  compact: 7,
+  remind: 1,
+  think: 2,
+  model: 3,
+  tool: 4,
+  sub: 5,
+  answer: 6,
+  error: 7,
+  compact: 8,
+  script: 9,
 };
 
 /** 后端把 NULL / '' / '(default)' 归一成 '(default)'。 */
@@ -202,8 +205,31 @@ function patchTurn(turn: TrajectoryTurn, row: RequestRecord): TrajectoryTurn {
   return same ? turn : next;
 }
 
-function applyStepEvent(turn: TrajectoryTurn, payload: StepEventPayload, createdAt: number): TrajectoryTurn {
-  if (payload.code || payload.message) {
+/** 工具结果里的 `ok` 布尔；没有就返回 null（与后端 `trajectory.tool_status` 同一判据）。 */
+function resultOk(result: unknown): boolean | null {
+  if (result && typeof result === "object") {
+    const { ok, status } = result as { ok?: unknown; status?: unknown };
+    if (typeof ok === "boolean") return ok;
+    if (typeof status === "string" && status && status !== "ok") return false;
+  }
+  return null;
+}
+
+function applyStepEvent(turn: TrajectoryTurn, payload: StepEventPayload, event: AuditEventType, createdAt: number): TrajectoryTurn {
+  if (event === "step.steered" && payload.enqueue_id && payload.text) {
+    const t0 = payload.t0 ?? createdAt;
+    return upsertStep(turn, {
+      id: `${turn.request_id}:user:${payload.enqueue_id}`,
+      n: 0,
+      kind: "user",
+      status: "ok",
+      t0,
+      t1: t0,
+      turn: 1,
+      text: payload.text,
+    });
+  }
+  if (event === "step.error") {
     const t0 = payload.t0 ?? createdAt;
     const step: TrajectoryStep = {
       id: `${turn.request_id}:error:0`,
@@ -223,23 +249,53 @@ function applyStepEvent(turn: TrajectoryTurn, payload: StepEventPayload, created
       error_message: payload.message ?? turn.error_message,
     };
   }
-  if (!payload.call_id) return turn;
+  if (!payload.call_id || (event !== "step.tool_started" && event !== "step.tool_finished")) return turn;
   const id = `${turn.request_id}:tool:${payload.call_id}`;
   const existing = turn.steps.find((s) => s.id === id);
-  const finished = payload.t1 !== undefined;
+  const finished = event === "step.tool_finished";
+  // 旧事件可能将业务失败标成 success，仍须读取回执。
+  const ok = resultOk(payload.result);
+  const status = payload.outcome === "failed" || ok === false ? "error" : "ok";
   const step: TrajectoryStep = {
     id,
     n: 0,
     kind: "tool",
     turn: 1,
-    status: finished ? (payload.outcome === "failed" ? "error" : "ok") : "running",
+    status: finished ? status : "running",
     t0: payload.t0 ?? existing?.t0 ?? createdAt,
-    t1: finished ? (payload.t1 as number) : null,
+    t1: finished ? (payload.t1 ?? createdAt) : null,
     tool: payload.tool ?? existing?.tool ?? null,
     channel: payload.channel ?? existing?.channel ?? null,
     call_id: payload.call_id,
+    call_outcome: payload.call_outcome,
+    business_status: payload.business_status,
+    timings_ms: payload.timings_ms,
     args: payload.args ?? existing?.args,
     result: payload.result ?? existing?.result,
+  };
+  return upsertStep(turn, step);
+}
+
+function applyThinkEvent(
+  turn: TrajectoryTurn,
+  payload: StepEventPayload,
+  event: AuditEventType,
+  createdAt: number,
+): TrajectoryTurn {
+  if (payload.index === undefined) return turn;
+  const id = `${turn.request_id}:think:${payload.index}`;
+  const existing = turn.steps.find((s) => s.id === id);
+  const finished = event === "step.think_finished";
+  const t0 = payload.t0 ?? existing?.t0 ?? createdAt;
+  const step: TrajectoryStep = {
+    id,
+    n: 0,
+    kind: "think",
+    turn: 1,
+    status: finished ? (payload.interrupted ? "error" : "ok") : "running",
+    t0,
+    t1: finished ? (payload.t1 ?? t0) : null,
+    text: existing?.text,
   };
   return upsertStep(turn, step);
 }
@@ -273,17 +329,17 @@ function applySpan(turn: TrajectoryTurn, span: SpanDelta): TrajectoryTurn {
   if (index < 0) {
     // think 行与它的 model 行共用同一个 chat span_id（think 没有自己的时钟）。
     // 按 span_id 找会先命中 think，把 span 终点写到 think 上，model 行永远收不到。
-    const bySpan = turn.steps.filter((s) => s.span_id === span.span_id);
-    index = bySpan.findIndex((s) => s.kind === "model");
-    if (index < 0 && bySpan.length) index = turn.steps.indexOf(bySpan[0]);
+    index = turn.steps.findIndex((s) => s.span_id === span.span_id &&
+      (s.kind === "model" || s.kind === "tool" || s.kind === "sub"));
   }
   if (index < 0) return turn;
   const step = turn.steps[index];
   const next: TrajectoryStep = {
     ...step,
     span_id: step.span_id ?? span.span_id,
-    t1: span.end_ns / 1e9,
-    status: span.status === "ERROR" ? "error" : "ok",
+    t1: step.timings_ms ? step.t1 : span.end_ns / 1e9,
+    // `execute_tool` span 的状态是 UNSET（工具不抛异常），不能把已判定的失败改回成功。
+    status: step.status === "error" || span.status === "ERROR" ? "error" : "ok",
   };
   const steps = turn.steps.slice();
   steps[index] = next;
@@ -336,11 +392,12 @@ function applyFrame(state: AuditState, frame: AuditEventFrame): AuditState {
   if (!turn) return state;
 
   if (row) turn = patchTurn(turn, row);
-  // 压缩事件不是工具步骤：`step.compaction_failed` 也带 code / message，若走
-  // applyStepEvent 会被当成 `step.error` 把整轮标成失败。compact 行由终态重取的
-  // trajectory 提供（见 tools/audit/trajectory.py）。
-  if (frame.step && !frame.event.startsWith("step.compaction_")) {
-    turn = applyStepEvent(turn, frame.step, frame.created_at);
+  // 按事件类型区分本轮失败、上一轮反馈和压缩失败，不能仅凭 code / message 判错。
+  if (frame.step) {
+    turn =
+      frame.event === "step.think_started" || frame.event === "step.think_finished"
+        ? applyThinkEvent(turn, frame.step, frame.event, frame.created_at)
+        : applyStepEvent(turn, frame.step, frame.event, frame.created_at);
   }
   if (frame.delta) turn = applyTextDelta(turn, frame.delta, frame.created_at);
   if (frame.span) turn = applySpan(turn, frame.span);
@@ -363,10 +420,10 @@ function mergeAuthoritativeSteps(
   incoming: TrajectoryStep[],
   terminal: boolean,
 ): TrajectoryTurn {
-  const byId = new Map(incoming.map((s) => [s.id, s]));
-  const kept = terminal
-    ? turn.steps.filter((s) => !byId.has(s.id) && s.status === "running")
-    : turn.steps.filter((s) => !byId.has(s.id));
+  if (terminal) return { ...turn, steps: sortSteps(incoming) };
+  const byId = new Set(incoming.map((s) => s.id));
+  // HTTP 子行来自后端，归属变化时不能继续保留旧的会话汇总。
+  const kept = turn.steps.filter((s) => s.kind !== "sub" && !byId.has(s.id));
   if (!kept.length) return { ...turn, steps: sortSteps(incoming) };
   return { ...turn, steps: sortSteps([...incoming, ...kept]) };
 }
@@ -647,10 +704,11 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
   const scheduleListRefresh = useCallback(() => {
     window.clearTimeout(listTimer.current);
     listTimer.current = window.setTimeout(() => {
+      void loadStats();
       void loadSessions();
       if (stateRef.current.view === "requests") void loadRequests();
     }, LIST_DEBOUNCE_MS);
-  }, [loadRequests, loadSessions]);
+  }, [loadRequests, loadSessions, loadStats]);
 
   const handleFrame = useCallback(
     (frame: AuditEventFrame) => {
@@ -665,6 +723,11 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
       if (started || terminal) scheduleListRefresh();
       if (!requestId || !before.target) return;
 
+      const origin = frame.step?.origin_request_id;
+      if (frame.event === "step.script_feedback" && origin && origin !== requestId &&
+          before.turns.some((t) => t.request_id === origin)) {
+        scheduleRefetch(origin);
+      }
       const inSession =
         before.turns.some((t) => t.request_id === requestId) ||
         (!!frame.request &&
@@ -674,6 +737,9 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
 
       if (terminal) {
         scheduleRefetch(requestId, true);
+      } else if (frame.event === "script.runtime_error" || frame.event === "step.script_feedback") {
+        // 脚本运行期可超出发布轮次，结束后仍要接收故障和提醒回执。
+        scheduleRefetch(requestId);
       } else if (frame.event === "request.updated" && frame.span && !hasStepForSpan(before, frame.span)) {
         scheduleRefetch(requestId);
       }
@@ -721,6 +787,7 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
       dispatch({ type: "live", status: "live" });
       if (!first) {
         // 断线重连：Last-Event-ID 只覆盖本浏览器收过的事件，整取一次对齐。
+        void loadStats();
         void loadSessions();
         void loadRequests();
         const { target } = stateRef.current;
@@ -738,7 +805,7 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
       handleFrame(frame);
     };
     return () => source.close();
-  }, [handleFrame, loadRequests, loadSession, loadSessions]);
+  }, [handleFrame, loadRequests, loadSession, loadSessions, loadStats]);
 
   // URL 深链
   useEffect(() => {
@@ -772,6 +839,7 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
       setCollapsed: (requestIds) => dispatch({ type: "setCollapsed", requestIds }),
       loadMoreSessions: () => void loadSessions(true),
       refresh: () => {
+        void loadStats();
         void loadSessions();
         void loadRequests();
         const { target } = stateRef.current;
@@ -779,7 +847,7 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
       },
       dismissError: () => dispatch({ type: "error", message: null }),
     }),
-    [loadRequests, loadSession, loadSessions],
+    [loadRequests, loadSession, loadSessions, loadStats],
   );
 
   return { state, actions };

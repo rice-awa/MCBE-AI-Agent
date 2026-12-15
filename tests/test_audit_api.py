@@ -694,3 +694,59 @@ def test_sse_resumes_from_last_event_id(audit_server) -> None:
         assert b"request.finished" in collected
     finally:
         connection.close()
+
+
+def test_script_frames_only_invalidate_trajectory(audit_server) -> None:
+    store, _ = audit_server
+    cursor = store.latest_seq()
+    for kind in ("script.runtime_error", "step.script_feedback"):
+        store.record_event(
+            "req-1", kind, {"request_id": "wrong", "message": "private", "stack": "private"}
+        )
+    frames = list(iter_event_payloads(store, last_seq=cursor, max_events=2))
+    for frame in frames:
+        assert frame["request"] is None
+        assert frame["step"] == {"request_id": "req-1"}
+        assert "private" not in json.dumps(frame)
+
+
+def test_late_script_fault_tracks_delivery_across_requests(audit_server) -> None:
+    store, base = audit_server
+    origin = f"{base}/api/requests/req-1/trajectory"
+    before = _get_json(origin)[1]["steps"]
+    fault = {
+        "origin_request_id": "req-1", "feedback_id": "f1", "target": "world",
+        "deployment_id": "court", "version": 2, "execution_id": "e2", "instance_id": "i2",
+        "name": "TypeError", "message": "落点无效", "phase": "interval", "schedule_key": "ball",
+        "file": "src/pong.ts", "line": 58, "column": 30, "occurrences": 1,
+        "faulted_task_stopped": True, "status": "received", "source_map": "private",
+    }
+    seq = store.record_event("req-1", "script.runtime_error", fault)
+    received = _get_json(origin)[1]["steps"]
+    assert received[:-1] == before
+    row = received[-1]
+    assert row["kind"] == "script" and row["status"] == "error"
+    assert row["id"] == f"req-1:script:{seq}" and row["t0"] == row["t1"] > 101
+    assert row["script"]["status"] == "received"
+    assert row["script"]["location"] == "src/pong.ts:58:30"
+    assert "private" not in json.dumps(row)
+    for request_id, player in (("foreign", "Alex"), ("consumer", "Steve")):
+        store.upsert_request(request_id, {"player": player, "conversation": "other", "status": "ok"})
+    store.record_event("foreign", "step.script_feedback", {**fault, "status": "delivered"})
+    store.record_event("consumer", "step.script_feedback", {**fault, "status": "selected"})
+    assert _get_json(origin)[1]["steps"][-1]["script"]["status"] == "selected"
+    cursor = store.latest_seq()
+    store.record_event("consumer", "step.script_feedback", {**fault, "status": "delivered"})
+    frame = next(iter_event_payloads(store, cursor, max_events=1))
+    assert frame["step"] == {"request_id": "consumer", "origin_request_id": "req-1"}
+    store.record_event("req-1", "script.runtime_error", {**fault, "occurrences": 5})
+    after = _get_json(origin)[1]["steps"]
+    assert after[:-1] == before and after[-1]["id"] == row["id"]
+    script = after[-1]["script"]
+    assert script["status"] == "delivered" and script["consumer_request_id"] == "consumer"
+    assert script["occurrences"] == 5 and script["version"] == 2
+    assert store.get_request("req-1")["status"] == "ok"
+    consumer = _get_json(f"{base}/api/requests/consumer/trajectory")[1]["steps"]
+    assert [step["kind"] for step in consumer] == ["script"]
+    assert consumer[0]["script"]["origin_request_id"] == "req-1"
+    assert consumer[0]["script"]["status"] == "delivered"

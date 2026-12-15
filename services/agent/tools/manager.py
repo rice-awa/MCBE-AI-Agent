@@ -14,7 +14,26 @@ from dataclasses import dataclass
 from config.logging import get_logger
 from config.settings import AgentConfig
 from services.agent.tools.command import run_command
+from services.agent.tools.dynamic_js import (
+    delete_js_deployment,
+    disable_js_deployment,
+    execute_js,
+    list_js_deployments,
+    list_js_subscriptions,
+    put_js_deployment,
+    subscribe_js,
+    unsubscribe_js,
+)
+from services.agent.tools.export import export_workspace
+from services.agent.tools.run_workspace import run_workspace
+from services.agent.tools.skills import read_skill
+from services.agent.tools.todo import todo
 from services.agent.tools.wiki import wiki_get_page, wiki_search
+from services.agent.tools.workspace import (
+    workspace_lock,
+    workspace_status,
+    workspace_unlock,
+)
 from services.agent.tools.world import (
     find_entities,
     get_inventory_snapshot,
@@ -63,7 +82,45 @@ TOOL_REGISTRY: tuple[ToolSpec, ...] = _build_registry(
     run_command,
     wiki_search,
     wiki_get_page,
+    read_skill,
+    todo,
+    execute_js,
+    subscribe_js,
+    unsubscribe_js,
+    list_js_subscriptions,
+    put_js_deployment,
+    list_js_deployments,
+    disable_js_deployment,
+    delete_js_deployment,
+    workspace_lock,
+    workspace_unlock,
+    workspace_status,
+    export_workspace,
+    run_workspace,
 )
+
+# ``agent.dynamic_js.enabled=false`` 是安全开关：即使 ``enabled_tools`` 显式
+# 列出这些工具，也不注册它们。
+_DYNAMIC_JS_TOOL_NAMES = frozenset(
+    {
+        "execute_js",
+        "subscribe_js",
+        "unsubscribe_js",
+        "list_js_subscriptions",
+        "put_js_deployment",
+        "list_js_deployments",
+        "disable_js_deployment",
+        "delete_js_deployment",
+    }
+)
+
+# 同理：``agent.workspace.enabled=false`` 时锁工具必须不可见。
+_WORKSPACE_TOOL_NAMES = frozenset(
+    {"workspace_lock", "workspace_unlock", "workspace_status", "run_workspace"}
+)
+
+# ``agent.workspace.export.enabled=false`` 时导出工具必须不可见。
+_EXPORT_TOOL_NAMES = frozenset({"export_workspace"})
 
 
 class ToolConfigurationError(ValueError):
@@ -88,10 +145,15 @@ def _validate_names(
 
 @dataclass(frozen=True, slots=True)
 class ToolManager:
-    """一次启动解析出的工具集合：按注册表顺序的启用项与禁用项。"""
+    """一次启动解析出的工具集合：按注册表顺序的启用项与禁用项。
+
+    ``hidden_note_names`` 是仅在提示词说明里隐去的禁用项；``disabled_names()``
+    仍返回它们，供 ``info`` 与审计使用。
+    """
 
     enabled: tuple[ToolSpec, ...]
     disabled: tuple[ToolSpec, ...]
+    hidden_note_names: frozenset[str] = frozenset()
 
     @classmethod
     def from_settings(cls, config: AgentConfig) -> ToolManager:
@@ -104,6 +166,20 @@ class ToolManager:
         enabled_names = _validate_names(
             "enabled_tools", config.enabled_tools, available
         )
+        forced_disabled: set[str] = set()
+        hidden_note_names: set[str] = set()
+        if not config.dynamic_js.enabled:
+            forced_disabled |= _DYNAMIC_JS_TOOL_NAMES
+            forced_disabled.add("run_workspace")
+            hidden_note_names.add("run_workspace")
+        if not config.workspace.enabled:
+            forced_disabled |= _WORKSPACE_TOOL_NAMES
+            hidden_note_names.add("run_workspace")
+        if not config.workspace.export.enabled:
+            forced_disabled |= _EXPORT_TOOL_NAMES
+            # 导出开关关闭是部署选择，不是模型需要知道的能力缺口；提示词
+            # 不提及，避免诱导模型尝试一个永远不可用的工具。
+            hidden_note_names |= _EXPORT_TOOL_NAMES
         if config.enabled_tools is not None:
             if disabled_names:
                 logger.warning(
@@ -112,8 +188,42 @@ class ToolManager:
                     disabled_tools=sorted(disabled_names),
                 )
             selected = enabled_names
+            dynamic_requested = (
+                set()
+                if config.dynamic_js.enabled
+                else _DYNAMIC_JS_TOOL_NAMES & enabled_names
+            )
+            if dynamic_requested:
+                logger.warning(
+                    "dynamic_js_tools_forced_disabled",
+                    reason="agent.dynamic_js.enabled=false",
+                    tools=sorted(dynamic_requested),
+                )
+            workspace_requested = (
+                set()
+                if config.workspace.enabled
+                else _WORKSPACE_TOOL_NAMES & enabled_names
+            )
+            if workspace_requested:
+                logger.warning(
+                    "workspace_tools_forced_disabled",
+                    reason="agent.workspace.enabled=false",
+                    tools=sorted(workspace_requested),
+                )
+            export_requested = (
+                set()
+                if config.workspace.export.enabled
+                else _EXPORT_TOOL_NAMES & enabled_names
+            )
+            if export_requested:
+                logger.warning(
+                    "export_tools_forced_disabled",
+                    reason="agent.workspace.export.enabled=false",
+                    tools=sorted(export_requested),
+                )
         else:
             selected = set(available) - disabled_names
+        selected -= forced_disabled
 
         return cls(
             enabled=tuple(
@@ -122,6 +232,7 @@ class ToolManager:
             disabled=tuple(
                 spec for spec in TOOL_REGISTRY if spec.name not in selected
             ),
+            hidden_note_names=frozenset(hidden_note_names),
         )
 
     def functions(self) -> list[ToolFunc]:
@@ -133,11 +244,16 @@ class ToolManager:
         return tuple(spec.name for spec in self.disabled)
 
     def disabled_prompt_note(self) -> str:
-        """追加到系统提示词的未启用说明；没有禁用工具时为空串。"""
+        """追加到系统提示词的未启用说明；没有需要说明的禁用工具时为空串。"""
 
-        if not self.disabled:
+        names = [
+            name
+            for name in self.disabled_names()
+            if name not in self.hidden_note_names
+        ]
+        if not names:
             return ""
-        return _DISABLED_NOTE.format(names="、".join(self.disabled_names()))
+        return _DISABLED_NOTE.format(names="、".join(names))
 
 
 __all__ = [

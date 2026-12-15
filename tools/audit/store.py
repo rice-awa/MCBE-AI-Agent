@@ -118,6 +118,8 @@ CREATE TABLE IF NOT EXISTS events (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_request ON events(request_id);
+CREATE INDEX IF NOT EXISTS idx_script_origin ON events(json_extract(payload_json, '$.origin_request_id'))
+    WHERE type = 'step.script_feedback' AND json_valid(payload_json);
 """
 
 # 会话视图只是在现有 ``requests`` 行上做查询层聚合，不新增表。
@@ -526,6 +528,36 @@ class AuditStore:
             }
             for row in rows
         ]
+
+    def trajectory_events(self, request_id: str) -> list[dict[str, Any]]:
+        """原请求可查同一发布者在后续请求中的提醒状态，不复制消费请求的正文。"""
+
+        events = self.get_events(request_id)
+        if not any(event["type"] == "script.runtime_error" for event in events):
+            return events
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT e.seq, e.created_at, e.request_id,
+                       json_extract(e.payload_json, '$.feedback_id') AS feedback_id,
+                       json_extract(e.payload_json, '$.status') AS status
+                FROM events AS e JOIN requests AS consumer ON consumer.id = e.request_id
+                JOIN requests AS origin ON origin.id = ? AND origin.player = consumer.player
+                WHERE e.type = 'step.script_feedback' AND json_valid(e.payload_json)
+                  AND json_extract(e.payload_json, '$.origin_request_id') = origin.id
+                  AND e.request_id != origin.id AND origin.player != ''
+                ORDER BY e.seq
+                """,
+                (request_id,),
+            ).fetchall()
+        for row in rows:
+            events.append({
+                "type": "step.script_feedback", "seq": row["seq"], "created_at": row["created_at"],
+                "request_id": row["request_id"],
+                "payload": {"origin_request_id": request_id, "feedback_id": row["feedback_id"],
+                            "status": row["status"]},
+            })
+        return events
 
     def list_requests(
         self,

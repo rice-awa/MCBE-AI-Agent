@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/addon/bridge-protocol.md", "reason": "MCBEWS/2 能力注册、信封、错误码、通知语义"}
+{"file": ".trellis/spec/addon/state-testing-and-build.md", "reason": "Addon 状态、Vitest、构建与协议检查"}
+{"file": ".trellis/spec/backend/runtime-architecture.md", "reason": "Gateway 与 Agent 边界、异步与非阻塞约束"}
+{"file": ".trellis/spec/backend/configuration-and-secrets.md", "reason": "dynamic_js 配置建模、校验与示例同步"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "超时、断线、结果未知的终态与不重试原则"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Host 与 Addon 双端准入规则、能力信封边界"}

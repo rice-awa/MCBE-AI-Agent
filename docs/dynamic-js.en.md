@@ -1,0 +1,94 @@
+# Dynamic JS: prototype a game mechanic in chat
+
+[简体中文](dynamic-js.md) · [English](dynamic-js.en.md) · [Home](../README_EN.md)
+
+Tell the assistant what should trigger a rule, what should happen, and who it should affect. The assistant writes JavaScript and sends it to the Addon in your world. Refine the rule in chat without repackaging the Addon.
+
+## Enable features in config.json
+
+**Dynamic JS execution, workspace access, and workspace export are all off by default and restricted to admins.** In the service's `config.json`, manually set the flags you need to `true`, save the file, and restart the service. The table tennis game only needs the first flag.
+
+| Goal | Flag to enable | Requirements |
+| --- | --- | --- |
+| Run a script, subscribe to events, or save a world rule | `agent.dynamic_js.enabled` | Node.js and npm for the first automatic install |
+| Read and edit project files in the workspace | `agent.workspace.enabled` | Running workspace code in-game (`run_workspace`) also requires Dynamic JS |
+| Export the workspace as an Addon or a source project | `agent.workspace.export.enabled` | Workspace access must also be enabled or the service won't start |
+
+When script tools need static checks, `python cli.py serve` verifies the local checker and installs missing or damaged dependencies from the lockfile, preferring the npm cache. `python cli.py info` reports readiness without installing. If setup fails, chat stays available and unchecked scripts are blocked. For offline deployments, copy `services/agent/preflight/node_modules` from a prepared machine on the same platform or run `python services/agent/preflight/prepare.py --offline` with a populated npm cache.
+
+Scripts run with the permissions of the behavior pack, without a separate sandbox. Back up your world, follow the [quick start](../README_EN.md#quick-start) with a matching service and Addon, and turn on Beta APIs. The [behavior pack manifest](../MCBE-AI-Agent-addon/behavior_packs/MCBE-AI-Agent/manifest.json) declares `script_eval`.
+
+### Local development: try all three features
+
+Use development mode only in an isolated local test world. `--dev` skips login and gives **every player** admin access, but it doesn't enable features automatically. First update these three flags in the existing `agent` section of `config.json`. Keep your other settings.
+
+```json
+{
+  "agent": {
+    "dynamic_js": { "enabled": true },
+    "workspace": {
+      "enabled": true,
+      "export": { "enabled": true }
+    }
+  }
+}
+```
+
+Save the file, start the service with `python cli.py serve --dev`, and connect your world. You can test immediately without setting up an admin list.
+
+### Standard mode: enable only Dynamic JS
+
+For the table tennis game, add your player name (Alex in this example) to the existing `auth.admins` list. Grant access only to trusted admins. Update the fields below and keep your other settings. This example disables the `ctx.cmd` helper; scripts can still change the world through game APIs.
+
+```json
+{
+  "auth": { "admins": ["Alex"] },
+  "agent": {
+    "dynamic_js": { "enabled": true, "allow_commands": false },
+    "workspace": {
+      "enabled": false,
+      "export": { "enabled": false }
+    }
+  }
+}
+```
+
+Save the file, start the service with `python cli.py serve`, connect your world, and log in.
+
+## Test Dynamic JS
+
+Try a read-only check: `@ai Run Dynamic JS once to read my coordinates and dimension. Don't change anything.` Compare the result with your in-game position.
+
+## Troubleshooting table tennis
+
+After building the [table tennis game](../README_EN.md#advanced-gameplay), stay in the same chat.
+
+- **Only the table appeared:** `@ai Let us move left and right to hit the ball.` Take turns moving and check that each paddle follows its player.
+- **The ball froze:** `@ai Why did the ball stop?` Have the assistant check the existing game before starting another one so you don’t end up with two balls.
+- **End early:** `@ai Stop the table tennis game.` Check that serves and scoring stop. `#stop` only cancels the current request.
+
+Stopping the game leaves the table in place. To restore the original terrain, go back to your pre-game world copy.
+
+## Choose a lifetime
+
+| Goal | Tools | Lifetime |
+| --- | --- | --- |
+| Run once | `execute_js` | No ongoing listener. World changes aren't rolled back. |
+| Game schedule | Pass `deployment_id` to `execute_js`; check `schedules` in `list_js_subscriptions` | Runs after the reply but does not resume on world reload. Stop your schedule with `disable_js_deployment` and `target="schedule"`. |
+| Temporary listener | `subscribe_js`, `list_js_subscriptions`, `unsubscribe_js` | Ends with the current turn. For actions after the reply, use a world rule even if it only affects you. |
+| World rule | `put_js_deployment`, `list_js_deployments`, `disable_js_deployment`, `delete_js_deployment` | Saves event code under a stable ID and attempts to restore it on world load. Disabling keeps the record; deleting removes it. |
+
+Deployment counters reset when the listener is replaced or restored. Missing counts are unknown, not zero. A callback that filters out another player can still count as a success.
+Reopen the world, check the status, and test again. Saving a rule doesn't automatically persist scores.
+
+Disable or delete active deployments and verify the result before switching off Dynamic JS on the service. The service setting doesn't erase code saved in the world or undo previous changes.
+
+## Technical notes
+
+[Agent](../services/agent/tools/dynamic_js.py) → [Gateway](../services/gateway/dynamic_code.py) → [Addon](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/)
+
+- The host checks the feature flag, admin rights, and code rules before forwarding the request over MCBEWS/2. A one-off script can access the player and dimension. Event handlers receive `__ev` and support only `world.afterEvents.*` and `system.afterEvents.*`. Personal rules filter by triggering player. World rules must define their own scope.
+- Default limits: 16 KiB of code, 32 subscriptions, and a 3-second host timeout. [World deployments](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts) share a 24 KiB storage budget in world dynamic properties.
+- If tools are missing, check the tool list with `python cli.py info`, then verify the feature flags, versions, Beta APIs, and player name. A custom tool allowlist must include the tools you need, but it can't override a disabled feature.
+- A timeout may follow a successful write. Inspect the world and `data/dynamic_js_audit.jsonl` before retrying.
+- [Example configuration](../config.example.json) · [Script guidelines (Chinese)](../skills/dynamic-js/SKILL.md)

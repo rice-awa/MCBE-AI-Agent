@@ -174,6 +174,119 @@ def test_tool_call_part_is_joined_to_execute_tool_span() -> None:
     assert len(_by_kind(steps, "answer")) == 1
 
 
+def test_think_block_uses_stream_event_clock() -> None:
+    messages = [
+        {"role": "assistant", "parts": [{"type": "thinking", "content": "想"}]},
+    ]
+    events = [
+        _event(1, "step.think_started", {"index": 0, "t0": STARTED + 1.0}),
+        _event(
+            2,
+            "step.think_finished",
+            {
+                "index": 0,
+                "t0": STARTED + 1.0,
+                "t1": STARTED + 2.4,
+                "duration_ms": 1400,
+            },
+        ),
+    ]
+
+    think = _by_kind(build_trajectory(_request(), [_root({})], messages, events), "think")[0]
+    assert think["t0"] == STARTED + 1.0
+    assert think["t1"] == STARTED + 2.4
+    assert think["status"] == "ok"
+
+
+def test_think_without_finish_stays_running_while_request_runs() -> None:
+    messages = [
+        {"role": "assistant", "parts": [{"type": "thinking", "content": "想"}]},
+    ]
+    events = [_event(1, "step.think_started", {"index": 0, "t0": STARTED + 1.0})]
+
+    think = _by_kind(
+        build_trajectory(
+            _request(status="running", ended_at=None),
+            [_root({})],
+            messages,
+            events,
+        ),
+        "think",
+    )[0]
+    assert think["t0"] == STARTED + 1.0
+    assert think["t1"] is None
+    assert think["status"] == "running"
+
+
+def test_interrupted_think_is_marked_error() -> None:
+    messages = [
+        {"role": "assistant", "parts": [{"type": "thinking", "content": "想"}]},
+    ]
+    events = [
+        _event(1, "step.think_started", {"index": 0, "t0": STARTED + 1.0}),
+        _event(
+            2,
+            "step.think_finished",
+            {
+                "index": 0,
+                "t0": STARTED + 1.0,
+                "t1": STARTED + 1.5,
+                "interrupted": True,
+            },
+        ),
+    ]
+
+    think = _by_kind(build_trajectory(_request(), [_root({})], messages, events), "think")[0]
+    assert think["t1"] == STARTED + 1.5
+    assert think["status"] == "error"
+
+
+def test_unfinished_think_falls_back_to_model_span_end_after_request_ends() -> None:
+    messages = [
+        {"role": "assistant", "parts": [{"type": "thinking", "content": "想"}]},
+    ]
+    spans = [
+        _root({}),
+        _span(
+            "chat-1",
+            name="chat",
+            operation="chat",
+            start=1.0,
+            end=3.0,
+            attributes={"gen_ai.request.model": "m"},
+        ),
+    ]
+    events = [_event(1, "step.think_started", {"index": 0, "t0": STARTED + 1.0})]
+
+    think = _by_kind(build_trajectory(_request(), spans, messages, events), "think")[0]
+    assert think["t0"] == STARTED + 1.0
+    assert think["t1"] == STARTED + 3.0
+    assert think["status"] == "error"
+
+
+def test_think_without_events_keeps_span_fallback() -> None:
+    messages = [
+        {"role": "assistant", "parts": [{"type": "thinking", "content": "想"}]},
+    ]
+    spans = [
+        _root({}),
+        _span(
+            "chat-1",
+            name="chat",
+            operation="chat",
+            start=1.0,
+            end=3.0,
+            attributes={"gen_ai.request.model": "m"},
+        ),
+    ]
+
+    think = _by_kind(build_trajectory(_request(), spans, messages), "think")[0]
+    # 没有 think 事件时维持旧行为：t0 取模型调用起点、t1=t0（零时长）。
+    assert think["t0"] == STARTED + 1.0
+    assert think["t1"] == STARTED + 1.0
+    assert think["status"] == "ok"
+
+
 def test_history_is_excluded_by_new_message_index() -> None:
     spans = [_root({"pydantic_ai.new_message_index": 2})]
     steps = build_trajectory(_request(), spans, _messages())
@@ -233,6 +346,42 @@ def test_think_rows_are_indexed_in_turn_order() -> None:
     ]
 
 
+def test_system_reminder_gets_its_own_row_not_user_text() -> None:
+    """``<system_remind>`` 是独立的 system 消息，不能拼进 USER 行。"""
+
+    reminder = "<system_remind>\n- 上一轮对话被中断(#stop/CANCELLED)，未完成。\n</system_remind>"
+    messages = [
+        {"role": "user", "parts": [{"type": "text", "content": "什么情况？"}]},
+        {"role": "system", "parts": [{"type": "text", "content": reminder}]},
+        {"role": "assistant", "parts": [{"type": "text", "content": "被中断了。"}]},
+    ]
+    steps = build_trajectory(_request(), [_root({})], messages)
+
+    users = _by_kind(steps, "user")
+    assert len(users) == 1
+    assert users[0]["text"] == "什么情况？"
+
+    reminds = _by_kind(steps, "remind")
+    assert [step["text"] for step in reminds] == [reminder]
+    assert reminds[0]["id"] == "req-1:remind:0"
+
+
+def test_invisible_system_reminder_is_not_drawn() -> None:
+    """``visible=False`` 是更早请求的残留，本次模型看不到，不画行。"""
+
+    messages = [
+        {"role": "user", "parts": [{"type": "text", "content": "问题"}]},
+        {
+            "role": "system",
+            "parts": [{"type": "text", "content": "旧提醒", "visible": False}],
+        },
+        {"role": "assistant", "parts": [{"type": "text", "content": "答"}]},
+    ]
+    steps = build_trajectory(_request(), [_root({})], messages)
+
+    assert _by_kind(steps, "remind") == []
+
+
 def test_httpx_child_spans_become_sub_rows_under_their_tool() -> None:
     spans = [
         _root({}),
@@ -277,6 +426,179 @@ def test_httpx_child_spans_become_sub_rows_under_their_tool() -> None:
     tools = _by_kind(steps, "tool")
     assert len(tools) == 1
     assert tools[0]["channel"] == "http"
+
+
+def test_http_waits_for_model_span_without_becoming_mcp() -> None:
+    for url in ("https://api.deepseek.com/chat/completions", "https://wiki.example/api"):
+        http = _span(
+            "http", name="POST", operation=None, start=1.04, end=1.24,
+            scope="opentelemetry.instrumentation.httpx", parent_id="model",
+            attributes={"http.url": url},
+        )
+        model = _span("model", name="chat", operation="chat", start=1, end=52)
+        pending, = _by_kind(build_trajectory(_request(status="running"), [http], None), "sub")
+        assert pending["tool"] == "POST"
+        assert pending["parent_span_id"] is None
+        final, = _by_kind(build_trajectory(_request(), [http, model], None), "sub")
+        assert final["id"] == pending["id"]
+        assert final["parent_span_id"] == "model"
+
+
+def test_command_timing_covers_full_call_even_with_shorter_span() -> None:
+    spans = [_span(
+        "t", name="execute_tool run_command", operation="execute_tool", start=2, end=7,
+        attributes={"gen_ai.tool.call.id": "cmd", "gen_ai.tool.name": "run_command"},
+    )]
+    stages = {"intent": 1000, "gateway": 5000, "receipt": 3000}
+    events = [_event(1, "step.tool_finished", {
+        "tool": "run_command", "call_id": "cmd", "t0": 1, "t1": 10, "outcome": "failed",
+        "business_status": "unknown", "call_outcome": "success", "timings_ms": stages,
+        "result": {"__truncated__": True},
+    })]
+    tool, = _by_kind(build_trajectory(_request(), spans, None, events), "tool")
+    assert (tool["t0"], tool["t1"]) == (1, 10)
+    assert tool["timings_ms"] == stages and tool["business_status"] == "unknown"
+    assert tool["status"] == "error" and tool["call_outcome"] == "success"
+
+
+def test_tool_replay_recovers_missing_spans_and_interrupted_calls() -> None:
+    events = [
+        _event(1, "step.tool_started", {"tool": "execute_js", "call_id": "a", "t0": 1}),
+        _event(2, "step.tool_finished", {
+            "call_id": "a", "t1": 2, "outcome": "success", "result": {"ok": False},
+        }),
+        _event(3, "step.tool_finished", {"call_id": "b", "t0": 3, "t1": 4, "outcome": "failed"}),
+        _event(4, "step.tool_started", {"tool": "execute_js", "call_id": "c", "t0": 5}),
+    ]
+    tools = _by_kind(build_trajectory(_request(status="running"), [], None, events), "tool")
+    assert [(s["call_id"], s["status"]) for s in tools] == [
+        ("a", "error"), ("b", "error"), ("c", "running")
+    ]
+    assert tools[0]["tool"] == "execute_js"
+    assert (tools[0]["t0"], tools[0]["t1"]) == (1, 2)
+    tools = _by_kind(build_trajectory(_request(status="error"), [], None, events), "tool")
+    assert tools[-1]["status"] == "error" and tools[-1]["t1"] is not None
+    messages = _messages()
+    messages[4]["parts"][0]["result"] = {"ok": False, "status": "rejected"}
+    tool, = _by_kind(build_trajectory(_request(), [], messages), "tool")
+    assert tool["status"] == "error"
+
+
+def test_unparented_mcp_httpx_span_ignores_shorter_parallel_js_tool() -> None:
+    """MCP 请求不能按最窄时间窗挂给同时执行的本地工具。"""
+
+    spans = [
+        _root({}),
+        _span(
+            "tool-span",
+            name="execute_tool mcp_get_symbol",
+            operation="execute_tool",
+            start=1.0,
+            end=1.5,
+            attributes={
+                "gen_ai.tool.name": "mcp_get_symbol",
+                "gen_ai.tool.call.id": "call_mcp",
+            },
+        ),
+        _span(
+            "js", name="execute_tool execute_js", operation="execute_tool",
+            start=1.09, end=1.39, attributes={"gen_ai.tool.name": "execute_js"},
+        ),
+        _span(
+            "http-span",
+            name="POST",
+            operation=None,
+            start=1.1,
+            end=1.4,
+            parent_id="root",
+            scope="opentelemetry.instrumentation.httpx",
+            attributes={
+                "http.method": "POST",
+                "http.url": "https://sapi.dogelake.cn/mcp",
+            },
+        ),
+    ]
+    steps = build_trajectory(_request(), spans, None)
+
+    subs = _by_kind(steps, "sub")
+    assert len(subs) == 1
+    assert subs[0]["id"] == "req-1:sub:http-span"
+    assert subs[0]["parent_span_id"] == "tool-span"
+    assert subs[0]["tool"] == "POST"
+    spans.append(_span(
+        "second", name="execute_tool mcp_get_symbol", operation="execute_tool",
+        start=1.03, end=1.42, attributes={"gen_ai.tool.name": "mcp_get_symbol"},
+    ))
+    ambiguous, = _by_kind(build_trajectory(_request(), spans, None), "sub")
+    assert ambiguous["parent_span_id"] is None
+    assert ambiguous["tool"] == "POST"
+
+
+def test_unattributed_httpx_spans_collapse_into_setup_rows_per_host() -> None:
+    """无归属的 MCP 会话 / 握手请求每轮每 host 合成一条汇总行。"""
+
+    def _http(span_id: str, host: str, start: float, end: float | None, status: str) -> dict:
+        return _span(
+            span_id,
+            name="POST",
+            operation=None,
+            start=start,
+            end=end,
+            parent_id="root",
+            scope="opentelemetry.instrumentation.httpx",
+            status=status,
+            attributes={
+                "http.method": "POST",
+                "http.url": f"https://{host}/mcp",
+            },
+        )
+
+    spans = [
+        _root({}),
+        _http("h1", "sapi.dogelake.cn", 0.5, 0.6, "UNSET"),
+        _http("h2", "sapi.dogelake.cn", 0.7, 0.8, "ERROR"),
+        _http("h3", "sapi.dogelake.cn", 0.9, 0.95, "UNSET"),
+        _http("h4", "wiki.example", 2.0, 2.1, "UNSET"),
+        _http("h5", "wiki.example", 2.2, None, "UNSET"),
+        # 没有 URL 时不猜协议。
+        _span(
+            "h6",
+            name="POST",
+            operation=None,
+            start=3.0,
+            end=3.1,
+            parent_id="root",
+            scope="opentelemetry.instrumentation.httpx",
+        ),
+    ]
+    steps = build_trajectory(_request(), spans, None)
+
+    subs = {step["id"]: step for step in _by_kind(steps, "sub")}
+    assert set(subs) == {
+        "req-1:sub:setup:sapi.dogelake.cn",
+        "req-1:sub:setup:wiki.example",
+        "req-1:sub:h6",
+    }
+
+    sapi = subs["req-1:sub:setup:sapi.dogelake.cn"]
+    assert sapi["tool"] == "MCP 会话"
+    assert sapi["args"] == {"host": "sapi.dogelake.cn", "requests": 3}
+    assert sapi["result"] is None
+    assert sapi["status"] == "error"
+    assert sapi["span_id"] is None
+    assert sapi["parent_span_id"] is None
+    assert sapi["t0"] == BASE_NS / 1_000_000_000 + 0.5
+    assert sapi["t1"] == BASE_NS / 1_000_000_000 + 0.95
+
+    wiki = subs["req-1:sub:setup:wiki.example"]
+    assert wiki["args"] == {"host": "wiki.example", "requests": 2}
+    # 组内有未结束请求：``t1`` 为 ``None``，状态取最坏的 ``running``。
+    assert wiki["t1"] is None
+    assert wiki["status"] == "running"
+
+    unknown = subs["req-1:sub:h6"]
+    assert unknown["tool"] == "POST"
+    assert unknown["status"] == "ok"
 
 
 def test_error_row_is_appended_with_code_message_and_stack() -> None:
@@ -618,7 +940,11 @@ def test_structured_tool_failure_is_reported_as_error() -> None:
 
 
 def test_tool_status_and_channel_helpers() -> None:
+    # ``ok`` 是成败权威：``status`` 只是工具自定义状态字，不参与判定。
+    assert tool_status("OK", {"ok": True, "status": "executed"}) == "OK"
+    assert tool_status("OK", {"ok": False, "status": "rejected"}) == "ERROR"
     assert tool_status("OK", {"ok": False}) == "ERROR"
+    # 没有 ``ok`` 的旧形状 / 文本结果仍按 ``status`` 兜底。
     assert tool_status("OK", {"status": "failed"}) == "ERROR"
     assert tool_status("OK", {"status": "ok"}) == "OK"
     assert tool_status("ERROR", None) == "ERROR"
@@ -627,6 +953,8 @@ def test_tool_status_and_channel_helpers() -> None:
     assert tool_channel("run_command", None, {"executor": "server"}) == "server"
     assert tool_channel("wiki_get_page", None, None) == "http"
     assert tool_channel("find_entities", None, None) == "addon"
+    assert tool_channel("mcp_search_docs", None, None) == "mcp"
+    assert tool_channel("mcp_get_symbol", None, {"ok": True}) == "mcp"
     assert tool_channel("unknown_tool", None, None) is None
 
 
@@ -637,7 +965,8 @@ def test_compaction_finished_event_produces_compact_step() -> None:
             "step.compaction_started",
             {
                 "t0": STARTED + 1.0,
-                "kept_turns": 3,
+                # kept_turns 现在由 finished 事件携带（started 只报阈值口径）。
+                "threshold": 50_000,
                 "from_turns": 9,
                 "provider": "main",
                 "model": "deepseek-v4-flash",
@@ -651,6 +980,7 @@ def test_compaction_finished_event_produces_compact_step() -> None:
                 "t1": STARTED + 2.5,
                 "duration_ms": 1500,
                 "summary_chars": 320,
+                "kept_turns": 3,
                 "kept_messages": 12,
                 "covered_turns": 6,
                 "usage": {"in": 800, "out": 120},
@@ -866,3 +1196,64 @@ def test_empty_request_yields_no_steps() -> None:
     assert build_trajectory({}, [], None) == []
     response = build_trajectory_response({}, [], None)
     assert response == {"steps": [], "turn_count": 1, "has_new_message_index": False}
+
+
+def test_steer_keeps_distinct_live_and_replayed_user_rows() -> None:
+    events = [
+        {
+            "type": "step.steered",
+            "created_at": STARTED + i,
+            "payload": {"enqueue_id": str(i), "text": text, "text_chars": len(text)},
+        }
+        for i, text in enumerate(["", "跟随玩家", "跟随玩家"], 1)
+    ]
+    request = _request(input_preview="开始")
+    messages = [
+        {"role": "user", "parts": [{"type": "text", "content": text}]}
+        for text in ["开始", "跟随玩家", "跟随玩家"]
+    ]
+    for history in (None, messages):
+        rows = _by_kind(build_trajectory(request, [], history, events), "user")
+        assert [r["text"] for r in rows] == ["开始", "跟随玩家", "跟随玩家"]
+        assert [r["id"] for r in rows] == ["req-1:user:0", "req-1:user:2", "req-1:user:3"]
+        assert rows[1]["t0"] == rows[1]["t1"] == STARTED + 2
+
+
+def test_legacy_steer_uses_current_turn_text_only() -> None:
+    messages = _messages()
+    messages.insert(-1, {"role": "user", "parts": [{"type": "text", "content": "只说坐标"}]})
+    events = [{
+        "type": "step.steered",
+        "created_at": STARTED + 2,
+        "payload": {"enqueue_id": "extra", "text_chars": 4},
+    }]
+    spans = [_root({"pydantic_ai.new_message_index": 2})]
+    rows = _by_kind(build_trajectory(_request(), spans, messages, events), "user")
+    assert [r["text"] for r in rows] == ["我在哪", "只说坐标"]
+    assert rows[1]["t0"] == STARTED + 2
+
+
+def test_late_script_fault_is_an_independent_trajectory_step() -> None:
+    from tools.audit.trajectory import build_trajectory
+
+    request = {"id": "publish", "status": "incomplete", "started_at": 10.0,
+               "ended_at": 11.0, "output_text": "已登记"}
+    fault = {"feedback_id": "f1", "origin_request_id": "publish", "target": "world",
+             "deployment_id": "court", "version": 2, "execution_id": "e2", "instance_id": "i2",
+             "name": "TypeError", "message": "落点无效", "phase": "interval", "schedule_key": "ball",
+             "file": "src/pong.ts", "line": 58, "column": 30, "occurrences": 3,
+             "faulted_task_stopped": True, "status": "received"}
+    events = [
+        {"type": "request.finished", "created_at": 11.0, "payload": {}},
+        {"type": "script.runtime_error", "seq": 4, "created_at": 20.0, "payload": fault},
+        {"type": "step.script_feedback", "seq": 7, "created_at": 30.0,
+         "request_id": "consumer", "payload": {"origin_request_id": "publish", "feedback_id": "f1", "status": "delivered"}},
+    ]
+    steps = build_trajectory(request, [], None, events)
+    script = next(step for step in steps if step["kind"] == "script")
+    assert script["id"] == "publish:script:4" and script["kind"] == "script"
+    assert script["status"] == "error" and script["t0"] == script["t1"] == 20
+    assert script["script"]["location"] == "src/pong.ts:58:30"
+    assert script["script"]["occurrences"] == 3
+    assert script["script"]["status"] == "delivered"
+    assert script["script"]["consumer_request_id"] == "consumer"

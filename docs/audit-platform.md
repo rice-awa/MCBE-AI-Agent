@@ -119,21 +119,27 @@ SQLite 三张表（`tools/audit/store.py`）：
 | `user` | 本轮 user 文本 part | 玩家消息 |
 | `think` | `thinking` part | 没有 block 级时钟：`t1 == t0`，不伪造耗时 |
 | `model` | `chat` span | TTFT、token、费用、finish、response id、决定调用的工具，以及真实请求/响应属性 |
-| `tool` | `tool_call` part ↔ `execute_tool` span（按 `gen_ai.tool.call.id` 关联） | 参数、结果、通道（`server` / `addon` / `http`） |
-| `sub` | `opentelemetry.instrumentation.httpx` span | 挂在最近的 tool / model 祖先上 |
+| `tool` | 按调用 ID 关联 `tool_call`、`execute_tool` 和 `step.tool_*` 事件 | 以结果里的 `ok` 布尔为准；缺失 span 时用事件补全，轮次已结束但没有返回的调用标为中断（`error`） |
+| `sub` | `opentelemetry.instrumentation.httpx` span | 挂到最近的工具或模型祖先；仅对 MCP 请求匹配唯一的 MCP 调用窗口（容差 20ms）。父调用尚未入库或归属不明确时保留 HTTP 明细 |
 | `answer` | 本轮 assistant 文本 part | 最终回答 |
 | `compact` | 该请求的 `step.compaction_*` 事件 | 摘要式上下文压缩：`text` 为摘要正文，`status` 取 `ok` / `error` / `running`，失败带 `code` / `message` |
 | `error` | 终态为 error | `code` / `message`，`stack` 取根 span 的异常堆栈 |
 
 - 步骤 id 在会话内稳定唯一：`${request_id}:user:0` · `:answer:0` · `:think:${index}` ·
-  `:tool:${call_id}` · `:sub:${span_id}` · `:model:${span_id}` · `:compact:0` ·
-  `:error:0`。前端按 id 合并 SSE 增量，所以后端必须用同一方案。
+  `:tool:${call_id}` · `:sub:${span_id}` · `:sub:setup:${host}` · `:model:${span_id}` ·
+  `:compact:0` · `:error:0`。前端按 id 合并 SSE 增量，所以后端必须用同一方案。
 - 时间戳一律由后端给（epoch 秒）。运行中的步骤 `t1` 为 `null`，界面不得为它伪造递增耗时；
   需要「此刻」时用响应里的 `server_time` 或 SSE 帧的 `created_at`，不用浏览器时钟。
 - model 步骤额外带 `tools` / `request_params` / `input_messages` / `output_messages` /
   `system_instructions`（对应 span 属性，缺失即省略）。限长按**字段**做：字符串 >4000 字符
   变成 `{"__truncated__", "size", "preview"}`，数组 >50 项保留前 50 项并追加
   `{"__truncated__", "omitted"}`；不切序列化后的 JSON，保证仍可解析。
+- 工具成败判定：结果 dict 里的 `ok` 是布尔时以它为准（`execute_js` 成功返回
+  `{"ok": true, "status": "executed"}`，`status` 是工具自定义状态字，不是成功判据）；
+  没有 `ok` 的结果（MCP 文本、旧数据）才回落到 `status` 与 span 状态。
+- 账本里 `sub` 行按 `parent_span_id` 缩进挂在父行下，默认折叠，父行显示子调用数；
+  首次模型调用前的独立 `/mcp` 握手请求按 host 汇总为「MCP 会话」，单条明细仍在
+  `/api/requests/{id}/spans`。
 - 排序：`t0` → kind 优先级（`user < think < model < tool < sub < answer < error <
   compact`）→ 产生顺序。
 
@@ -164,14 +170,18 @@ SSE 每 150ms 轮询 `events` 表，心跳 10 秒；事件帧带自增 `id`，�
 |------|------|
 | `request.started` / `request.finished` / `request.failed` | 精简请求行（不含 `input_messages_json` / `attributes_json` / `system_prompt`，单帧可达数百 KB） |
 | `request.updated` | 精简请求行 + span 增量（`scope` / `call_id` 用于把 span 并回已有步骤） |
-| `step.tool_started` / `step.tool_finished` / `step.error` | `{request_id, t0, t1?, tool?, call_id?, channel?, args?, outcome?, duration_ms?, result?, code?, message?}` |
-| `step.compaction_started` / `step.compaction_finished` / `step.compaction_failed` | `{request_id, t0, t1?, kept_turns?, from_turns?, kept_messages?, covered_turns?, provider?, model?, duration_ms?, summary_chars?, usage?, ok?, code?, message?, fallback?}`；失败降级时 `fallback: "trim"` |
+| `step.tool_started` / `step.tool_finished` / `step.error` | `{request_id, t0, t1?, tool?, call_id?, channel?, args?, outcome?, call_outcome?, business_status?, duration_ms?, timings_ms?, result?, code?, message?}` |
+| `step.compaction_started` / `step.compaction_finished` / `step.compaction_failed` | `{request_id, t0, t1?, threshold?, keep_tokens?, kept_turns?, from_turns?, kept_messages?, covered_turns?, provider?, model?, duration_ms?, summary_chars?, usage?, ok?, skipped?, code?, message?, fallback?}`；`started` 报阈值口径 `threshold` / `keep_tokens`，`finished` 带 `kept_turns` / `kept_messages`（`skipped` 表示没有可折叠内容）；失败紧急裁剪时 `fallback: "emergency_trim"` |
 | `step.text` | 思考/正文增量 `{request_id, kind, index, delta, seq}`，后端按 ~150ms 合并 |
 
 `step.*` 事件经 `config/observability.py` 的 `record_step_event` 写入：工具调用与正文增量
 由 `services/agent/agent_core.py` 的 `run_stream_events` 循环直接发出，`step.compaction_*`
 由 `AgentApplication._run` 在压缩前后发出，因此它们在 span 结束前就可见；审计关闭时
 recorder 为 `None`，事件循环直接跳过。
+
+在轨迹中点开 `run_command`，查看「命令耗时」。`timings_ms` 按实际经过的阶段记录毫秒数，包括调度、等待写锁、记录意图、网关调用和记录回执。网关调用包含 SDK 发送与等待响应，不等于网络 RTT。命令总耗时达到 1 秒或回执未知时，应用日志也会记录 `agent_tool_timing`。
+
+`call_outcome` 表示工具函数是否正常返回，`outcome` 表示是否确认成功。即使函数正常返回，`ok: false` 也会记为 `failed`。若 `business_status` 为 `unknown`，世界操作可能已生效，应先核实再决定是否重试。旧记录没有分段计时。
 
 ## 前端
 
@@ -210,10 +220,11 @@ pnpm harness --   # 只构建 dev/*.html 组件脚手架到 /tmp，不碰 static
 - **顶栏**：会话 / 全部请求切换、搜索框（`/` 聚焦）、SSE 连接状态与运行中数量、主题切换。
 - **左栏**：会话卡片（状态点、玩家、会话 id、相对时间、标题、轮次/成功/失败/运行中/token）。
   搜索走后端 `/api/sessions?q=`。≤860px 收进 Drawer。
-- **中栏**：会话头（汇总 chip、跟随尾部、折叠全部、刷新）→ 时间概览条 → 账本。
+- **中栏**：会话头（状态/耗时 chip、总计 chip：工具调用 / 模型调用 / 输入输出 token /
+  推理 token / 费用 / 平均工具数、跟随尾部、折叠全部、刷新）→ 时间概览条 → 账本。
   - **账本**：38px 行——序号 · kind 标签 · 一行内容 · 右侧指标（TTFT / token / 耗时）。
-    工具调用与结果合并成一行；思考行点击展开正文；轮次头 sticky。运行中的行只显示
-    「运行中」，不显示递增的假耗时。
+    工具调用与结果合并成一行；思考行点击展开正文；轮次头 sticky，显示本轮耗时、工具调用
+    次数、输入/输出 token 与步数。运行中的行只显示「运行中」，不显示递增的假耗时。
   - **时间概览条**：三条泳道（玩家 / 模型 / 工具）+ 三种投影（等宽 / 按耗时 / 实际时间）。
     轮内超过 1s 的空档压成固定宽度并画斜纹带，否则一个 120s 超时轮会把轮内 1.7s 的活动
     压成几个像素。运行中的步骤只画起始标记 + 虚线渐隐，不画假进度。拖选区间可过滤账本，

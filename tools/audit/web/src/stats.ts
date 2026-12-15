@@ -1,0 +1,94 @@
+/**
+ * 会话 / 轮次统计。只读轨迹投影，不额外请求后端。
+ *
+ * 口径：
+ *  - 工具调用 = `kind === "tool"` 的行数；`sub`（httpx 子调用）不算工具，避免重复计数。
+ *  - token 用轮次上的 `input_tokens` / `output_tokens`（与请求行同源）；推理 token 只在
+ *    model 行上出现，按行累加。
+ *  - 费用只在至少一个 model 行报告了 `cost` 时才给出，否则为 null（界面显示 `—` 不如不显示）。
+ */
+import type { TrajectoryTurn } from "./types";
+
+export interface TurnStats {
+  stepCount: number;
+  toolCalls: number;
+  modelCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cost: number | null;
+}
+
+export interface SessionStats extends TurnStats {
+  turnCount: number;
+  okCount: number;
+  errorCount: number;
+  runningCount: number;
+  /** 已结束轮次的耗时之和；运行中轮次不计。 */
+  durationMs: number;
+}
+
+export function turnStats(turn: TrajectoryTurn): TurnStats {
+  let toolCalls = 0;
+  let modelCalls = 0;
+  let reasoningTokens = 0;
+  let cost = 0;
+  let hasCost = false;
+
+  for (const step of turn.steps) {
+    if (step.kind === "tool") {
+      toolCalls += 1;
+    } else if (step.kind === "model") {
+      modelCalls += 1;
+      reasoningTokens += step.tokens?.reasoning ?? 0;
+      if (step.cost != null) {
+        cost += step.cost;
+        hasCost = true;
+      }
+    }
+  }
+
+  return {
+    stepCount: turn.steps.length,
+    toolCalls,
+    modelCalls,
+    inputTokens: turn.input_tokens,
+    outputTokens: turn.output_tokens,
+    reasoningTokens,
+    cost: hasCost ? cost : null,
+  };
+}
+
+export function sessionStats(turns: TrajectoryTurn[]): SessionStats {
+  const stats: SessionStats = {
+    turnCount: turns.length,
+    okCount: 0,
+    errorCount: 0,
+    runningCount: 0,
+    stepCount: 0,
+    toolCalls: 0,
+    modelCalls: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    cost: null,
+    durationMs: 0,
+  };
+
+  for (const turn of turns) {
+    const one = turnStats(turn);
+    stats.stepCount += one.stepCount;
+    stats.toolCalls += one.toolCalls;
+    stats.modelCalls += one.modelCalls;
+    stats.inputTokens += one.inputTokens;
+    stats.outputTokens += one.outputTokens;
+    stats.reasoningTokens += one.reasoningTokens;
+    stats.durationMs += turn.duration_ms ?? 0;
+    if (one.cost != null) stats.cost = (stats.cost ?? 0) + one.cost;
+    if (turn.status === "ok") stats.okCount += 1;
+    else if (turn.status === "error") stats.errorCount += 1;
+    else if (turn.status === "running") stats.runningCount += 1;
+  }
+
+  return stats;
+}

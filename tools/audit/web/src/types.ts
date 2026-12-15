@@ -8,16 +8,18 @@
 
 export type StepKind =
   | "user"
+  | "remind"
   | "model"
   | "think"
   | "tool"
   | "sub"
   | "answer"
   | "error"
-  | "compact";
+  | "compact"
+  | "script";
 export type StepStatus = "ok" | "error" | "running";
 export type TurnStatus = "running" | "ok" | "error" | "incomplete";
-export type ToolChannel = "server" | "addon" | "http";
+export type ToolChannel = "server" | "addon" | "http" | "mcp";
 
 export interface TokenUsage {
   in: number;
@@ -25,8 +27,14 @@ export interface TokenUsage {
   reasoning: number;
 }
 
+interface ToolFeedback {
+  call_outcome?: string | null;
+  business_status?: string | null;
+  timings_ms?: Record<string, number> | null;
+}
+
 /** 轨迹上的一步。字段全部可选地按 kind 出现，界面不要假设某 kind 一定有某字段。 */
-export interface TrajectoryStep {
+export interface TrajectoryStep extends ToolFeedback {
   /** 会话内稳定唯一：`${request_id}:${kind}:${key}`。SSE 增量按它合并。 */
   id: string;
   /** 会话内连续序号，从 1 起。 */
@@ -73,8 +81,30 @@ export interface TrajectoryStep {
   args?: unknown;
   result?: unknown;
 
+  /** 脚本运行故障或提醒记录。故障状态和模型送达状态彼此独立。 */
+  script?: {
+    deployment_id?: string;
+    execution_id?: string;
+    instance_id?: string;
+    version?: string | number;
+    phase?: string;
+    schedule_key?: string;
+    signal?: string;
+    location?: string;
+    occurrences?: number;
+    faulted_task_stopped?: boolean;
+    status: "received" | "selected" | "delivered";
+    origin_request_id: string;
+    consumer_request_id?: string;
+    feedback_at?: number;
+    target?: string;
+    key?: string;
+    mapping_reason?: string;
+    truncated?: boolean;
+  };
+
   // ── compact ────────────────────────────────────────────────────────
-  /** 压缩前总轮数 / 压缩后保留原文的轮数（轮次口径，与 `max_history_turns` 一致）。 */
+  /** 压缩前总轮数 / 压缩后保留原文的轮数（轮次口径，与压缩后保留的逐字尾部一致）。 */
   from_turns?: number | null;
   kept_turns?: number | null;
   /** 摘要字符数；事件没带正文时，界面可据此展示概述。 */
@@ -86,7 +116,7 @@ export interface TrajectoryStep {
   usage?: Record<string, number> | null;
   /** 事件给出的压缩耗时；与 `t1 - t0` 同源，保留原始精度。 */
   duration_ms?: number | null;
-  /** 失败时降级为普通裁剪（当前恒为 `"trim"`）。 */
+  /** 失败时的兜底方式（当前恒为 `"emergency_trim"`，即内存内紧急裁剪）。 */
   fallback?: string | null;
 
   // ── error ──────────────────────────────────────────────────────────
@@ -184,8 +214,14 @@ export type AuditEventType =
   | "request.failed"
   | "step.tool_started"
   | "step.tool_finished"
+  | "step.steered"
   | "step.text"
+  | "step.think_started"
+  | "step.think_finished"
   | "step.error"
+  | "step.error_feedback"
+  | "script.runtime_error"
+  | "step.script_feedback"
   | "step.compaction_started"
   | "step.compaction_finished"
   | "step.compaction_failed";
@@ -203,15 +239,25 @@ export interface StepTextDelta {
 }
 
 /**
- * `step.tool_started` / `step.tool_finished` / `step.error` 的 payload。
+ * `step.tool_started` / `step.tool_finished` / `step.think_started` /
+ * `step.think_finished` / `step.error` 的 payload。
  * 时间戳由后端给（epoch 秒），前端不猜时间。
  */
-export interface StepEventPayload {
+export interface StepEventPayload extends ToolFeedback {
+  /** step.script_feedback：同时刷新发布轮次。 */
+  origin_request_id?: string;
+  /** step.steered：系统提醒也会入队，只有玩家补充才有正文。 */
+  enqueue_id?: string;
+  text?: string;
   request_id: string;
-  /** epoch 秒。 */
-  t0: number;
-  /** epoch 秒；仅 tool_finished 有。 */
+  /** epoch 秒。脚本事件只传刷新用的请求 ID。 */
+  t0?: number;
+  /** epoch 秒；仅 tool_finished / think_finished 有。 */
   t1?: number;
+  /** 仅 think_*：think part 在本轮内的 0 基序号，与 step id 的 index 一致。 */
+  index?: number;
+  /** 仅 think_finished：思考被取消 / 异常打断（不是自然结束）。 */
+  interrupted?: boolean;
   tool?: string;
   call_id?: string;
   channel?: ToolChannel;
@@ -242,7 +288,8 @@ export type StripMode = "equal" | "duration" | "actual";
  * 步骤 id 方案（前端按 id 合并 SSE 增量，后端必须一致）：
  * `${request_id}:user:0` · `${request_id}:answer:0` · `${request_id}:think:${index}` ·
  * `${request_id}:tool:${call_id}` · `${request_id}:sub:${span_id}` ·
- * `${request_id}:model:${span_id}` · `${request_id}:error:0` · `${request_id}:compact:${index}`
+ * `${request_id}:sub:setup:${host}` ·
+ * `${request_id}:model:${span_id}` · `${request_id}:error:0` · `${request_id}:compact:${index}` · `${request_id}:script:${seq}`
  */
 export type StepId = string;
 

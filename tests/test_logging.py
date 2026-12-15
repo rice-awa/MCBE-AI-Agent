@@ -9,13 +9,14 @@ from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 
 import pytest
+import structlog
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config.logging import setup_logging
 from config.settings import LoggingConfig, LoggingFilesConfig, Settings
 
-_NAMED_LOGGERS = ("websocket.raw", "llm.raw")
+_NAMED_LOGGERS = ("websocket.raw", "llm.raw", "mcbe_ws_sdk.diagnostics")
 
 
 def _all_file_handlers() -> list[TimedRotatingFileHandler]:
@@ -59,7 +60,9 @@ def test_default_logging_config_preserves_original_behavior() -> None:
     assert cfg.log_dir == Path("logs")
     assert cfg.files.app == "app.log"
     assert cfg.files.websocket_raw == "websocket.log"
+    assert cfg.files.websocket_diagnostics == "websocket-diagnostics.log"
     assert cfg.files.llm_raw == "llm.log"
+    assert cfg.enable_ws_diagnostics is False
     assert cfg.rotation_when == "midnight"
     assert cfg.rotation_interval == 1
     assert cfg.rotation_backup_count == 30
@@ -114,3 +117,34 @@ def test_raw_log_settings_default_to_false() -> None:
     settings = Settings()
     assert settings.logging.enable_ws_raw_log is False
     assert settings.logging.enable_llm_raw_log is False
+
+
+def test_sdk_diagnostics_use_separate_metadata_only_file(tmp_path: Path) -> None:
+    setup_logging(
+        Settings(
+            logging=LoggingConfig(
+                log_dir=tmp_path,
+                enable_file_logging=True,
+                enable_ws_raw_log=False,
+                enable_llm_raw_log=False,
+                enable_ws_diagnostics=True,
+            )
+        )
+    )
+    logger = structlog.get_logger("mcbe_ws_sdk.diagnostics")
+    logger.debug("diagnostic", stage="transport_sent", byte_size=461)
+
+    diagnostic_file = tmp_path / "websocket-diagnostics.log"
+    assert diagnostic_file.exists()
+    text = diagnostic_file.read_text(encoding="utf-8")
+    assert "transport_sent" in text
+    assert "461" in text
+    assert not (tmp_path / "websocket.log").exists()
+
+
+def test_sdk_diagnostics_are_disabled_by_default(tmp_path: Path) -> None:
+    setup_logging(_settings(tmp_path))
+    logger = logging.getLogger("mcbe_ws_sdk.diagnostics")
+    assert logger.level == logging.CRITICAL
+    assert not logger.handlers
+    assert not (tmp_path / "websocket-diagnostics.log").exists()

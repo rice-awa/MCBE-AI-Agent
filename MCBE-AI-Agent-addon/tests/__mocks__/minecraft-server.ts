@@ -28,7 +28,11 @@ export const system = {
     },
   },
   currentTick: 0,
-  runInterval: () => {},
+  runInterval: (callback: () => void, ticks: number) => {
+    const id = nextTimerId++;
+    timers.set(id, setInterval(callback, ticks));
+    return id;
+  },
   runTimeout: (callback: () => void, ticks: number) => {
     const id = nextTimerId++;
     const timer = setTimeout(
@@ -54,15 +58,13 @@ export const system = {
     return 0;
   },
   runJob: (generator: Generator) => {
-    const run = () => {
-      const result = generator.next();
-      if (!result.done) {
-        queueMicrotask(run);
-      }
-    };
-    queueMicrotask(run);
-    return 0;
+    const id = nextTimerId++;
+    timers.set(id, setInterval(() => {
+      if (generator.next().done) system.clearJob(id);
+    }, 1));
+    return id;
   },
+  clearJob: (id: number) => system.clearRun(id),
 };
 
 type MockBlock = {
@@ -266,14 +268,52 @@ const players: Array<{
   getComponent?: () => undefined;
 }> = [];
 
+type AfterEventCallback = (event: unknown) => void;
+
+const afterEventSubscribers = new Map<string, Set<AfterEventCallback>>();
+
+function afterEventHub(name: string) {
+  const subscribers = (): Set<AfterEventCallback> => {
+    let set = afterEventSubscribers.get(name);
+    if (!set) {
+      set = new Set();
+      afterEventSubscribers.set(name, set);
+    }
+    return set;
+  };
+  return {
+    subscribe: (callback: AfterEventCallback) => {
+      subscribers().add(callback);
+      return {
+        unsubscribe: () => {
+          subscribers().delete(callback);
+        },
+      };
+    },
+    unsubscribe: (callback: AfterEventCallback) => {
+      subscribers().delete(callback);
+    },
+  };
+}
+
+/** Fire a mocked `world.afterEvents` signal by property name. */
+export function __emitAfterEvent(name: string, event: unknown): void {
+  const set = afterEventSubscribers.get(name);
+  if (!set) return;
+  for (const callback of [...set]) callback(event);
+}
+
 /**
  * Reset player list, block store and scriptevent subscribers between tests
  * (DDUI panel tests and host event sync tests).
  */
 export function __resetMinecraftServerMock(): void {
+  worldProperties.clear();
   players.length = 0;
   blockStore.clear();
   scriptEventSubscribers.clear();
+  afterEventSubscribers.clear();
+  system.currentTick = 0;
   for (const timer of timers.values()) clearTimeout(timer);
   timers.clear();
 }
@@ -306,8 +346,7 @@ export function __setPlayers(
       getTags: () => [],
       getGameMode: () => "Survival",
       getComponent: () => undefined,
-    });
-  }
+    });  }
 }
 
 function createDimension(id: string) {
@@ -346,16 +385,17 @@ function createDimension(id: string) {
   };
 }
 
+const worldProperties = new Map<string, string>();
 export const world = {
+  getDynamicProperty: (key: string) => worldProperties.get(key),
+  setDynamicProperty(key: string, value?: string) {
+    if (value === undefined) worldProperties.delete(key);
+    else worldProperties.set(key, value);
+  },
   afterEvents: {
-    itemUse: {
-      subscribe: () => {},
-      unsubscribe: () => {},
-    },
-    playerLeave: {
-      subscribe: () => {},
-      unsubscribe: () => {},
-    },
+    itemUse: afterEventHub("itemUse"),
+    playerLeave: afterEventHub("playerLeave"),
+    playerSpawn: afterEventHub("playerSpawn"),
   },
   getAllPlayers: () => players,
   getPlayers: (opts?: { name?: string }) => {

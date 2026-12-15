@@ -1,0 +1,426 @@
+"""Dynamic JS admission guards.
+
+Host and Addon read the same rule file
+(``MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/guards.rules.json``) so
+the two sides cannot drift independently.  The checks run on a small token
+stream after string, template, comment and regex literals are skipped; a plain
+regular expression over the source would reject harmless text such as
+``"while (true)"`` or a comment.
+
+``while`` / ``do`` are rejected only in statement position: a property access
+(``obj.while``) and an object-literal key (``{ do: 1 }``) are allowed, where a
+key means the keyword is immediately followed by ``:`` and preceded by ``{`` or
+``,``.  ``for`` is rejected unless the parenthesised header contains a top-level
+``of`` / ``in``, which keeps ``for (const x of xs)`` while rejecting ``for (;;)``
+and ``for (let i = 0; ...)``.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+_GUARD_REJECTED = "GUARD_REJECTED"
+_BEFORE_EVENTS_UNSUPPORTED = "BEFORE_EVENTS_UNSUPPORTED"
+_UNKNOWN_SIGNAL = "UNKNOWN_SIGNAL"
+
+#: Maximum template/brace nesting the tokenizer follows before treating the
+#: remaining literal as plain text.  Bounds recursion on hostile input.
+_MAX_TEMPLATE_DEPTH = 64
+
+_IDENT_RE = re.compile(r"[A-Za-z_$\u0080-\U0010ffff][\w$\u0080-\U0010ffff]*")
+_NUMBER_RE = re.compile(
+    r"(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)"
+)
+
+# ``/`` starts a regex literal after any punctuator except a closing bracket,
+# matching the Addon tokenizer.  A plain whitelist diverges on inputs such as
+# ``value / /while/.test(text)`` where the second slash opens a regex.
+_REGEX_PREV_FORBIDDEN_PUNCT = frozenset({")", "]", "}"})
+_REGEX_PREV_KEYWORDS = frozenset(
+    {
+        "await",
+        "case",
+        "delete",
+        "do",
+        "else",
+        "in",
+        "instanceof",
+        "new",
+        "of",
+        "return",
+        "typeof",
+        "void",
+        "yield",
+    }
+)
+
+_AFTER_EVENT_PREFIXES = ("world.afterEvents.", "system.afterEvents.")
+
+
+class GuardRulesError(ValueError):
+    """The shared rule file is missing, unreadable or malformed."""
+
+
+@dataclass(frozen=True, slots=True)
+class GuardRules:
+    """Parsed admission rules from the shared JSON file."""
+
+    banned_keywords: frozenset[str]
+    banned_identifiers: frozenset[str]
+    c_style_for: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class GuardViolation:
+    """A rejected code sample: stable reason plus a short detail."""
+
+    reason: str
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Token:
+    kind: str
+    value: str
+
+
+def load_guard_rules(path: Path | str) -> GuardRules:
+    """Load the shared rule file; raise :class:`GuardRulesError` on failure."""
+
+    rules_path = Path(path)
+    try:
+        raw = json.loads(rules_path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise GuardRulesError(f"guard rules file not found: {rules_path}") from exc
+    except OSError as exc:
+        raise GuardRulesError(f"guard rules file cannot be read: {rules_path}: {exc}") from exc
+    except ValueError as exc:
+        raise GuardRulesError(f"guard rules file is not valid JSON: {rules_path}: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise GuardRulesError(f"guard rules root must be an object: {rules_path}")
+
+    keywords = _rule_list(raw, "banned_keywords", rules_path)
+    identifiers = _rule_list(raw, "banned_identifiers", rules_path)
+    c_style_for = raw.get("c_style_for", True)
+    if not isinstance(c_style_for, bool):
+        raise GuardRulesError(
+            f"guard rules field 'c_style_for' must be a boolean: {rules_path}"
+        )
+    return GuardRules(
+        banned_keywords=frozenset(keywords),
+        banned_identifiers=frozenset(identifiers),
+        c_style_for=c_style_for,
+    )
+
+
+def _rule_list(raw: dict[str, object], key: str, path: Path) -> list[str]:
+    value = raw.get(key)
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) and item.strip() for item in value
+    ):
+        raise GuardRulesError(
+            f"guard rules field {key!r} must be a list of non-empty strings: {path}"
+        )
+    return [item.strip() for item in value]
+
+
+def check_code(code: str, rules: GuardRules) -> GuardViolation | None:
+    """Return the first admission violation in ``code``, or ``None``."""
+
+    tokens = tokenize(code)
+
+    for token in tokens:
+        # A backslash outside string / template / regex literals can only be an
+        # identifier escape (a Unicode-escaped spelling of eval), so reject it
+        # instead of trying to decode every banned name.
+        if token.kind == "punct" and token.value == "\\":
+            return GuardViolation(
+                reason=_GUARD_REJECTED,
+                detail="禁止使用转义序列拼写标识符",
+            )
+        if token.kind == "ident" and token.value in rules.banned_identifiers:
+            return GuardViolation(
+                reason=_GUARD_REJECTED,
+                detail=f"禁止的标识符：{token.value}",
+            )
+
+    for index, token in enumerate(tokens):
+        if token.kind != "ident":
+            continue
+        if token.value == "for" and rules.c_style_for:
+            if not _for_header_allows(tokens, index):
+                return GuardViolation(
+                    reason=_GUARD_REJECTED,
+                    detail="禁止 C 风格 for 循环；请使用 for (const x of ...) 或 ctx.repeat",
+                )
+            continue
+        if token.value not in rules.banned_keywords:
+            continue
+        if _is_member_or_key(tokens, index):
+            continue
+        return GuardViolation(
+            reason=_GUARD_REJECTED,
+            detail=f"禁止的关键字：{token.value}",
+        )
+
+    return None
+
+
+def check_subscription_signal(signal: str) -> GuardViolation | None:
+    """Validate the subscription signal namespace.
+
+    The Addon resolves whether the member actually exists; the Host only
+    enforces the ``afterEvents`` namespace so ``beforeEvents`` and unknown
+    prefixes never leave the process.
+    """
+
+    value = signal.strip()
+    if ".beforeEvents." in value or value.endswith(".beforeEvents"):
+        return GuardViolation(
+            reason=_BEFORE_EVENTS_UNSUPPORTED,
+            detail="不支持 beforeEvents 订阅；请使用 afterEvents",
+        )
+    for prefix in _AFTER_EVENT_PREFIXES:
+        if value.startswith(prefix) and value[len(prefix) :].strip():
+            return None
+    return GuardViolation(
+        reason=_UNKNOWN_SIGNAL,
+        detail="订阅信号只支持 world.afterEvents.* 或 system.afterEvents.*",
+    )
+
+
+def check_subscription(
+    signal: str, code: str, rules: GuardRules
+) -> GuardViolation | None:
+    """Validate a subscription's signal and handler body together."""
+
+    signal_violation = check_subscription_signal(signal)
+    if signal_violation is not None:
+        return signal_violation
+    return check_code(code, rules)
+
+
+def tokenize(code: str) -> tuple[_Token, ...]:
+    """Tokenize ``code`` into identifiers, numbers and one-char punctuators."""
+
+    tokens, _ = _scan(code, 0, stop_on_brace=False, depth=0)
+    return tuple(tokens)
+
+
+def _scan(
+    code: str,
+    start: int,
+    *,
+    stop_on_brace: bool,
+    depth: int,
+) -> tuple[list[_Token], int]:
+    tokens: list[_Token] = []
+    index = start
+    brace_depth = 0
+    length = len(code)
+
+    while index < length:
+        char = code[index]
+
+        if char.isspace():
+            index += 1
+            continue
+
+        if stop_on_brace and char == "}" and brace_depth == 0:
+            return tokens, index + 1
+
+        if char == "/" and index + 1 < length and code[index + 1] == "/":
+            newline = code.find("\n", index + 2)
+            index = length if newline < 0 else newline + 1
+            continue
+
+        if char == "/" and index + 1 < length and code[index + 1] == "*":
+            closing = code.find("*/", index + 2)
+            index = length if closing < 0 else closing + 2
+            continue
+
+        if char in {"'", '"'}:
+            index = _skip_string(code, index)
+            continue
+
+        if char == "`":
+            nested, index = _skip_template(code, index, depth)
+            tokens.extend(nested)
+            continue
+
+        if char == "/":
+            previous = tokens[-1] if tokens else None
+            if _regex_allowed(previous):
+                end = _regex_end(code, index)
+                if end is not None:
+                    index = end
+                    continue
+            tokens.append(_Token("punct", "/"))
+            index += 1
+            continue
+
+        if char == "{":
+            brace_depth += 1
+            tokens.append(_Token("punct", "{"))
+            index += 1
+            continue
+
+        if char == "}":
+            if stop_on_brace and brace_depth == 0:
+                return tokens, index + 1
+            if brace_depth > 0:
+                brace_depth -= 1
+            tokens.append(_Token("punct", "}"))
+            index += 1
+            continue
+
+        match = _IDENT_RE.match(code, index)
+        if match is not None:
+            tokens.append(_Token("ident", match.group()))
+            index = match.end()
+            continue
+
+        match = _NUMBER_RE.match(code, index)
+        if match is not None:
+            tokens.append(_Token("number", match.group()))
+            index = match.end()
+            continue
+
+        tokens.append(_Token("punct", char))
+        index += 1
+
+    return tokens, index
+
+
+def _skip_string(code: str, start: int) -> int:
+    quote = code[start]
+    index = start + 1
+    while index < len(code):
+        char = code[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == quote:
+            return index + 1
+        index += 1
+    return index
+
+
+def _skip_template(code: str, start: int, depth: int) -> tuple[list[_Token], int]:
+    tokens: list[_Token] = []
+    index = start + 1
+    while index < len(code):
+        char = code[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "`":
+            return tokens, index + 1
+        if char == "$" and index + 1 < len(code) and code[index + 1] == "{":
+            if depth >= _MAX_TEMPLATE_DEPTH:
+                return tokens, len(code)
+            nested, index = _scan(
+                code, index + 2, stop_on_brace=True, depth=depth + 1
+            )
+            tokens.extend(nested)
+            continue
+        index += 1
+    return tokens, index
+
+
+def _regex_allowed(previous: _Token | None) -> bool:
+    if previous is None:
+        return True
+    if previous.kind == "punct":
+        return previous.value not in _REGEX_PREV_FORBIDDEN_PUNCT
+    if previous.kind == "ident":
+        return previous.value in _REGEX_PREV_KEYWORDS
+    return False
+
+
+def _regex_end(code: str, start: int) -> int | None:
+    index = start + 1
+    in_class = False
+    while index < len(code):
+        char = code[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char in {"\n", "\r"}:
+            return None
+        if char == "[":
+            in_class = True
+            index += 1
+            continue
+        if char == "]":
+            in_class = False
+            index += 1
+            continue
+        if char == "/" and not in_class:
+            index += 1
+            while index < len(code) and code[index].isalpha():
+                index += 1
+            return index
+        index += 1
+    return None
+
+
+def _is_member_or_key(tokens: tuple[_Token, ...], index: int) -> bool:
+    previous = tokens[index - 1] if index > 0 else None
+    following = tokens[index + 1] if index + 1 < len(tokens) else None
+    if previous is not None and previous.kind == "punct" and previous.value == ".":
+        return True
+    return (
+        previous is not None
+        and previous.kind == "punct"
+        and previous.value in {"{", ","}
+        and following is not None
+        and following.kind == "punct"
+        and following.value == ":"
+    )
+
+
+def _for_header_allows(tokens: tuple[_Token, ...], index: int) -> bool:
+    position = index + 1
+    while (
+        position < len(tokens)
+        and tokens[position].kind == "ident"
+        and tokens[position].value == "await"
+    ):
+        position += 1
+    if (
+        position >= len(tokens)
+        or tokens[position].kind != "punct"
+        or tokens[position].value != "("
+    ):
+        return False
+
+    depth = 0
+    for token in tokens[position + 1 :]:
+        if token.kind != "punct":
+            if depth == 0 and token.kind == "ident" and token.value in {"of", "in"}:
+                return True
+            continue
+        if token.value in {"(", "[", "{"}:
+            depth += 1
+        elif token.value in {")", "]", "}"}:
+            if depth == 0:
+                return False
+            depth -= 1
+    return False
+
+
+__all__ = [
+    "GuardRules",
+    "GuardRulesError",
+    "GuardViolation",
+    "check_code",
+    "check_subscription",
+    "check_subscription_signal",
+    "load_guard_rules",
+    "tokenize",
+]

@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode } from "react";
-import { fmtClock, fmtSeconds, fmtTokens, prettyJson, TURN_STATUS_LABEL } from "../../format";
+import { fmtClock, fmtSeconds, fmtTokens, prettyJson, scriptDelivery, TURN_STATUS_LABEL } from "../../format";
 import { CopyButton, Duration, JsonBlock, KindTag } from "../atoms";
 import { ResizeHandle } from "../ResizeHandle";
 import type {
@@ -45,6 +45,14 @@ const CHANNEL_LABEL: Record<ToolChannel, string> = {
   server: "server（宿主）",
   addon: "addon（脚本）",
   http: "http",
+  mcp: "MCP",
+};
+
+const STAGE_LABEL: Record<string, string> = {
+  announce: "调用提示", dispatch: "等待调度", lock_wait: "等待写锁",
+  intent: "记录意图", command_setup: "命令准备", gateway: "网关调用",
+  preflight: "脚本预检", tool_return: "工具处理", receipt: "记录回执",
+  notify: "状态通知", finish: "返回处理",
 };
 
 const STEP_STATUS_LABEL: Record<StepStatus, string> = {
@@ -72,10 +80,14 @@ function titleOf(step: TrajectoryStep): string {
       return text(step.code);
     case "user":
       return "玩家消息";
+    case "remind":
+      return "上下文提醒";
     case "think":
       return "思考";
     case "answer":
       return "最终回答";
+    case "script":
+      return step.status === "error" ? "脚本运行错误" : "脚本故障提醒";
     case "compact":
       return "压缩";
   }
@@ -127,6 +139,21 @@ function durationCell(step: TrajectoryStep) {
   const ms = durationMs(step);
   if (ms == null) return <span className="is-muted">运行中</span>;
   return <Duration ms={ms} />;
+}
+
+function CommandTimings({ stages }: { stages: Record<string, number> }) {
+  const total = Object.values(stages).reduce((sum, ms) => sum + ms, 0);
+  return (
+    <Section title="命令耗时">
+      {Object.entries(stages).map(([key, ms]) => (
+        <div key={key} className="audit-insp-timing">
+          <span>{STAGE_LABEL[key] ?? key}</span>
+          <div aria-hidden="true"><i style={{ width: total ? `${100 * ms / total}%` : "0" }} /></div>
+          <Duration ms={ms} />
+        </div>
+      ))}
+    </Section>
+  );
 }
 
 function Overview({
@@ -181,7 +208,7 @@ function Overview({
               label="状态"
               tone={status === "error" ? "error" : status === "running" ? "running" : "ok"}
             >
-              {STEP_STATUS_LABEL[status]}
+              {step.business_status === "unknown" ? "结果未知" : STEP_STATUS_LABEL[status]}
             </Row>
             <Row label="开始">{fmtClock(step.t0, true)}</Row>
             <Row label="结束">{endCell(step)}</Row>
@@ -202,11 +229,67 @@ function Overview({
         return (
           <dl className="audit-insp-kv">
             <Row label="字符数">{step.text?.length ?? 0}</Row>
-            <Row label="说明" tone="muted">
-              没有 block 级时钟，不显示耗时
-            </Row>
+            {step.status === "error" ? (
+              <Row label="状态" tone="error">
+                已中断
+              </Row>
+            ) : null}
+            <Row label="开始">{fmtClock(step.t0, true)}</Row>
+            <Row label="结束">{endCell(step)}</Row>
+            <Row label="耗时">{durationCell(step)}</Row>
           </dl>
         );
+      case "remind":
+        return (
+          <dl className="audit-insp-kv">
+            <Row label="字符数">{step.text?.length ?? 0}</Row>
+            <Row label="说明" tone="muted">
+              request-scoped 系统提醒：只在该次模型请求里可见
+            </Row>
+            <Row label="时间">{fmtClock(step.t0, true)}</Row>
+            <Row label="轮次">{turnLabel}</Row>
+          </dl>
+        );
+      case "script": {
+        const script = step.script;
+        if (!script) return null;
+        return (
+          <dl className="audit-insp-kv">
+            <Row label="模型提醒" tone={script.status === "delivered" ? "ok" : "muted"}>{scriptDelivery(step)}</Row>
+            {step.code && <Row label="异常" tone="error">{step.code}</Row>}
+            {step.message && <Row label="消息">{step.message}</Row>}
+            {script.location && <Row label="位置">{script.location}</Row>}
+            {script.mapping_reason && (
+              <Row label="源码映射" tone="muted">
+                {script.mapping_reason === "no_map" ? "缺少映射文件" : "无法定位到源码"}
+              </Row>
+            )}
+            {script.truncated && <Row label="诊断" tone="muted">已截断</Row>}
+            {script.occurrences != null && <Row label="累计次数">{script.occurrences}</Row>}
+            {script.phase && <Row label="阶段">{script.phase}</Row>}
+            {script.schedule_key && <Row label="任务">{script.schedule_key}</Row>}
+            {script.signal && <Row label="事件">{script.signal}</Row>}
+            {script.faulted_task_stopped != null && (
+              <Row label="故障任务">{script.faulted_task_stopped ? "已停止" : "未停止"}</Row>
+            )}
+            {script.key && <Row label="订阅">{script.key}</Row>}
+            {script.target && <Row label="作用域">{script.target}</Row>}
+            {script.deployment_id && <Row label="部署">{script.deployment_id}</Row>}
+            {script.version != null && <Row label="版本">{script.version}</Row>}
+            {script.execution_id && <Row label="执行 ID">{script.execution_id}</Row>}
+            {script.instance_id && <Row label="实例 ID">{script.instance_id}</Row>}
+            <Row label="记录时间">{fmtClock(step.t0, true)}</Row>
+            {script.feedback_at != null && (
+              <Row label={script.status === "delivered" ? "送达时间" : "选中时间"}>
+                {fmtClock(script.feedback_at, true)}
+              </Row>
+            )}
+            <Row label="发布请求">{script.origin_request_id}</Row>
+            {script.consumer_request_id && <Row label="提醒请求">{script.consumer_request_id}</Row>}
+            <Row label="聊天状态">{turn ? TURN_STATUS_LABEL[turn.status] : DASH}</Row>
+          </dl>
+        );
+      }
       case "error":
         return (
           <dl className="audit-insp-kv">
@@ -229,6 +312,9 @@ function Overview({
     return (
       <>
         {body}
+        {step.timings_ms && step.tool === "run_command" && (
+          <CommandTimings stages={step.timings_ms} />
+        )}
         <Section title="参数">
           <JsonBlock value={step.args ?? {}} maxHeight={PREVIEW_MAX_HEIGHT} />
         </Section>

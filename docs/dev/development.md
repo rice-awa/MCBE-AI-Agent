@@ -6,9 +6,10 @@
 
 - Python 3.11+，建议使用虚拟环境
 - 依赖安装：`pip install -r requirements.txt`
-- `pydantic-ai` 与 `pydantic-ai-harness` 严格同版本配对（`2.77.x ↔ 0.77.x`），升级必须
-  同步；代码只使用 `pydantic_ai_harness.compaction` 与
-  `pydantic_ai_harness.system_reminders` 子模块。
+- [requirements.txt](../../requirements.txt) 中的 `pydantic-ai` 与 `pydantic-ai-harness` 要配套升级。
+  Harness 提供上下文压缩、系统提醒、技能加载和工作区文件工具。许可见 [NOTICE](../../NOTICE)。
+- 升级 `mcbe-ws-sdk` 时只改 `requirements.txt` 的固定版本。先确认对应的 SDK 标签和 wheel 已发布，
+  再按[构建指南](../build-addon.md)检出同版源码。CI、发布构建和 wheel 契约检查共用这个版本。
 - 配置初始化：`python cli.py init`（生成 `config.json` 与 `.env`，均不入库）
 
 常用命令：
@@ -181,34 +182,38 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 
 ## 上下文压缩（摘要式 compaction）
 
-长会话不再直接丢弃最旧的历史：超出 prompt 预算时，先用 LLM 把最旧的整轮摘要成一条紧凑
-记录，保留最近若干轮原文。实现位于 `services/agent/compaction.py`，只使用
-`pydantic_ai_harness.compaction` 的公开导出（`SummarizingCompaction` /
-`SlidingWindowCompaction` / `FallbackCompaction` / `compact_now`），摘要载体是 core 的
-`CompactionPart`，不新增自定义消息类型。
+长会话不再直接丢弃最旧的历史：超出压缩阈值时，用 LLM 把最旧的整轮摘要成一条紧凑记录，
+并按比例保留一段逐字尾部。实现位于 `services/agent/compaction.py`，只使用
+`pydantic_ai_harness.compaction` 的公开导出（`SummarizingCompaction` / `compact_now`），
+摘要载体是 core 的 `CompactionPart`，不新增自定义消息类型。
 
 配置（`config.json` → `agent`）：
 
 ```jsonc
-"max_history_turns": 20,          // 压缩时保留原文的尾部轮数
 "compaction": {
-  "enabled": true,                 // 默认开启；关闭时走旧路径(bound_turns + 裁剪)
-  "notify_in_game": true,          // 开始 / 失败降级时游戏内灰色 tellraw
+  "enabled": true,                 // 默认开启；关闭时历史原样送入模型
+  "notify_in_game": true,          // 开始 / 失败时游戏内灰色 tellraw
   "summary_max_tokens": 1200,      // 摘要正文上限（estimate_text_tokens 口径）
   "timeout_seconds": 30.0,         // 摘要调用超时
-  "provider": null                 // null = 本轮 provider 实例；可填任意已配置实例名
+  "provider": null,                // null = 本轮 provider 实例；可填任意已配置实例名
+  "trigger_tokens": null,          // 绝对 token 阈值；与 trigger_ratio 互斥
+  "trigger_ratio": null,           // 阈值占 context_window 的比例；与 trigger_tokens 互斥
+  "keep_ratio": 0.5                // 压缩后保留的逐字尾部占阈值的比例，必须 < 1
 }
 ```
 
-- **惰性触发**：仅当载入历史（含已有摘要）估算 token 超过
-  `context_window - context_output_reserve_tokens - instructions` 时才压缩；未超预算时
-  零额外 LLM 调用，行为与旧版一致。
-- **保留尾部**：压缩时保留最近 `max_history_turns` 轮原文，更早的整轮进入摘要；若摘要 +
-  尾部仍超预算，继续丢弃尾部最旧的整轮（至少保留最新一轮）。整轮边界、工具调用/结果配对
-  与“不以孤立 `ToolReturnPart` 开头”三条保证不变。
-- **失败降级**：摘要失败 / 超时 / 返回空时降级为确定性裁剪
-  （`trim_history_with_model`），本轮照常运行，不会变成 `LLM_ERROR` / `TIMEOUT`；游戏内
-  提示「会话压缩失败，本轮已回退为普通裁剪」。开始压缩时提示「会话已自动开始压缩」。
+- **阈值**：`threshold = min(配置值, budget)`，配置值是 `trigger_tokens`、
+  `floor(context_window × trigger_ratio)` 或 `budget`（两者都为 `null` 时）。与预算取
+  `min` 是硬约束：只允许提前压缩，不允许越过真实窗口。
+- **惰性触发**：仅当载入历史（含已有摘要）估算 token 超过阈值时才压缩；未超阈值时零额外
+  LLM 调用。
+- **保留尾部**：`keep_tokens = max(1, floor(threshold × keep_ratio) - summary_max_tokens)`，
+  压缩后总量约为 `threshold × keep_ratio`，严格小于阈值，保证下一轮不会立刻再次触发。
+  harness 的 `find_token_cutoff` 保证工具调用/结果配对完整；尾部可以从中途消息开始，
+  不强制对齐用户轮次。
+- **失败处理**：摘要失败 / 超时时本轮在内存内按硬预算（含提醒文本）做一次紧急裁剪，
+  本轮照常运行，不会变成 `LLM_ERROR` / `TIMEOUT`；游戏内提示「会话压缩失败，本轮已回退为
+  紧急裁剪」。策略原样返回（没有可折叠内容）记为 `skipped`，不提示、不审计为失败。
   `#stop` 或断线取消会中断压缩，不写摘要行、不改变历史，按现有取消语义终止本轮。
 - **增量摘要**：已有摘要 + 本次新折叠的轮次生成新摘要；摘要正文超过
   `summary_max_tokens` 时截断，但保留 part 元数据，避免退化为全量摘要。
@@ -234,13 +239,17 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 - **注入位置**：`AgentApplication` 在最终裁剪前组装文本，写入 `AgentDeps.reminder_text`；
   `build_agent` 挂 `SystemReminders(dynamic_reminders=[...])`，文本以 request-scoped part
   出现在本次 model request 尾部，不修改 instructions，也不进入下一轮请求。
+- **一轮一次**：harness 的动态提醒回调对**每个** model request 都会调用（一次工具调用就会
+  产生第二次请求）。本轮提醒属于回合级上下文，`AgentDeps.take_reminder()` 在第一次调用时
+  取走文本并置位，后续请求返回 `None`，因此同一轮里不会重复注入。
 - **volatile / durable**：`volatile` 只本轮可见；`durable` 以结构化条目
   （`key` / `text` / `priority`）写入 `turn` 行的可选 `reminders` 字段，下一轮重新组装。
   渲染后的 `<system_remind>` 文本、`ReminderPart` / `GeneratedReminderPart` 都不进入
   JSONL 的 `messages`；`run_agent` 在返回 `RunOutcome.messages` 前调用
   `strip_reminder_parts()` 兜底。
-- **预算**：提醒文本通过 `trim_history_with_model(reserve_text=...)` 计入裁剪预算，
-  使用与 `token_budget()` 相同的 `estimate_text_tokens` 口径，不引入 tokenizer 依赖。
+- **预算**：提醒文本通过紧急裁剪的 `reserve_text=...` 计入硬预算（压缩阈值口径不含
+  提醒），使用与 `token_budget()` 相同的 `estimate_text_tokens` 口径，不引入 tokenizer
+  依赖。
 - **审计**：每次组装记录 `step.reminder`（`keys` / `chars` / `injected` / `preview`）；
   审计关闭时 no-op。
 - **未实机验证**：`<system_remind>` 在四个真实 provider 协议上的渲染与接受度、真实 MCBE
@@ -267,7 +276,9 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   会先 `cancel_player` 并清理运行时，因此切换对话也会丢弃待注入的错误反馈——提醒不跨对话
   继续。
 - **审计**：由通道产生 `step.reminder`，另记 `step.error_feedback`
-  （`kind` / `code` / `message` / `injected`）说明来源终态；审计关闭时 no-op。
+  （`kind` / `code` / `message` / `injected`）说明来源终态；审计关闭时 no-op。注入的
+  system 消息在轨迹里是独立的 `remind` 行（`<system_remind>`，`visible=False` 的历史残留
+  不画），不会被拼进 `user` 行。
 - **未实机验证**：真实客户端下 `#stop` / 断线后重连的错误提醒表现尚未实机验证，离线测试
   使用 `FunctionModel`。
 ## 回合中途消息（steering / queue）

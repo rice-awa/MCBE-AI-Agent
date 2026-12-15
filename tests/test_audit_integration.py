@@ -11,14 +11,18 @@ from uuid import uuid4
 
 import pytest
 from pydantic_ai.messages import ToolReturnPart
-from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+from pydantic_ai.models.function import (
+    DeltaThinkingPart,
+    DeltaToolCall,
+    FunctionModel,
+)
 
 from config import observability
 from config.settings import Settings
 from services.agent import agent_core
 from services.agent.application import AgentApplication
 from services.agent.contracts import PlayerSnapshotOutcome, SnapshotStatus
-from services.agent.events import RunCompleted
+from services.agent.events import RunCompleted, ToolStatus
 from tools.audit.store import AuditStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -180,6 +184,12 @@ async def _stream_with_tool(messages, info):
     }
 
 
+async def _stream_with_thinking(messages, info):
+    yield {0: DeltaThinkingPart(content="先想")}
+    yield {0: DeltaThinkingPart(content="一想。")}
+    yield "你在 0, 64, 0。"
+
+
 async def _exercise_app(app: AgentApplication, store: AuditStore) -> None:
     await app.start()
     finished = asyncio.Event()
@@ -222,7 +232,7 @@ def test_agent_application_records_running_then_finished(
     monkeypatch.setattr(observability, "_audit_store", store)
     try:
         app = AgentApplication(
-            Settings(),
+            Settings.model_validate({"agent": {"mcp": {"enabled": False}}}),
             _Snapshots(),
             model_factory=lambda config: FunctionModel(
                 stream_function=_stream, model_name="app-model"
@@ -233,20 +243,31 @@ def test_agent_application_records_running_then_finished(
         store.close()
 
 
-async def _exercise_tool_run(app: AgentApplication, store: AuditStore) -> str:
+async def _exercise_tool_run(app: AgentApplication, store: AuditStore, *, steer: bool = False) -> str:
     await app.start()
     finished = asyncio.Event()
 
+    connection_id = uuid4()
+    conversation_id = f"conv-step-{uuid4().hex[:8]}"
+
     async def sink(event) -> None:
+        if steer and isinstance(event, ToolStatus) and event.state == "started":
+            app.submit(
+                connection_id=connection_id,
+                player_name="Alex",
+                conversation_id=conversation_id,
+                text="只说坐标",
+                sink=sink,
+            )
         if isinstance(event, RunCompleted):
             finished.set()
 
     try:
         result = app.submit(
-            connection_id=uuid4(),
+            connection_id=connection_id,
             player_name="Alex",
             # 每次用新会话：历史里已有工具结果时，模型不会再调用工具。
-            conversation_id=f"conv-step-{uuid4().hex[:8]}",
+            conversation_id=conversation_id,
             text="我在哪",
             sink=sink,
         )
@@ -266,13 +287,13 @@ def test_agent_application_writes_step_events_during_run(
     monkeypatch.setattr(observability, "_audit_store", store)
     try:
         app = AgentApplication(
-            Settings(),
+            Settings.model_validate({"agent": {"mcp": {"enabled": False}}}),
             _Snapshots(),
             model_factory=lambda config: FunctionModel(
                 stream_function=_stream_with_tool, model_name="app-model"
             ),
         )
-        request_id = asyncio.run(_exercise_tool_run(app, store))
+        request_id = asyncio.run(_exercise_tool_run(app, store, steer=True))
 
         events = store.get_events(request_id)
         types = [event["type"] for event in events]
@@ -280,6 +301,11 @@ def test_agent_application_writes_step_events_during_run(
         assert "step.tool_started" in types
         assert "step.tool_finished" in types
         assert "step.text" in types
+        prompts = [
+            e["payload"]["text"] for e in events
+            if e["type"] == "step.steered" and e["payload"].get("text")
+        ]
+        assert prompts == ["只说坐标"]
         # 事件按产生顺序排列，工具开始早于工具结束。
         assert types.index("step.tool_started") < types.index("step.tool_finished")
 
@@ -303,6 +329,42 @@ def test_agent_application_writes_step_events_during_run(
         store.close()
 
 
+def test_agent_application_records_think_block_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """思考 part 的 started / finished 事件带真实块时钟。"""
+
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    monkeypatch.setattr(observability, "_audit_store", store)
+    try:
+        app = AgentApplication(
+            Settings.model_validate({"agent": {"mcp": {"enabled": False}}}),
+            _Snapshots(),
+            model_factory=lambda config: FunctionModel(
+                stream_function=_stream_with_thinking, model_name="app-model"
+            ),
+        )
+        request_id = asyncio.run(_exercise_tool_run(app, store))
+
+        events = store.get_events(request_id)
+        types = [event["type"] for event in events]
+        assert "step.think_started" in types
+        assert "step.think_finished" in types
+        assert types.index("step.think_started") < types.index("step.think_finished")
+
+        started = next(e for e in events if e["type"] == "step.think_started")
+        assert started["payload"]["index"] == 0
+        assert started["payload"]["t0"] > 0
+
+        finished = next(e for e in events if e["type"] == "step.think_finished")
+        assert finished["payload"]["index"] == 0
+        assert finished["payload"]["t1"] >= finished["payload"]["t0"]
+        assert finished["payload"]["duration_ms"] >= 0
+        assert "interrupted" not in finished["payload"]
+    finally:
+        store.close()
+
+
 def test_agent_application_writes_no_step_events_without_audit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -310,7 +372,7 @@ def test_agent_application_writes_no_step_events_without_audit(
 
     monkeypatch.setattr(observability, "_audit_store", None)
     app = AgentApplication(
-        Settings(),
+        Settings.model_validate({"agent": {"mcp": {"enabled": False}}}),
         _Snapshots(),
         model_factory=lambda config: FunctionModel(
             stream_function=_stream_with_tool, model_name="app-model"
@@ -366,7 +428,7 @@ def test_audit_callback_failures_never_break_the_run(
     monkeypatch.setattr(observability, "_audit_store", store)
     try:
         app = AgentApplication(
-            Settings(),
+            Settings.model_validate({"agent": {"mcp": {"enabled": False}}}),
             _Snapshots(),
             model_factory=lambda config: FunctionModel(
                 stream_function=_stream_with_tool, model_name="app-model"
@@ -377,5 +439,55 @@ def test_audit_callback_failures_never_break_the_run(
         )
         request_id = asyncio.run(_exercise_tool_run(app, store))
         assert store.get_request(request_id)["status"] == "ok"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("status", ["ok", "unknown", "failed", "denied"])
+async def test_command_receipt_and_stage_timings(tmp_path, monkeypatch, status):
+    from services.agent.contracts import CommandOutcome, CommandStatus
+
+    class Snapshots(_Snapshots):
+        async def world_identity(self, connection_id):
+            return "world-1"
+
+    class World:
+        async def run_command(self, connection_id, player_name, *, command, executor):
+            assert player_name == "Alex"
+            assert status != "denied"
+            await asyncio.sleep(0.012)
+            return CommandOutcome(CommandStatus(status), executor, command)
+
+    async def stream(messages, info):
+        if any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
+            yield "收到。"
+            return
+        yield {0: DeltaToolCall(name="run_command", json_args='{"command":"list"}',
+                                tool_call_id="cmd")}
+
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    monkeypatch.setattr(observability, "_audit_store", store)
+    settings = Settings.model_validate({
+        "agent": {"mcp": {"enabled": False}, "command_denylist": ["list"] if status == "denied" else []},
+        "storage": {"conversations_dir": str(tmp_path / "history")},
+    })
+    app = AgentApplication(settings, Snapshots(), world=World(),
+                           model_factory=lambda config: FunctionModel(stream_function=stream))
+    try:
+        request = await _exercise_tool_run(app, store)
+        events = {e["type"]: e["payload"] for e in store.get_events(request)}
+        assert events["step.tool_started"]["channel"] == "server"
+        step = events["step.tool_finished"]
+        assert step["result"]["status"] == status
+        assert step["outcome"] == ("success" if status == "ok" else "failed")
+        assert step["business_status"] == status
+        assert step["call_outcome"] == "success"
+        stages = step["timings_ms"]
+        assert {"lock_wait", "intent", "receipt"} <= stages.keys()
+        assert sum(stages.values()) == pytest.approx(step["duration_ms"], abs=0.1)
+        if status == "denied":
+            assert "gateway" not in stages
+        else:
+            assert stages["gateway"] >= 10
     finally:
         store.close()

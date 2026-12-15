@@ -42,7 +42,7 @@ class LastOutcome:
         """把失败终态映射成缓存条目；``TIMEOUT`` / ``CANCELLED`` 有独立 kind。"""
 
         normalized = (code or "").strip().upper()
-        if normalized == "TIMEOUT":
+        if normalized in {"TIMEOUT", "IDLE_TIMEOUT", "REQUEST_TIMEOUT"}:
             kind: OutcomeKind = "timeout"
         elif normalized == "CANCELLED":
             kind = "cancelled"
@@ -67,7 +67,7 @@ def render_outcome(outcome: LastOutcome) -> str | None:
     if outcome.kind == "cancelled":
         return "上一轮对话被中断(#stop/CANCELLED)，未完成。"
     if outcome.kind == "timeout":
-        return "上一轮对话因超时(TIMEOUT)中断。"
+        return f"上一轮对话因超时({outcome.code or 'TIMEOUT'})中断。"
 
     code = outcome.code or "LLM_ERROR"
     message = (outcome.message or "").strip().rstrip("。") or "模型调用失败"

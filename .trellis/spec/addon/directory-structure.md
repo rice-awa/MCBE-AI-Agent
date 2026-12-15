@@ -10,7 +10,8 @@ MCBE-AI-Agent-addon/
 │   ├── bridge/
 │   │   ├── sdk.ts               # 唯一 SDK 导出入口（同 tag 相对引用）
 │   │   ├── hostClient.ts        # host.* 请求、host.events 单一订阅与错误归一化
-│   │   └── hostSync.ts          # host.events → DDUI 状态与持久化历史
+│   │   ├── hostSync.ts          # host.events → DDUI 状态与持久化历史
+│   │   └── capabilities/eval/   # 管理员动态 JS：注册、执行、订阅、定时器、guards
 │   └── ui/
 │       ├── entry.ts             # UI 注册与玩家生命周期
 │       ├── state.ts             # AgentUiStateV2 与默认值
@@ -35,8 +36,10 @@ MCBE-AI-Agent-addon/
   不要在 panel 中直接持有 SDK client。
 - `host.events` 的事件投影放 `scripts/bridge/hostSync.ts`；只维护一条连接级订阅，
   不要每个 panel 自己 `stream("host.events")`。
-- 新的能力只通过 `registerCapability` 注册；写世界/背包能力当前必须显式拒绝，不要因为
-  "以后可能用到"而悄悄放开。
+- 新的能力只通过 `registerCapability` 注册；写入世界或高权限能力必须先设计审批、超时与
+  失败语义，不要因为"以后可能用到"而悄悄放开。
+- `scripts/bridge/capabilities/eval/` 是默认关闭的管理员动态 JS 能力；准入规则
+  `guards.rules.json` 与 Host 共用，不要在别处复制一份 guards 逻辑。
 - 协议相关字符串、编解码、分片和协商一律来自 `mcbe-ws-sdk`；产品代码不复制。
 - UI panel 通过 `ui/state.ts`、`ui/history.ts`、`ui/stats.ts` 和 `ui/storage.ts`
   访问状态；不要让 panel 直接解析 DynamicProperty JSON。

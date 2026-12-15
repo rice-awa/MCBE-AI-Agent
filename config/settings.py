@@ -50,7 +50,14 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
 PROTOCOLS = (
     "openai-chat-completions",
@@ -152,6 +159,46 @@ def _resolve_env_refs(value: Any, env: dict[str, str], path: str = "") -> Any:
     return _ENV_REF_PATTERN.sub(replace, value)
 
 
+def _provider_api_key_var(value: Any) -> str | None:
+    """``api_key`` 整串就是一个 ``${VAR}`` 时返回变量名。"""
+
+    if not isinstance(value, str):
+        return None
+    match = _ENV_REF_PATTERN.fullmatch(value.strip())
+    return match.group(1) if match is not None else None
+
+
+def _drop_blank_provider_keys(
+    raw: dict[str, Any], env: dict[str, str]
+) -> dict[str, str | None]:
+    """把解析不出值的 provider ``api_key`` 降级为 ``None``，返回实例 → 变量名。
+
+    只有 ``providers.<name>.api_key`` 才放宽：整串是 ``${VAR}`` 且变量缺失或为空，
+    或配置里直接写成空字符串时，只让该实例暂不可用并给出警告，不阻塞启动。返回值是
+    实例名 → 需要填写的环境变量名，配置本身为空时为 ``None``。其他位置的 ``${VAR}``
+    （``auth`` 的密钥与密码等）仍由 ``_resolve_env_refs`` 严格解析，缺失必须失败。
+    """
+
+    providers = raw.get("providers")
+    if not isinstance(providers, dict):
+        return {}
+    missing: dict[str, str | None] = {}
+    for name, instance in providers.items():
+        if name == "default" or not isinstance(instance, dict):
+            continue
+        value = instance.get("api_key")
+        if isinstance(value, str) and not value.strip():
+            instance["api_key"] = None
+            missing[str(name)] = None
+            continue
+        env_name = _provider_api_key_var(value)
+        if env_name is None or env.get(env_name):
+            continue
+        instance["api_key"] = None
+        missing[str(name)] = env_name
+    return missing
+
+
 # ---------------------------------------------------------------------------
 # Provider 配置
 # ---------------------------------------------------------------------------
@@ -167,7 +214,7 @@ class ProviderConfig(BaseModel):
     # Never include credentials in ``repr`` / debug dumps.
     api_key: str | None = Field(default=None, repr=False)
     base_url: str | None = None
-    timeout: float = Field(default=60.0, gt=0)
+    timeout: float | None = Field(default=None, gt=0)
     context_window: int = Field(default=128_000, gt=0)
     vendor: ProviderVendor | None = None
 
@@ -212,6 +259,8 @@ class ProvidersConfig(BaseModel):
 
     default: str = "main"
     instances: dict[str, ProviderConfig] = Field(default_factory=dict)
+    # 由 ``load_settings`` 注入：实例名 → 缺失（或为空）的 API Key 环境变量名。
+    _missing_api_keys: dict[str, str | None] = PrivateAttr(default_factory=dict)
 
     @model_validator(mode="before")
     @classmethod
@@ -247,6 +296,16 @@ class ProvidersConfig(BaseModel):
 
     def names(self) -> list[str]:
         return list(self.instances)
+
+    def record_missing_api_keys(self, missing: dict[str, str | None]) -> None:
+        """加载期记录：实例名 → 解析不到值的环境变量名（配置为空时为 ``None``）。"""
+
+        self._missing_api_keys = dict(missing)
+
+    def missing_api_keys(self) -> dict[str, str | None]:
+        """缺少 API Key 的实例 → 需要填写的环境变量名；可用于启动警告。"""
+
+        return dict(self._missing_api_keys)
 
 
 def _default_providers() -> ProvidersConfig:
@@ -285,6 +344,11 @@ class CompactionConfig(BaseModel):
 
     ``provider`` 为 ``None`` 时使用本轮解析出的 provider 实例；否则必须是已配置的
     实例名（由 ``AgentApplication.__init__`` 在监听前校验）。
+
+    触发阈值二选一：``trigger_tokens``（绝对 token）或 ``trigger_ratio``（占模型窗口
+    的比例）；两者都为 ``null`` 时使用 ``token_budget(...)`` 算出的真实预算。阈值会与
+    真实预算取 ``min``，只允许提前压缩，不允许越过窗口。``keep_ratio`` 决定压缩后保留
+    的逐字尾部占阈值的比例，必须小于 1 才能留出回差。
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -294,6 +358,17 @@ class CompactionConfig(BaseModel):
     summary_max_tokens: int = Field(default=1200, ge=100)
     timeout_seconds: float = Field(default=30.0, gt=0)
     provider: str | None = None
+    trigger_tokens: int | None = Field(default=None, ge=1)
+    trigger_ratio: float | None = Field(default=None, gt=0, le=1)
+    keep_ratio: float = Field(default=0.6, gt=0, lt=1)
+
+    @model_validator(mode="after")
+    def _exclusive_trigger(self) -> CompactionConfig:
+        if self.trigger_tokens is None and "trigger_ratio" not in self.model_fields_set:
+            self.trigger_ratio = 0.75
+        if self.trigger_tokens is not None and self.trigger_ratio is not None:
+            raise ValueError("trigger_tokens 与 trigger_ratio 互斥，只能配置一个")
+        return self
 
     @field_validator("enabled", "notify_in_game", mode="before")
     @classmethod
@@ -332,6 +407,330 @@ class MidTurnConfig(BaseModel):
         return value
 
 
+class DynamicJsConfig(BaseModel):
+    """管理员动态 JS 执行器（``script_eval``）的开关与上限。
+
+    这里只在 ``enabled=true`` 时校验路径；``V2DynamicCodeGateway`` 在网关构造时
+    无条件读取 ``guards_file`` 并检查 ``audit_file`` 父目录，因为两者是部署资产
+    而不是运行时功能开关。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    max_code_bytes: int = Field(default=16384, ge=1, le=16384)
+    timeout_ms: int = Field(default=3000, ge=100, le=3000)
+    max_subscriptions: int = Field(default=32, ge=1, le=256)
+    guards_file: Path = Path(
+        "MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/guards.rules.json"
+    )
+    audit_file: Path = Path("data/dynamic_js_audit.jsonl")
+    notify_risk: bool = True
+    allow_commands: bool = True
+
+    @field_validator("enabled", "notify_risk", "allow_commands", mode="before")
+    @classmethod
+    def _strict_bool(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("must be a boolean")
+        return value
+
+    @field_validator("guards_file", "audit_file", mode="before")
+    @classmethod
+    def _path_not_blank(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("path must not be blank")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_runtime_paths(self) -> DynamicJsConfig:
+        if not self.enabled:
+            return self
+        path = self.guards_file
+        if not path.is_file():
+            raise ValueError(
+                f"agent.dynamic_js.guards_file does not exist or is not a file: {path}"
+            )
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"agent.dynamic_js.guards_file is not valid JSON: {path}: {exc}"
+            ) from exc
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"agent.dynamic_js.guards_file root must be an object: {path}"
+            )
+        for key in ("banned_keywords", "banned_identifiers"):
+            value = raw.get(key)
+            if not isinstance(value, list) or not all(
+                isinstance(item, str) and item.strip() for item in value
+            ):
+                raise ValueError(
+                    "agent.dynamic_js.guards_file field "
+                    f"{key!r} must be a list of non-empty strings: {path}"
+                )
+        if not self.audit_file.parent.exists():
+            raise ValueError(
+                "agent.dynamic_js.audit_file parent directory does not exist: "
+                f"{self.audit_file.parent}"
+            )
+        return self
+
+
+class McpServerConfig(BaseModel):
+    """一个 MCP server：HTTP（streamable）或 stdio。
+
+    两种 transport 的字段互斥：``http`` 必须有 ``url``，不得带 ``command`` /
+    ``args`` / ``env`` / ``cwd``；``stdio`` 必须有 ``command``，不得带 ``url``。
+    缺字段或混用字段在启动边界失败，避免配置看起来生效但实际没连上。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    transport: Literal["http", "stdio"] = "http"
+    enabled: bool = True
+    url: str | None = None
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+    cwd: str | None = None
+    timeout_seconds: float = Field(default=10.0, gt=0)
+
+    @field_validator("name", "command", "url", "cwd", mode="before")
+    @classmethod
+    def _normalize_text(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("must be a string")
+        return value.strip()
+
+    @field_validator("name", "command", "url", "cwd")
+    @classmethod
+    def _non_blank_text(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _strict_bool(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("must be a boolean")
+        return value
+
+    @field_validator("env")
+    @classmethod
+    def _env_values_are_strings(cls, value: dict[str, str]) -> dict[str, str]:
+        for key, item in value.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("env keys must be non-empty strings")
+            if not isinstance(item, str):
+                raise ValueError("env values must be strings")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_transport_fields(self) -> McpServerConfig:
+        if self.name is None or not self.name.strip():
+            raise ValueError("agent.mcp.servers[].name must not be blank")
+        if self.transport == "http":
+            if self.url is None:
+                raise ValueError(
+                    "agent.mcp server with transport='http' requires 'url'"
+                )
+            if not self.url.startswith(("http://", "https://")):
+                raise ValueError(
+                    "agent.mcp server 'url' must start with http:// or https://"
+                )
+            if self.command is not None or self.args or self.env or self.cwd:
+                raise ValueError(
+                    "agent.mcp server with transport='http' must not set "
+                    "command/args/env/cwd"
+                )
+        else:
+            if self.command is None:
+                raise ValueError(
+                    "agent.mcp server with transport='stdio' requires 'command'"
+                )
+            if self.url is not None:
+                raise ValueError(
+                    "agent.mcp server with transport='stdio' must not set 'url'"
+                )
+        return self
+
+
+def _default_mcp_servers() -> list[McpServerConfig]:
+    """内置只读 SAPI 文档 MCP；关闭 ``agent.mcp.enabled`` 时零网络请求。"""
+
+    return [
+        McpServerConfig(
+            name="sapi_docs",
+            transport="http",
+            enabled=True,
+            url="https://sapi.dogelake.cn/mcp",
+            timeout_seconds=10.0,
+        )
+    ]
+
+
+class McpConfig(BaseModel):
+    """MCP 接入配置（只读查询；不提供写入能力）。
+
+    ``enabled`` 为 ``false`` 时不构造 client、不发起连接、不显示任何 MCP 工具。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    servers: list[McpServerConfig] = Field(default_factory=_default_mcp_servers)
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _strict_bool(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("must be a boolean")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_unique_names(self) -> McpConfig:
+        names = [server.name for server in self.servers]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ValueError(
+                "agent.mcp.servers names must be unique: " + ", ".join(duplicates)
+            )
+        return self
+
+
+_SAFE_PATH_SEGMENT = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _non_blank(value: str) -> str:
+    value = value.strip()
+    if not value:
+        raise ValueError("must not be blank")
+    return value
+
+
+class ExportConfig(BaseModel):
+    """工作区导出（独立 addon）的开关、模板与上限。
+
+    关闭时工具强制禁用、不构造 exporter、不建产物目录、也不校验模板。
+    开启后 ``template_dir`` 必须是含 ``runtime/`` 与 ``dev/`` 的目录（部署资产，
+    与 ``guards_file`` 同口径），否则启动失败。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    template_dir: Path = Path("config/templates/addon")
+    output_dir: Path = Path("data/exports")
+    server_id: str = "default"
+    entry: str = "src/main.ts"
+    esbuild_path: str = "esbuild"
+    compile_timeout_seconds: float = Field(default=60.0, gt=0)
+    max_export_bytes: int = Field(default=8_388_608, ge=1)
+    keep_exports: int = Field(default=5, ge=1)
+    include_pack_icon: bool = True
+    script_eval: bool = False
+    pack_name_prefix: str = "mcbe-ai-export"
+
+    @field_validator("enabled", "include_pack_icon", "script_eval", mode="before")
+    @classmethod
+    def _strict_bool(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("must be a boolean")
+        return value
+
+    @field_validator("template_dir", "output_dir", mode="before")
+    @classmethod
+    def _path_not_blank(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("path must not be blank")
+        return value
+
+    @field_validator("entry", "esbuild_path", mode="before")
+    @classmethod
+    def _text_not_blank(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            raise ValueError("must be a string")
+        return _non_blank(value)
+
+    @field_validator("server_id", "pack_name_prefix")
+    @classmethod
+    def _safe_segment(cls, value: str) -> str:
+        value = _non_blank(value)
+        if not _SAFE_PATH_SEGMENT.fullmatch(value):
+            raise ValueError(
+                "must contain only letters, digits, dots, dashes or underscores"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_templates(self) -> ExportConfig:
+        if not self.enabled:
+            return self
+        root = self.template_dir
+        if not root.is_dir():
+            raise ValueError(
+                f"agent.workspace.export.template_dir is not a directory: {root}"
+            )
+        for mode_dir in ("runtime", "dev"):
+            if not (root / mode_dir).is_dir():
+                raise ValueError(
+                    "agent.workspace.export.template_dir is missing "
+                    f"{mode_dir}/: {root}"
+                )
+        return self
+
+
+class WorkspaceConfig(BaseModel):
+    """世界级工作区（文件工具与世界级写锁）的开关与上限。
+
+    关闭时整个功能不构造：不建目录、不注册文件工具、也不挂载 workspace。
+    文件读取上限透传给 Harness ``FileSystem``；路径合法性与目录创建在
+    ``AgentApplication.start()`` 处理。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    root_dir: Path = Path("data/workspaces")
+    lock_lease_seconds: float = Field(default=300.0, gt=0)
+    max_read_lines: int = Field(default=2000, ge=1)
+    max_read_chars: int = Field(default=50_000, ge=1)
+    max_list_results: int = Field(default=1000, ge=1)
+    max_search_results: int = Field(default=1000, ge=1)
+    export: ExportConfig = Field(default_factory=ExportConfig)
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _strict_bool(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("must be a boolean")
+        return value
+
+    @field_validator("root_dir", mode="before")
+    @classmethod
+    def _path_not_blank(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("root_dir must not be blank")
+        return value
+
+    @model_validator(mode="after")
+    def _export_requires_workspace(self) -> WorkspaceConfig:
+        # 导出的输入就是工作区根目录；没有工作区时开启导出只会得到一个永远失败
+        # 的开关，所以在启动边界直接拒绝。
+        if self.export.enabled and not self.enabled:
+            raise ValueError(
+                "agent.workspace.export.enabled=true requires "
+                "agent.workspace.enabled=true"
+            )
+        return self
+
+
 class AgentConfig(BaseModel):
     """Agent 的运行配置。"""
 
@@ -343,21 +742,24 @@ class AgentConfig(BaseModel):
     show_thinking: bool = False
     # 模型请求开关：向 provider 请求思考摘要/原文；None 表示不写入该字段。
     thinking_summary: bool | None = None
-    max_history_turns: int = Field(default=20, ge=1)
-    context_output_reserve_tokens: int = Field(default=1024, ge=0)
+    context_output_reserve_tokens: int = Field(default=16_384, ge=0)
     # 每轮注入的 <system_remind> 文本预算（token，与裁剪同一估算口径）。
-    reminder_max_tokens: int = Field(default=400, ge=1)
+    reminder_max_tokens: int = Field(default=1500, ge=1)
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
     mid_turn: MidTurnConfig = Field(default_factory=MidTurnConfig)
-    request_limit: int = Field(default=8, ge=1)
-    tool_calls_limit: int = Field(default=4, ge=1)
-    run_timeout: float = Field(default=180.0, gt=0)
-    request_timeout: float = Field(default=90.0, gt=0)
-    agent_retries: int = Field(default=3, ge=0)
+    request_limit: int = Field(default=300, ge=1)
+    tool_calls_limit: int = Field(default=1000, ge=1)
+    run_timeout: float | None = Field(default=3600.0, gt=0)
+    request_timeout: float = Field(default=300.0, gt=0)
+    idle_timeout: float = Field(default=300.0, gt=0)
+    agent_retries: int = Field(default=5, ge=0)
     max_pending_per_player: int = Field(default=4, ge=1)
     wiki_base_url: str = "https://mcwiki.rice-awa.top"
     wiki_timeout_seconds: float = Field(default=10.0, gt=0)
     wiki_max_chars: int = Field(default=8000, ge=500)
+    mcp: McpConfig = Field(default_factory=McpConfig)
+    dynamic_js: DynamicJsConfig = Field(default_factory=DynamicJsConfig)
+    workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
     command_denylist: list[str] = Field(
         default_factory=lambda: list(DEFAULT_COMMAND_DENYLIST)
     )
@@ -365,6 +767,10 @@ class AgentConfig(BaseModel):
     # disabled_tools 被忽略。工具名是否存在于注册表由工具管理器在启动边界判断。
     enabled_tools: list[str] | None = None
     disabled_tools: list[str] = Field(default_factory=list)
+
+    def output_reserve_for(self, context_window: int) -> int:
+        """小窗口至少留出四分之三给输入。"""
+        return min(self.context_output_reserve_tokens, context_window // 4)
 
     @field_validator("wiki_base_url")
     @classmethod
@@ -433,7 +839,6 @@ class AgentConfig(BaseModel):
         if value is not None and not isinstance(value, bool):
             raise ValueError("thinking_summary must be a boolean or null")
         return value
-
 
 class FlowControlConfig(BaseModel):
     """出站分片配置（SDK 负责实际分片）。"""
@@ -640,6 +1045,7 @@ class LoggingFilesConfig(BaseModel):
 
     app: str = "app.log"
     websocket_raw: str = "websocket.log"
+    websocket_diagnostics: str = "websocket-diagnostics.log"
     llm_raw: str = "llm.log"
 
 
@@ -649,6 +1055,7 @@ class LoggingConfig(BaseModel):
     level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     enable_file_logging: bool = True
     enable_ws_raw_log: bool = False
+    enable_ws_diagnostics: bool = False
     enable_llm_raw_log: bool = False
     log_dir: Path = Path("logs")
     files: LoggingFilesConfig = Field(default_factory=LoggingFilesConfig)
@@ -709,7 +1116,9 @@ class LogfireConfig(BaseModel):
 class AuthConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    jwt_secret: str = Field(default="change-me-in-production", repr=False)
+    jwt_secret: str = Field(
+        default="change-me-to-a-random-32-byte-secret", repr=False
+    )
     jwt_expiration: int = 1800
     jwt_algorithm: str = "HS256"
     default_password: str = Field(default="123456", repr=False)
@@ -815,6 +1224,9 @@ class Settings(BaseModel):
     def provider(self, name: str | None = None) -> ProviderConfig:
         return self.providers.get(name)
 
+    def request_timeout_for(self, name: str | None = None) -> float:
+        return self.provider(name).timeout or self.agent.request_timeout
+
     def provider_label(self, name: str | None = None) -> tuple[str, str]:
         key = name or self.providers.default
         return key, self.providers.get(key).model
@@ -826,7 +1238,12 @@ class Settings(BaseModel):
 
 
 def load_settings(path: Path = CONFIG_FILE) -> Settings:
-    """读取并校验 ``config.json``；``${VAR}`` 从 ``.env`` / 环境变量解析。"""
+    """读取并校验 ``config.json``；``${VAR}`` 从 ``.env`` / 环境变量解析。
+
+    provider 的 ``api_key`` 引用到空值（缺失或空字符串）时不阻塞启动：该实例的
+    ``api_key`` 为 ``None``，并通过 ``providers.missing_api_keys()`` 暴露，供 CLI
+    警告与 ``test-provider`` 提示。其他位置的 ``${VAR}`` 仍然严格解析。
+    """
 
     if not path.exists():
         raise FileNotFoundError(
@@ -836,21 +1253,25 @@ def load_settings(path: Path = CONFIG_FILE) -> Settings:
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("config.json root must be an object")
+    env = _secret_environment()
+    missing_keys = _drop_blank_provider_keys(raw, env)
     try:
-        resolved = _resolve_env_refs(raw, _secret_environment())
-        return Settings.model_validate(resolved)
+        resolved = _resolve_env_refs(raw, env)
+        settings = Settings.model_validate(resolved)
     except Exception as exc:
         raise ValueError(
-            "config.json is invalid. The new provider shape is:\n"
-            '  "providers": {"default": "main", "main": {"protocol": '
-            '"openai-chat-completions", "model": "...", "api_key": "${OPENAI_API_KEY}", '
-            '"base_url": null, "timeout": 60, "context_window": 128000}}\n'
-            "In-game commands now use the hierarchical "
-            '"minecraft.command_tree" (nodes with "aliases" / "type" / '
-            '"children") plus "minecraft.chat_mentions"; the flat '
-            '"minecraft.commands" form is no longer accepted.\n'
-            f"Underlying error: {exc}"
+            "config.json is invalid:\n"
+            f"  {exc}\n"
+            "提示：\"providers\" 每个实例都要显式声明 \"protocol\"，例如\n"
+            '  "main": {"protocol": "openai-chat-completions", "model": "...", '
+            '"api_key": "${OPENAI_API_KEY}", "base_url": null, "timeout": 60, '
+            '"context_window": 128000}\n'
+            "游戏内命令使用层级 \"minecraft.command_tree\"（节点含 "
+            "\"aliases\" / \"type\" / \"children\"）加 \"minecraft.chat_mentions\"，"
+            "旧的扁平 \"minecraft.commands\" 不再接受。"
         ) from exc
+    settings.providers.record_missing_api_keys(missing_keys)
+    return settings
 
 
 @lru_cache

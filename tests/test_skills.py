@@ -1,0 +1,311 @@
+"""动态 JS Skill：解析、frontmatter、正文与共享 guards 示例校验。"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+from services.agent.contracts import SnapshotBinding
+from services.agent.dynamic_js.guards import check_code, load_guard_rules
+from services.agent.skills import (
+    REPO_ROOT,
+    SkillConfigurationError,
+    available_model_skills,
+    build_skills,
+    load_skill_catalog,
+    model_skills,
+    skill_catalog_text,
+)
+from services.agent.tools import AgentDeps, read_skill
+from services.agent.tools.dynamic_js import (
+    execute_js,
+    list_js_deployments,
+    list_js_subscriptions,
+    put_js_deployment,
+    subscribe_js,
+)
+from services.agent.wiki import UnavailableWikiGateway
+
+SKILL_FILE = REPO_ROOT / "skills/dynamic-js/SKILL.md"
+RULES_FILE = (
+    REPO_ROOT
+    / "MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/guards.rules.json"
+)
+
+
+def _examples() -> list[str]:
+    text = SKILL_FILE.read_text(encoding="utf-8")
+    return re.findall(r"```js\n(.*?)```", text, re.S)
+
+
+def test_skill_file_has_frontmatter_and_name() -> None:
+    text = SKILL_FILE.read_text(encoding="utf-8")
+
+    assert text.startswith("---\n")
+    assert "name: dynamic-js" in text.split("---", 2)[1]
+    assert "description:" in text.split("---", 2)[1]
+
+
+@pytest.mark.asyncio
+async def test_skills_catalog_lists_dynamic_js() -> None:
+    catalog = await load_skill_catalog(build_skills())
+
+    names = [skill.name for skill in catalog.skills]
+    assert names == ["addon-export", "dynamic-js", "script-workspace"]
+    for skill in catalog.skills:
+        assert skill.description
+        assert skill.when_to_use
+        assert skill.model_invocable is True
+        assert skill.path.endswith(f"skills/{skill.name}/SKILL.md")
+        assert skill.body.startswith(f"# {skill.name}")
+
+
+@pytest.mark.asyncio
+async def test_skill_body_covers_constraints() -> None:
+    catalog = await load_skill_catalog(build_skills())
+    body = next(skill.body for skill in catalog.skills if skill.name == "dynamic-js")
+
+    for required in (
+        "execute_js",
+        "subscribe_js",
+        "ctx.repeat",
+        "ctx.after",
+        "GUARD_REJECTED",
+        "UNKNOWN",
+        "playerLeave",
+        "sapi-docs",
+        "只查会改变实现的 API 疑点",
+        "结合最新指令和重复执行的风险选择下一步",
+        "没有 `player`、`dimension` 快捷变量或 `ctx.cmd`",
+        "持久部署不会自动过滤玩家",
+        "延时后执行不能证明",
+        "先征求玩家同意",
+    ):
+        assert required in body
+
+
+def test_dynamic_js_tool_descriptions_match_skill_contract() -> None:
+    execute_doc = execute_js.__doc__ or ""
+    subscribe_doc = subscribe_js.__doc__ or ""
+    list_doc = list_js_subscriptions.__doc__ or ""
+
+    assert "与当前版本匹配的可靠示例" in execute_doc
+    assert "可直接复用" in execute_doc
+    assert "不确定且会改变实现" in execute_doc
+    assert "能识别为当前玩家的事件" in subscribe_doc
+    assert "持久部署不会自动过滤玩家" in (put_js_deployment.__doc__ or "")
+    assert "自行过滤目标触发玩家" in subscribe_doc
+    assert "本轮结束自动清理" in subscribe_doc
+    assert "put_js_deployment" in subscribe_doc
+    assert "ready 仅表示已注册" in (put_js_deployment.__doc__ or "")
+    assert "list_js_deployments" in list_doc
+    assert "缺失的计数表示未知" in (list_js_deployments.__doc__ or "")
+    assert "hits`` 表示事件派发次数" in list_doc
+    assert "不代表回调成功或业务效果已发生" in list_doc
+
+
+def test_skill_has_at_least_four_examples() -> None:
+    assert len(_examples()) >= 4
+
+
+def test_item_use_example_does_not_claim_to_detect_holding() -> None:
+    text = SKILL_FILE.read_text(encoding="utf-8")
+    example = text.split("### 7. 订阅提问玩家的物品使用事件", 1)[1].split(
+        "### 8.", 1
+    )[0]
+
+    assert 'source.name !== "OWNER_NAME"' in example
+    assert "put_js_deployment" in example
+    assert "world.afterEvents.itemUse" in example
+    assert "__ev.beforeItemStack" in example
+    assert "不能把右键任意方块当作等价替代" in example
+    assert "延时后执行不能证明" in example
+    assert "ctx.after(20" not in example
+
+
+@pytest.mark.parametrize("code", _examples())
+def test_every_skill_example_passes_shared_guards(code: str) -> None:
+    rules = load_guard_rules(RULES_FILE)
+
+    violation = check_code(code, rules)
+
+    assert violation is None, violation.detail if violation else ""
+
+
+def test_build_skills_rejects_missing_directory(tmp_path: Path) -> None:
+    with pytest.raises(SkillConfigurationError, match="skills directory not found"):
+        build_skills(root=tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_invalid_skill_frontmatter_is_a_deployment_error(
+    tmp_path: Path,
+) -> None:
+    skill_dir = tmp_path / "skills" / "broken"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: broken\n---\nbody without description\n", encoding="utf-8"
+    )
+
+    skills = build_skills(root=tmp_path)
+    with pytest.raises(SkillConfigurationError, match="invalid Agent Skill.*broken"):
+        await load_skill_catalog(skills)
+
+
+@pytest.mark.asyncio
+async def test_empty_skill_directory_is_a_deployment_error(tmp_path: Path) -> None:
+    (tmp_path / "skills").mkdir()
+
+    skills = build_skills(root=tmp_path)
+    with pytest.raises(SkillConfigurationError, match="no Agent Skill"):
+        await load_skill_catalog(skills)
+
+
+# ---------------------------------------------------------------------------
+# 目录文本与 read_skill
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_catalog_text_lists_names_and_descriptions_only() -> None:
+    catalog = await load_skill_catalog(build_skills())
+
+    tools = {
+        "execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions"
+    }
+    text = skill_catalog_text(catalog, available_tools=tools, is_admin=True)
+
+    assert "read_skill" in text
+    assert "- dynamic-js：" in text
+    assert next(skill.description for skill in catalog.skills if skill.name == "dynamic-js") in text
+    # 目录只给摘要，正文不进入系统提示。
+    assert "ctx.repeat(n, fn)" not in text
+    assert "script-workspace" not in text
+    assert "addon-export" not in text
+
+
+@pytest.mark.asyncio
+async def test_catalog_text_hides_all_skills_without_runtime_capabilities() -> None:
+    catalog = await load_skill_catalog(build_skills())
+
+    assert skill_catalog_text(catalog) == ""
+    assert skill_catalog_text(catalog, available_tools=set(), is_admin=True) == ""
+    assert skill_catalog_text(
+        catalog,
+        available_tools={"execute_js", "subscribe_js", "unsubscribe_js"},
+        is_admin=True,
+    ) == ""
+
+
+@pytest.mark.asyncio
+async def test_model_skills_returns_rendered_body() -> None:
+    catalog = await load_skill_catalog(build_skills())
+
+    bodies = model_skills(catalog)
+
+    assert set(bodies) == {"addon-export", "dynamic-js", "script-workspace"}
+    assert "ctx.repeat(n, fn)" in bodies["dynamic-js"]
+
+
+@pytest.mark.asyncio
+async def test_skill_selection_follows_admin_and_current_tool_set() -> None:
+    catalog = await load_skill_catalog(build_skills())
+    dynamic_tools = {
+        "execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions"
+    }
+    workspace_tools = {
+        "read_file", "read_many_files", "list_directory", "search", "write_file",
+        "edit_file", "create_directory", "workspace_lock", "workspace_unlock",
+        "workspace_status",
+    }
+
+    assert available_model_skills(
+        catalog, available_tools=dynamic_tools, is_admin=False
+    ) == {}
+    assert set(available_model_skills(
+        catalog, available_tools=dynamic_tools, is_admin=True
+    )) == {"dynamic-js"}
+    assert set(available_model_skills(
+        catalog, available_tools=workspace_tools, is_admin=True
+    )) == {"script-workspace"}
+    assert set(available_model_skills(
+        catalog,
+        available_tools=workspace_tools | {"export_workspace"},
+        is_admin=True,
+    )) == {"script-workspace", "addon-export"}
+
+
+def _tool_ctx(
+    skills: dict[str, str], *, is_admin: bool = True, workspace: bool = False,
+    export: bool = False,
+) -> SimpleNamespace:
+    deps = AgentDeps(
+        connection_id=uuid4(),
+        player_name="Alex",
+        snapshots=SnapshotBinding(),
+        world=SnapshotBinding(),  # type: ignore[arg-type]
+        wiki=UnavailableWikiGateway(),
+        skills=skills,
+        is_admin=is_admin,
+        workspace_lock=object() if workspace else None,
+        export_service=object() if export else None,
+    )
+    return SimpleNamespace(deps=deps)
+
+
+@pytest.mark.asyncio
+async def test_read_skill_returns_body_for_known_skill() -> None:
+    ctx = _tool_ctx({"dynamic-js": "# Skill: dynamic-js\n正文"})
+
+    result = await read_skill(ctx, " dynamic-js ")
+
+    assert result == {
+        "ok": True,
+        "status": "loaded",
+        "name": "dynamic-js",
+        "instructions": "# Skill: dynamic-js\n正文",
+    }
+
+
+@pytest.mark.asyncio
+async def test_read_skill_rejects_unknown_name_and_lists_available() -> None:
+    ctx = _tool_ctx({"dynamic-js": "正文", "other": "其它"})
+
+    result = await read_skill(ctx, "missing")
+
+    assert result["ok"] is False
+    assert result["reason"] == "UNKNOWN_SKILL"
+    assert "missing" in str(result["message"])
+    assert result["available"] == ["dynamic-js", "other"]
+
+
+@pytest.mark.asyncio
+async def test_read_skill_with_no_skills_available() -> None:
+    result = await read_skill(_tool_ctx({}), "dynamic-js")
+
+    assert result["ok"] is False
+    assert result["available"] == []
+
+
+@pytest.mark.asyncio
+async def test_read_skill_enforces_player_permission_and_feature_availability() -> None:
+    skills = {
+        "dynamic-js": "动态",
+        "script-workspace": "工作区",
+        "addon-export": "导出",
+    }
+
+    non_admin = await read_skill(_tool_ctx(skills, is_admin=False), "dynamic-js")
+    assert non_admin["ok"] is False
+    no_workspace = await read_skill(
+        _tool_ctx(skills, workspace=False), "script-workspace"
+    )
+    assert no_workspace["ok"] is False
+    no_exporter = await read_skill(
+        _tool_ctx(skills, workspace=True, export=False), "addon-export"
+    )
+    assert no_exporter["ok"] is False

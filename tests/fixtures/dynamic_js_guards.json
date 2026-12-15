@@ -1,0 +1,40 @@
+{
+  "allowed": [
+    "for (const x of xs) { ctx.log(x); }",
+    "for (const k in obj) { ctx.log(k); }",
+    "const s = \"while (true) eval(1) Function(2) do {}\"; return s;",
+    "const t = `do { eval(1) } while (true)`; return t;",
+    "// while (true) {}\nreturn 1;",
+    "/* do { eval(1) } while (true) */\nreturn 2;",
+    "const r = /while|do|eval|Function/gi; return r.test('while');",
+    "const o = { do: 1, while: 2 }; return o.do + o.while;",
+    "return xs.map((x) => x * 2);",
+    "ctx.repeat(3, (i) => ctx.log(i)); return 'ok';",
+    "const values = [1, 2]; for (const v of values) { ctx.log(v); } return true;",
+    "const s = `nested ${ { do: 1 }.do } value`; return s;",
+    "const ratio = value / /while/.test(text); return ratio;",
+    "const ratio = 2 / /do/.test(text); return ratio;"
+  ],
+  "rejected": [
+    "while (true) {}",
+    "do { x++; } while (false);",
+    "eval('1+1')",
+    "Function('return 1')()",
+    "import x from 'y';",
+    "export const x = 1;",
+    "globalThis.x = 1;",
+    "process.exit(0);",
+    "require('fs');",
+    "for (;;) {}",
+    "for (let i = 0; i < 10; i++) {}",
+    "player.runCommand('say hi');",
+    "const t = `value ${eval('1')}`;",
+    "const s = 'ok'; // comment\neval(s);",
+    "const r = /x/; while (true) { break; }",
+    "import('some-module');",
+    "function f() { while (true) {} }",
+    "const f = () => { while (true) {} };",
+    "const e = \\u0065val; return e('1+1');",
+    "const g = \\u0067lobalThis; return g;"
+  ]
+}

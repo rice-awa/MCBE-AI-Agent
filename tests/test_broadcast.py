@@ -23,13 +23,13 @@ from services.agent.events import (
     TextDelta,
 )
 from services.auth.jwt_handler import JWTHandler
+from services.gateway.auth import is_admin
 from services.gateway.broadcast import (
     BroadcastPolicy,
     BroadcastSink,
     BroadcastState,
     BroadcastStateWriteError,
     BroadcastStore,
-    is_admin,
 )
 from services.gateway.command_handlers import HostCommandHandlers
 from services.gateway.delivery import TextDelivery

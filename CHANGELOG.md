@@ -4,6 +4,155 @@
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-15
+
+### MCBEWS/2 双向传输
+
+- 升级到 `mcbe-ws-sdk==0.4.3`，上下行都在分片前转义尖括号，避免脚本、返回值和错误消息中的比较符被当作命令语法。
+  开启元数据诊断后，可按同一连接的 `wire_request_id` 关联分片编号与原生命令状态码。
+- **需要更新游戏内 Addon**。若 `tell` 拒绝发送回执，Addon 尝试用原请求 ID 回传命令错误，不重跑脚本。
+  动态 JS 回执超过 4096 字节时优先保留错误码和消息，避免超长错误只剩通用失败提示。
+- 新增可选的传输元数据诊断：`logging.enable_ws_diagnostics` 与 `logging.files.websocket_diagnostics`，只记录帧阶段、类型、请求 ID 和字节数，不记录正文。
+
+### 🧭 长程任务与进度续做
+
+- 新增 `todo` 工具：模型在对话内维护目标与步骤，宿主独立记录每次写操作的意图与回执，
+  计划不再只存在于模型上下文里。
+- 新增按世界、玩家与对话隔离的进度检查点（`<storage.conversations_dir>/progress.sqlite3`）。
+  断线、`#stop` 或服务重启后，玩家在原对话说「继续」即可续做：Agent 先读回计划，再只读
+  核实文件版本、场地和同一部署的最近成功刻，只补缺口；已确认生效的写入不重放，结果未知
+  的写入先核实。查询进度与闲聊不会触发施工。
+- 权限标记（管理员 / 非管理员）变化后，旧任务不再可读、可覆盖或借道写入；跨世界、跨对话、
+  跨玩家都看不到彼此的任务。
+- `todo` 的调用参数与返回在写入成功历史前被替换为占位内容，只保留 tool-call / tool-return
+  配对，任务详情不会经历史泄露到其他作用域。
+- 回合中途消息语义（`steer` / `queue`）随长轮工作生效：`steer` 把玩家补充注入当前 run 的
+  下一次请求，不新建任务、不递增 generation。
+
+### 🛠 工作区与执行证据
+
+- 启用 `agent.workspace` 时启动即准备工作区：创建根目录与入口父目录（保留已有文件），
+  按「`PATH` → `~/.cache/mcbe-ai-agent/esbuild/0.27.7/` → npm 安装固定版本」准备编译器，
+  安装在工作区之外、不执行工作区内脚本。离线且无缓存不影响启动，`workspace_status` 返回
+  `compiler_available: false` 与原因，`run_workspace` 与 `runtime` 导出返回 `ESBUILD_MISSING`。
+- `run_workspace` 支持真实多文件 TypeScript 编译与预检：预检产出与运行使用同一份稳定源码，
+  编译或准入失败不下发世界请求。
+- 工具结果、审计与玩家回复统一区分「已保存 / 编译通过 / 已发出 / 已注册 / 已生效」，
+  传输耗时按往返减去排队与执行估算，不再把注册回执当成效果验证。
+
+### 🎮 Addon 调度
+
+- 动态 JS 与工作区导出包支持游戏刻调度：`ctx.every`（周期）、`ctx.after`（一次延迟）、
+  `ctx.batch`（分批施工）与 `ctx.stop` / `ctx.status`，分别映射 `system.runInterval` /
+  `runTimeout` / `runJob`，不使用浏览器或 Node 定时器。
+- 区分临时作业与正式部署：未传 `deployment_id` 的作业在本轮结束清理；传了 ID 的部署在请求
+  结束后继续运行，同玩家同 ID 再次注册整体替换旧版，`disable_js_deployment` 停整个部署。
+- `list_js_subscriptions` 的 `schedules` 中 `scheduled` 只表示已排程，
+  `last_success_tick` / `completed` / `total` / `error` 才是运行证据。
+
+### ⚙️ 配置（长程预算）
+
+- 默认预算放宽：整轮 `3600` 秒、模型请求 `300` 次、工具调用 `1000` 次，新增
+  `agent.idle_timeout`（默认 `300`，只有流式增量与工具事件刷新），`agent_retries` 默认
+  从 `3` 提到 `5`。任一有限预算用到 80% 时向模型追加收尾提醒。
+- 单次请求超时改为 `provider.timeout` 显式优先，否则取 `agent.request_timeout`（默认
+  `300`）；`providers.<name>.timeout` 默认从 `60` 改为 `null`（继承），
+  `config.example.json` 同步移除显式值。
+- `context_output_reserve_tokens` 默认 `1024` → `16384`，实际取
+  `min(该值, context_window // 4)`；`agent.reminder_max_tokens` 默认 `400` → `1500`。
+- 压缩默认值随长程调整：`trigger_ratio` 未配置时取 `0.75`，`keep_ratio` 默认 `0.6`。
+- 工作区导出 `compile_timeout_seconds` 默认 `30` → `60`。
+- 升级保留显式值：`config.json` 里写死的 `run_timeout` / `request_limit` /
+  `tool_calls_limit` 等继续生效，只有缺失字段才用新默认；`python cli.py info` 的
+  「单轮预算」行打印实际生效值。
+
+
+### 🧠 上下文压缩
+
+- 上下文收敛改为**只有 LLM 摘要压缩一层**：删除确定性的整轮裁剪作为常规路径，
+  `services/agent/context.py` 的 `trim_history` 只在压缩失败时作为内存内的紧急兜底。
+- `agent.compaction` 新增 `trigger_tokens`（绝对 token）与 `trigger_ratio`（占模型窗口
+  比例）两个互斥的触发阈值，以及 `keep_ratio`（压缩后保留的逐字尾部占阈值的比例，默认
+  `0.6`，必须 `< 1`）。阈值始终与真实预算取 `min`，只允许提前压缩。
+- 压缩策略收敛为 `SummarizingCompaction(keep_tokens=...)`：删除
+  `SlidingWindowCompaction` 兜底与 `FallbackCompaction` 包装；策略没有可折叠内容时记为
+  `skipped`，不提示也不审计为失败。
+- 摘要失败 / 超时时本轮在内存内按硬预算（含提醒文本）做一次紧急裁剪，不写 JSONL；
+  审计 `step.compaction_failed` 的 `fallback` 改为 `"emergency_trim"`。
+- **破坏性配置变更**：删除 `agent.max_history_turns`；旧 `config.json` 残留该字段会在
+  启动校验阶段失败（`extra="forbid"`），需要删除或改用 `trigger_ratio` / `keep_ratio`。
+
+### ⚙️ 配置
+
+- provider 的 `api_key` 引用到空值（`.env` 变量缺失或为空）时不再阻塞启动：该实例的
+  `api_key` 置为 `None` 并记录到 `providers.missing_api_keys()`，`serve` 启动时打印
+  `⚠️ 以下 provider 实例缺少 API Key`，`python cli.py info` 在实例行标注缺失变量，
+  `test-provider <实例>` 直接提示需要填写的环境变量名。按示例配置初始化后，只需填好
+  一个 provider 的 Key 即可启动。
+- `auth` 等其他位置的 `${VAR}` 缺失或为空仍是启动错误，继续显示 JSON 路径与变量名。
+- 配置加载失败的提示改为先展示真实错误，再给出 provider 形状与 `command_tree` 提示，
+  不再把与错因无关的长文案放在前面。
+
+### 🧩 动态 JS 执行
+
+- 新增管理员动态 JS 工具 `execute_js`、`subscribe_js`、`unsubscribe_js`、`list_js_subscriptions` 与部署管理
+  `put_js_deployment` / `list_js_deployments` / `disable_js_deployment` / `delete_js_deployment`；
+  `agent.dynamic_js.enabled` 默认关闭，非管理员在 Host 侧直接拒绝，不产生 bridge 请求。
+- 脚本准入由 guards 规则与命令 denylist 控制：脚本内 `ctx.cmd` 经 `host.command.request` 复用
+  `agent.command_denylist`；执行记录写入 `data/dynamic_js_audit.jsonl`，不含完整代码。
+  单段代码上限 16 KiB、执行超时 3 秒、订阅上限 32，均可配置。
+- Addon 提供 `eval` 执行与事件订阅（`world.afterEvents.*` / `system.afterEvents.*`），订阅按 owner
+  隔离并支持精确取消；区分本轮临时订阅与世界部署的生命周期，执行结果与错误回传 Host。
+- 动态 JS 执行环境注入 `@minecraft/server-ui`；`list_js_subscriptions` 的 `schedules` 返回排程与
+  实际运行证据，区分已排程、最近成功刻、完成进度与错误。
+
+### 🗂 工作区文件与导出
+
+- 新增管理员工作区文件工具（Harness `FileSystem`）与世界级写锁 `workspace_lock` /
+  `workspace_unlock` / `workspace_status`；按持久世界 UUID 隔离（`<root_dir>/<world_id>/`，
+  `root_dir` 默认 `data/workspaces`），同世界管理员共享，身份缺失时不挂载，写类工具未持锁时失败。
+- 新增 `export_workspace`（`agent.workspace.export.enabled`，需同时开启工作区）：`runtime` 产出可
+  直接放入 `behavior_packs` 与 `resource_packs` 的双包（互相声明依赖），`dev` 产出可继续开发的
+  ts-starter 工程；支持 `name` / `description` 展示字段、`@minecraft/server-ui`、离线模板与编译缓存，
+  全程持写锁、失败不留半成品。
+- 导出配置新增 `agent.workspace.export`（产物根目录、模板目录、体积上限、保留份数、包名前缀等），
+  导出与运行时共享编译缓存，审计记录路径、体积与编译哈希。
+
+### 🧪 脚本预检与运行错误
+
+- 新增真实 SAPI 预检：工作区编译与动态 JS 执行前按目标版本检查 TS / JS 的事件类型与生命周期规则，
+  并在 Host 保存对应版本的源码映射，运行异常可定位回源码。
+- 启用脚本工具后，`serve` 启动前自动准备并校验静态检查器（缺失或损坏时按锁文件安装，支持离线
+  `prepare.py --offline`）；安装失败时普通聊天仍可用，未通过检查的脚本不会下发。
+- Addon 统一管理脚本订阅与部署生命周期（owner 隔离、取消、上限、错误回传）；运行异常经 MCBEWS/2
+  与 Host 送达 Agent 与审计，不再只留在游戏日志中。
+
+### 🔌 MCP 与 Agent Skill
+
+- 接入只读 MCP 查询能力：`services/agent/mcp.py` 用 pydantic-ai `MCPToolset` 逐 server 构造
+  （HTTP streamable 或 stdio），启动探测失败只跳过该 server 并记 warning；运行期连接失败降级为本轮
+  无 MCP 工具，聊天不受影响。MCP 工具统一加 `mcp_` 前缀，`agent.mcp.enabled=false` 时不构造 client。
+- 发布 `skills/dynamic-js/SKILL.md`，由 harness `Skills` 在启动期解析，模型通过 `read_skill` 工具
+  按需读取正文（替代框架保留名 `load_capability`）；Skill 解析失败在 `serve` 监听前退出。
+
+### 🔭 审计与可观测性
+
+- 审计工具成败统一以结果 `ok` 判定，失败工具行可见；HTTP 子调用按父行归位，无归属握手合成汇总行；
+  SSE 实时状态与历史回放保持一致。
+- steer 玩家消息按注入时间独立展示并还原历史记录；系统提醒画成独立 `remind` 行；思考行显示实时
+  递增耗时；会话面板增加总计与单轮工具 / token 统计。
+
+### 🔐 安全
+
+- 首次启动生成随机 JWT 密钥，配置仍使用不安全默认值时给出提示。
+
+### 构建与文档
+
+- CI 和发布构建从 `requirements.txt` 读取 SDK 标签，wheel 检查复用同一版本。Addon 构建按 `_version.py` 校验包版本与清单。
+- 合并仓库协作说明到 [AGENTS.md](AGENTS.md)，在 [NOTICE](NOTICE) 补充 Pydantic AI 与 Harness 的 MIT 许可。
+- 中英文 README 改用双人乒乓球演示跨轮调度，配套说明如何检查运行状态和中途停赛。
+- 中英文 README 的演示视频改用 GitHub 附件，移除仓库内的视频与封面文件。
+
 ## [2.7.0] - 2026-12-10
 
 ### 🔐 登录与认证

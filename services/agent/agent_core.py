@@ -9,11 +9,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import Any, cast
 
 from pydantic_ai import (
     Agent,
@@ -23,6 +22,7 @@ from pydantic_ai import (
     FunctionToolResultEvent,
     ModelSettings,
     PartDeltaEvent,
+    PartEndEvent,
     PartStartEvent,
     TextPart,
     TextPartDelta,
@@ -30,19 +30,42 @@ from pydantic_ai import (
     ThinkingPartDelta,
     UsageLimits,
 )
-from pydantic_ai.exceptions import AgentRunError, ModelHTTPError, UsageLimitExceeded
-from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, UserPromptPart
-from pydantic_ai.models import Model
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.exceptions import (
+    AgentRunError,
+    ModelHTTPError,
+    ModelRequestTimeout,
+    ModelTimeoutError,
+    UsageLimitExceeded,
+)
+from pydantic_ai.messages import (
+    EnqueuedMessagesEvent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RetryPromptPart,
+    TextContent,
+    ToolCallPart,
+    ToolResultSource,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.tools import RunContext
+from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai.workspaces import WorkspaceBackend
 from pydantic_ai_harness.system_reminders import SystemReminders
 
+from config.logging import get_logger
 from config.settings import Settings
+from services.agent.budgets import RunBudget, maintain_lease
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
-from services.agent.reminders import strip_reminder_parts
+from services.agent.reminders import ScriptFaultPart, strip_reminder_parts
 from services.agent.steering import SteeringCapability
+from services.agent.tool_feedback import ToolTiming, result_failed
 from services.agent.tools import AgentDeps, ToolManager
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: 步骤级审计回调：``(event_type, payload)``，同步、不 await、不抛异常。
 AuditStepSink = Callable[[str, Mapping[str, Any]], None]
@@ -52,6 +75,76 @@ STEP_TEXT_FLUSH_SECONDS = 0.15
 
 #: 单调时钟；测试里可以替换成假时钟验证合并窗口。
 _monotonic = time.monotonic
+
+
+_SCRUBBED_TODO_RESULT = "任务详情已省略。"
+
+
+def _scrub_todo_part(part: Any) -> Any:
+    """抹掉 ``todo`` 的入参与返回，同时保留 part 类型、工具名和调用 ID。"""
+
+    if getattr(part, "tool_name", None) != "todo":
+        return part
+    if isinstance(part, ToolCallPart):
+        empty: dict[str, Any] = {}
+        return replace(part, args=empty)
+    if isinstance(part, ToolReturnPart):
+        return replace(part, content=_SCRUBBED_TODO_RESULT)
+    if isinstance(part, RetryPromptPart):
+        return replace(part, content=_SCRUBBED_TODO_RESULT)
+    return part
+
+
+def _history_messages(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """对话可跨世界恢复；保留调用配对，任务详情仅在当前作用域内读取。"""
+    history = strip_reminder_parts(messages)
+    for index, message in enumerate(history):
+        if not any(getattr(part, "tool_name", None) == "todo" for part in message.parts):
+            continue
+        if isinstance(message, (ModelResponse, ModelRequest)):
+            # 两个 message 类型的 ``parts`` 是不同联合；先显式收集再一次性替换。
+            scrubbed: list[Any] = [_scrub_todo_part(part) for part in message.parts]
+            history[index] = replace(cast(Any, message), parts=scrubbed)
+    return history
+
+
+# 只替换可确认未下发的旧门禁文案。回执未保存等同为 blocked，但可能已经执行。
+_LEGACY_PROGRESS_DENIALS = {
+    "未确认续做，本轮只读。",
+    "请重读同一路径，核实最新文件后再合并。",
+    "仍有世界写入结果未知或部分生效。先只读核实，不得更换通道重放。",
+    "已有相同操作的意图或回执，先核实效果，不重复执行。",
+    "请先只读核实当前世界和同键部署，仅补缺口。",
+    "当前世界与对话没有可续做的任务，请先确认目标。",
+}
+
+
+def _historical_result(part: ToolReturnPart, skills: Mapping[str, str]) -> ToolReturnPart:
+    data = part.content
+    if not isinstance(data, dict):
+        return part
+    if data.get("status") == "blocked" and str(data.get("message")) in _LEGACY_PROGRESS_DENIALS:
+        return replace(part, content={**data, "message": "当时被进度规则拦截，未下发。"})
+    if part.tool_name == "read_skill" and data.get("status") == "loaded":
+        name = data.get("name")
+        if isinstance(name, str) and data.get("instructions") != skills.get(name):
+            return replace(part, content={**data, "instructions": "历史指南已省略。"})
+    return part
+
+
+def prepare_history(
+    messages: Sequence[ModelMessage], *, skills: Mapping[str, str],
+) -> list[ModelMessage]:
+    """压缩前只保留当前可用的指南，系统指令由本轮 Agent 提供。"""
+    history = _history_messages(messages)
+    for index, message in enumerate(history):
+        if isinstance(message, ModelRequest):
+            parts = [
+                _historical_result(part, skills) if isinstance(part, ToolReturnPart) else part
+                for part in message.parts
+            ]
+            history[index] = replace(message, parts=parts, instructions=None)
+    return history
 
 
 @dataclass(slots=True)
@@ -84,19 +177,62 @@ AGENT_NAME = "mcbe-ai-agent"
 def _deps_reminder(ctx: RunContext[AgentDeps]) -> str | None:
     """把本轮组装好的 ``<system_remind>`` 文本交给 harness。
 
-    回调只读 deps，不做 I/O；``None`` 或空串时不注入。
+    ``SystemReminders`` 对**每个** model request 都会调用一次动态提醒；本轮的提醒属于
+    这一轮的上下文，不是步骤级提示，所以只在第一次请求注入，之后由
+    :meth:`AgentDeps.take_reminder` 返回 ``None``。回调只读 deps，不做 I/O。
     """
 
-    return ctx.deps.reminder_text or None
+    return ctx.deps.take_reminder()
+
+
+class ScriptFeedbackCapability(AbstractCapability[AgentDeps]):
+    """只替换本次请求的尾消息；不 enqueue，不触发 redirect，也不写入历史。"""
+
+    async def before_model_request(
+        self, ctx: RunContext[AgentDeps], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        inbox = ctx.deps.script_inbox
+        messages = request_context.messages
+        if inbox and messages and isinstance(tail := messages[-1], ModelRequest):
+            reserved = ctx.deps.reminder_text if not ctx.deps.reminder_taken else None
+            if content := inbox.select(reserved or ""):
+                part = ScriptFaultPart(content=content, source=ToolResultSource(tool_name="eval_registry"))
+                request_context.messages = [*messages[:-1], replace(tail, parts=[*tail.parts, part])]
+        return request_context
+
+    async def after_model_request(
+        self, ctx: RunContext[AgentDeps], *, request_context: ModelRequestContext,
+        response: ModelResponse,
+    ) -> ModelResponse:
+        inbox = ctx.deps.script_inbox
+        # 模型适配器会把 DataCapabilityPart 渲染成 TextContent。只确认实际
+        # 请求里保留的诊断；取消、超时或其他能力裁掉正文都不会误消费。
+        if inbox and inbox.selected:
+            for message in request_context.messages:
+                for part in message.parts:
+                    if isinstance(part, ScriptFaultPart):
+                        inbox.delivered(part.content)
+                    elif isinstance(part, UserPromptPart) and not isinstance(part.content, str):
+                        for item in part.content:
+                            if isinstance(item, TextContent):
+                                inbox.delivered(item.content)
+        return response
 
 
 def build_agent(
-    settings: Settings, *, instructions: str, tools: ToolManager
+    settings: Settings,
+    *,
+    instructions: str,
+    tools: ToolManager,
+    toolsets: Sequence[AbstractToolset[Any]] | None = None,
+    capabilities: Sequence[AbstractCapability[AgentDeps]] | None = None,
 ) -> Agent[AgentDeps, str]:
     """构造无状态 Agent；Model 与运行期设置都在每次运行传入。
 
-    工具集合完全由 ``ToolManager`` 给出；本函数不维护工具清单。动态提醒读取
-    ``AgentDeps.reminder_text``，由宿主在每轮组装时写入。
+    工具集合完全由 ``ToolManager`` 给出；``toolsets`` 接入 MCP（启动探测后只传可用
+    server），``capabilities`` 接入 Skills、工作区 ``FileSystem`` 等延迟加载能力。
+    本函数不维护工具清单。动态提醒读取 ``AgentDeps.reminder_text``，由宿主在每轮
+    组装时写入。
     """
 
     return Agent(
@@ -105,10 +241,13 @@ def build_agent(
         output_type=str,
         instructions=instructions,
         tools=tools.functions(),
+        toolsets=list(toolsets) if toolsets else None,
         retries=settings.agent.agent_retries,
         capabilities=[
+            ScriptFeedbackCapability(),
             SystemReminders(dynamic_reminders=[_deps_reminder]),
             SteeringCapability(),
+            *(capabilities or ()),
         ],
     )
 
@@ -145,6 +284,8 @@ def _tool_channel(name: str, args: object) -> str | None:
         executor = args.get("executor")
         if isinstance(executor, str) and executor in ("server", "addon"):
             return executor
+    if name == "run_command":
+        return "server"
     if name in _HTTP_TOOL_NAMES:
         return "http"
     if name in _ADDON_TOOL_NAMES:
@@ -199,7 +340,7 @@ def _audit_emit(
     try:
         audit(event_type, payload)
     except Exception:  # noqa: BLE001 - 审计不能让 Agent 轮次失败
-        logger.debug("audit_step_event_failed type=%s", event_type, exc_info=True)
+        logger.debug("audit_step_event_failed", event_type=event_type, exc_info=True)
 
 
 def _audit_args(part: object) -> Any:
@@ -268,14 +409,17 @@ async def run_agent(
     conversation_id: str = "",
     response_id: str = "",
     provider_name: str = "",
+    instructions: str = "",
     audit: AuditStepSink | None = None,
+    workspace: WorkspaceBackend | None = None,
 ) -> RunOutcome:
     """流式运行一次 Agent，返回唯一终态。
 
     每轮使用独立的 ``UsageLimits``，不把跨轮累计用量当作单轮预算。
 
     ``audit`` 是可选的步骤级审计回调（同步、不 await、不抛异常）；审计关闭时为
-    ``None``，事件循环里直接跳过，不影响产品路径。
+    ``None``，事件循环里直接跳过，不影响产品路径。``workspace`` 由宿主在工作区
+    启用时传入同一个世界级根目录的 backend。
     """
 
     metadata: dict[str, str] = {}
@@ -288,7 +432,37 @@ async def run_agent(
     streamed: list[str] = []
     text_buffer = _StepTextBuffer(audit)
     think_index = 0
-    tool_started_at: dict[str, float] = {}
+    current_think_index: int | None = None
+    think_started_at: dict[int, float] = {}
+
+    def _close_think(*, interrupted: bool) -> None:
+        """结束当前思考块的 block 级时钟。
+
+        pydantic-ai 的 part 事件不带时间戳，真正的「思考耗时」只能在宿主侧按
+        ``PartStartEvent`` → ``PartEndEvent`` 到达时刻记录。异常 / 取消时没有
+        ``PartEndEvent``，由 ``finally`` 以 ``interrupted`` 收尾，避免历史里留下
+        永远运行中的思考行。
+        """
+
+        nonlocal current_think_index
+        index = current_think_index
+        if index is None:
+            return
+        current_think_index = None
+        started = think_started_at.pop(index, None)
+        if started is None:
+            return
+        finished = time.time()
+        text_buffer.flush()
+        payload: dict[str, Any] = {
+            "index": index,
+            "t0": started,
+            "t1": finished,
+            "duration_ms": max(0.0, (finished - started) * 1_000),
+        }
+        if interrupted:
+            payload["interrupted"] = True
+        _audit_emit(audit, "step.think_finished", payload)
 
     def _capture(text: str) -> None:
         if text:
@@ -299,13 +473,21 @@ async def run_agent(
             audit, "step.error", {"code": code, "message": message, "t0": time.time()}
         )
 
+    provider = settings.provider(provider_name or None)
+    budget = RunBudget(settings.agent, provider.context_window, instructions)
+    request_settings: ModelSettings = {
+        "request_timeout": settings.request_timeout_for(provider_name or None),
+        **(model_settings or {}),
+    }
+    idle = asyncio.timeout(settings.agent.idle_timeout)
     try:
-        async with agent.run_stream_events(
+        async with maintain_lease(deps), idle, agent.run_stream_events(
             prompt,
             message_history=list(history),
             deps=deps,
             model=model,
-            model_settings=model_settings,
+            model_settings=request_settings,
+            capabilities=[budget],
             # 让 Logfire 的 trace 与宿主 response_id / 会话一一对应，便于审计。
             run_id=response_id or None,
             conversation_id=conversation_id or None,
@@ -315,8 +497,11 @@ async def run_agent(
                 tool_calls_limit=settings.agent.tool_calls_limit,
             ),
             timeout=settings.agent.run_timeout,
+            workspace=workspace,
         ) as events:
             async for event in events:
+                if isinstance(event, (PartStartEvent, PartDeltaEvent, FunctionToolCallEvent, FunctionToolResultEvent)):
+                    idle.reschedule(asyncio.get_running_loop().time() + settings.agent.idle_timeout)
                 if isinstance(event, PartStartEvent):
                     part = getattr(event, "part", None)
                     if isinstance(part, ThinkingPart):
@@ -324,6 +509,12 @@ async def run_agent(
                         # 即使起始内容为空也要推进，否则后续增量会挂到上一个 part。
                         index = think_index
                         think_index += 1
+                        current_think_index = index
+                        started = time.time()
+                        think_started_at[index] = started
+                        _audit_emit(
+                            audit, "step.think_started", {"index": index, "t0": started}
+                        )
                         if part.content:
                             # 审计不跟随 show_thinking：思考增量始终入库，界面自己
                             # 决定是否展示（思考默认不输出到游戏内）。
@@ -376,14 +567,18 @@ async def run_agent(
                                 text=delta.content_delta,
                             ),
                         )
+                elif isinstance(event, PartEndEvent):
+                    if isinstance(getattr(event, "part", None), ThinkingPart):
+                        _close_think(interrupted=False)
                 elif isinstance(event, FunctionToolCallEvent):
                     part = getattr(event, "part", None)
                     tool_name = getattr(part, "tool_name", "")
                     call_id = getattr(part, "tool_call_id", "") or ""
                     args = _audit_args(part)
-                    started = time.time()
+                    timing = ToolTiming()
+                    started = timing.wall_start
                     if call_id:
-                        tool_started_at[call_id] = started
+                        deps.tool_timings[call_id] = timing
                     text_buffer.flush()
                     _audit_emit(
                         audit,
@@ -407,16 +602,29 @@ async def run_agent(
                             detail=_tool_args_detail(part),
                         ),
                     )
+                    timing.mark("announce")
                 elif isinstance(event, FunctionToolResultEvent):
                     part = getattr(event, "part", None)
-                    # RetryPromptPart 没有 outcome：审计按失败记，游戏内呈现保持
-                    # 既有语义（缺省视为 success）。
                     raw_outcome = getattr(part, "outcome", None)
-                    outcome = raw_outcome or "success"
+                    result = _audit_result(part)
+                    success = raw_outcome == "success" and not result_failed(result)
                     tool_name = getattr(part, "tool_name", "")
                     call_id = getattr(part, "tool_call_id", "") or ""
                     finished = time.time()
-                    started = tool_started_at.pop(call_id, finished)
+                    measured = deps.tool_timings.pop(call_id, None)
+                    started = measured.wall_start if measured else finished
+                    if measured:
+                        measured.mark("finish")
+                    stages = measured.stages if measured else {}
+                    duration = sum(stages.values())
+                    status = result.get("status") if isinstance(result, dict) else None
+                    if tool_name == "run_command" and (duration >= 1000 or status == "unknown"):
+                        logger.warning(
+                            "agent_tool_timing", response_id=response_id, call_id=call_id,
+                            tool=tool_name, connection_id=str(deps.connection_id),
+                            duration_ms=round(duration, 2),
+                            timings_ms={k: round(v, 2) for k, v in stages.items()},
+                        )
                     text_buffer.flush()
                     _audit_emit(
                         audit,
@@ -424,11 +632,14 @@ async def run_agent(
                         {
                             "tool": tool_name,
                             "call_id": call_id or None,
-                            "outcome": "success" if raw_outcome == "success" else "failed",
-                            "duration_ms": max(0.0, (finished - started) * 1_000),
+                            "outcome": "success" if success else "failed",
+                            "call_outcome": raw_outcome or "failed",
+                            "business_status": status if isinstance(status, str) else None,
+                            "duration_ms": duration,
+                            "timings_ms": stages,
                             "t0": started,
                             "t1": finished,
-                            "result": _audit_result(part),
+                            "result": result,
                         },
                     )
                     await _emit(
@@ -438,7 +649,8 @@ async def run_agent(
                             conversation_id=conversation_id,
                             response_id=response_id,
                             tool_name=tool_name,
-                            state="completed" if outcome == "success" else "failed",
+                            state="completed" if success else "failed",
+                            detail="结果未知，操作可能已生效" if status == "unknown" else None,
                         ),
                     )
                 elif isinstance(event, EnqueuedMessagesEvent):
@@ -447,17 +659,19 @@ async def run_agent(
                         for message in event.messages
                         for part in getattr(message, "parts", ())
                     )
+                    prompts = [
+                        part.content
+                        for part in parts
+                        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+                    ]
                     _audit_emit(
                         audit,
                         "step.steered",
                         {
                             "enqueue_id": event.enqueue_id,
-                            "text_chars": sum(
-                                len(part.content)
-                                for part in parts
-                                if isinstance(part, UserPromptPart)
-                                and isinstance(part.content, str)
-                            ),
+                            "text_chars": sum(map(len, prompts)),
+                            "text": "\n".join(prompts),
+                            "t0": time.time(),
                         },
                     )
                 elif isinstance(event, AgentRunResultEvent):
@@ -467,24 +681,50 @@ async def run_agent(
         text_buffer.flush()
         _audit_error("CANCELLED", "本次请求已取消")
         raise
+    except (ModelRequestTimeout, ModelTimeoutError):
+        text_buffer.flush()
+        _audit_error("REQUEST_TIMEOUT", "单次模型请求超时")
+        return RunOutcome.failed("REQUEST_TIMEOUT", "单次模型请求超时", "".join(streamed))
     except TimeoutError:
         text_buffer.flush()
+        if idle.expired():
+            _audit_error("IDLE_TIMEOUT", "本轮长时间无有效进展")
+            return RunOutcome.failed("IDLE_TIMEOUT", "本轮长时间无有效进展", "".join(streamed))
         _audit_error("TIMEOUT", "本次运行超时")
         return RunOutcome.failed("TIMEOUT", "本次运行超时", "".join(streamed))
-    except UsageLimitExceeded:
+    except UsageLimitExceeded as exc:
         text_buffer.flush()
-        _audit_error("USAGE_LIMIT", "本轮请求次数或工具调用次数超过限制")
-        return RunOutcome.failed(
-            "USAGE_LIMIT",
-            "本轮请求次数或工具调用次数超过限制",
-            "".join(streamed),
+        detail = str(exc)
+        if "tool_calls_limit" in detail:
+            limit_name = "tool_calls_limit"
+            message = "本轮工具调用次数已达上限，未执行超限工具批次。已完成的操作可能已生效。"
+        elif "request_limit" in detail:
+            limit_name = "request_limit"
+            message = "本轮模型请求次数已达上限。已完成的操作可能已生效。"
+        else:
+            limit_name = "unknown"
+            message = "本轮使用量已达上限。已完成的操作可能已生效。"
+        _audit_emit(
+            audit,
+            "step.error",
+            {
+                "code": "USAGE_LIMIT",
+                "limit": limit_name,
+                "detail": detail,
+                "message": message,
+                "t0": time.time(),
+            },
         )
+        return RunOutcome.failed("USAGE_LIMIT", message, "".join(streamed))
     except Exception as exc:  # noqa: BLE001 - 统一转为脱敏终态
         text_buffer.flush()
         message = sanitize_error(exc)
         _audit_error("LLM_ERROR", message)
         return RunOutcome.failed("LLM_ERROR", message, "".join(streamed))
     finally:
+        # 成功路径下 PartEndEvent 已经收尾；走到这里还开着说明流被取消 / 超时 /
+        # 异常打断，按中断关闭思考块。
+        _close_think(interrupted=final is None)
         text_buffer.flush()
 
     if final is None:
@@ -502,7 +742,7 @@ async def run_agent(
         },
         # ReminderPart 是 request-scoped 的 harness part；剔除后再交给调用方落库，
         # 保证提醒不会混进 JSONL 的 messages。
-        messages=strip_reminder_parts(final.new_messages()),
+        messages=_history_messages(final.new_messages()),
         partial_text="".join(streamed),
     )
 
@@ -512,6 +752,7 @@ __all__ = [
     "AuditStepSink",
     "RunOutcome",
     "build_agent",
+    "prepare_history",
     "run_agent",
     "sanitize_error",
 ]

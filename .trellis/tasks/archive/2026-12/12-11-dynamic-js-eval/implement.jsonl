@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "动态执行横跨 Agent 工具 / Gateway / Addon / SDK 的边界约束"}
+{"file": ".trellis/spec/backend/runtime-architecture.md", "reason": "非阻塞钩子、Gateway 与 Agent 分离、异步边界"}
+{"file": ".trellis/spec/backend/configuration-and-secrets.md", "reason": "新增 agent.dynamic_js 配置的建模、校验与示例同步"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "超时/断线/结果未知的终态语义与不重试原则"}
+{"file": ".trellis/spec/addon/bridge-protocol.md", "reason": "MCBEWS/2 能力注册、信封、错误码与流语义"}
+{"file": ".trellis/spec/addon/state-testing-and-build.md", "reason": "Addon 状态、Vitest 与构建检查"}

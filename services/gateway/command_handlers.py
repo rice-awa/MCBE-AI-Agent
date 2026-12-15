@@ -26,14 +26,17 @@ from config.settings import CommandNode, Settings
 from core.session import PlayerRuntime
 from services.agent.events import EventSink
 from services.auth.jwt_handler import JWTHandler
-from services.gateway.auth import ensure_authenticated, token_renewal_window
+from services.gateway.auth import (
+    ensure_authenticated,
+    is_admin,
+    token_renewal_window,
+)
 from services.gateway.broadcast import (
     BroadcastPolicy,
     BroadcastSink,
     BroadcastState,
     BroadcastStateWriteError,
     format_broadcast_state,
-    is_admin,
     make_broadcast_sender,
     normalize_player,
 )

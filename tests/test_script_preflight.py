@@ -1,0 +1,83 @@
+"""真实锁定 TypeScript / SAPI 声明的入口集成回归。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from services.agent.script_preflight import check_js
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / 'tests/fixtures/script_runtime'
+CHECKER = ROOT / 'services/agent/preflight/checker.cjs'
+
+
+def inspect(requests: list[dict[str, object]]) -> list[dict[str, object]]:
+    node = ROOT / 'services/agent/preflight/node_modules/node'
+    if not node.is_file():
+        node = Path(shutil.which('node') or '')
+    if not node.is_file():
+        pytest.skip('请先运行 python services/agent/preflight/prepare.py')
+    result = subprocess.run(
+        [str(node), str(CHECKER)], input=''.join(json.dumps(r) + '\n' for r in requests),
+        text=True, capture_output=True, check=True, cwd=CHECKER.parent, timeout=60,
+    )
+    return [json.loads(line) for line in result.stdout.splitlines()]
+
+
+def test_real_26_and_35_workspace_versions() -> None:
+    requests = []
+    for version in range(1, 5):
+        entry_name = {1: 'v1-main.ts', 2: 'main.ts', 3: 'v3-main.ts', 4: 'v3-main.ts'}[version]
+        files = {
+            'src/main.ts': (FIXTURES / entry_name).read_text('utf-8'),
+            'src/court.ts': (FIXTURES / 'court.ts').read_text('utf-8'),
+            'src/pong.ts': (FIXTURES / ('pong.ts' if version < 3 else 'v3-pong.ts')).read_text('utf-8'),
+        }
+        if version == 4:
+            # 已修订版由独立夹具 main 导入替换，保留入口/依赖结构。
+            files['src/pong.ts'] = files['src/pong.ts'].replace('world.getPlayer(', 'world.getPlayers().find(p => p.name === ')
+        requests.append({'id': str(version), 'kind': 'workspace', 'entry': 'src/main.ts', 'files': files})
+    results = inspect(requests)
+    for result in results[:3]:
+        error = next(d for d in result['diagnostics'] if d['code'] == 'TS2551')
+        assert (error['file'], error['line'], error['column']) == ('src/pong.ts', 58, 30)
+        assert result['reason'] == 'SAPI_TYPE_ERROR'
+    assert not any(d['code'] == 'TS2551' for d in results[3]['diagnostics'])
+    assert results[3]['reason'] == 'UNMANAGED_SCHEDULE_FALLBACK'
+
+
+def test_dynamic_entry_bindings_and_known_literal_members() -> None:
+    requests = [
+        {'id': 'dimension', 'kind': 'js', 'mode': 'function', 'grants': [], 'code': 'world.getDimension(7)'},
+        {'id': 'literal-index', 'kind': 'js', 'mode': 'function', 'grants': [], 'code': 'world["getPlayer"]("a")'},
+        {'id': 'handler-field', 'kind': 'js', 'mode': 'function', 'grants': [], 'code': 'return __ev.player.name', 'signal': 'world.afterEvents.itemUse'},
+        {'id': 'handler-ui', 'kind': 'js', 'mode': 'function', 'grants': [], 'code': 'new ActionFormData()', 'signal': 'world.afterEvents.itemUse'},
+        {'id': 'handler-shadow', 'kind': 'js', 'mode': 'function', 'grants': [], 'code': 'const ctx = 1', 'signal': 'world.afterEvents.itemUse'},
+        {'id': 'local-method', 'kind': 'js', 'mode': 'function', 'grants': [], 'code': 'const own={getPlayer(){return 1}}; own.getPlayer()'},
+        {'id': 'valid', 'kind': 'js', 'mode': 'function', 'grants': [], 'code': 'return await Promise.resolve(world.getPlayers())'},
+    ]
+    requests.append({'id': '26-event', 'kind': 'js', 'mode': 'function', 'grants': [], 'signal': 'world.afterEvents.itemUse', 'code': (FIXTURES / 't8.js').read_text('utf-8')})
+    results = {item['id']: item for item in inspect(requests)}
+    assert any(d['code'] == 'TS2345' for d in results['dimension']['diagnostics'])
+    assert results['literal-index']['reason'] == 'SAPI_UNKNOWN_MEMBER'
+    assert any(d['code'] == 'TS2339' for d in results['handler-field']['diagnostics'])
+    assert any(d['code'] == 'TS2304' for d in results['handler-ui']['diagnostics'])
+    assert results['handler-shadow']['diagnostics'][0]['line'] == 1
+    assert results['local-method'].get('reason') is None
+    assert results['valid'].get('reason') is None
+    assert results['26-event'].get('reason') is None
+
+
+def test_checker_resets_loop_bound_process_between_event_loops() -> None:
+    async def check() -> dict[str, object]:
+        return await check_js('world.getPlayers()')
+
+    first = asyncio.run(check())
+    second = asyncio.run(check())
+    assert first['typecheck_status'] == second['typecheck_status'] == 'passed'

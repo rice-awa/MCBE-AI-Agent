@@ -1,0 +1,5 @@
+{"file": "docs/design/mcbe-dynamic-js-eval-v4.md", "reason": "设计文档 §2.4 导出、§5.1 addon 目录"}
+{"file": ".trellis/tasks/archive/2026-12/12-11-dynamic-js-eval/design.md", "reason": "父任务设计 §2.4 导出方案"}
+{"file": ".trellis/tasks/archive/2026-12/12-11-dynamic-js-eval/prd.md", "reason": "父任务 R3 导出需求与跨子任务验收"}
+{"file": "MCBE-AI-Agent-addon/behavior_packs/MCBE-AI-Agent/manifest.json", "reason": "纯使用模式 manifest 参考"}
+{"file": "MCBE-AI-Agent-addon/package.json", "reason": "开发模式构建脚本参考"}

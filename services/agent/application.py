@@ -8,8 +8,8 @@ DTO、DDUI 类型或分片逻辑。
 
 * 新连接的玩家初始没有 active 会话；第一次聊天或 ``new`` 时创建。
 * 每轮只有 ``outcome.success`` 才追加到 JSONL，失败/超时/取消不写。
-* 上下文从会话历史加载：启用压缩时先摘要最旧整轮并保留尾部原文，最终仍按 token
-  预算整轮裁剪兜底；压缩失败/超时只降级裁剪，不改变本轮终态。
+* 上下文从会话历史加载：启用压缩时超阈值才摘要最旧整轮并按 ``keep_tokens`` 保留
+  尾部原文；压缩失败/超时只在内存内做一次紧急裁剪，不改变本轮终态，也不落盘。
 """
 
 from __future__ import annotations
@@ -18,12 +18,15 @@ import asyncio
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from pydantic_ai import ModelSettings
+from pydantic_ai import Agent, ModelSettings
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import Model
+from pydantic_ai_harness.skills import SkillCatalog
 
 from config.logging import get_logger
 from config.observability import (
@@ -33,10 +36,18 @@ from config.observability import (
     step_event_recorder,
 )
 from config.settings import ProviderConfig, Settings
-from services.agent.agent_core import RunOutcome, build_agent, run_agent, sanitize_error
+from services.agent.agent_core import (
+    RunOutcome,
+    build_agent,
+    prepare_history,
+    run_agent,
+    sanitize_error,
+)
 from services.agent.compaction import compaction_plan, count_user_turns, maybe_compact
-from services.agent.context import bound_turns, trim_history_with_model
+from services.agent.context import trim_history
 from services.agent.contracts import (
+    DynamicCodeBinding,
+    DynamicCodeGateway,
     SnapshotGateway,
     WikiGateway,
     WorldBinding,
@@ -53,12 +64,24 @@ from services.agent.events import (
     TextDelta,
 )
 from services.agent.history import ConversationStore
+from services.agent.mcp import McpRuntime, McpServerStatus, start_mcp
+from services.agent.progress import ProgressCapability, ProgressRun, ProgressStore
 from services.agent.prompts import load_system_prompt
 from services.agent.providers import ModelRegistry
 from services.agent.reminders import Reminder, build_reminder_text
+from services.agent.skills import (
+    available_model_skills,
+    build_skills,
+    load_skill_catalog,
+    model_skills,
+    skill_catalog_text,
+)
 from services.agent.steering import SteerInbox
-from services.agent.tools import AgentDeps, ToolManager
+from services.agent.tools import TOOL_REGISTRY, AgentDeps, ToolManager
 from services.agent.wiki import UnavailableWikiGateway
+from services.agent.workspace import WORKSPACE_TOOL_NAMES, WorkspaceRuntime
+from services.agent.workspace_manager import WorkspaceManager
+from services.gateway.auth import is_admin
 
 logger = get_logger(__name__)
 
@@ -86,12 +109,20 @@ class AgentApplication:
         model_factory: ModelFactory | None = None,
         world: WorldGateway | None = None,
         wiki: WikiGateway | None = None,
+        dynamic_code: DynamicCodeGateway | None = None,
     ) -> None:
         self._settings = settings
         self._snapshots = snapshots
         self._world = world if world is not None else WorldBinding()
         self._wiki = wiki if wiki is not None else UnavailableWikiGateway()
+        self._dynamic_code = (
+            dynamic_code if dynamic_code is not None else DynamicCodeBinding()
+        )
         self._store = ConversationStore(settings.storage.conversations_dir)
+        self._progress = ProgressStore(
+            Path(settings.storage.conversations_dir) / "progress.sqlite3"
+        )
+        self._world_ids: dict[UUID, str] = {}
         self._model_factory = model_factory
         self._registry = None if model_factory is not None else ModelRegistry(settings)
         # 启动时解析一次工具集合；未知工具名在这里（监听之前）失败。
@@ -108,10 +139,26 @@ class AgentApplication:
         # 启动时加载一次；Agent 构造与上下文裁剪必须使用同一份文本。
         instructions = load_system_prompt(settings.agent.system_prompt_file)
         note = self._tools.disabled_prompt_note()
-        self._instructions = f"{instructions}\n\n{note}" if note else instructions
-        self._agent = build_agent(
-            settings, instructions=self._instructions, tools=self._tools
+        # Skill 目录在 start() 解析后追加到这里；两处读的是同一个字段。
+        self._base_instructions = (
+            f"{instructions}\n\n{note}" if note else instructions
         )
+        self._instructions = self._base_instructions
+        # 未绑定世界的轮次不注册任何工作区工具。
+        self._chat_tools = replace(
+            self._tools,
+            enabled=tuple(t for t in self._tools.enabled if t.name not in WORKSPACE_TOOL_NAMES),
+        )
+        self._workspaces = (
+            WorkspaceManager(settings, self._build_agent)
+            if settings.agent.workspace.enabled else None
+        )
+        self._mcp = McpRuntime()
+        self._agent = self._build_agent()
+        self._skill_names: tuple[str, ...] = ()
+        # 已渲染的 Skill 正文，由 read_skill 按需返回；start() 之前为空。
+        self._skills: dict[str, str] = {}
+        self._skill_catalog: SkillCatalog | None = None
 
         self._locks: dict[PlayerKey, asyncio.Lock] = {}
         self._session_locks: dict[PlayerKey, asyncio.Lock] = {}
@@ -119,6 +166,7 @@ class AgentApplication:
         self._generations: dict[PlayerKey, int] = defaultdict(int)
         self._pending: dict[PlayerKey, int] = defaultdict(int)
         self._tasks: dict[PlayerKey, set[asyncio.Task[None]]] = defaultdict(set)
+        self._stoppable_tasks: set[asyncio.Task[None]] = set()
         self._connection_tasks: dict[UUID, set[asyncio.Task[None]]] = defaultdict(set)
         self._cancelled_connections: set[UUID] = set()
         self._cancelled_order: deque[UUID] = deque()
@@ -135,6 +183,39 @@ class AgentApplication:
     # -- 生命周期 ---------------------------------------------------------
     async def start(self) -> None:
         await asyncio.to_thread(self._store.ensure_root)
+        if self._workspaces is not None:
+            await asyncio.to_thread(self._workspaces.ensure_roots)
+        # Skill 解析失败（缺 description、YAML 非法、目录缺失）属于部署错误，在监听
+        # 之前直接向上抛；MCP 探测失败只跳过对应 server，不阻塞聊天。
+        skills = build_skills()
+        catalog = await load_skill_catalog(skills)
+        self._skill_names = tuple(skill.name for skill in catalog.skills)
+        self._skill_catalog = catalog
+        self._skills = model_skills(catalog)
+        self._instructions = self._base_instructions
+        self._mcp = await start_mcp(
+            self._settings.agent.mcp,
+            local_tool_names={spec.name for spec in TOOL_REGISTRY},
+        )
+        self._agent = self._build_agent()
+
+    def _build_agent(self, workspace: WorkspaceRuntime | None = None) -> Agent[AgentDeps, str]:
+        return build_agent(
+            self._settings,
+            instructions=self._instructions,
+            tools=self._tools if workspace else self._chat_tools,
+            toolsets=self._mcp.toolsets,
+            capabilities=[
+                ProgressCapability(),
+                *(workspace.capabilities() if workspace else ()),
+            ],
+        )
+
+    def mcp_status(self) -> tuple[McpServerStatus, ...]:
+        return tuple(self._mcp.statuses)
+
+    def skill_names(self) -> tuple[str, ...]:
+        return self._skill_names
 
     async def shutdown(self) -> None:
         self._shutdown = True
@@ -143,6 +224,9 @@ class AgentApplication:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if self._workspaces is not None:
+            await self._workspaces.clear()
+        self._world_ids.clear()
         self._tasks.clear()
         self._connection_tasks.clear()
         for task in list(self._notice_tasks):
@@ -242,6 +326,7 @@ class AgentApplication:
             )
         )
         self._tasks[player_key].add(task)
+        self._stoppable_tasks.add(task)
         self._connection_tasks[connection_id].add(task)
         task.add_done_callback(
             lambda finished: self._forget_task(
@@ -310,6 +395,7 @@ class AgentApplication:
         terminal_sent = False
         # 本轮进入历史后才算成功；在此之前的所有退出路径都记成非 ok 终态。
         recorded_outcome = False
+        succeeded = False
 
         # ---- 内部函数 ----
 
@@ -332,6 +418,25 @@ class AgentApplication:
         # 本轮的 steer 入口；注册前到达的消息走普通 queue。
         steer_inbox: SteerInbox | None = None
         discard_steer = False
+        run_deps: AgentDeps | None = None
+        progress: ProgressRun | None = None
+        announced: set[str] = set()
+
+        async def notify_execution(stage: str) -> None:
+            messages = {
+                "scheduled": "已登记游戏回调，运行效果待确认。",
+                "failed": "本次操作未成功。",
+                "business": "脚本已执行，但业务返回失败。",
+                "partial": "部分操作可能已生效。",
+                "unknown": "尚未收到确切结果，操作可能已生效。",
+            }
+            if stage in announced or self._is_stale(player_key, generation):
+                return
+            announced.add(stage)
+            await self._emit(sink, Notice(
+                player_name=player_name, conversation_id=conversation,
+                response_id=response_id, text=messages[stage],
+            ))
 
         async def capture_sink(event: Any) -> None:
             if isinstance(event, TextDelta) and event.text:
@@ -356,14 +461,40 @@ class AgentApplication:
                 history = await asyncio.to_thread(
                     self._store.load, player_name, conversation
                 )
+                world_id = self._world_ids.get(connection_id)
+                resolve_id = getattr(self._snapshots, "world_identity", None)
+                if world_id is None and resolve_id is not None:
+                    world_id = await resolve_id(connection_id)
+                    if world_id:
+                        self._world_ids[connection_id] = world_id
+                run_is_admin = is_admin(self._settings, player_name)
+                binding = (
+                    await self._workspaces.bind(world_id)
+                    if run_is_admin and self._workspaces is not None else None
+                )
+                workspace = binding.runtime if binding else None
+                tools = self._tools if binding else self._chat_tools
+                available_tools = {spec.name for spec in tools.enabled}
+                run_skills = (
+                    available_model_skills(
+                        self._skill_catalog,
+                        available_tools=available_tools,
+                        is_admin=run_is_admin,
+                    )
+                    if self._skill_catalog is not None
+                    else {}
+                )
+                history = prepare_history(history, skills=run_skills)
                 model = self._model_for(config, provider_name)
                 model_settings = self._model_settings(provider_name)
 
                 compaction = self._settings.agent.compaction
+                needs_emergency_trim = False
                 if compaction.enabled:
-                    # 摘要式压缩：超预算时把最旧整轮折叠成摘要，保留最近若干轮原文。
-                    # 失败/超时降级为确定性裁剪，本轮照常运行；取消原样向上传播。
-                    history = await self._maybe_compact_history(
+                    # 摘要式压缩：超阈值时把最旧整轮折叠成摘要，并按 keep_tokens 保留
+                    # 尾部原文。失败/超时返回 (原历史, True)，在提醒组装之后按硬预算
+                    # 紧急裁剪；取消原样向上传播。
+                    history, needs_emergency_trim = await self._maybe_compact_history(
                         history=history,
                         model=model,
                         model_settings=model_settings,
@@ -374,14 +505,9 @@ class AgentApplication:
                         sink=sink,
                         player_name=player_name,
                     )
-                else:
-                    # 关闭压缩：保留旧语义，仅按轮数收敛后交给最终裁剪。
-                    history = bound_turns(
-                        history, max_turns=self._settings.agent.max_history_turns
-                    )
 
-                # 提醒在最终裁剪之前组装：文本只通过 reserve_text 占用预算，
-                # 不参与压缩，也不会被当成历史轮次。
+                # 提醒在压缩之后组装：压缩阈值口径不含提醒文本；提醒只通过
+                # reserve_text 参与紧急裁剪的硬预算，也不会被当成历史轮次。
                 agent_cfg = self._settings.agent
                 durable_reminders = await asyncio.to_thread(
                     self._store.latest_durable_reminders,
@@ -389,6 +515,20 @@ class AgentApplication:
                     conversation,
                 )
                 reminder_items: list[Reminder] = [*durable_reminders]
+                progress = await self._progress.bind(
+                    world_id=world_id, player_name=player_name,
+                    conversation_id=conversation, is_admin=run_is_admin, prompt=text,
+                )
+                if self._skill_catalog is not None:
+                    catalog_text = skill_catalog_text(
+                        self._skill_catalog,
+                        available_tools=available_tools,
+                        is_admin=run_is_admin,
+                    )
+                    if catalog_text:
+                        reminder_items.append(
+                            Reminder(key="available_skills", text=catalog_text, priority=100)
+                        )
                 # 上一轮失败/取消/超时：注入一次 volatile 提醒，取走即消费，不在下一轮重放。
                 previous = self._last_outcome.pop(player_key, None)
                 error_feedback = feedback_reminder(previous)
@@ -419,40 +559,59 @@ class AgentApplication:
                         },
                     )
 
-                trimmed = await trim_history_with_model(
-                    history,
-                    model=model,
-                    model_settings=model_settings,
-                    context_window=config.context_window,
-                    output_reserve=agent_cfg.context_output_reserve_tokens,
-                    instructions=self._instructions,
-                    reserve_text=reminder_text or "",
-                )
+                if needs_emergency_trim:
+                    # 压缩失败：只在内存里裁到硬预算（含提醒文本），不落盘、不改
+                    # JSONL；下一轮仍从全量历史重新尝试压缩。
+                    history = trim_history(
+                        history,
+                        context_window=config.context_window,
+                        output_reserve=agent_cfg.output_reserve_for(config.context_window),
+                        instructions=self._instructions,
+                        reserve_text=reminder_text or "",
+                    )
 
                 steer_inbox = SteerInbox(
-                    capacity=self._settings.agent.max_pending_per_player
+                    capacity=self._settings.agent.max_pending_per_player,
+                    checkpoint=progress.steer,
                 )
                 self._steer_inboxes[player_key] = steer_inbox
                 self._active_responses[player_key] = response_id
 
+                inbox = None
+                if run_is_admin and agent_cfg.dynamic_js.enabled:
+                    inbox = await self._dynamic_code.script_inbox(
+                        connection_id, world_id, player_name, response_id, agent_cfg.reminder_max_tokens
+                    )
+                run_deps = AgentDeps(
+                    connection_id=connection_id,
+                    player_name=player_name,
+                    request_id=response_id,
+                    snapshots=self._snapshots,
+                    world=self._world,
+                    wiki=self._wiki,
+                    dynamic_js=self._dynamic_code,
+                    command_denylist=tuple(
+                        self._settings.agent.command_denylist
+                    ),
+                    reminder_text=reminder_text,
+                    script_inbox=inbox,
+                    steering=steer_inbox,
+                    progress=progress,
+                    notify_execution=notify_execution,
+                    is_admin=run_is_admin,
+                    workspace_lock=workspace.lock if workspace else None,
+                    workspace_runtime=workspace,
+                    export_service=binding.exporter if binding else None,
+                    skills=run_skills,
+                )
                 outcome: RunOutcome = await run_agent(
-                    self._agent,
+                    binding.agent if binding else self._agent,
+                    instructions=self._instructions,
                     model=model,
                     model_settings=model_settings,
                     prompt=text,
-                    history=trimmed,
-                    deps=AgentDeps(
-                        connection_id=connection_id,
-                        player_name=player_name,
-                        snapshots=self._snapshots,
-                        world=self._world,
-                        wiki=self._wiki,
-                        command_denylist=tuple(
-                            self._settings.agent.command_denylist
-                        ),
-                        reminder_text=reminder_text,
-                        steering=steer_inbox,
-                    ),
+                    history=history,
+                    deps=run_deps,
                     settings=self._settings,
                     sink=capture_sink,
                     player_name=player_name,
@@ -461,6 +620,7 @@ class AgentApplication:
                     provider_name=provider_label,
                     # 步骤级审计：审计关闭时是 None，Agent 事件循环直接跳过。
                     audit=step_event_recorder(response_id),
+                    workspace=workspace.backend if workspace else None,
                 )
 
                 # run 已结束：立即注销 inbox，让落盘/收尾窗口内到达的消息走普通
@@ -469,6 +629,9 @@ class AgentApplication:
                     self._steer_inboxes.pop(player_key, None)
                 if self._active_responses.get(player_key) == response_id:
                     self._active_responses.pop(player_key, None)
+
+                # 补充已独立交给模型；在交出玩家锁前收完后台写入，不改运行终态。
+                await steer_inbox.flush()
 
                 # 失败/超时/使用量超限：立即记录失败终态，部分输出进入审计。
                 if not outcome.success:
@@ -586,6 +749,7 @@ class AgentApplication:
                 audit_finished = True
                 recorded_outcome = True
                 _record_outcome(LastOutcome.ok())
+                succeeded = True
                 turn_run_id = None
                 await self._emit(
                     sink,
@@ -667,6 +831,52 @@ class AgentApplication:
                     ),
                 )
         finally:
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                self._stoppable_tasks.discard(current_task)
+            if self._steer_inboxes.get(player_key) is steer_inbox:
+                self._steer_inboxes.pop(player_key, None)
+            if (
+                run_deps is not None
+                and run_deps.workspace_lock is not None
+                and run_deps.workspace_lease_token is not None
+            ):
+                await run_deps.workspace_lock.release(
+                    player_name,
+                    lease_token=run_deps.workspace_lease_token,
+                    request_id=response_id,
+                )
+            try:
+                cleanup = await asyncio.wait_for(
+                    self._dynamic_code.cleanup(player_name, response_id),
+                    timeout=2.0,
+                )
+                record_step_event(
+                    response_id,
+                    "step.dynamic_js_cleanup",
+                    cleanup.as_tool_result(),
+                )
+            except Exception:  # noqa: BLE001 - cleanup is best effort at a terminal boundary
+                logger.warning(
+                    "dynamic_js_cleanup_failed",
+                    player_name=player_name,
+                    request_id=response_id,
+                    exc_info=True,
+                )
+            if progress is not None:
+                try:
+                    saved = steer_inbox is None or await steer_inbox.flush()
+                    note = await progress.finish(success=succeeded)
+                    if not saved:
+                        logger.warning("steer_checkpoint_failed", response_id=response_id)
+                        note = "部分补充指令未能保存到任务进度。"
+                    if note and not self._is_stale(player_key, generation):
+                        await self._emit(sink, Notice(
+                            player_name=player_name, conversation_id=conversation,
+                            response_id=response_id, text=note,
+                        ))
+                except Exception as exc:
+                    logger.warning("checkpoint_finish_failed", error_type=type(exc).__name__)
             if not recorded_outcome and player_key in self._locks:
                 # 兜底：任何没走到已知终态的退出（例如任务在拿到锁之前就被取消）
                 # 都记成失败，下一轮据此告诉模型上一轮没有完成。运行时已被清理时
@@ -676,8 +886,6 @@ class AgentApplication:
                 )
             self._pending[player_key] = max(0, self._pending.get(player_key, 1) - 1)
             if steer_inbox is not None:
-                if self._steer_inboxes.get(player_key) is steer_inbox:
-                    self._steer_inboxes.pop(player_key, None)
                 if self._active_responses.get(player_key) == response_id:
                     self._active_responses.pop(player_key, None)
                 leftover = steer_inbox.drain()
@@ -701,32 +909,32 @@ class AgentApplication:
         response_id: str,
         sink: EventSink,
         player_name: str,
-    ) -> list[ModelMessage]:
-        """启用压缩时的历史准备：超预算才摘要，失败/超时降级，取消原样传播。
+    ) -> tuple[list[ModelMessage], bool]:
+        """启用压缩时的历史准备：超阈值才摘要，失败/超时降级，取消原样传播。
 
-        成功时落一条 ``summary`` 行（``turn`` 行不改）；失败/超时发 ``compaction_failed``
-        审计事件并降级为原历史交给最终裁剪；游戏内按需发灰色提示。
+        成功时落一条 ``summary`` 行（``turn`` 行不改）并返回
+        ``(压缩后的历史, False)``；失败/超时返回 ``(原历史, True)``，由调用方在提醒组装
+        之后按硬预算做一次内存内紧急裁剪；没有可折叠内容时返回 ``(原历史, False)``，
+        不提示也不记失败审计，只补一条带 ``skipped`` 的 ``compaction_finished`` 让轨迹
+        正常收尾。
         """
 
         agent_cfg = self._settings.agent
         compaction = agent_cfg.compaction
-        keep = compaction_plan(
+        plan = compaction_plan(
             history,
-            enabled=compaction.enabled,
+            config=compaction,
             context_window=config.context_window,
-            output_reserve=agent_cfg.context_output_reserve_tokens,
+            output_reserve=agent_cfg.output_reserve_for(config.context_window),
             instructions=self._instructions,
-            max_history_turns=agent_cfg.max_history_turns,
-            summary_max_tokens=compaction.summary_max_tokens,
         )
-        if keep is None:
-            # 未超预算或没有可折叠的更早轮次：不做轮数硬截断（D5），直接交给最终裁剪。
-            return history
+        if plan is None:
+            # 未超阈值、没有可用预算，或尾部已覆盖全部历史：历史原样送入模型。
+            return history, False
 
         # 轮次口径：只数含 ``UserPromptPart`` 的请求，避免把前一条摘要消息
         # （它不是用户轮次）也算进去，导致审计里的 from_turns 比实际多 1。
         from_turns = count_user_turns(history)
-        kept_turns = count_user_turns(history[-keep:]) if keep else from_turns
         (
             summary_model,
             summary_settings,
@@ -743,7 +951,8 @@ class AgentApplication:
             "step.compaction_started",
             {
                 "t0": t0,
-                "kept_turns": kept_turns,
+                "threshold": plan.threshold,
+                "keep_tokens": plan.keep_tokens,
                 "from_turns": from_turns,
                 "provider": summary_provider,
                 "model": summary_model_name,
@@ -762,13 +971,10 @@ class AgentApplication:
 
         outcome = await maybe_compact(
             history,
+            plan=plan,
             model=model,
             model_settings=model_settings,
             config=compaction,
-            context_window=config.context_window,
-            output_reserve=agent_cfg.context_output_reserve_tokens,
-            instructions=self._instructions,
-            max_history_turns=agent_cfg.max_history_turns,
             conversation_id=conversation,
             summary_model=summary_model,
             summary_settings=summary_settings,
@@ -791,6 +997,11 @@ class AgentApplication:
                 model=summary_model_name,
                 usage=outcome.usage,
             )
+            kept_turns = (
+                count_user_turns(outcome.history[-outcome.kept_messages :])
+                if outcome.kept_messages
+                else 0
+            )
             record_step_event(
                 response_id,
                 "step.compaction_finished",
@@ -798,6 +1009,8 @@ class AgentApplication:
                     "t0": t0,
                     "t1": t1,
                     "duration_ms": max(0.0, (t1 - t0) * 1_000),
+                    "threshold": plan.threshold,
+                    "kept_turns": kept_turns,
                     "summary_chars": len(outcome.summary_text),
                     "summary": outcome.summary_text,
                     "kept_messages": outcome.kept_messages,
@@ -806,9 +1019,29 @@ class AgentApplication:
                     "ok": True,
                 },
             )
-            return outcome.history
+            return outcome.history, False
 
-        # 失败 / 超时（取消不走到这里）：审计 + 游戏内提示 + 降级为原历史的确定性裁剪。
+        if outcome.status == "skipped":
+            # 没有可折叠内容不是失败：不提示、不写 summary 行、不改变历史。仍要收尾
+            # 这个压缩周期（记 finished + skipped），否则轨迹里的 compact 步骤会一直
+            # 停在 running。
+            record_step_event(
+                response_id,
+                "step.compaction_finished",
+                {
+                    "t0": t0,
+                    "t1": t1,
+                    "duration_ms": max(0.0, (t1 - t0) * 1_000),
+                    "threshold": plan.threshold,
+                    "keep_tokens": plan.keep_tokens,
+                    "from_turns": from_turns,
+                    "skipped": True,
+                    "ok": True,
+                },
+            )
+            return history, False
+
+        # 失败 / 超时（取消不走到这里）：审计 + 游戏内提示，由调用方做紧急裁剪。
         record_step_event(
             response_id,
             "step.compaction_failed",
@@ -816,9 +1049,10 @@ class AgentApplication:
                 "t0": t0,
                 "t1": t1,
                 "duration_ms": max(0.0, (t1 - t0) * 1_000),
+                "threshold": plan.threshold,
                 "code": outcome.code or "LLM_ERROR",
                 "message": outcome.message or "压缩失败",
-                "fallback": "trim",
+                "fallback": "emergency_trim",
             },
         )
         if compaction.notify_in_game:
@@ -828,11 +1062,10 @@ class AgentApplication:
                     player_name=player_name,
                     conversation_id=conversation,
                     response_id=response_id,
-                    text="会话压缩失败，本轮已回退为普通裁剪",
+                    text="会话压缩失败，本轮已回退为紧急裁剪",
                 ),
             )
-        # 降级为原历史（不做轮数硬截断），交给最终 ``trim_history_with_model``。
-        return history
+        return history, True
 
     def _compaction_model(
         self,
@@ -934,11 +1167,9 @@ class AgentApplication:
         player_key: PlayerKey = (connection_id, player)
         async with self._session_lock_for(player_key):
             existing = self._active.get(player_key)
-            if existing and await asyncio.to_thread(
-                self._store.conversation_exists, player, existing
-            ):
-                return existing
             if existing:
+                if await asyncio.to_thread(self._store.conversation_exists, player, existing):
+                    return existing
                 info = await asyncio.to_thread(
                     self._store.create_conversation, player, existing
                 )
@@ -1052,9 +1283,7 @@ class AgentApplication:
 
             if action == "history":
                 requested = (conversation_id or "").strip()
-                conversation = requested or self.active_conversation(
-                    connection_id, player
-                )
+                conversation = requested or self.active_conversation(connection_id, player) or ""
                 if not conversation:
                     return SessionResult(
                         ok=True,
@@ -1130,8 +1359,14 @@ class AgentApplication:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+        world_id = self._world_ids.pop(connection_id, None)
+        binding = self._workspaces.current(world_id) if self._workspaces else None
         for key in player_keys:
             self._purge_player(key)
+            if binding:
+                await binding.runtime.lock.release_player(key[1])
+        if self._workspaces and world_id and world_id not in self._world_ids.values():
+            self._workspaces.discard(world_id)
 
     async def cancel_player(self, connection_id: UUID, player_name: str) -> None:
         player = (player_name or "").strip()
@@ -1146,6 +1381,9 @@ class AgentApplication:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._purge_player(player_key)
+        world_id = self._world_ids.get(connection_id)
+        if self._workspaces and (binding := self._workspaces.current(world_id)):
+            await binding.runtime.lock.release_player(player)
 
     def request_stop(self, connection_id: UUID, player_name: str) -> bool:
         """取消该玩家在本连接上排队/运行中的轮次，立即返回是否确有轮次。
@@ -1165,11 +1403,14 @@ class AgentApplication:
             return False
         player_key: PlayerKey = (connection_id, player)
         tasks = [
-            task for task in self._tasks.get(player_key, ()) if not task.done()
+            task
+            for task in self._tasks.get(player_key, ())
+            if not task.done() and task in self._stoppable_tasks
         ]
         if not tasks:
             return False
         for task in tasks:
+            self._stoppable_tasks.discard(task)
             task.cancel()
         waiter = asyncio.get_running_loop().create_task(
             self._await_stopped(player_key, tasks)
@@ -1282,7 +1523,8 @@ class AgentApplication:
         self._session_locks.pop(player_key, None)
         self._generations.pop(player_key, None)
         self._pending.pop(player_key, None)
-        self._tasks.pop(player_key, None)
+        for task in self._tasks.pop(player_key, ()):
+            self._stoppable_tasks.discard(task)
         # 运行时随连接/会话重置：上一轮错误提醒不跨重连保留（见 docs/dev/development.md）。
         self._last_outcome.pop(player_key, None)
         self._steer_inboxes.pop(player_key, None)
@@ -1295,6 +1537,7 @@ class AgentApplication:
         task: asyncio.Task[None],
         response_id: str,
     ) -> None:
+        self._stoppable_tasks.discard(task)
         bucket = self._tasks.get(player_key)
         if bucket is not None:
             bucket.discard(task)

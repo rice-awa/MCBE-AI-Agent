@@ -61,6 +61,9 @@ async def run_command(
             message=f"命令 {denied} 被宿主策略拒绝，未执行。",
         ).as_tool_result()
 
+    timing = ctx.deps.tool_timings.get(ctx.tool_call_id or "")
+    if timing:
+        timing.mark("command_setup")
     try:
         outcome = await ctx.deps.world.run_command(
             ctx.deps.connection_id,
@@ -75,6 +78,9 @@ async def run_command(
             command=text,
             message=f"命令执行异常（{type(exc).__name__}）。",
         )
+    finally:
+        if timing:
+            timing.mark("gateway")
     return outcome.as_tool_result()
 
 

@@ -68,6 +68,10 @@ text framing；不要把 persistence `2` 写成已接入官方 DDUI API。
   的轻量 mock。新增外部 API 调用时先扩 mock，而不是在测试里 `any` 绕过。
 - bridge 测试覆盖：`host.ready` 绑定与重复触发、重连取消旧流、请求/响应归一化、
   `text.delta → text.done` 只完成一次、`text.failed` 不重复写历史、无 panel 时仍持久化。
+- 动态 JS 能力测试覆盖：`execute` / `subscriptions` / `guards` / `lifecycle` / `timers`；
+  准入夹具 `tests/fixtures/dynamic_js_guards.json` 与 Host Python 测试共用，规则文件
+  `scripts/bridge/capabilities/eval/guards.rules.json` 是双端唯一来源。
+- Host 侧对应测试：`tests/test_dynamic_js_{guards,gateway,tools,config}.py`。
 - UI 测试覆盖：v1→v2 迁移、历史截断、token 统计去重、设置面板行为。
 - 测试不连接真实 Minecraft 世界；真实行为属于实机 smoke。
 

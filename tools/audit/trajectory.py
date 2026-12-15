@@ -8,10 +8,14 @@
 1. 从根 span attributes 读 ``pydantic_ai.new_message_index``；缺失时把 ``messages``
    全部视为本轮（``has_new_message_index = False``）。
 2. 本轮 messages 展开成 part 序列：user ``text`` → ``user`` 行，``thinking`` →
-   ``think`` 行，``tool_call`` → ``tool`` 行，``tool_call_response`` 并入对应
-   ``tool`` 行（按 ``tool_call.id``），assistant ``text`` 拼成**一条** ``answer`` 行。
+   ``think`` 行（有 ``step.think_*`` 事件时用真实块时钟），``tool_call`` → ``tool`` 行，
+   ``tool_call_response`` 并入对应 ``tool`` 行（按 ``tool_call.id``），assistant ``text``
+   拼成**一条** ``answer`` 行；system ``text``（request-scoped 系统提示，如
+   ``<system_remind>``）→ ``remind`` 行，一条消息一行，不并进 ``user`` 行。
 3. ``chat`` span → ``model`` 行；``execute_tool`` span → ``tool`` 行；
-   ``opentelemetry.instrumentation.httpx`` 子 span → ``sub`` 行。
+   ``opentelemetry.instrumentation.httpx`` 子 span → ``sub`` 行。``sub`` 的父行按三级
+   顺序判定：最近的 ``execute_tool`` / ``chat`` 祖先；MCP 请求匹配唯一的工具窗口；
+   会话初始化按 host 汇总。其余请求保留独立 HTTP 明细，父 span 到达后再归属。
 4. 关联键：message part 的 ``tool_call.id`` ↔ ``execute_tool`` span 的
    ``gen_ai.tool.call.id``。有 span 用 span 的 ``start_ns`` / ``end_ns``；没有 span
    的 part 用请求 ``started_at`` 兜底，``t1 = t0``（请求仍在运行时 ``t1`` 为 ``None``）。
@@ -19,15 +23,18 @@
 6. ``compact`` 行：``events`` 里的 ``step.compaction_started`` /
    ``step.compaction_finished`` / ``step.compaction_failed`` 配对成压缩周期，每个周期
    一条（没有压缩事件时完全不产生）。
-7. 排序：``t0`` 升序，同 ``t0`` 按 kind 优先级
-   ``user < think < model < tool < sub < answer < error < compact``，再按产生顺序稳定排序。
+7. ``script`` 行：异步脚本故障和模型提醒单独计时，不改变聊天或工具终态。
+8. 排序：``t0`` 升序，同 ``t0`` 按 kind 优先级
+   ``user < remind < think < model < tool < sub < answer < error < compact < script``，再按产生顺序稳定排序。
 
 步骤 id 方案（前端按 id 合并 SSE 增量，必须稳定可预测）::
 
-    ${request_id}:user:0 · ${request_id}:answer:0 · ${request_id}:think:${index}
+    ${request_id}:user:0 · ${request_id}:user:${enqueue_id} · ${request_id}:answer:0 · ${request_id}:think:${index}
+    ${request_id}:remind:${index}
     ${request_id}:tool:${call_id} · ${request_id}:sub:${span_id}
+    ${request_id}:sub:setup:${host}
     ${request_id}:model:${span_id} · ${request_id}:error:0
-    ${request_id}:compact:${index}
+    ${request_id}:compact:${index} · ${request_id}:script:${seq}
 
 单请求 trajectory 的 ``turn`` 恒为 1，``n`` 是请求内 1..k 的连续序号；前端按会话
 聚合时自行重新编号。
@@ -37,20 +44,27 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import urlsplit
 
 #: 排序用的 kind 优先级（``t0`` 相同时的次级键）。
 KIND_PRIORITY: dict[str, int] = {
     "user": 0,
-    "think": 1,
-    "model": 2,
-    "tool": 3,
-    "sub": 4,
-    "answer": 5,
-    "error": 6,
-    "compact": 7,
+    "remind": 1,
+    "think": 2,
+    "model": 3,
+    "tool": 4,
+    "sub": 5,
+    "answer": 6,
+    "error": 7,
+    "compact": 8,
+    "script": 9,
 }
 
 _HTTP_SCOPE = "opentelemetry.instrumentation.httpx"
+#: 时间包含归属的容差（秒）：fastmcp 的 HTTP span 与 ``tools/call`` 窗口并不严格同界。
+_SUB_CONTAINMENT_TOLERANCE = 0.02
+#: MCP 会话初始化请求的汇总行。
+_SETUP_TOOL = "MCP 会话"
 #: 走 HTTP 的工具（Wiki 检索）；其余只读世界工具经附加包能力执行。
 _HTTP_TOOLS = frozenset({"wiki_search", "wiki_get_page"})
 _ADDON_TOOLS = frozenset(
@@ -71,6 +85,12 @@ _COMPACTION_FAILED = "step.compaction_failed"
 _COMPACTION_EVENTS = frozenset(
     {_COMPACTION_STARTED, _COMPACTION_FINISHED, _COMPACTION_FAILED}
 )
+
+#: 思考块的 block 级时钟（见 ``services/agent/agent_core.py``）：part 事件本身不带
+#: 时间戳，时钟由宿主在流事件到达时记录。
+_THINK_STARTED = "step.think_started"
+_THINK_FINISHED = "step.think_finished"
+_THINK_EVENTS = frozenset({_THINK_STARTED, _THINK_FINISHED})
 
 #: model 步骤附带的真实请求 / 响应属性（inspector 用，避免界面造假数据）。
 _MODEL_PAYLOAD_FIELDS: tuple[tuple[str, str], ...] = (
@@ -145,16 +165,18 @@ def parse_messages(value: Any) -> list[Any] | None:
 
 
 def tool_status(span_status: Any, result: Any) -> Any:
-    """结构化失败优先于 span 状态。
+    """工具结果里的 ``ok`` 布尔是成败权威，span 状态只是兜底。
 
-    Agent 工具刻意不抛异常：世界能力失败时返回 ``ok: false`` / 非 ``ok`` 的
-    ``status``，因此 pydantic-ai 的 ``execute_tool`` span 仍是 ``OK``。轨迹按工具
-    实际返回的结果展示成败，而不是按是否抛异常。
+    Agent 工具刻意不抛异常，因此 pydantic-ai 的 ``execute_tool`` span 通常是 ``OK``。
+    结果 dict 带 ``ok`` 时直接按它判定（``status`` 是工具自定义状态字，如 ``executed`` /
+    ``rejected`` / ``unavailable``，不表达成败）；没有 ``ok`` 的结果（MCP 文本、旧数据）
+    才回落到 ``status != "ok"`` 判失败，最后才用 span 状态。
     """
 
     if isinstance(result, dict):
-        if result.get("ok") is False:
-            return "ERROR"
+        ok = result.get("ok")
+        if isinstance(ok, bool):  # bool 必须先判：True 也是 int
+            return "OK" if ok else "ERROR"
         status = result.get("status")
         if isinstance(status, str) and status and status != "ok":
             return "ERROR"
@@ -162,10 +184,11 @@ def tool_status(span_status: Any, result: Any) -> Any:
 
 
 def tool_channel(name: Any, args: Any, result: Any) -> str | None:
-    """推断工具执行通道：``server`` / ``addon`` / ``http``。
+    """推断工具执行通道：``server`` / ``addon`` / ``http`` / ``mcp``。
 
     ``run_command`` 的 ``executor`` 参数（或结果里的 ``executor``）是权威来源；
-    其余工具按已注册的工具名归类，未知工具返回 ``None``（界面不猜）。
+    其余工具按已注册的工具名归类，MCP 工具统一带 ``mcp_`` 前缀，未知工具返回
+    ``None``（界面不猜）。
     """
 
     for source in (args, result):
@@ -175,6 +198,8 @@ def tool_channel(name: Any, args: Any, result: Any) -> str | None:
         if isinstance(executor, str) and executor in ("server", "addon"):
             return executor
     tool = name if isinstance(name, str) else ""
+    if tool.startswith("mcp_"):
+        return "mcp"
     if tool in _HTTP_TOOLS:
         return "http"
     if tool in _ADDON_TOOLS:
@@ -205,6 +230,57 @@ def _span_status(span: dict[str, Any], *, result: Any = None) -> str:
         return "running"
     raw = tool_status(span.get("status"), result)
     return "error" if str(raw).upper() == "ERROR" else "ok"
+
+
+def _sub_parent(span: dict[str, Any], spans_by_id: dict[str, dict[str, Any]]) -> str | None:
+    """``sub`` 行最近的 ``execute_tool`` / ``chat`` 祖先；解析不到返回 ``None``。"""
+
+    resolved = span.get("parent_id")
+    seen: set[str] = set()
+    while isinstance(resolved, str) and resolved and resolved not in seen:
+        seen.add(resolved)
+        parent = spans_by_id.get(resolved)
+        if parent is None:
+            return None
+        if parent.get("operation") in ("execute_tool", "chat"):
+            return resolved
+        resolved = parent.get("parent_id")
+    return None
+
+
+def _mcp_parents(
+    span: dict[str, Any], windows: list[tuple[dict[str, Any], str]]
+) -> set[str]:
+    """fastmcp 的 HTTP 直接挂在根下。只考虑 MCP 调用，重叠时不猜最短者。"""
+
+    t0, t1 = _span_time(span)
+    end = t1 if t1 is not None else t0
+    matches = set()
+    for tool, parent_id in windows:
+        start, tool_end = _span_time(tool)
+        if tool_end is None:
+            continue
+        if t0 < start - _SUB_CONTAINMENT_TOLERANCE:
+            continue
+        if end > tool_end + _SUB_CONTAINMENT_TOLERANCE:
+            continue
+        matches.add(parent_id)
+    return matches
+
+
+def _mcp_host(attributes: dict[str, Any]) -> str | None:
+    """不能从缺失的父 span 推断协议。只对 MCP 端点做会话归并。"""
+
+    url = attributes.get("http.url")
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        parsed = urlsplit(url)
+        if parsed.path.rstrip("/").endswith("/mcp"):
+            return parsed.hostname
+    except ValueError:
+        return None
+    return None
 
 
 def _root_span(spans: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -324,6 +400,123 @@ def _event_payload(event: Any) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+def _script_location(data: dict[str, Any]) -> str | None:
+    line = _int(data.get("line"))
+    if line:
+        source = _string(data.get("file")) or "JS"
+        column = _int(data.get("column"))
+    else:
+        line = _int(data.get("generated_line"))
+        if not line:
+            return None
+        source = "生成代码"
+        column = _int(data.get("generated_column"))
+    return f"{source}:{line}" + (f":{column}" if column else "")
+
+
+def _script_steps(request_id: str, events: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """同一首错合并计数，提醒按消费请求展示。仅明确的 delivered 算送达。"""
+
+    rows: dict[tuple[str, str], dict[str, Any]] = {}
+    feedback: dict[str, dict[str, Any]] = {}
+    for event in events or []:
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind not in ("script.runtime_error", "step.script_feedback"):
+            continue
+        data = _event_payload(event)
+        fault_id = _string(data.get("feedback_id"))
+        origin = _string(data.get("origin_request_id"))
+        stamp = _float(event.get("created_at"))
+        if not fault_id or not origin or stamp is None:
+            continue
+        runtime = kind == "script.runtime_error"
+        key = (kind, fault_id)
+        if runtime:
+            if origin != request_id:
+                continue
+            if key in rows:
+                script = rows[key]["script"]
+                script["occurrences"] = max(script.get("occurrences", 0), _int(data.get("occurrences")) or 0)
+                continue
+        else:
+            consumer = event.get("request_id", request_id)
+            status = data.get("status")
+            if status not in ("selected", "delivered"):
+                continue
+            receipt = {"status": status, "consumer_request_id": consumer, "feedback_at": stamp}
+            if origin == request_id and feedback.get(fault_id, {}).get("status") != "delivered":
+                feedback[fault_id] = receipt
+            if consumer != request_id:
+                continue
+            if key in rows:
+                if rows[key]["script"]["status"] != "delivered":
+                    rows[key]["script"].update(receipt)
+                continue
+
+        script = {
+            name: data[name] for name in (
+                "feedback_id", "origin_request_id", "target", "deployment_id", "execution_id",
+                "instance_id", "version", "phase", "schedule_key", "signal", "key", "tick",
+                "occurrences", "faulted_task_stopped", "mapping_reason", "truncated",
+            ) if isinstance(data.get(name), (str, int))
+        }
+        script["location"] = _script_location(data)
+        if runtime:
+            script["status"] = "received"
+        else:
+            script.update(receipt)
+        rows[key] = _step(
+            request_id=request_id, kind="script", key=str(event["seq"]), t0=stamp, t1=stamp,
+            status="error" if runtime else "ok", script=script,
+            code=_string(data.get("name")), message=_string(data.get("message")),
+        )
+    for fault_id, receipt in feedback.items():
+        row = rows.get(("script.runtime_error", fault_id))
+        if row:
+            row["script"].update(receipt)
+    return list(rows.values())
+
+
+def _think_timings(
+    events: list[Any] | None,
+) -> dict[int, tuple[float, float | None, bool]]:
+    """把 ``step.think_started`` / ``step.think_finished`` 配成每个 think part 的时钟。
+
+    返回 ``index → (t0, t1, interrupted)``。``t1`` 为 ``None`` 表示没有完成事件；
+    ``interrupted`` 表示思考被取消 / 异常打断。旧数据没有这两类事件时返回空表，
+    调用方回落到原来的 span 时间。
+    """
+
+    started: dict[int, float] = {}
+    timings: dict[int, tuple[float, float | None, bool]] = {}
+    for event in events if isinstance(events, list) else []:
+        if not isinstance(event, dict):
+            continue
+        event_type = event.get("type")
+        if event_type not in _THINK_EVENTS:
+            continue
+        payload = _event_payload(event)
+        index = _int(payload.get("index"))
+        if index is None:
+            continue
+        t0 = _float(payload.get("t0"))
+        if event_type == _THINK_STARTED:
+            if t0 is None:
+                continue
+            started[index] = t0
+            timings[index] = (t0, None, False)
+            continue
+        t1 = _float(payload.get("t1"))
+        if t0 is None:
+            t0 = started.get(index)
+        if t0 is None:
+            continue
+        timings[index] = (t0, t1, bool(payload.get("interrupted")))
+    return timings
+
+
 def _compaction_cycles(
     events: list[Any] | None,
 ) -> list[tuple[dict[str, Any], str | None, dict[str, Any] | None]]:
@@ -415,7 +608,7 @@ def _compaction_step(
         text=_compaction_text(merged, status),
         provider=_string(started.get("provider")),
         model=_string(started.get("model")),
-        kept_turns=_int(started.get("kept_turns")),
+        kept_turns=_int(merged.get("kept_turns")),
         from_turns=_int(started.get("from_turns")),
         summary_chars=_int(merged.get("summary_chars")),
         kept_messages=_int(merged.get("kept_messages")),
@@ -496,8 +689,9 @@ def build_trajectory(
         spans: 该 trace 的 span 行（``store.get_spans`` 的结果，已解析 attributes）。
         messages: ``input_messages_json``（list 或原始 JSON 文本）；非法 / 缺失时
             回落到 spans-only，仍会产出 model / tool / sub / error 行。
-        events: ``store.get_events`` 的结果；只读取 ``step.compaction_*``，用来生成
-            ``compact`` 行。缺省 / 没有压缩事件时不产生该行（与旧行为完全一致）。
+        events: ``store.get_events`` 的结果；读取 ``step.steered``、``step.think_*``（思考块时钟）与
+            ``step.compaction_*``（压缩周期）。缺省 / 没有对应事件时回落到时间轴兜底
+            与旧行为（不产生 ``compact`` 行）。
     """
 
     request = request if isinstance(request, dict) else {}
@@ -509,6 +703,7 @@ def build_trajectory(
     parsed = parse_messages(messages)
     index = new_message_index(span_rows)
     turn_messages = _turn_messages(parsed, index)
+    think_timings = _think_timings(events)
 
     chat_spans = [s for s in span_rows if s.get("operation") == "chat"]
     chat_spans.sort(key=lambda span: _int(span.get("start_ns"), 0) or 0)
@@ -535,6 +730,7 @@ def build_trajectory(
     answer_parts: list[str] = []
     user_parts: list[str] = []
     think_index = 0
+    remind_index = 0
     round_tool_names: dict[int, list[str]] = {}
     pending_tool_calls: dict[str, dict[str, Any]] = {}
 
@@ -554,7 +750,19 @@ def build_trajectory(
         id(message): position for position, message in enumerate(assistant_messages)
     }
 
-    for message in turn_messages:
+    def _round_span_after(start: int) -> dict[str, Any] | None:
+        """system 消息没有自己的时间轴：挂到它后面那一次模型请求上。"""
+
+        for later in turn_messages[start + 1 :]:
+            if not isinstance(later, dict):
+                continue
+            later_index = assistant_order.get(id(later))
+            if later_index is None:
+                continue
+            return _round_span(later_index)
+        return None
+
+    for position, message in enumerate(turn_messages):
         if not isinstance(message, dict):
             continue
         role = message.get("role")
@@ -573,14 +781,56 @@ def build_trajectory(
                     continue
                 if role == "assistant":
                     answer_parts.append(text)
+                elif role == "system":
+                    # request-scoped 系统提示（``<system_remind>`` 走这条路）。``visible=False``
+                    # 表示是更早一次请求的残留，模型这次看不到，不画行。
+                    if part.get("visible") is False:
+                        continue
+                    span = _round_span_after(position)
+                    if span is not None:
+                        t0, _ = _span_time(span)
+                        status = _span_status(span)
+                        t1 = None if status == "running" else t0
+                    else:
+                        t0, t1, status = _fallback_time()
+                    steps.append(
+                        _step(
+                            request_id=request_id,
+                            kind="remind",
+                            key=str(remind_index),
+                            t0=t0,
+                            t1=t1,
+                            status=status,
+                            text=text,
+                            span_id=span.get("span_id") if span else None,
+                            parent_span_id=span.get("parent_id") if span else None,
+                        )
+                    )
+                    remind_index += 1
                 else:
                     user_parts.append(text)
             elif part_type == "thinking":
                 content = part.get("content")
                 text = content if isinstance(content, str) else ""
-                if round_span is not None:
+                timing = think_timings.get(think_index)
+                if timing is not None:
+                    t0, t1, interrupted = timing
+                    if t1 is None:
+                        if request_status == "running":
+                            status = "running"
+                        else:
+                            # 请求已结束却没收到完成事件（取消 / 异常打断，或事件丢失）：
+                            # 不伪造耗时，退到模型调用终点，并标记为中断。
+                            if round_span is not None:
+                                _, t1 = _span_time(round_span)
+                            if t1 is None:
+                                t1 = t0
+                            status = "error"
+                    else:
+                        status = "error" if interrupted else "ok"
+                elif round_span is not None:
                     t0, _ = _span_time(round_span)
-                    t1: float | None = t0
+                    t1 = t0
                     status = _span_status(round_span)
                     if status == "running":
                         t1 = None
@@ -624,6 +874,23 @@ def build_trajectory(
                 )
                 entry["result"] = part.get("result")
 
+    # 事件先于 span 落库，取消时还可能是唯一记录。按 call_id 补缺，不另造工具行。
+    for event in events or ():
+        payload = _event_payload(event)
+        call_id = _string(payload.get("call_id"))
+        if not call_id or event.get("type") not in ("step.tool_started", "step.tool_finished"):
+            continue
+        entry = pending_tool_calls.setdefault(call_id, {})
+        entry["name"] = entry.get("name") or payload.get("tool")
+        for field in ("args", "result", "channel", "t0"):
+            if entry.get(field) is None:
+                entry[field] = payload.get(field)
+        if event["type"] == "step.tool_finished":
+            entry["finished"] = True
+            for field in ("outcome", "call_outcome", "business_status", "timings_ms"):
+                entry[field] = payload.get(field)
+            entry["t1"] = _float(payload.get("t1"), event.get("created_at"))
+
     # ── tool 行：message part ↔ execute_tool span ────────────────────────
     tool_spans_by_call: dict[str, dict[str, Any]] = {}
     unmatched_tool_spans: list[dict[str, Any]] = []
@@ -648,7 +915,7 @@ def build_trajectory(
     ) -> dict[str, Any]:
         name = entry.get("name")
         args = entry.get("args")
-        result = entry.get("result")
+        result = parse_json_value(entry.get("result"))
         span_id: str | None = None
         parent_span_id: str | None = None
         if span is not None:
@@ -663,9 +930,25 @@ def build_trajectory(
             if span_result is not None:
                 result = span_result
             t0, t1 = _span_time(span)
-            status = _span_status(span, result=result)
+            raw_status = span.get("status")
         else:
-            t0, t1, status = _fallback_time()
+            t0 = _float(entry.get("t0")) or started_at
+            t1 = _float(entry.get("t1"))
+            raw_status = None
+        if entry.get("timings_ms"):
+            # 阶段覆盖整个工具调用，不能用更短的 execute_tool span 作为总耗时。
+            t0 = _float(entry.get("t0")) or t0
+            t1 = _float(entry.get("t1")) or t1
+        if t1 is None and not entry.get("finished") and request_status == "running":
+            status = "running"
+        elif t1 is not None or entry.get("finished") or result is not None:
+            t1 = t1 if t1 is not None else t0
+            failed = entry.get("outcome") == "failed" or str(tool_status(raw_status, result)).upper() == "ERROR"
+            status = "error" if failed else "ok"
+        else:
+            # 请求已终止却没有工具终态，不能推断执行成功。
+            t1 = _float(request.get("ended_at")) or t0
+            status = "error"
         return _step(
             request_id=request_id,
             kind="tool",
@@ -674,8 +957,13 @@ def build_trajectory(
             t1=t1,
             status=status,
             tool=name if isinstance(name, str) else None,
-            channel=tool_channel(name, args, result),
+            channel=tool_channel(name, args, result) or entry.get("channel"),
             call_id=key or None,
+            call_outcome=entry.get("call_outcome"),
+            business_status=entry.get("business_status") or (
+                _string(result.get("status")) if isinstance(result, dict) else None
+            ),
+            timings_ms=entry.get("timings_ms"),
             args=args,
             result=result,
             span_id=span_id,
@@ -720,20 +1008,36 @@ def build_trajectory(
         )
 
     # ── sub 行：httpx 子 span，挂在最近的 tool / model 祖先上 ────────────
+    # 优先使用实际 tools/call 窗口（也支持没有 mcp_ 前缀的历史工具）。
+    mcp_windows = []
+    instrumented = set()
+    for call in span_rows:
+        if _attributes(call).get("mcp.method.name") != "tools/call":
+            continue
+        parent = _sub_parent(call, spans_by_id)
+        if parent and spans_by_id[parent].get("operation") == "execute_tool":
+            instrumented.add(parent)
+            mcp_windows.append((call, parent))
+    for tool in tool_spans:
+        tool_id = tool.get("span_id")
+        name = _attributes(tool).get("gen_ai.tool.name")
+        if tool_id and tool_id not in instrumented and tool_channel(name, None, None) == "mcp":
+            mcp_windows.append((tool, tool_id))
+
+    setup_groups: dict[str, list[tuple[float, float | None, str]]] = {}
     for span in sub_spans:
-        parent_id = span.get("parent_id")
-        resolved = parent_id
-        seen: set[str] = set()
-        while isinstance(resolved, str) and resolved and resolved not in seen:
-            seen.add(resolved)
-            parent = spans_by_id.get(resolved)
-            if parent is None:
-                break
-            if parent.get("operation") in ("execute_tool", "chat"):
-                break
-            resolved = parent.get("parent_id")
         attributes = _attributes(span)
         t0, t1 = _span_time(span)
+        status = _span_status(span)
+        parent_span_id = _sub_parent(span, spans_by_id)
+        host = _mcp_host(attributes)
+        if parent_span_id is None and host:
+            matches = _mcp_parents(span, mcp_windows)
+            if len(matches) == 1:
+                parent_span_id = matches.pop()
+            elif not matches and (not chat_spans or t0 < _span_time(chat_spans[0])[0]):
+                setup_groups.setdefault(host, []).append((t0, t1, status))
+                continue
         steps.append(
             _step(
                 request_id=request_id,
@@ -741,7 +1045,7 @@ def build_trajectory(
                 key=str(span.get("span_id") or ""),
                 t0=t0,
                 t1=t1,
-                status=_span_status(span),
+                status=status,
                 tool=span.get("name"),
                 channel="http",
                 args={
@@ -756,11 +1060,71 @@ def build_trajectory(
                     else None
                 ),
                 span_id=span.get("span_id"),
-                parent_span_id=resolved if isinstance(resolved, str) else None,
+                parent_span_id=parent_span_id,
+            )
+        )
+
+    for host, group in setup_groups.items():
+        group_t0 = min(item[0] for item in group)
+        ends = [item[1] for item in group]
+        finished = [end for end in ends if end is not None]
+        # 组内有未结束请求：汇总行也保持 ``t1=None``，不伪造结束时间。
+        group_t1 = max(finished) if len(finished) == len(ends) else None
+        statuses = {item[2] for item in group}
+        if "error" in statuses:
+            group_status = "error"
+        elif "running" in statuses:
+            group_status = "running"
+        else:
+            group_status = "ok"
+        steps.append(
+            _step(
+                request_id=request_id,
+                kind="sub",
+                key=f"setup:{host}",
+                t0=group_t0,
+                t1=group_t1,
+                status=group_status,
+                tool=_SETUP_TOOL,
+                channel="http",
+                args={"host": host, "requests": len(group)},
+                result=None,
             )
         )
 
     # ── user / answer 行 ─────────────────────────────────────────────────
+    # 每次 steer 入队一条玩家消息。终态 messages 也包含这些正文，按 FIFO
+    # 从首条输入之后拆出，不能按内容去重（玩家可能连续发相同的话）。
+    next_part = 1
+    for event in events or []:
+        if not isinstance(event, dict) or event.get("type") != "step.steered":
+            continue
+        payload = _event_payload(event)
+        enqueue_id = _string(payload.get("enqueue_id"))
+        text = _string(payload.get("text")) or ""
+        size = _int(payload.get("text_chars"))
+        if not enqueue_id or not (text or size):
+            continue  # 系统提醒也会产生入队事件
+        # 旧事件只有字符数，正文取自本轮消息；新事件在根 span 落库前即可展示。
+        candidate = user_parts[next_part] if next_part < len(user_parts) else None
+        if candidate and len(candidate) == size and (not text or candidate.startswith(text)):
+            text = candidate
+            next_part += 1
+        if not text:
+            continue
+        t0 = _float(payload.get("t0")) or _float(event.get("created_at")) or started_at
+        steps.append(
+            _step(
+                request_id=request_id,
+                kind="user",
+                key=enqueue_id,
+                t0=t0,
+                t1=t0,
+                status="ok",
+                text=text,
+            )
+        )
+    user_parts = user_parts[:1] + user_parts[next_part:]
     user_text = "\n".join(part for part in user_parts if part)
     if not user_text:
         preview = request.get("input_preview")
@@ -788,7 +1152,7 @@ def build_trajectory(
         if last_span is not None:
             _, span_end = _span_time(last_span)
             t0 = span_end if span_end is not None else _span_time(last_span)[0]
-            t1: float | None = t0
+            t1 = t0
             status = _span_status(last_span)
             if status == "running":
                 t1 = None
@@ -840,6 +1204,8 @@ def build_trajectory(
                 started_at,
             )
         )
+
+    steps.extend(_script_steps(request_id, events))
 
     order = {id(step): position for position, step in enumerate(steps)}
     steps.sort(

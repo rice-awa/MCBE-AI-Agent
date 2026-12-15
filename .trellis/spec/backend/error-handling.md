@@ -13,7 +13,11 @@
 - 失败/超时/取消轮次**不写** JSONL，也不修改内存上下文；`partial_text` 只进入审计
   （`status=error` + `output_text`），下次成功轮次仍基于上次成功历史。
 - `host.*` 能力失败返回 `{"ok": false, "error": {"code", "message"}}`，错误 code 稳定、
-  面向程序而非用户原文。
+  面向程序而非用户原文。`host.command.request` 是例外：返回
+  `{"ok": false, "reason", "message"}`，因为 `ctx.cmd` 按 `reason` 分支。
+- 动态 JS 结果使用 `DynamicCodeStatus` 五态：`executed` / `rejected` / `disabled` /
+  `unavailable` / `unknown`。`unknown` 表示请求可能已执行（超时），不得自动重试；
+  `rejected` 才代表代码被明确拒绝。
 
 ## 按边界处理
 

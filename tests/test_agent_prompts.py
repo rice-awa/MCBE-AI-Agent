@@ -103,6 +103,23 @@ def test_load_system_prompt_rejects_blank_file(tmp_path: Path) -> None:
         load_system_prompt(prompt_file)
 
 
+def test_system_prompt_prioritizes_player_outcomes_and_verified_effects() -> None:
+    prompt = load_system_prompt(ROOT / "prompts" / "system.md")
+
+    for required in (
+        "先回答他现在最关心的事",
+        "查世界用只读工具",
+        "只用本轮可用的能力",
+        "当前上下文已有完整指南就直接用",
+        "临时订阅在本轮结束时清理",
+        "持久部署就绪后才请玩家试，看到效果后再说成功",
+        "先查原部署的触发和报错记录",
+        "玩家主动要代码、排障或教学时",
+        "不使用 Markdown 或 emoji",
+    ):
+        assert required in prompt
+
+
 # ---------------------------------------------------------------------------
 # 运行期装配
 # ---------------------------------------------------------------------------
@@ -159,7 +176,9 @@ async def test_application_runs_with_markdown_instructions(tmp_path: Path) -> No
         tmp_path, prompt_file=prompt_file, stream=stream
     )
 
-    assert seen == ["身份与风格"]
+    assert len(seen) == 1
+    assert seen[0].startswith("身份与风格")
+    assert "本次未启用以下工具" in seen[0]
     completed = collector.events[-1]
     assert isinstance(completed, RunCompleted)
     assert completed.text == "收到。"

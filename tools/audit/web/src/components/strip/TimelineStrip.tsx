@@ -146,6 +146,8 @@ function laneOf(step: TrajectoryStep): Lane | null {
       return "user";
     case "model":
       return "model";
+    case "script":
+      return step.status === "error" ? "tool" : "model";
     case "tool":
     case "sub":
       return "tool";

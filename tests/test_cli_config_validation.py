@@ -8,7 +8,7 @@ from click.testing import CliRunner
 from pydantic import ValidationError
 
 from cli import cli
-from config.settings import Settings, get_settings
+from config.settings import Settings, get_settings, load_settings
 
 
 def _example(tmp_path: Path) -> dict:
@@ -29,6 +29,8 @@ def _example(tmp_path: Path) -> dict:
             "context_window": 128000,
         },
     }
+    # 离线测试不联网：info 的 MCP 探测显式关闭。
+    data.setdefault("agent", {})["mcp"] = {"enabled": False}
     (tmp_path / "config.json").write_text(
         json.dumps(data, ensure_ascii=False), encoding="utf-8"
     )
@@ -75,6 +77,26 @@ def test_info_command_shows_mid_turn_mode(
     assert result.exit_code == 0
     assert "回合中途消息" in result.output
     assert "steer" in result.output
+
+
+def test_info_command_shows_compaction_threshold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    get_settings.cache_clear()
+    _example(tmp_path)
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code == 0
+    assert "触发阈值" in result.output
+    assert "触发阈值=窗口的 0.75" in result.output
+    assert "保留比例=0.6" in result.output
+    assert "单次请求=30s (provider.timeout)" in result.output
+    assert "整轮=3600s / 空闲=300s / 请求=300 / 工具=1000" in result.output
+    assert "max_history_turns" not in result.output
 
 
 def test_old_flat_provider_config_is_rejected(tmp_path, monkeypatch) -> None:
@@ -155,6 +177,47 @@ def test_settings_repr_does_not_leak_secrets() -> None:
 def test_old_agent_instructions_are_rejected() -> None:
     with pytest.raises(ValidationError, match="instructions"):
         Settings.model_validate({"agent": {"instructions": "旧提示词"}})
+
+
+def test_legacy_max_history_turns_is_rejected() -> None:
+    """旧配置项不提供兼容层：残留即启动失败。"""
+
+    with pytest.raises(ValidationError, match="max_history_turns"):
+        Settings.model_validate({"agent": {"max_history_turns": 20}})
+
+
+def test_compaction_trigger_fields_are_mutually_exclusive() -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        Settings.model_validate(
+            {
+                "agent": {
+                    "compaction": {
+                        "trigger_tokens": 1000,
+                        "trigger_ratio": 0.5,
+                    }
+                }
+            }
+        )
+
+    message = str(excinfo.value)
+    assert "trigger_tokens" in message
+    assert "trigger_ratio" in message
+
+
+def test_compaction_threshold_defaults() -> None:
+    settings = Settings()
+
+    assert settings.agent.compaction.trigger_tokens is None
+    assert settings.agent.compaction.trigger_ratio == 0.75
+    assert settings.agent.compaction.keep_ratio == 0.6
+
+
+@pytest.mark.parametrize("keep_ratio", [0, 1, 1.5, -0.1])
+def test_compaction_keep_ratio_must_be_between_zero_and_one(keep_ratio: float) -> None:
+    with pytest.raises(ValidationError, match="keep_ratio"):
+        Settings.model_validate(
+            {"agent": {"compaction": {"keep_ratio": keep_ratio}}}
+        )
 
 
 def test_agent_prompt_and_thinking_defaults() -> None:
@@ -382,7 +445,7 @@ def test_missing_env_reference_names_the_path(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
     get_settings.cache_clear()
     data = _example(tmp_path)
-    data["providers"]["main"]["api_key"] = "${DEFINITELY_MISSING_KEY}"
+    data["auth"]["jwt_secret"] = "${DEFINITELY_MISSING_KEY}"
     (tmp_path / "config.json").write_text(
         json.dumps(data, ensure_ascii=False), encoding="utf-8"
     )
@@ -391,4 +454,99 @@ def test_missing_env_reference_names_the_path(tmp_path, monkeypatch) -> None:
 
     assert result.exit_code != 0
     assert "DEFINITELY_MISSING_KEY" in result.output
-    assert "providers.main.api_key" in result.output
+    assert "auth.jwt_secret" in result.output
+
+
+def test_missing_provider_key_warns_without_blocking_startup(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    monkeypatch.delenv("TEST_PROVIDER_KEY", raising=False)
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["providers"]["main"]["api_key"] = "${TEST_PROVIDER_KEY}"
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    settings = load_settings()
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert settings.provider("main").api_key is None
+    assert settings.providers.missing_api_keys() == {"main": "TEST_PROVIDER_KEY"}
+    assert result.exit_code == 0
+    assert "TEST_PROVIDER_KEY" in result.output
+
+
+def test_empty_dotenv_provider_key_only_warns(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    monkeypatch.delenv("TEST_PROVIDER_KEY", raising=False)
+    get_settings.cache_clear()
+    (tmp_path / ".env").write_text("TEST_PROVIDER_KEY=\n", encoding="utf-8")
+    data = _example(tmp_path)
+    data["providers"]["main"]["api_key"] = "${TEST_PROVIDER_KEY}"
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    settings = load_settings()
+
+    assert settings.provider("main").api_key is None
+    assert settings.providers.missing_api_keys() == {"main": "TEST_PROVIDER_KEY"}
+
+
+def test_known_provider_key_resolves_normally(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    monkeypatch.setenv("TEST_PROVIDER_KEY", "sk-test")
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["providers"]["main"]["api_key"] = "${TEST_PROVIDER_KEY}"
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    settings = load_settings()
+
+    assert settings.provider("main").api_key == "sk-test"
+    assert settings.providers.missing_api_keys() == {}
+
+
+def test_blank_literal_provider_key_only_warns(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["providers"]["main"]["api_key"] = ""
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    settings = load_settings()
+
+    assert settings.provider("main").api_key is None
+    assert settings.providers.missing_api_keys() == {"main": None}
+
+
+def test_test_provider_reports_missing_key(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    monkeypatch.delenv("TEST_PROVIDER_KEY", raising=False)
+    get_settings.cache_clear()
+    data = _example(tmp_path)
+    data["providers"]["main"]["api_key"] = "${TEST_PROVIDER_KEY}"
+    (tmp_path / "config.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(cli, ["test-provider", "main"])
+
+    assert result.exit_code != 0
+    assert "TEST_PROVIDER_KEY" in result.output

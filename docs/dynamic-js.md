@@ -1,0 +1,94 @@
+# 动态 JS：在游戏里试做新玩法
+
+[简体中文](dynamic-js.md) · [English](dynamic-js.en.md) · [返回首页](../README.md)
+
+把触发条件、效果和适用玩家告诉 AI。它会写出 JavaScript，交给当前世界的 Addon 执行。调整玩法时继续在聊天栏描述变化即可。
+
+## 在 config.json 中启用功能
+
+**动态 JS 执行、工作区和工作区导出默认都关闭，仅限管理员使用。** 在服务端的 `config.json` 中手动将需要的开关设为 `true`，保存后重启服务。试玩双人乒乓球只需开启第一项。
+
+| 想做什么 | 需要开启的配置 | 依赖 |
+| --- | --- | --- |
+| 运行一次脚本、订阅事件或保存世界规则 | `agent.dynamic_js.enabled` | 首次自动安装检查器需要 Node.js 和 npm |
+| 读写工作区里的项目文件 | `agent.workspace.enabled` | 要在游戏中运行工作区代码（`run_workspace`），还需开启动态 JS |
+| 将工作区导出为 Addon 或源码工程 | `agent.workspace.export.enabled` | 必须同时开启工作区，否则服务无法启动 |
+
+脚本拥有行为包权限，没有独立沙箱。先备份世界，并按[快速开始](../README.md#快速开始)安装同版本的服务和 Addon，开启 Beta API。当前行为包的 [manifest](../MCBE-AI-Agent-addon/behavior_packs/MCBE-AI-Agent/manifest.json) 已声明 `script_eval`。
+
+**静态检查自动准备。** 启用需要检查的脚本工具后，`python cli.py serve` 会先验证本地检查器，缺失或损坏时按锁文件自动安装，优先使用 npm 缓存。之后复用本地副本；`python cli.py info` 只查看状态。安装失败时普通聊天仍可用，未通过检查的脚本不会下发。离线部署可从同平台准备机复制 `services/agent/preflight/node_modules`，或用已有缓存运行 `python services/agent/preflight/prepare.py --offline`。
+
+### 本地开发：快速体验全部三项功能
+
+仅在隔离的本地测试世界使用开发模式。`--dev` 会跳过登录，让**所有玩家**获得管理员权限，但不会自动开启功能。先在 `config.json` 的现有 `agent` 节点中修改这三个开关，保留其他设置：
+
+```json
+{
+  "agent": {
+    "dynamic_js": { "enabled": true },
+    "workspace": {
+      "enabled": true,
+      "export": { "enabled": true }
+    }
+  }
+}
+```
+
+保存后用 `python cli.py serve --dev` 启动服务。连接世界后即可直接试运行，无需配置管理员名单。
+
+### 常规模式：只启用动态 JS
+
+试玩乒乓球时，将你的游戏名（示例为 Alex）加入已有的 `auth.admins` 列表，只授权可信管理员。按下例修改对应字段，保留其他设置。示例关闭了命令助手 `ctx.cmd`，脚本仍可通过游戏 API 改变世界。
+
+```json
+{
+  "auth": { "admins": ["Alex"] },
+  "agent": {
+    "dynamic_js": { "enabled": true, "allow_commands": false },
+    "workspace": {
+      "enabled": false,
+      "export": { "enabled": false }
+    }
+  }
+}
+```
+
+保存后用 `python cli.py serve` 启动服务，连接世界并登录。
+
+## 试运行动态 JS
+
+先试只读请求：`@ai 用动态 JS 读取我的坐标和维度，只运行一次，不修改世界。` 对照游戏中的位置，确认返回了实际结果。
+
+## 乒乓球调试
+
+按[双人乒乓球示例](../README.md#进阶玩法)搭好球台后，在原对话里继续说就行。
+
+- **只搭了球台**：`@ai 让我们左右走就能接球`。两个人轮流移动，看看各自的球拍是否跟着走。
+- **球不动了**：`@ai 看看球为什么不动了`。让 AI 先检查原来的游戏是否还在运行，避免同时发出两个球。
+- **中途停赛**：`@ai 停一下乒乓球`。确认不再发球、比分不再变化。`#stop` 只取消当前请求，不会停掉已经运行的游戏。
+
+停赛后球台会留在原地。想恢复场地，最稳妥的办法是回到试玩前的世界副本。
+
+## 哪些规则会留下来？
+
+| 用途 | 工具 | 生命周期 |
+| --- | --- | --- |
+| 立刻运行一次 | `execute_js` | 本次调用结束后不再监听；已改动的世界不会自动还原 |
+| 跨轮游戏调度 | `execute_js` 指定 `deployment_id`，用 `list_js_subscriptions` 查看 `schedules` | 回复后继续运行，不随世界重新加载而恢复。用 `disable_js_deployment` 指定 `target="schedule"` 停止自己的调度 |
+| 本轮临时监听 | `subscribe_js`、`list_js_subscriptions`、`unsubscribe_js` | 本轮结束自动清理。要在回复后触发，即使只针对自己，也用世界规则 |
+| 世界规则 | `put_js_deployment`、`list_js_deployments`、`disable_js_deployment`、`delete_js_deployment` | 用稳定 ID 保存事件代码，在世界加载时尝试恢复；停用保留记录，删除移除记录 |
+
+部署列表的计数只覆盖当前这次监听。替换或重载后计数重新开始，缺失不代表零。回调即使只过滤掉其他玩家也可能计为成功。
+重新进入世界后检查状态并重新测试。保存规则不等于保存分数，跨重启续玩需要另行设计进度存储。
+
+关闭服务端功能前，先让 AI 停用或删除已有的世界部署并确认结果。单独关闭服务端开关不会清除世界中保存的代码，也不会撤销已经发生的变化。
+
+## 技术细节与排错
+
+[Agent](../services/agent/tools/dynamic_js.py) → [Gateway](../services/gateway/dynamic_code.py) → [Addon](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/)
+
+- 宿主检查开关、管理员和代码规则，经 MCBEWS/2 发送到 Addon。一次执行可以读取当前玩家和维度；订阅使用事件对象 `__ev`，只接受 `world.afterEvents.*` 或 `system.afterEvents.*`。个人订阅按触发玩家过滤，世界部署需要自行限定影响范围。
+- 默认单段代码上限 16 KiB，订阅上限 32，宿主等待 3 秒。世界部署记录保存在世界动态属性中，共用 24 KiB 预算。详见[配置参考](configuration.md)和[部署实现](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts)。
+- 工具不可用时，用 `python cli.py info` 检查工具列表，再核对功能开关、版本、Beta API 和玩家名。自定义工具白名单须包含所需工具，但不能替代功能开关。
+- 超时可能发生在写入之后，先检查世界和 `data/dynamic_js_audit.jsonl`，再决定是否重试。
+- [动态脚本编写约束](../skills/dynamic-js/SKILL.md) · [技术设计与早期验证记录](dev/mcbe-dynamic-js-eval.md)

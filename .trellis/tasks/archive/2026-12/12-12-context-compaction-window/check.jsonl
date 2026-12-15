@@ -1,0 +1,3 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "完成前的 pytest 与风格检查"}
+{"file": ".trellis/spec/backend/runtime-architecture.md", "reason": "核对运行链路未引入新的阻塞点"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "核对失败降级与取消不被吞掉"}

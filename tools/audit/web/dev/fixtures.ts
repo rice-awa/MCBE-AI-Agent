@@ -125,6 +125,55 @@ const TURNS: TrajectoryTurn[] = [
     ],
     { code: "CANCELLED", message: "玩家取消了本次运行（切换会话）" },
   ),
+  // MCP 工具 + 两条 HTTP 子调用：验证账本按 parent_span_id 嵌套、默认折叠。
+  buildTurn("req-4", 4, "ok", [
+    { key: "0", kind: "user", status: "ok", t0: B + 260, t1: B + 260, text: "帮我查一下 @minecraft/server 里 Player 的 teleport 方法" },
+    {
+      key: "setup", kind: "sub", status: "ok", t0: B + 260.02, t1: B + 260.31,
+      tool: "MCP 会话", channel: "http",
+      args: { host: "sapi.dogelake.cn", requests: 6 },
+      result: null,
+    },
+    {
+      key: "chat-4a", kind: "model", status: "ok", t0: B + 260.05, t1: B + 260.62,
+      model: "deepseek-v4-flash", provider: "main", ttft: 0.36,
+      tokens: { in: 486, out: 52, reasoning: 0 }, cost: 0.00018, finish: "tool_calls",
+      response_id: "chat-4a", tool_names: ["mcp_search_docs"],
+      span_id: "span-chat-4a",
+    },
+    {
+      key: "call_00_mcp4a", kind: "tool", status: "ok", t0: B + 260.63, t1: B + 261.12,
+      tool: "mcp_search_docs", channel: "mcp", call_id: "call_00_mcp4a",
+      args: { query: "Player teleport", limit: 5 },
+      result: { status: "ok", content: [{ type: "text", text: "Player.teleport(location, options?)" }] },
+      span_id: "span-tool-4a",
+    },
+    {
+      key: "http-1", kind: "sub", status: "ok", t0: B + 260.66, t1: B + 260.93,
+      tool: "POST", channel: "http",
+      args: { "http.method": "POST", "http.url": "https://sapi.dogelake.cn/mcp" },
+      result: { status_code: 200 },
+      span_id: "span-http-1", parent_span_id: "span-tool-4a",
+    },
+    {
+      key: "http-2", kind: "sub", status: "ok", t0: B + 260.95, t1: B + 261.11,
+      tool: "POST", channel: "http",
+      args: { "http.method": "POST", "http.url": "https://sapi.dogelake.cn/mcp" },
+      result: { status_code: 200 },
+      span_id: "span-http-2", parent_span_id: "span-tool-4a",
+    },
+    {
+      key: "chat-4b", kind: "model", status: "ok", t0: B + 261.13, t1: B + 262.4,
+      model: "deepseek-v4-flash", provider: "main", ttft: 0.42,
+      tokens: { in: 604, out: 168, reasoning: 0 }, cost: 0.00042, finish: "stop",
+      response_id: "chat-4b", tool_names: [],
+      span_id: "span-chat-4b",
+    },
+    {
+      key: "0", kind: "answer", status: "ok", t0: B + 262.4, t1: B + 262.4,
+      text: "Player.teleport(location, options?) 把玩家传送到 location；options 可以指定 dimension、facing 与 keepVelocity。",
+    },
+  ]),
 ];
 
 // 会话内连续编号

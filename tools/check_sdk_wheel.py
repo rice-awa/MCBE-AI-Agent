@@ -18,14 +18,18 @@ import zipfile
 from pathlib import Path
 from typing import Any, NoReturn
 
-EXPECTED_VERSION = "0.4.1"
+REQUIREMENTS = Path(__file__).resolve().parents[1] / "requirements.txt"
 DIST_NAME = "mcbe-ws-sdk"
 PACKAGE_NAME = "mcbe_ws_sdk"
 
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--wheel", required=True, type=Path, help="built mcbe-ws-sdk wheel")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--wheel", type=Path, help="built mcbe-ws-sdk wheel")
+    mode.add_argument(
+        "--print-sdk-ref", action="store_true", help="print the SDK Git tag ref from requirements.txt"
+    )
     parser.add_argument(
         "--source-root",
         type=Path,
@@ -38,12 +42,28 @@ def _fail(message: str) -> NoReturn:
     raise SystemExit(f"SDK wheel contract failed: {message}")
 
 
+def sdk_version(requirements: Path) -> str:
+    """Require one exact release pin before CI checks out or installs the SDK."""
+    sdk_name = re.compile(r"mcbe[-_.]ws[-_.]sdk(?![\w.-])", re.IGNORECASE)
+    entries = []
+    for line in requirements.read_text(encoding="utf-8").splitlines():
+        entry = line.partition("#")[0].strip()
+        if name := sdk_name.match(entry):
+            entries.append(entry[name.end() :].strip())
+    if len(entries) != 1:
+        _fail(f"expected one {DIST_NAME} entry in {requirements}, found {len(entries)}")
+    match = re.fullmatch(r"==\s*([0-9]+\.[0-9]+\.[0-9]+)", entries[0])
+    if not match:
+        _fail(f"expected {DIST_NAME}==MAJOR.MINOR.PATCH in {requirements}")
+    return match.group(1)
+
+
 def _metadata_version(metadata_text: str) -> str | None:
     match = re.search(r"^Version:\s*([^\s]+)\s*$", metadata_text, flags=re.MULTILINE)
     return match.group(1) if match else None
 
 
-def _assert_wheel_archive(wheel: Path) -> None:
+def _assert_wheel_archive(wheel: Path, expected_version: str) -> None:
     if not wheel.is_file() or wheel.suffix != ".whl":
         _fail(f"wheel does not exist or is not a .whl file: {wheel}")
     try:
@@ -55,8 +75,8 @@ def _assert_wheel_archive(wheel: Path) -> None:
             if len(metadata_names) != 1:
                 _fail(f"expected one dist-info/METADATA, found {metadata_names}")
             metadata = archive.read(metadata_names[0]).decode("utf-8")
-            if _metadata_version(metadata) != EXPECTED_VERSION:
-                _fail(f"wheel metadata is not version {EXPECTED_VERSION}")
+            if _metadata_version(metadata) != expected_version:
+                _fail(f"wheel metadata is not version {expected_version}")
             required_assets = {
                 "mcbe_ws_sdk/profiles/mcbews_v2/manifest.json",
                 "mcbe_ws_sdk/profiles/mcbews_v2/vectors.json",
@@ -76,13 +96,13 @@ def _is_under(path: Path, root: Path) -> bool:
     return True
 
 
-def _assert_import_is_installed(source_root: Path | None) -> Any:
+def _assert_import_is_installed(source_root: Path | None, expected_version: str) -> Any:
     try:
         distribution = importlib.metadata.distribution(DIST_NAME)
     except importlib.metadata.PackageNotFoundError:
         _fail(f"{DIST_NAME} is not installed in the active interpreter")
-    if distribution.version != EXPECTED_VERSION:
-        _fail(f"installed distribution is {distribution.version}, expected {EXPECTED_VERSION}")
+    if distribution.version != expected_version:
+        _fail(f"installed distribution is {distribution.version}, expected {expected_version}")
 
     package_spec = importlib.util.find_spec(PACKAGE_NAME)
     if package_spec is None or package_spec.origin is None:
@@ -140,9 +160,15 @@ def _assert_protocol_contract(sdk: Any) -> None:
 
 def main() -> int:
     args = _parse_args()
+    version = sdk_version(REQUIREMENTS)
+    if args.print_sdk_ref:
+        print(f"refs/tags/v{version}")
+        return 0
+
     wheel = args.wheel.resolve()
-    _assert_wheel_archive(wheel)
-    sdk = _assert_import_is_installed(args.source_root.resolve() if args.source_root else None)
+    _assert_wheel_archive(wheel, version)
+    source_root = args.source_root.resolve() if args.source_root else None
+    sdk = _assert_import_is_installed(source_root, version)
     _assert_protocol_contract(sdk)
     print(f"SDK wheel contract passed: {wheel.name}; import={sdk.__file__}")
     return 0

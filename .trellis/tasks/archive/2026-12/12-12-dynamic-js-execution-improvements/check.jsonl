@@ -1,0 +1,9 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "Review criteria for backend/addon behavior and cross-layer contracts."}
+{"file": ".trellis/spec/backend/runtime-architecture.md", "reason": "Review criteria for backend/addon behavior and cross-layer contracts."}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "Review criteria for backend/addon behavior and cross-layer contracts."}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Review criteria for backend/addon behavior and cross-layer contracts."}
+{"file": ".trellis/spec/addon/index.md", "reason": "Review criteria for backend/addon behavior and cross-layer contracts."}
+{"file": ".trellis/spec/addon/bridge-protocol.md", "reason": "Review criteria for backend/addon behavior and cross-layer contracts."}
+{"file": ".trellis/spec/addon/state-testing-and-build.md", "reason": "Review criteria for backend/addon behavior and cross-layer contracts."}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Review criteria for backend/addon behavior and cross-layer contracts."}
+{"file": ".trellis/tasks/12-12-dynamic-js-execution-improvements/research/dynamic-js-execution-review-20261212.md", "reason": "Review criteria for backend/addon behavior and cross-layer contracts."}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { stepSearchText } from "../../format";
 import type { SessionSummary, TrajectoryStep, TrajectoryTurn } from "../../types";
 import { LedgerRow } from "./LedgerRow";
@@ -35,7 +35,10 @@ function sessionKeyOf(session: SessionSummary): string {
 
 interface TurnView {
   turn: TrajectoryTurn;
+  /** 顶层行：sub 子行已经摘出去，挂在父行下面。 */
   rows: TrajectoryStep[];
+  /** 父行 `step.id` → 挂在它下面的 sub 行（保持时间顺序）。过滤时为空。 */
+  childrenByParent: Map<string, TrajectoryStep[]>;
   turnNo: number;
 }
 
@@ -43,7 +46,10 @@ interface TurnView {
  * 账本：轮次头 + 行。
  *
  * - **不建滚动容器**：滚动容器与跟随尾部由 App 拥有，轮次头 `position: sticky` 相对它。
- * - 过滤（`visibleStepIds` 非 null 或 `query` 非空）时隐藏不匹配的行与空轮次，并**忽略折叠**。
+ * - `sub` 行按 `parent_span_id` 嵌套到 `tool` / `model` 父行下（默认折叠）；解析不到父行的
+ *   sub（如 MCP 握手汇总行）照常平铺。
+ * - 过滤（`visibleStepIds` 非 null 或 `query` 非空）时隐藏不匹配的行与空轮次，并**忽略折叠**；
+ *   此时命中的行（含 sub）平铺显示，不因为嵌套被藏起来。
  * - 新行进入动效由内部记账：首次挂载 / 换会话不动画，之后新出现的 step id 才动画。
  */
 export function Ledger({
@@ -60,6 +66,7 @@ export function Ledger({
   className,
 }: LedgerProps) {
   const [expandedThinkIds, setExpandedThinkIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [expandedChildIds, setExpandedChildIds] = useState<ReadonlySet<string>>(() => new Set());
   const [freshIds, setFreshIds] = useState<ReadonlySet<string>>(() => new Set());
   /** 已见过的 step id；null = 还没建立基线（首次挂载）。 */
   const seenRef = useRef<Set<string> | null>(null);
@@ -123,32 +130,59 @@ export function Ledger({
     };
   }, []);
 
-  // ── 过滤 / 分组 ─────────────────────────────────────────────────────────
+  // ── 过滤 / 分组 / 嵌套 ──────────────────────────────────────────────────
   const turnViews = useMemo<TurnView[]>(() => {
     const out: TurnView[] = [];
     turns.forEach((turn, index) => {
-      const rows = filtering
-        ? turn.steps.filter(
-            (step) =>
-              (visibleStepIds === null || visibleStepIds.has(step.id)) &&
-              (needle === "" || stepSearchText(step).includes(needle)),
-          )
-        : turn.steps;
+      const childrenByParent = new Map<string, TrajectoryStep[]>();
+      let rows: TrajectoryStep[];
+      if (filtering) {
+        // 过滤时平铺：命中的 sub 与父行各自成行，命中行不因为嵌套被藏起来。
+        rows = turn.steps.filter(
+          (step) =>
+            (visibleStepIds === null || visibleStepIds.has(step.id)) &&
+            (needle === "" || stepSearchText(step).includes(needle)),
+        );
+      } else {
+        // 非过滤：sub 行按 parent_span_id 挂到本轮 tool / model 行下，从顶层行里摘掉。
+        const stepIdBySpan = new Map<string, string>();
+        for (const step of turn.steps) {
+          if ((step.kind === "tool" || step.kind === "model") && step.span_id) {
+            stepIdBySpan.set(step.span_id, step.id);
+          }
+        }
+        const childIds = new Set<string>();
+        for (const step of turn.steps) {
+          if (step.kind !== "sub" || !step.parent_span_id) continue;
+          const parentStepId = stepIdBySpan.get(step.parent_span_id);
+          if (parentStepId === undefined) continue;
+          const siblings = childrenByParent.get(parentStepId);
+          if (siblings) siblings.push(step);
+          else childrenByParent.set(parentStepId, [step]);
+          childIds.add(step.id);
+        }
+        rows = childIds.size === 0 ? turn.steps : turn.steps.filter((step) => !childIds.has(step.id));
+      }
       if (filtering && rows.length === 0) return;
-      out.push({ turn, rows, turnNo: turn.steps[0]?.turn ?? index + 1 });
+      out.push({ turn, rows, childrenByParent, turnNo: turn.steps[0]?.turn ?? index + 1 });
     });
     return out;
   }, [turns, filtering, visibleStepIds, needle]);
 
-  /** 实际渲染出来的行（折叠的轮次不计入，↑↓ 不该跳进看不见的行）。 */
+  /** 实际渲染出来的行（折叠的轮次、折叠的子行都不计入，↑↓ 不该跳进看不见的行）。 */
   const visibleIds = useMemo(() => {
     const out: string[] = [];
     for (const view of turnViews) {
       if (!filtering && collapsedTurnIds.has(view.turn.request_id)) continue;
-      for (const step of view.rows) out.push(step.id);
+      for (const step of view.rows) {
+        out.push(step.id);
+        if (!expandedChildIds.has(step.id)) continue;
+        const children = view.childrenByParent.get(step.id);
+        if (children) for (const child of children) out.push(child.id);
+      }
     }
     return out;
-  }, [turnViews, filtering, collapsedTurnIds]);
+  }, [turnViews, filtering, collapsedTurnIds, expandedChildIds]);
 
   const visibleKey = visibleIds.join("\u0000");
   const callbackRef = useRef(onVisibleStepsChange);
@@ -166,6 +200,15 @@ export function Ledger({
 
   const toggleThink = useCallback((stepId: string) => {
     setExpandedThinkIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(stepId)) next.delete(stepId);
+      else next.add(stepId);
+      return next;
+    });
+  }, []);
+
+  const toggleChildren = useCallback((stepId: string) => {
+    setExpandedChildIds((prev) => {
       const next = new Set(prev);
       if (next.has(stepId)) next.delete(stepId);
       else next.add(stepId);
@@ -220,16 +263,37 @@ export function Ledger({
                 收起时加 inert，0 高度的行既不可点也不进 tab 顺序。 */}
             <div className="audit-turn__wrap">
               <div className="audit-turn__body" inert={folded}>
-                {view.rows.map((step) => (
-                  <LedgerRow
-                    key={step.id}
-                    step={step}
-                    selected={step.id === selectedStepId}
-                    fresh={freshIds.has(step.id)}
-                    thinkOpen={expandedThinkIds.has(step.id)}
-                    onActivate={activate}
-                  />
-                ))}
+                {view.rows.map((step) => {
+                  const children = view.childrenByParent.get(step.id);
+                  const childrenOpen = children !== undefined && expandedChildIds.has(step.id);
+                  return (
+                    <Fragment key={step.id}>
+                      <LedgerRow
+                        step={step}
+                        selected={step.id === selectedStepId}
+                        fresh={freshIds.has(step.id)}
+                        thinkOpen={expandedThinkIds.has(step.id)}
+                        onActivate={activate}
+                        childCount={children?.length}
+                        childrenOpen={childrenOpen}
+                        onToggleChildren={children ? () => toggleChildren(step.id) : undefined}
+                      />
+                      {childrenOpen
+                        ? children.map((child) => (
+                            <LedgerRow
+                              key={child.id}
+                              step={child}
+                              selected={child.id === selectedStepId}
+                              fresh={freshIds.has(child.id)}
+                              thinkOpen={false}
+                              onActivate={activate}
+                              nested
+                            />
+                          ))
+                        : null}
+                    </Fragment>
+                  );
+                })}
               </div>
             </div>
           </section>
