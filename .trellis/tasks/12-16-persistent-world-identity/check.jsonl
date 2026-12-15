@@ -1,0 +1,2 @@
+{"file":".trellis/spec/addon/state-testing-and-build.md","reason":"验证动态属性模拟、重载与实机验收边界"}
+{"file":".trellis/spec/backend/session-and-identity.md","reason":"检查身份不可用、重连与跨世界隔离"}

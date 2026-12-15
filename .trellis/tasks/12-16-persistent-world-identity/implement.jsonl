@@ -1,0 +1,3 @@
+{"file":".trellis/spec/addon/bridge-protocol.md","reason":"沿用 MCBEWS/2 世界能力和重连边界"}
+{"file":".trellis/spec/backend/session-and-identity.md","reason":"世界 UUID 与连接、玩家、进度作用域"}
+{"file":".trellis/spec/backend/logging-and-observability.md","reason":"关联身份解析与绑定结果，限制日志内容"}
