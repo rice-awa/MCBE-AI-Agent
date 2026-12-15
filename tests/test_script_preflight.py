@@ -74,6 +74,80 @@ def test_dynamic_entry_bindings_and_known_literal_members() -> None:
     assert results['26-event'].get('reason') is None
 
 
+def test_before_events_signal_validation_and_field_inference() -> None:
+    requests = [
+        {
+            'id': 'valid-break',
+            'kind': 'js',
+            'mode': 'function',
+            'grants': [],
+            'signal': 'world.beforeEvents.playerBreakBlock',
+            'code': 'if (__ev.player && __ev.player.name === "rice") __ev.cancel = true;',
+        },
+        {
+            'id': 'valid-item',
+            'kind': 'js',
+            'mode': 'function',
+            'grants': [],
+            'signal': 'world.beforeEvents.itemUse',
+            'code': 'if (__ev.source && __ev.source.name === "rice") __ev.cancel = true;',
+        },
+        {
+            'id': 'wrong-field',
+            'kind': 'js',
+            'mode': 'function',
+            'grants': [],
+            'signal': 'world.beforeEvents.playerBreakBlock',
+            'code': 'return __ev.noSuchField;',
+        },
+        {
+            'id': 'missing-event',
+            'kind': 'js',
+            'mode': 'function',
+            'grants': [],
+            'signal': 'world.beforeEvents.doesNotExist',
+            'code': 'return __ev;',
+        },
+        {
+            'id': 'system-before',
+            'kind': 'js',
+            'mode': 'function',
+            'grants': [],
+            'signal': 'system.beforeEvents.startup',
+            'code': 'return __ev;',
+        },
+        {
+            'id': 'malformed',
+            'kind': 'js',
+            'mode': 'function',
+            'grants': [],
+            'signal': 'world.beforeEvents.item-use',
+            'code': 'return __ev;',
+        },
+        {
+            'id': 'after-regression',
+            'kind': 'js',
+            'mode': 'function',
+            'grants': [],
+            'signal': 'world.afterEvents.itemUse',
+            'code': 'if (__ev.source && __ev.source.name === "rice") ctx.log(__ev.itemStack);',
+        },
+    ]
+    results = {item['id']: item for item in inspect(requests)}
+    assert results['valid-break'].get('reason') is None
+    assert results['valid-break']['diagnostics'] == []
+    assert results['valid-item'].get('reason') is None
+    assert results['valid-item']['diagnostics'] == []
+    assert results['wrong-field']['reason'] == 'SAPI_TYPE_ERROR'
+    assert any(d['code'] == 'TS2339' for d in results['wrong-field']['diagnostics'])
+    assert results['missing-event']['reason'] == 'UNKNOWN_SIGNAL'
+    assert results['missing-event']['diagnostics'][0]['code'] == 'UNKNOWN_SIGNAL'
+    assert results['system-before']['reason'] == 'BEFORE_EVENTS_UNSUPPORTED'
+    assert 'world.beforeEvents' in results['system-before']['diagnostics'][0]['message']
+    assert results['malformed']['reason'] == 'UNKNOWN_SIGNAL'
+    assert results['after-regression'].get('reason') is None
+
+
 def test_checker_resets_loop_bound_process_between_event_loops() -> None:
     async def check() -> dict[str, object]:
         return await check_js('world.getPlayers()')

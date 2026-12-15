@@ -1,6 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { __emitAfterEvent, __resetMinecraftServerMock, __setMockPlayers, system, world } from "@minecraft/server";
+import {
+  __emitAfterEvent,
+  __emitBeforeEvent,
+  __flushRuns,
+  __listenerCount,
+  __resetMinecraftServerMock,
+  __setMockPlayers,
+  system,
+  world,
+} from "@minecraft/server";
 import { V2RequestCancellation } from "../../../mcbe-ws-sdk/addon/scripts/bridge/capabilityRegistry";
 import { utf8ByteLength } from "../../../mcbe-ws-sdk/addon/scripts/bridge/chunking";
 import { encode } from "../../../mcbe-ws-sdk/addon/scripts/bridge/v2/codec";
@@ -17,6 +26,7 @@ import { resetProbeForTests } from "../../scripts/bridge/capabilities/eval/probe
 import { finalizeResult, MAX_RESULT_BYTES } from "../../scripts/bridge/capabilities/eval/runtime";
 import { mapStack } from "../../scripts/bridge/capabilities/eval/stack";
 import { resetTimersForTests, schedules, stopDeployment } from "../../scripts/bridge/capabilities/eval/timers";
+import { resetSubscriptionsForTests } from "../../scripts/bridge/capabilities/eval/subscriptions";
 import type { CapabilityContext } from "../../scripts/bridge/sdk";
 
 function makeContext(request: ReturnType<typeof vi.fn> = vi.fn()): CapabilityContext {
@@ -47,6 +57,7 @@ describe("eval_execute", () => {
     resetProbeForTests();
     resetExecuteStateForTests();
     resetTimersForTests();
+    resetSubscriptionsForTests();
     __resetMinecraftServerMock();
     markWorldReady();
   });
@@ -155,6 +166,49 @@ describe("eval_execute", () => {
     markWorldReady();
     expect(schedules("Alice")).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("runs beforeEvents native listeners through execute_js and cleans them on turn end", async () => {
+    const result = await handleEvalExecute({
+      player: "Alice",
+      request_id: "before-exec",
+      turn_id: "turn-before",
+      code: `const { world: w } = __mc;
+        const listener = (event) => {
+          if (event.player && event.player.name === "Alice") event.cancel = true;
+        };
+        w.beforeEvents.playerBreakBlock.subscribe(listener);`,
+    }, makeContext());
+    expect(result).toMatchObject({ ok: true, runtime: { state: "waiting_event", listeners: 1 } });
+    expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(1);
+
+    const event = { player: { name: "Alice" }, cancel: false };
+    __emitBeforeEvent("playerBreakBlock", event);
+    expect(event.cancel).toBe(true);
+    const other = { player: { name: "Bob" }, cancel: false };
+    __emitBeforeEvent("playerBreakBlock", other);
+    expect(other.cancel).toBe(false);
+
+    expect(cleanupTurn("player:Alice", "turn-before")).toBeGreaterThanOrEqual(0);
+    __flushRuns();
+    expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(0);
+  });
+
+  it("keeps afterEvents native listeners working after the beforeEvents path", async () => {
+    const result = await handleEvalExecute({
+      player: "Alice",
+      request_id: "after-exec",
+      code: `const { world: w } = __mc;
+        w.afterEvents.itemUse.subscribe((event) => {
+          if (event.source && event.source.name === "Alice") w.setDynamicProperty("after:used", "yes");
+        });`,
+    }, makeContext());
+    expect(result).toMatchObject({ ok: true, runtime: { state: "waiting_event", listeners: 1 } });
+    __emitAfterEvent("itemUse", { source: { name: "Alice" } });
+    expect(world.getDynamicProperty("after:used")).toBe("yes");
+    cleanupTurn("player:Alice", "after-exec");
+    __flushRuns();
+    expect(__listenerCount("world.afterEvents.itemUse")).toBe(0);
   });
 
   it("reports execution timeout separately from queue time", async () => {

@@ -87,12 +87,14 @@ async def subscribe_js(
 
     Args:
         key: 幂等键；同一个 key 再次订阅会替换旧订阅。
-        signal: ``world.afterEvents.*`` 或 ``system.afterEvents.*``；不支持
-            ``beforeEvents``。
+        signal: ``world.beforeEvents.*``、``world.afterEvents.*`` 或
+            ``system.afterEvents.*``；不支持 ``system.beforeEvents.*``。
         code: 事件处理函数体。可用 ``world`` / ``system`` 等
             ``@minecraft/server`` 导出、``ctx`` 与事件对象 ``__ev``；不注入
             ``player`` / ``dimension``，玩家信息从 ``__ev`` 里取。
             临时监听只向回调传递能识别为当前玩家的事件；回调仍应自行过滤目标触发玩家和物品。
+            ``beforeEvents`` 回调在受限执行阶段运行：取消必须在返回前同步设置
+            ``__ev.cancel = true``；改世界先复制必要数据，再放进 ``system.run`` 延后。
             周期性工作用受管 ``ctx.every``，分批工作用 ``ctx.batch``，不要重复创建裸循环。
             回调异常只会被记录，不会中断事件派发。
 
@@ -169,9 +171,12 @@ async def put_js_deployment(
 
     Args:
         deployment_id: 调用方提供的稳定部署 ID，同 ID 更新原部署。
-        signal: ``world.afterEvents.*`` 或 ``system.afterEvents.*``。
+        signal: ``world.beforeEvents.*``、``world.afterEvents.*`` 或
+            ``system.afterEvents.*``；不支持 ``system.beforeEvents.*``。
         code: 世界就绪时恢复监听，事件到来才执行函数体。持久部署不会自动过滤玩家；
             itemUse 取 __ev.source 和 __ev.itemStack，方块交互取 __ev.player。
+            ``beforeEvents`` 回调可同步设置 ``__ev.cancel = true``，改世界需经
+            ``system.run`` 延后到可写阶段。
         purpose: 玩家要求长期保留的功能用 gameplay。诊断用 diagnostic，会拒绝持久化；
             不要把诊断改标为 gameplay 重试。
     """

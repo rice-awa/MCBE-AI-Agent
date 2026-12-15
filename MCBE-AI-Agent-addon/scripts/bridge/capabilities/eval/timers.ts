@@ -3,8 +3,9 @@ import { Scheduler, clearAll, activeSchedules, MAX_TIMERS_GLOBAL, MAX_TIMERS_PER
 export { MAX_TIMERS_GLOBAL, MAX_TIMERS_PER_OWNER, type SystemLike } from "./scheduler";
 
 import { Health } from "./health";
+import { releaseEngine } from "./release";
 
-type Resource = { listener: boolean; running: boolean; clear: () => void };
+type Resource = { listener: boolean; running: boolean; signal?: string; clear: () => void };
 const native = new Set<Resource>();
 const published = new Set<TimerOwner>();
 const history = new Map<Health, number>();
@@ -15,12 +16,17 @@ export class TimerOwner {
   resources = new Set<Resource>();
   rootListener = false;
   tick: () => number | undefined = () => undefined;
+  /** Raw scheduler used for deferred cleanup outside the user quota. */
+  system?: SystemLike;
   scheduler = new Scheduler(() => this.live(), true, {
     checkCapacity: () => this.checkCapacity(),
     success: (step) => this.health.success(step.last_success_tick, step.key),
     failure: (step, error) => this.health.failure({
       phase: step.kind === "every" ? "interval" : step.kind, schedule_key: step.key,
     }, error, this.tick()),
+    releaseFailure: (step, error, attempts) => this.health.cleanupFailure(
+      error, this.tick() ?? 0, { schedule_key: step.key, attempts },
+    ),
   });
 
   constructor(readonly generation: number, readonly health: Health) {}
@@ -42,7 +48,12 @@ export class TimerOwner {
   release(resource: Resource) {
     if (!this.resources.delete(resource)) return;
     native.delete(resource);
-    try { resource.clear(); } catch { /* Already released by the engine. */ }
+    releaseEngine(resource, () => resource.clear(), {
+      system: this.system,
+      onFailure: (error, attempts) => this.health.cleanupFailure(
+        error, this.tick() ?? 0, { signal: resource.signal, attempts },
+      ),
+    });
   }
 
   summary(shared = false) {
@@ -101,6 +112,7 @@ export function waitForCancellation(owner: TimerOwner): Promise<void> {
 }
 
 export function cancelTimerOwner(owner: TimerOwner, system?: SystemLike, reason: "replaced" | "stopped" = "stopped"): void {
+  if (!owner.system && system) owner.system = system;
   if (!owner.cancelled) {
     owner.cancelled = true;
     owner.rootListener = false;
@@ -110,7 +122,7 @@ export function cancelTimerOwner(owner: TimerOwner, system?: SystemLike, reason:
       history.set(owner.health, Date.now() + 30 * 60_000);
       if (history.size > 64) history.delete(history.keys().next().value as Health);
     }
-    for (const resource of owner.resources) owner.release(resource);
+    for (const resource of [...owner.resources]) owner.release(resource);
     for (const resolve of owner.cancelWaiters) resolve();
     owner.cancelWaiters.clear();
   }

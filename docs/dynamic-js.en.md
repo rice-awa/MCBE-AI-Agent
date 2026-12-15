@@ -87,7 +87,7 @@ Disable or delete active deployments and verify the result before switching off 
 
 [Agent](../services/agent/tools/dynamic_js.py) → [Gateway](../services/gateway/dynamic_code.py) → [Addon](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/)
 
-- The host checks the feature flag, admin rights, and code rules before forwarding the request over MCBEWS/2. A one-off script can access the player and dimension. Event handlers receive `__ev` and support only `world.afterEvents.*` and `system.afterEvents.*`. Personal rules filter by triggering player. World rules must define their own scope.
+- The host checks the feature flag, admin rights, and code rules before forwarding the request over MCBEWS/2. A one-off script can access the player and dimension. Event handlers receive `__ev` and support `world.beforeEvents.*`, `world.afterEvents.*`, and `system.afterEvents.*` (`system.beforeEvents.*` is rejected). A `beforeEvents` callback can cancel the event synchronously with `__ev.cancel = true`; world writes must be deferred through `system.run` to the writable phase. Personal rules filter by triggering player. World rules must define their own scope.
 - Default limits: 16 KiB of code, 32 subscriptions, and a 3-second host timeout. [World deployments](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts) share a 24 KiB storage budget in world dynamic properties.
 - If tools are missing, check the tool list with `python cli.py info`, then verify the feature flags, versions, Beta APIs, and player name. A custom tool allowlist must include the tools you need, but it can't override a disabled feature.
 - A timeout may follow a successful write. Inspect the world and `data/dynamic_js_audit.jsonl` before retrying.

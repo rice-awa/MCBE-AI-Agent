@@ -191,10 +191,11 @@ async function execute(
   const owner = "player:" + (playerName ?? "");
   if (!deploymentId && turnClosed(owner, turnId)) return { ok: false, reason: "REQUEST_CLOSED" };
   const generation = currentGeneration();
-  const timerOwner = createTimerOwner(generation, new Health(playerName ?? "", {
+  const health = new Health(playerName ?? "", {
     target: deploymentId ? "schedule" : "temporary", execution_id: typeof payload.execution_id === "string" ? payload.execution_id : requestId,
     turn_id: turnId, ...(deploymentId ? { deployment_id: deploymentId } : {}),
-  }, headerLines(mode)));
+  }, headerLines(mode));
+  const timerOwner = createTimerOwner(generation, health);
   timerOwner.scheduler.ready = !deploymentId;
   let committed = false;
   let watchdog: number | undefined;
@@ -244,6 +245,8 @@ async function execute(
 
     const system = systemOf(mc) ?? UNAVAILABLE_SYSTEM;
     execution.system = system;
+    health.system = system;
+    timerOwner.system = system;
     if (timerOwner.cancelled) return { ok: false, reason: "CANCELLED" };
     const started = begin();
     const timeout = typeof payload.timeout_ms === "number" && payload.timeout_ms > 0

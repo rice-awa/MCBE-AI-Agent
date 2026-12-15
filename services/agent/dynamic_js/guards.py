@@ -57,7 +57,8 @@ _REGEX_PREV_KEYWORDS = frozenset(
     }
 )
 
-_AFTER_EVENT_PREFIXES = ("world.afterEvents.", "system.afterEvents.")
+_SIGNAL_MEMBER_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+_SIGNAL_ROOTS = {"world": frozenset({"beforeEvents", "afterEvents"}), "system": frozenset({"afterEvents"})}
 
 
 class GuardRulesError(ValueError):
@@ -171,25 +172,42 @@ def check_code(code: str, rules: GuardRules) -> GuardViolation | None:
 
 
 def check_subscription_signal(signal: str) -> GuardViolation | None:
-    """Validate the subscription signal namespace.
+    """Validate the subscription signal shape and namespace.
 
-    The Addon resolves whether the member actually exists; the Host only
-    enforces the ``afterEvents`` namespace so ``beforeEvents`` and unknown
-    prefixes never leave the process.
+    Only three-segment ``world.beforeEvents.*``, ``world.afterEvents.*`` and
+    ``system.afterEvents.*`` paths are admitted.  The Addon verifies whether
+    the event member exists in the target version; the Host rejects malformed
+    paths, system before events and unknown namespaces before anything leaves
+    the process.
     """
 
     value = signal.strip()
-    if ".beforeEvents." in value or value.endswith(".beforeEvents"):
+    parts = value.split(".")
+    if len(parts) != 3 or not _SIGNAL_MEMBER_RE.fullmatch(parts[2]):
+        return GuardViolation(
+            reason=_UNKNOWN_SIGNAL,
+            detail=(
+                "订阅信号只支持 world.beforeEvents.*、world.afterEvents.* "
+                "或 system.afterEvents.*"
+            ),
+        )
+    root, family, _member = parts
+    if root == "system" and family == "beforeEvents":
         return GuardViolation(
             reason=_BEFORE_EVENTS_UNSUPPORTED,
-            detail="不支持 beforeEvents 订阅；请使用 afterEvents",
+            detail=(
+                "不支持 system.beforeEvents 订阅；请使用 world.beforeEvents.* "
+                "或 afterEvents"
+            ),
         )
-    for prefix in _AFTER_EVENT_PREFIXES:
-        if value.startswith(prefix) and value[len(prefix) :].strip():
-            return None
+    if family in _SIGNAL_ROOTS.get(root, frozenset()):
+        return None
     return GuardViolation(
         reason=_UNKNOWN_SIGNAL,
-        detail="订阅信号只支持 world.afterEvents.* 或 system.afterEvents.*",
+        detail=(
+            "订阅信号只支持 world.beforeEvents.*、world.afterEvents.* "
+            "或 system.afterEvents.*"
+        ),
     )
 
 

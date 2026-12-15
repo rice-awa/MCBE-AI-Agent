@@ -419,7 +419,73 @@ async def test_subscribe_forces_the_player_owner(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_before_events_subscription_is_rejected_without_a_request(
+async def test_before_events_subscription_reaches_the_addon(
+    tmp_path: Path,
+) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "result": {
+                "ok": True,
+                "key": params["key"],
+                "signal": params["signal"],
+                "active": True,
+            }
+        }
+
+    bridge.handler = handler
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path)
+
+    outcome = await gateway.subscribe(
+        uuid4(),
+        "Admin",
+        key="demo",
+        signal="world.beforeEvents.playerBreakBlock",
+        code='if (__ev.player.name === "Admin") __ev.cancel = true;',
+    )
+
+    assert outcome.status is DynamicCodeStatus.EXECUTED
+    assert bridge.calls[0][1] == "eval_subscribe"
+    assert bridge.calls[0][2]["signal"] == "world.beforeEvents.playerBreakBlock"
+    assert bridge.calls[0][2]["owner"] == "player:Admin"
+    [line] = _audit(audit_path)
+    assert line["kind"] == "subscribe"
+    assert line["reason"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("signal", "reason"),
+    [
+        ("system.beforeEvents.startup", "BEFORE_EVENTS_UNSUPPORTED"),
+        ("world.beforeEvents.doesNotExist", "UNKNOWN_SIGNAL"),
+        ("world.beforeEvents.item-use", "UNKNOWN_SIGNAL"),
+        ("world.afterEvents", "UNKNOWN_SIGNAL"),
+        ("dimension.beforeEvents.foo", "UNKNOWN_SIGNAL"),
+    ],
+)
+async def test_unsupported_subscription_signals_are_rejected_without_a_request(
+    tmp_path: Path, signal: str, reason: str
+) -> None:
+    bridge = FakeBridge()
+    audit_path = tmp_path / "dynamic_js_audit.jsonl"
+    gateway = _gateway(bridge, tmp_path)
+
+    outcome = await gateway.subscribe(
+        uuid4(), "Admin", key="demo", signal=signal, code="ctx.log(__ev)"
+    )
+
+    assert outcome.status is DynamicCodeStatus.REJECTED
+    assert outcome.reason == reason
+    assert bridge.calls == []
+    [line] = _audit(audit_path)
+    assert line["reason"] == reason
+
+
+@pytest.mark.asyncio
+async def test_preflight_rejects_wrong_before_events_fields_without_a_request(
     tmp_path: Path,
 ) -> None:
     bridge = FakeBridge()
@@ -431,14 +497,64 @@ async def test_before_events_subscription_is_rejected_without_a_request(
         "Admin",
         key="demo",
         signal="world.beforeEvents.playerBreakBlock",
-        code="ctx.log(__ev)",
+        code="ctx.log(__ev.doesNotExist)",
+    )
+
+    assert outcome.status is DynamicCodeStatus.REJECTED
+    assert outcome.reason == "SAPI_TYPE_ERROR"
+    assert bridge.calls == []
+    [line] = _audit(audit_path)
+    assert line["reason"] == "SAPI_TYPE_ERROR"
+
+
+@pytest.mark.asyncio
+async def test_before_events_deployment_reaches_the_addon(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "result": {
+                "ok": True,
+                "deployment_id": params["deployment_id"],
+                "version": 1,
+                "status": "ready",
+            }
+        }
+
+    bridge.handler = handler
+    gateway = _gateway(bridge, tmp_path)
+
+    outcome = await gateway.put_deployment(
+        uuid4(),
+        "Admin",
+        deployment_id="guard",
+        signal="world.beforeEvents.playerBreakBlock",
+        code='if (__ev.player.name === "Admin") __ev.cancel = true;',
+    )
+
+    assert outcome.status is DynamicCodeStatus.EXECUTED
+    assert bridge.calls[0][1] == "eval_deployment_put"
+    assert bridge.calls[0][2]["signal"] == "world.beforeEvents.playerBreakBlock"
+
+
+@pytest.mark.asyncio
+async def test_unsupported_before_events_deployment_is_rejected_without_a_request(
+    tmp_path: Path,
+) -> None:
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+
+    outcome = await gateway.put_deployment(
+        uuid4(),
+        "Admin",
+        deployment_id="guard",
+        signal="system.beforeEvents.startup",
+        code="return;",
     )
 
     assert outcome.status is DynamicCodeStatus.REJECTED
     assert outcome.reason == "BEFORE_EVENTS_UNSUPPORTED"
     assert bridge.calls == []
-    [line] = _audit(audit_path)
-    assert line["reason"] == "BEFORE_EVENTS_UNSUPPORTED"
 
 
 @pytest.mark.asyncio

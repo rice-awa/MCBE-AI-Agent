@@ -1,4 +1,6 @@
 import { getClient } from "../../hostClient";
+import { isRestricted, scheduleWritable } from "./release";
+import type { SystemLike } from "./scheduler";
 import { stackFrames } from "./stack";
 
 export type Identity = {
@@ -10,7 +12,13 @@ export type Identity = {
   turn_id?: string;
 };
 export type Phase = "event" | "interval" | "after" | "batch" | "job" | "run" | "timeout";
-type Source = { phase: Phase; schedule_key?: string; signal?: string };
+type Source = {
+  phase: Phase;
+  schedule_key?: string;
+  signal?: string;
+  stage?: "cleanup";
+  attempts?: number;
+};
 let sequence = 0;
 const MAX_ERRORS = 8;
 
@@ -45,6 +53,8 @@ type Fault = Identity & Source & {
 export class Health {
   readonly instance_id = `i${Date.now().toString(36)}-${++sequence}`;
   readonly faults = new Map<string, Fault>();
+  /** Raw scheduler used only to defer reporting out of restricted execution. */
+  system?: SystemLike;
   private unresolved = new Set<string>();
   private overflow = false;
   private lastSuccess: number | null = null;
@@ -65,6 +75,22 @@ export class Health {
     if (this.terminal) return;
     if (source.phase === "event") this.eventFailures++;
     else this.taskFailures++;
+    this.addFault(source, error, tick);
+  }
+
+  /**
+   * Record an engine unbind that still failed after bounded retries. Cleanup
+   * happens after cancellation, so this stays visible even when terminal.
+   */
+  cleanupFailure(
+    error: unknown,
+    tick = 0,
+    source: { signal?: string; schedule_key?: string; attempts?: number } = {},
+  ) {
+    this.addFault({ phase: "event", stage: "cleanup", ...source }, error, tick);
+  }
+
+  private addFault(source: Source, error: unknown, tick: number) {
     const data = detail(error, this.header);
     const fingerprint = JSON.stringify([source, data.name, data.frames[0]]);
     const prior = this.faults.get(fingerprint);
@@ -81,15 +107,30 @@ export class Health {
       ...this.identity, instance_id: this.instance_id, phase: source.phase, seq: this.faults.size + 1,
       ...(source.signal ? { signal: wireText(source.signal, 128) } : {}),
       ...(source.schedule_key ? { schedule_key: wireText(source.schedule_key, 80) } : {}),
+      ...(source.stage ? { stage: source.stage } : {}),
+      ...(source.attempts !== undefined ? { attempts: source.attempts } : {}),
       tick, error: data, occurrences: 1, faulted_task_stopped: source.phase !== "event",
     };
     this.faults.set(fingerprint, fault);
+    this.publish(fault);
+  }
+
+  private publish(fault: Fault) {
     if (!this.player || !this.identity.execution_id) return;
     // Resolve the admitted endpoint at send time, never retain a publishing client.
     const client = getClient();
-    if (client) void Promise.resolve().then(() => {
-      if (getClient() === client) return client.notify?.("host.script.runtime_error", { ...fault });
-    }).catch(() => {});
+    if (!client) return;
+    const payload = { ...fault };
+    const deliver = () => {
+      if (getClient() === client) return client.notify?.("host.script.runtime_error", payload);
+    };
+    const later = () => {
+      void Promise.resolve().then(deliver).catch(() => {});
+    };
+    // Notifications send a carrier command through the bridge player, which is
+    // a restricted write when reported from a before-event callback.
+    if (isRestricted() && scheduleWritable(this.system, later)) return;
+    later();
   }
 
   summary(listeners: number, active: number, running: boolean, shared = false) {
