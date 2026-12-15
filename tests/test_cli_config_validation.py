@@ -306,6 +306,13 @@ def test_agent_prompt_and_thinking_defaults() -> None:
     assert settings.agent.show_thinking is False
 
 
+def test_reminder_budget_default_and_override(tmp_path: Path) -> None:
+    assert Settings().agent.reminder_max_tokens == 2048
+    assert _example(tmp_path)["agent"]["reminder_max_tokens"] == 2048
+    settings = Settings.model_validate({"agent": {"reminder_max_tokens": 400}})
+    assert settings.agent.reminder_max_tokens == 400
+
+
 def test_mid_turn_defaults_to_steer() -> None:
     settings = Settings()
 

@@ -79,7 +79,7 @@
 | `agent.idle_timeout` | `300.0` | 只有流式增量与工具事件刷新，连接心跳不刷新 |
 | `agent.agent_retries` | `5` | 传给 `Agent(retries=...)` |
 | `agent.context_output_reserve_tokens` | `16384` | 运行时与 `context_window // 4` 取小 |
-| `agent.reminder_max_tokens` | `1500` | `<system_remind>` 注入预算，与裁剪同一估算口径 |
+| `agent.reminder_max_tokens` | `2048` | `<system_remind>` 注入预算，与裁剪同一估算口径 |
 | `agent.workspace.export.compile_timeout_seconds` | `60.0` | 编译超时，与写锁租约分开 |
 
 - `providers.<name>.timeout` 默认 `null`，表示继承 `agent.request_timeout`；

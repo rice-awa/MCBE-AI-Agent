@@ -246,7 +246,7 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   `SystemReminders`，以 request-scoped part 注入本次请求。harness 的动态提醒回调每个
   model request 都会调用，所以文本由 `AgentDeps.take_reminder()` 取一次：一轮只在第一次
   请求注入，工具调用产生的后续请求不再重复。条目按 key 去重、按 priority
-  截断，预算由 `agent.reminder_max_tokens`（默认 1500）控制。volatile 只本轮可见；durable
+  截断，预算由 `agent.reminder_max_tokens`（默认 2048）控制。volatile 只本轮可见；durable
   以结构化条目写入 `turn` 行的 `reminders` 字段并在下一轮重新组装，渲染文本与提醒 part
   不进入 JSONL 的 `messages`（`run_agent` 用 `strip_reminder_parts()` 兜底）。审计记录
   `step.reminder`；轨迹里 system 消息是独立的 `remind` 行，不并进 `user` 行。

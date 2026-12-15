@@ -53,7 +53,7 @@
     "thinking_summary": null,
     "show_thinking": false,
     "context_output_reserve_tokens": 16384,
-    "reminder_max_tokens": 1500,
+    "reminder_max_tokens": 2048,
     "compaction": {
       "enabled": true,
       "notify_in_game": true,

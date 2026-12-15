@@ -116,7 +116,7 @@ harness + 审批流 + 独立 AgentWorker 队列）→ **MCBEWS/2** 单一线协�
 | 命令面 | `minecraft.commands`（扁平） | `minecraft.command_tree`（层级，`SUPPORTED_COMMAND_TYPES` 白名单）；旧 `commands` 不再接受 | **保留但行为变化** |
 | 聊天触发 | 无 `chat_mentions` | `minecraft.chat_mentions`（默认 `["@ai","＠ai"]`，大小写不敏感） | **新增** |
 | Agent 压缩 | `agent.compression_*` | `agent.compaction {enabled,notify_in_game,summary_max_tokens,timeout_seconds,provider}` | **保留但行为变化**（见第 2 节） |
-| 上下文注入预算 | — | `agent.reminder_max_tokens`（默认 400） | **新增** |
+| 上下文注入预算 | — | `agent.reminder_max_tokens`（默认 2048） | **新增** |
 | 回合中途消息 | — | `agent.mid_turn {mode: steer / queue, notify_in_game}`（默认 `steer`） | **新增** |
 | 广播 | `minecraft.ai_broadcast_default`（新连接默认全服广播，默认 true） | `auth.admins`（管理员名单）+ `storage.broadcast_file`（默认 `data/broadcast.json`，默认关闭） | **保留但行为变化**（默认行为从「开」变「关」，改为管理员显式管理） |
 | 系统提示词 | `agent.system_prompt`（内联字符串）+ 模板目录 | `agent.system_prompt_file`（单文件，默认 `prompts/system.md`，缺失/空白启动失败） | **保留但行为变化** |

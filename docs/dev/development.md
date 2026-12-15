@@ -235,7 +235,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 
 - **条目**：`Reminder(key, text, priority, durability)`。按 `key` 去重（priority 高者胜，
   同 priority 取后出现者）；按 priority 降序累加，超出 `agent.reminder_max_tokens`
-  （默认 400）时丢弃低优先级条目，但始终保留最高优先级的一条。
+  （默认 2048）时丢弃低优先级条目，但始终保留最高优先级的一条。
 - **注入位置**：`AgentApplication` 在最终裁剪前组装文本，写入 `AgentDeps.reminder_text`；
   `build_agent` 挂 `SystemReminders(dynamic_reminders=[...])`，文本以 request-scoped part
   出现在本次 model request 尾部，不修改 instructions，也不进入下一轮请求。
