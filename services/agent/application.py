@@ -1485,8 +1485,15 @@ class AgentApplication:
             for task in self._tasks.get(player_key, ())
             if not task.done() and task in self._stoppable_tasks
         ]
+        # 主动诊断不是玩家发起的轮次：``#stop`` 取消它，并丢弃合并标记，
+        # 避免停止之后又被同一批故障重新唤醒。
+        fault_task = self._fault_tasks.get(player_key)
+        self._fault_deferred.discard(player_key)
+        stopped_fault = fault_task is not None and not fault_task.done()
+        if stopped_fault:
+            fault_task.cancel()
         if not tasks:
-            return False
+            return stopped_fault
         for task in tasks:
             self._stoppable_tasks.discard(task)
             task.cancel()
@@ -1558,7 +1565,8 @@ class AgentApplication:
             return
         player_key: PlayerKey = (connection_id, player)
         if player_key in self._fault_tasks:
-            # 同一玩家同时至多一项；同批到达的故障由它一次性处理。
+            # 同一玩家同时至多一项；运行期间到达的故障由它在收尾后再核对一次。
+            self._fault_deferred.add(player_key)
             return
         if self._active.get(player_key) is None:
             # 没有活跃会话（例如刚重连）时不主动选旧对话：等 resume 后再检查。
@@ -1592,6 +1600,9 @@ class AgentApplication:
                 player_name=player_key[1],
                 error_type=type(exc).__name__,
             )
+        if self._fault_deferred.discard(player_key):
+            # 诊断期间又有故障到达：再核对一次；诊断额度已用尽时不会重复调用。
+            self._schedule_fault_check(connection_id, player_key[1])
 
     async def check_script_faults(
         self, connection_id: UUID, player_name: str, *, conversation_id: str = ""

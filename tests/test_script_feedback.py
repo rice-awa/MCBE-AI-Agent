@@ -435,3 +435,48 @@ async def test_player_input_preempts_running_diagnosis(tmp_path: Path) -> None:
         assert faults[0].claimed
     finally:
         await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_stop_drops_coalesced_signal_and_keeps_fault(tmp_path: Path) -> None:
+    """``#stop`` 取消诊断并丢弃合并标记：不会被同一批故障重新唤醒。"""
+
+    registry = ScriptRegistry()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _BlockingGateway(_GatewayStub):
+        async def start_fault_diagnosis(self, connection_id, world_id, player_name,
+                                        conversation_id, request_id, budget):
+            inbox = await super().start_fault_diagnosis(
+                connection_id, world_id, player_name, conversation_id, request_id, budget
+            )
+            started.set()
+            await release.wait()
+            return inbox
+
+    app = AgentApplication(
+        _admin_settings(tmp_path), _Snapshots(),
+        dynamic_code=_BlockingGateway(registry),  # type: ignore[arg-type]
+        model_factory=lambda config: FunctionModel(stream_function=None),
+    )
+    app.bind_fault_support(access=lambda *args: True, sink=lambda *args: _Collector())
+    connection = uuid4()
+    app._active[(connection, "Alex")] = "c-1"
+    app._world_ids[connection] = "w-1"
+    try:
+        _confirmed(registry, connection, "c-1")
+        registry.receive(connection, fault())
+        app.notify_script_fault(connection, "Alex")
+        await asyncio.wait_for(started.wait(), timeout=5)
+        # 诊断运行中又有一批故障到达：先合并到标记里。
+        app.notify_script_fault(connection, "Alex")
+        assert app.request_stop(connection, "Alex") is True
+        await _wait_until(lambda: not app._fault_tasks)
+        assert not app._fault_deferred
+        # 被停止的诊断没有消费故障。
+        assert registry.has_pending(connection, "Alex", "c-1")
+        release.set()
+    finally:
+        release.set()
+        await app.shutdown()
