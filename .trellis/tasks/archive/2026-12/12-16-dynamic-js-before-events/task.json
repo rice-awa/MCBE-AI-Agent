@@ -15,7 +15,7 @@
   "branch": "feature/dynamic-js-before-events",
   "base_branch": "dev",
   "worktree_path": null,
-  "commit": null,
+  "commit": "9758218",
   "pr_url": null,
   "subtasks": [],
   "children": [],
