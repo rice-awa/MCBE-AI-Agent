@@ -15,7 +15,7 @@
   "branch": "feature/script-fault-followup",
   "base_branch": "dev",
   "worktree_path": ".worktrees/script-fault-followup",
-  "commit": null,
+  "commit": "ad74e78",
   "pr_url": null,
   "subtasks": [],
   "children": [],
