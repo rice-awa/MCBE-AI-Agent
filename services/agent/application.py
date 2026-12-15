@@ -468,10 +468,22 @@ class AgentApplication:
                     if world_id:
                         self._world_ids[connection_id] = world_id
                 run_is_admin = is_admin(self._settings, player_name)
-                binding = (
-                    await self._workspaces.bind(world_id)
-                    if run_is_admin and self._workspaces is not None else None
-                )
+                binding = None
+                if run_is_admin and self._workspaces is not None:
+                    binding = await self._workspaces.bind(world_id)
+                    if world_id is not None:
+                        if binding is not None:
+                            logger.info(
+                                "workspace_bound",
+                                connection_id=str(connection_id),
+                                world_id=world_id,
+                            )
+                        else:
+                            logger.warning(
+                                "workspace_bind_failed",
+                                connection_id=str(connection_id),
+                                world_id=world_id,
+                            )
                 workspace = binding.runtime if binding else None
                 tools = self._tools if binding else self._chat_tools
                 available_tools = {spec.name for spec in tools.enabled}

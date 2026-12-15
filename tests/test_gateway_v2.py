@@ -721,6 +721,53 @@ async def test_snapshot_gateway_maps_success_and_failures():
 
 
 @pytest.mark.asyncio
+async def test_world_identity_diagnostics_track_source_and_stage():
+    from structlog.testing import capture_logs
+
+    cid = uuid4()
+    world = str(uuid4())
+    created = FakeBridge(
+        result={"result": {"ok": True, "world_id": world, "source": "created"}}
+    )
+    with capture_logs() as logs:
+        assert await V2SnapshotGateway(created).world_identity(cid) == world
+    resolved = [log for log in logs if log["event"] == "world_identity_resolved"]
+    assert resolved and resolved[0]["connection_id"] == str(cid)
+    assert resolved[0]["world_id"] == world
+    assert resolved[0]["source"] == "created"
+
+    unavailable = FakeBridge(
+        result={
+            "result": {
+                "ok": False,
+                "reason": "WORLD_ID_UNAVAILABLE",
+                "stage": "readback_mismatch",
+            }
+        }
+    )
+    with capture_logs() as logs:
+        assert await V2SnapshotGateway(unavailable).world_identity(cid) is None
+    failed = [log for log in logs if log["event"] == "world_identity_unavailable"]
+    assert failed and failed[0]["connection_id"] == str(cid)
+    assert failed[0]["stage"] == "readback_mismatch"
+
+    invalid = FakeBridge(
+        result={"result": {"ok": True, "world_id": "not-a-uuid"}}
+    )
+    with capture_logs() as logs:
+        assert await V2SnapshotGateway(invalid).world_identity(cid) is None
+    rejected = [log for log in logs if log["event"] == "world_identity_invalid"]
+    assert rejected and rejected[0]["stage"] == "host_validation"
+    assert "not-a-uuid" not in str(logs)
+
+    timeout = FakeBridge(error=RequestTimeoutError("r", 5))
+    with capture_logs() as logs:
+        assert await V2SnapshotGateway(timeout).world_identity(cid) is None
+    failed = [log for log in logs if log["event"] == "world_identity_unavailable"]
+    assert failed and failed[0]["stage"] == "request_failed"
+
+
+@pytest.mark.asyncio
 async def test_snapshot_gateway_never_requests_all_players_for_blank_target():
     bridge = FakeBridge(result={"result": {"ok": True, "payload": SNAPSHOT_PAYLOAD}})
 

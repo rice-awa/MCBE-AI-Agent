@@ -133,8 +133,13 @@ export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
 - 管理员动态 JS 能力（默认关闭）：`eval_ping` / `eval_execute` / `eval_subscribe` /
   `eval_unsubscribe` / `eval_registry` / `eval_cancel`。全部返回能力信封 `{ok, ...}`；
   协议层 `error` 只用于传输、校验或派发失败；
-- 世界能力：`run_world_command`、`get_look_block`、`find_entities`；`get_inventory_snapshot`
-  来自 SDK 默认注册，产品代码不覆盖；
+- 世界能力：`run_world_command`、`get_look_block`、`find_entities`、`get_world_identity`；
+  `get_inventory_snapshot` 来自 SDK 默认注册，产品代码不覆盖。
+- `get_world_identity` 读取存档动态属性 `mcbe_agent:world_id`：已有合法 UUIDv4 只读复用
+  （`source: "existing"`）；缺失时初始化并在同一同步调用内回读严格相等才返回成功
+  （`source: "created"`）。世界未就绪、读写异常、非法值或回读不一致返回
+  `WORLD_ID_UNAVAILABLE` 并带 `stage`（`not_ready` / `read_failed` / `invalid_value` /
+  `write_failed` / `readback_mismatch`），不覆盖原值、不返回新 ID。
 
 `host.command.request` 是 Addon → Host 的反向方法：`ctx.cmd` 把玩家名与命令发给 Host，
 由 `services/gateway/business.py` 校验连接归属、认证、管理员与 `command_denylist` 后调用

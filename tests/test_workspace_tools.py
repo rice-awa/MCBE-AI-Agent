@@ -539,3 +539,95 @@ async def test_world_workspace_isolation_and_reconnect(tmp_path: Path) -> None:
         assert one and one is two
     finally:
         await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_world_identity_failure_keeps_chat_and_retries_next_round(tmp_path: Path) -> None:
+    from structlog.testing import capture_logs
+
+    world = str(uuid4())
+    attempts: list[UUID] = []
+    outcomes = [
+        {"result": {"ok": False, "reason": "WORLD_ID_UNAVAILABLE", "stage": "readback_mismatch"}},
+        {"result": {"ok": True, "world_id": world, "source": "created"}},
+    ]
+
+    class Bridge:
+        async def request(
+            self, connection_id: UUID, method: str, params: dict[str, Any]
+        ) -> dict[str, Any]:
+            assert method == "get_world_identity"
+            attempts.append(connection_id)
+            return outcomes[min(len(attempts) - 1, len(outcomes) - 1)]
+
+    settings = _settings(tmp_path, admin=True)
+    driver = _ToolDriver([])
+    app = AgentApplication(
+        settings, V2SnapshotGateway(Bridge()),
+        model_factory=lambda config: FunctionModel(
+            stream_function=driver.stream, model_name=config.model
+        ),
+    )
+    await app.start()
+    connection = uuid4()
+    try:
+        for _ in range(2):
+            driver = _ToolDriver([])
+            collector = _Collector()
+            with capture_logs() as logs:
+                app.submit(connection_id=connection, player_name="Alice",
+                           conversation_id=None, text="开始", sink=collector)
+                await collector.wait_terminal()
+            assert type(collector.terminals[0]).__name__ == "RunCompleted"
+            assert not driver.results
+            offered = set(driver.offered[0])
+            if len(attempts) == 1:
+                assert not offered & (FILE_TOOL_NAMES | LOCK_TOOL_NAMES)
+                assert not (tmp_path / "ws" / "default").exists()
+                assert any(log["event"] == "world_identity_unavailable" for log in logs)
+            else:
+                assert offered >= LOCK_TOOL_NAMES
+                bound = [log for log in logs if log["event"] == "workspace_bound"]
+                assert bound and bound[0]["world_id"] == world
+                assert (tmp_path / "ws" / world / "src").is_dir()
+        assert attempts == [connection, connection]
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_world_identity_is_resolved_again_after_disconnect(tmp_path: Path) -> None:
+    world = str(uuid4())
+    queries: list[UUID] = []
+
+    class Bridge:
+        async def request(
+            self, connection_id: UUID, method: str, params: dict[str, Any]
+        ) -> dict[str, Any]:
+            assert method == "get_world_identity"
+            queries.append(connection_id)
+            return {"result": {"ok": True, "world_id": world, "source": "existing"}}
+
+    settings = _settings(tmp_path, admin=True)
+    driver = _ToolDriver([])
+    app = AgentApplication(
+        settings, V2SnapshotGateway(Bridge()),
+        model_factory=lambda config: FunctionModel(
+            stream_function=driver.stream, model_name=config.model
+        ),
+    )
+    await app.start()
+    connection = uuid4()
+    reconnect = uuid4()
+    try:
+        for active in (connection, reconnect):
+            collector = _Collector()
+            app.submit(connection_id=active, player_name="Alice",
+                       conversation_id=None, text="开始", sink=collector)
+            await collector.wait_terminal()
+            assert type(collector.terminals[0]).__name__ == "RunCompleted"
+            if active == connection:
+                await app.cancel_connection(connection)
+        assert queries == [connection, reconnect]
+    finally:
+        await app.shutdown()

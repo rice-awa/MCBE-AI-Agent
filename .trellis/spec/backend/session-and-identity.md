@@ -80,7 +80,11 @@ usage 只出现在完成帧。
 
 `ProgressStore.bind(world_id=…, player_name=…, conversation_id=…, is_admin=…, prompt=…)`
 按 `(world, player, conversation)` 绑定 `<storage.conversations_dir>/progress.sqlite3`
-中的 `progress_v1`。世界 UUIDv4 由 Addon 的 `get_world_identity` 返回，按连接缓存。
+中的 `progress_v1`。世界 UUIDv4 由 Addon 的 `get_world_identity` 返回，按连接缓存；
+解析失败不缓存，下一轮重新解析，不回退到 `default`。网关日志记录
+`world_identity_resolved`（`connection_id` / `world_id` / `source`）与
+`world_identity_unavailable`（`stage` / `reason`），校验失败记 `world_identity_invalid`，
+不记录非法原值；绑定结果记 `workspace_bound` / `workspace_bind_failed`。
 `prompt` 仅用于新任务的脱敏目标，不解析查询或续做口令。进度独立于成功历史和审计开关。
 
 | 条件 | 进度行为 | 工具与运行行为 |
