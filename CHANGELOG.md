@@ -4,12 +4,15 @@
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-15
+
 ### MCBEWS/2 双向传输
 
 - 升级到 `mcbe-ws-sdk==0.4.3`，上下行都在分片前转义尖括号，避免脚本、返回值和错误消息中的比较符被当作命令语法。
   开启元数据诊断后，可按同一连接的 `wire_request_id` 关联分片编号与原生命令状态码。
 - **需要更新游戏内 Addon**。若 `tell` 拒绝发送回执，Addon 尝试用原请求 ID 回传命令错误，不重跑脚本。
   动态 JS 回执超过 4096 字节时优先保留错误码和消息，避免超长错误只剩通用失败提示。
+- 新增可选的传输元数据诊断：`logging.enable_ws_diagnostics` 与 `logging.files.websocket_diagnostics`，只记录帧阶段、类型、请求 ID 和字节数，不记录正文。
 
 ### 🧭 长程任务与进度续做
 
@@ -90,11 +93,65 @@
 - 配置加载失败的提示改为先展示真实错误，再给出 provider 形状与 `command_tree` 提示，
   不再把与错因无关的长文案放在前面。
 
+### 🧩 动态 JS 执行
+
+- 新增管理员动态 JS 工具 `execute_js`、`subscribe_js`、`unsubscribe_js`、`list_js_subscriptions` 与部署管理
+  `put_js_deployment` / `list_js_deployments` / `disable_js_deployment` / `delete_js_deployment`；
+  `agent.dynamic_js.enabled` 默认关闭，非管理员在 Host 侧直接拒绝，不产生 bridge 请求。
+- 脚本准入由 guards 规则与命令 denylist 控制：脚本内 `ctx.cmd` 经 `host.command.request` 复用
+  `agent.command_denylist`；执行记录写入 `data/dynamic_js_audit.jsonl`，不含完整代码。
+  单段代码上限 16 KiB、执行超时 3 秒、订阅上限 32，均可配置。
+- Addon 提供 `eval` 执行与事件订阅（`world.afterEvents.*` / `system.afterEvents.*`），订阅按 owner
+  隔离并支持精确取消；区分本轮临时订阅与世界部署的生命周期，执行结果与错误回传 Host。
+- 动态 JS 执行环境注入 `@minecraft/server-ui`；`list_js_subscriptions` 的 `schedules` 返回排程与
+  实际运行证据，区分已排程、最近成功刻、完成进度与错误。
+
+### 🗂 工作区文件与导出
+
+- 新增管理员工作区文件工具（Harness `FileSystem`）与世界级写锁 `workspace_lock` /
+  `workspace_unlock` / `workspace_status`；按持久世界 UUID 隔离（`<root_dir>/<world_id>/`，
+  `root_dir` 默认 `data/workspaces`），同世界管理员共享，身份缺失时不挂载，写类工具未持锁时失败。
+- 新增 `export_workspace`（`agent.workspace.export.enabled`，需同时开启工作区）：`runtime` 产出可
+  直接放入 `behavior_packs` 与 `resource_packs` 的双包（互相声明依赖），`dev` 产出可继续开发的
+  ts-starter 工程；支持 `name` / `description` 展示字段、`@minecraft/server-ui`、离线模板与编译缓存，
+  全程持写锁、失败不留半成品。
+- 导出配置新增 `agent.workspace.export`（产物根目录、模板目录、体积上限、保留份数、包名前缀等），
+  导出与运行时共享编译缓存，审计记录路径、体积与编译哈希。
+
+### 🧪 脚本预检与运行错误
+
+- 新增真实 SAPI 预检：工作区编译与动态 JS 执行前按目标版本检查 TS / JS 的事件类型与生命周期规则，
+  并在 Host 保存对应版本的源码映射，运行异常可定位回源码。
+- 启用脚本工具后，`serve` 启动前自动准备并校验静态检查器（缺失或损坏时按锁文件安装，支持离线
+  `prepare.py --offline`）；安装失败时普通聊天仍可用，未通过检查的脚本不会下发。
+- Addon 统一管理脚本订阅与部署生命周期（owner 隔离、取消、上限、错误回传）；运行异常经 MCBEWS/2
+  与 Host 送达 Agent 与审计，不再只留在游戏日志中。
+
+### 🔌 MCP 与 Agent Skill
+
+- 接入只读 MCP 查询能力：`services/agent/mcp.py` 用 pydantic-ai `MCPToolset` 逐 server 构造
+  （HTTP streamable 或 stdio），启动探测失败只跳过该 server 并记 warning；运行期连接失败降级为本轮
+  无 MCP 工具，聊天不受影响。MCP 工具统一加 `mcp_` 前缀，`agent.mcp.enabled=false` 时不构造 client。
+- 发布 `skills/dynamic-js/SKILL.md`，由 harness `Skills` 在启动期解析，模型通过 `read_skill` 工具
+  按需读取正文（替代框架保留名 `load_capability`）；Skill 解析失败在 `serve` 监听前退出。
+
+### 🔭 审计与可观测性
+
+- 审计工具成败统一以结果 `ok` 判定，失败工具行可见；HTTP 子调用按父行归位，无归属握手合成汇总行；
+  SSE 实时状态与历史回放保持一致。
+- steer 玩家消息按注入时间独立展示并还原历史记录；系统提醒画成独立 `remind` 行；思考行显示实时
+  递增耗时；会话面板增加总计与单轮工具 / token 统计。
+
+### 🔐 安全
+
+- 首次启动生成随机 JWT 密钥，配置仍使用不安全默认值时给出提示。
+
 ### 构建与文档
 
 - CI 和发布构建从 `requirements.txt` 读取 SDK 标签，wheel 检查复用同一版本。Addon 构建按 `_version.py` 校验包版本与清单。
 - 合并仓库协作说明到 [AGENTS.md](AGENTS.md)，在 [NOTICE](NOTICE) 补充 Pydantic AI 与 Harness 的 MIT 许可。
 - 中英文 README 改用双人乒乓球演示跨轮调度，配套说明如何检查运行状态和中途停赛。
+- 中英文 README 的演示视频改用 GitHub 附件，移除仓库内的视频与封面文件。
 
 ## [2.7.0] - 2026-12-10
 
