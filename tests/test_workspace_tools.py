@@ -507,6 +507,8 @@ async def test_world_workspace_isolation_and_reconnect(tmp_path: Path) -> None:
             binding = manager.current(world)
             assert binding and binding.exporter
             assert binding.exporter.output_root == tmp_path / "exports" / "default" / world
+            assert binding.exporter.output_root.parent.is_dir()
+            assert not binding.exporter.output_root.exists()
             assert binding.exporter.root == tmp_path / "ws" / world
             outcome = await binding.exporter.export(
                 connection_id=connection, player_name="Alice", is_admin=True, mode="dev",

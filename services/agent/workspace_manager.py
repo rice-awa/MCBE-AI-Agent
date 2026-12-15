@@ -73,8 +73,6 @@ class WorkspaceManager:
         exporter = build_exporter(
             self._settings, runtime, templates=self._templates
         )
-        if exporter is not None:
-            exporter.ensure_output_root()
         return runtime, exporter
 
     def current(self, world_id: str | None) -> WorldWorkspace | None:

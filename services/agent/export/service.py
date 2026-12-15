@@ -146,6 +146,7 @@ class WorkspaceExporter:
         self._audit_file = Path(audit_file)
         self._templates = templates or export_templates(config)
         self._output_root = _resolve_path(config.output_dir) / config.server_id
+        self._world_id = world_id
         if world_id is not None:
             self._output_root /= str(world_id)
             if self._output_root.is_symlink():
@@ -164,18 +165,19 @@ class WorkspaceExporter:
         return self._output_root
 
     def ensure_output_root(self) -> None:
-        """创建产物根目录；失败抛 ``ExportConfigurationError`` 让 ``serve`` 退出。"""
-
+        """显式预建产物目录，配置错误由调用方处理。"""
         try:
-            self._output_root.mkdir(parents=True, exist_ok=True)
+            self._prepare_output_root()
         except OSError as exc:
             raise ExportConfigurationError(
                 f"无法创建导出目录 {self._output_root}: {exc}"
             ) from exc
-        if not self._output_root.is_dir():
-            raise ExportConfigurationError(
-                f"导出路径不是目录: {self._output_root}"
-            )
+
+    def _prepare_output_root(self) -> None:
+        # 绑定世界后路径仍可能变化，写入前再次检查。
+        if self._world_id is not None and self._output_root.is_symlink():
+            raise OSError("世界导出目录不能是符号链接")
+        self._output_root.mkdir(parents=True, exist_ok=True)
 
     async def export(
         self,
@@ -442,6 +444,7 @@ class WorkspaceExporter:
                     cache_root=self._root,
                 )
 
+            self._prepare_output_root()
             export_id = self._pick_export_id()
             pack_name = f"{config.pack_name_prefix}-{export_id}"
             if mode is ExportMode.DEV:
