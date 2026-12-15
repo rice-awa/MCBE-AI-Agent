@@ -1,0 +1,4 @@
+{"file":".trellis/spec/backend/runtime-architecture.md","reason":"工作区发布入口和网关职责"}
+{"file":".trellis/spec/guides/cross-layer-thinking-guide.md","reason":"对齐预检、执行回执和审计字段"}
+{"file":".trellis/spec/addon/bridge-protocol.md","reason":"业务请求与 SDK 边界"}
+{"file":".trellis/spec/addon/state-testing-and-build.md","reason":"世界属性、重载、资源回收和构建"}
