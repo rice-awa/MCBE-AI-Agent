@@ -1638,6 +1638,8 @@ class AgentApplication:
             if not self._trusted(player_key, conversation):
                 return
             if self._pending.get(player_key, 0) > 0:
+                # 冷却期间玩家先说话了：由那一轮收尾后再核对，别让故障悬空。
+                self._fault_deferred.add(player_key)
                 return
         await self._run_fault_diagnosis(connection_id, player_name, conversation)
 
