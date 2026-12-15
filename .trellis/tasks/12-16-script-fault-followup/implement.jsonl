@@ -1,0 +1,4 @@
+{"file":".trellis/spec/backend/runtime-architecture.md","reason":"核对队列与 Agent 生命周期"}
+{"file":".trellis/spec/backend/session-and-identity.md","reason":"验证显式玩家、会话及重连归属"}
+{"file":".trellis/spec/backend/logging-and-observability.md","reason":"审计关联与脱敏"}
+{"file":".trellis/spec/backend/configuration-and-secrets.md","reason":"诊断开关、普通预算与实际配置"}
