@@ -91,4 +91,5 @@
 - 默认单段代码上限 16 KiB，订阅上限 32，宿主等待 3 秒。世界部署记录保存在世界动态属性中，共用 24 KiB 预算。详见[配置参考](configuration.md)和[部署实现](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts)。
 - 工具不可用时，用 `python cli.py info` 检查工具列表，再核对功能开关、版本、Beta API 和玩家名。自定义工具白名单须包含所需工具，但不能替代功能开关。
 - 超时可能发生在写入之后，先检查世界和 `data/dynamic_js_audit.jsonl`，再决定是否重试。
+- **脚本报错会主动找你。** 同轮后续请求仍会先拿到故障；如果异常发生在最后一次模型请求之后、或回复已经结束时，服务会为发布者补一次诊断（不要求你再发消息），说明位置、已停止的任务和排查方向。诊断不调用工具，不修改世界，也不写入对话历史；关闭 `agent.dynamic_js.fault_feedback.enabled` 可只保留同轮注入。故障只回原对话和发布者本人：重连、切到其他对话或撤权后都不会自动联系。
 - [动态脚本编写约束](../skills/dynamic-js/SKILL.md) · [技术设计与早期验证记录](dev/mcbe-dynamic-js-eval.md)

@@ -571,6 +571,15 @@ def info() -> None:
         "  命令通道: "
         + ("允许（经 host.command.request denylist）" if dynamic_js.allow_commands else "关闭")
     )
+    feedback = dynamic_js.fault_feedback
+    click.echo(
+        "  故障主动诊断: "
+        + (
+            f"开启（预留 {feedback.reserve_tokens} tokens / 冷却 {feedback.cooldown_seconds:g} 秒）"
+            if feedback.enabled
+            else "关闭（仅自然请求注入）"
+        )
+    )
     click.echo(
         "  动态 JS 工具: "
         + ("、".join(dynamic_enabled) if dynamic_enabled else "未启用")

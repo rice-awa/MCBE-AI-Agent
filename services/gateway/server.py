@@ -145,8 +145,24 @@ class HostGatewayServer:
         self._business.bind_world(self._world)
         self._business.bind_script_gateway(self._dynamic_code)
         self._business.register()
+        # 故障账本只在确认新故障后发一个轻量信号；是否真正诊断由
+        # ``AgentApplication`` 按玩家队列、会话与权限复核决定。
+        self._dynamic_code.set_fault_listener(self._notify_script_faults)
+        bind = getattr(agent_app, "bind_fault_support", None)
+        if bind is not None:
+            bind(
+                access=self._business.script_fault_access,
+                sink=self._business.build_private_sink,
+            )
 
         self._task: asyncio.Task[None] | None = None
+
+    def _notify_script_faults(self, connection_id: Any, player_name: str) -> None:
+        """账本变更回调：发布者所属连接/玩家收到一个轻量信号。"""
+
+        if self._sessions.get(connection_id) is None:
+            return
+        self._agent_app.notify_script_fault(connection_id, player_name)
 
     # -- read-only collaborators (tests / wiring) ------------------------------
 

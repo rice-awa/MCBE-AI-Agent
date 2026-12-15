@@ -46,7 +46,6 @@ from pydantic_ai.messages import (
     RetryPromptPart,
     TextContent,
     ToolCallPart,
-    ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -60,7 +59,11 @@ from config.logging import get_logger
 from config.settings import Settings
 from services.agent.budgets import RunBudget, maintain_lease
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
-from services.agent.reminders import ScriptFaultPart, strip_reminder_parts
+from services.agent.reminders import (
+    ScriptFaultPart,
+    script_fault_part,
+    strip_reminder_parts,
+)
 from services.agent.steering import SteeringCapability
 from services.agent.tool_feedback import ToolTiming, result_failed
 from services.agent.tools import AgentDeps, ToolManager
@@ -193,11 +196,11 @@ class ScriptFeedbackCapability(AbstractCapability[AgentDeps]):
     ) -> ModelRequestContext:
         inbox = ctx.deps.script_inbox
         messages = request_context.messages
-        if inbox and messages and isinstance(tail := messages[-1], ModelRequest):
-            reserved = ctx.deps.reminder_text if not ctx.deps.reminder_taken else None
-            if content := inbox.select(reserved or ""):
-                part = ScriptFaultPart(content=content, source=ToolResultSource(tool_name="eval_registry"))
-                request_context.messages = [*messages[:-1], replace(tail, parts=[*tail.parts, part])]
+        if (inbox and messages and isinstance(tail := messages[-1], ModelRequest)
+                and (content := inbox.select())):
+            # 预算由故障自己的预留额决定，不再从普通提醒的剩余量里扣。
+            part = script_fault_part(content)
+            request_context.messages = [*messages[:-1], replace(tail, parts=[*tail.parts, part])]
         return request_context
 
     async def after_model_request(
@@ -400,7 +403,7 @@ async def run_agent(
     *,
     model: Model,
     model_settings: ModelSettings | None,
-    prompt: str,
+    prompt: str | None,
     history: Sequence[ModelMessage],
     deps: AgentDeps,
     settings: Settings,
@@ -420,6 +423,9 @@ async def run_agent(
     ``audit`` 是可选的步骤级审计回调（同步、不 await、不抛异常）；审计关闭时为
     ``None``，事件循环里直接跳过，不影响产品路径。``workspace`` 由宿主在工作区
     启用时传入同一个世界级根目录的 backend。
+
+    ``prompt=None`` 用于宿主主动发起的诊断请求：消息只来自 ``history``（例如一条
+    request-scoped 的故障 part），不伪造玩家消息。此时 ``history`` 必须非空。
     """
 
     metadata: dict[str, str] = {}

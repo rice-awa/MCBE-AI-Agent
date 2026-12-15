@@ -59,6 +59,9 @@ def test_defaults_are_disabled_and_bounded() -> None:
         {"timeout_ms": 3001},
         {"max_subscriptions": 0},
         {"max_subscriptions": 257},
+        {"fault_feedback": {"reserve_tokens": 63}},
+        {"fault_feedback": {"reserve_tokens": 513}},
+        {"fault_feedback": {"cooldown_seconds": -1}},
     ],
 )
 def test_out_of_range_values_are_rejected(overrides: dict[str, object]) -> None:
@@ -71,10 +74,23 @@ def test_unknown_field_is_rejected() -> None:
         Settings.model_validate({"agent": {"dynamic_js": {"allow_world": True}}})
 
 
-@pytest.mark.parametrize("field", ["enabled", "notify_risk", "allow_commands"])
+@pytest.mark.parametrize(
+    "field", ["enabled", "notify_risk", "allow_commands"]
+)
 def test_boolean_fields_are_strict(field: str) -> None:
     with pytest.raises(ValidationError, match="dynamic_js"):
         Settings.model_validate({"agent": {"dynamic_js": {field: "yes"}}})
+
+
+def test_fault_feedback_defaults_and_strict_bool() -> None:
+    feedback = Settings().agent.dynamic_js.fault_feedback
+    assert feedback.enabled is True
+    assert feedback.reserve_tokens == 512
+    assert feedback.cooldown_seconds == 30
+    with pytest.raises(ValidationError, match="fault_feedback"):
+        Settings.model_validate(
+            {"agent": {"dynamic_js": {"fault_feedback": {"enabled": "yes"}}}}
+        )
 
 
 def test_blank_paths_are_rejected() -> None:
@@ -201,6 +217,11 @@ def test_example_config_declares_dynamic_js() -> None:
         "audit_file": "data/dynamic_js_audit.jsonl",
         "notify_risk": True,
         "allow_commands": True,
+        "fault_feedback": {
+            "enabled": True,
+            "reserve_tokens": 512,
+            "cooldown_seconds": 30,
+        },
     }
 
 

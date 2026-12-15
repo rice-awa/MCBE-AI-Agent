@@ -56,7 +56,14 @@ def _failure(part: ToolReturnPart | RetryPromptPart) -> str | None:
 class RunBudget(AbstractCapability[AgentDeps]):
     """只改本次模型看到的副本；历史、工具结果及进度存储均保留原文。"""
 
-    def __init__(self, config: AgentConfig, window: int, instructions: str) -> None:
+    def __init__(
+        self,
+        config: AgentConfig,
+        window: int,
+        instructions: str,
+        *,
+        reserve_tokens: int = 0,
+    ) -> None:
         self.config = config
         self.started = time.monotonic()
         self.threshold = resolve_threshold(
@@ -64,6 +71,7 @@ class RunBudget(AbstractCapability[AgentDeps]):
             context_window=window,
             output_reserve=config.output_reserve_for(window),
             instructions=instructions,
+            reserve_tokens=reserve_tokens,
         ) if config.compaction.enabled else None
         self.failure: tuple[str | None, str] | None = None
         self.streak = 0

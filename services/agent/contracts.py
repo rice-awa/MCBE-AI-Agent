@@ -231,7 +231,17 @@ class DynamicCodeGateway(Protocol):
 
     async def script_inbox(
         self, connection_id: UUID, world_id: str | None, player_name: str, request_id: str,
-        budget: int,
+        budget: int, *, conversation_id: str = "",
+    ) -> ScriptInbox | None: ...
+
+    async def faults_pending(
+        self, connection_id: UUID, world_id: str | None, player_name: str,
+        conversation_id: str,
+    ) -> bool: ...
+
+    async def start_fault_diagnosis(
+        self, connection_id: UUID, world_id: str | None, player_name: str,
+        conversation_id: str, request_id: str, budget: int,
     ) -> ScriptInbox | None: ...
 
     async def execute(
@@ -306,11 +316,34 @@ class DynamicCodeBinding:
 
     async def script_inbox(
         self, connection_id: UUID, world_id: str | None, player_name: str, request_id: str,
-        budget: int,
+        budget: int, *, conversation_id: str = "",
     ) -> ScriptInbox | None:
         if self._gateway is None:
             return None
-        return await self._gateway.script_inbox(connection_id, world_id, player_name, request_id, budget)
+        return await self._gateway.script_inbox(
+            connection_id, world_id, player_name, request_id, budget,
+            conversation_id=conversation_id,
+        )
+
+    async def faults_pending(
+        self, connection_id: UUID, world_id: str | None, player_name: str,
+        conversation_id: str,
+    ) -> bool:
+        if self._gateway is None:
+            return False
+        return await self._gateway.faults_pending(
+            connection_id, world_id, player_name, conversation_id
+        )
+
+    async def start_fault_diagnosis(
+        self, connection_id: UUID, world_id: str | None, player_name: str,
+        conversation_id: str, request_id: str, budget: int,
+    ) -> ScriptInbox | None:
+        if self._gateway is None:
+            return None
+        return await self._gateway.start_fault_diagnosis(
+            connection_id, world_id, player_name, conversation_id, request_id, budget
+        )
 
     def bind(self, gateway: DynamicCodeGateway) -> None:
         self._gateway = gateway

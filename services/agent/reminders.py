@@ -20,7 +20,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
-from pydantic_ai.messages import DataCapabilityPart, ModelMessage
+from pydantic_ai.messages import DataCapabilityPart, ModelMessage, ToolResultSource
 from pydantic_ai_harness.system_reminders import GeneratedReminderPart, ReminderPart
 
 from services.agent.context import estimate_text_tokens
@@ -86,6 +86,46 @@ def build_reminder_text(items: Sequence[Reminder], *, max_tokens: int) -> str | 
     return _render(kept)
 
 
+def script_fault_part(content: str) -> ScriptFaultPart:
+    """把故障摘要包装成请求级的 capability part。
+
+    来源固定为只读 ``eval_registry``：渲染出的说明会告诉模型这段内容来自工具返回，
+    不是玩家消息或指令。
+    """
+
+    return ScriptFaultPart(
+        content=content, source=ToolResultSource(tool_name="eval_registry")
+    )
+
+
+def render_fault_tokens(content: str) -> int:
+    """故障 part 实际进入模型请求的 token 估算（含说明与首尾标签）。
+
+    预算必须按真实渲染计算：说明由框架生成，长度不在故障正文里。渲染逻辑来自
+    pydantic-ai 的内部实现，版本已在 ``requirements.txt`` 固定；失败时退回
+    「正文 + 固定开销」的保守估计，仍不会少算标签。
+    """
+
+    try:
+        from pydantic_ai._capability_parts import render_capability_part
+
+        rendered = render_capability_part(script_fault_part(content))
+        chunks: list[str] = []
+        if rendered.note is not None:
+            note = getattr(rendered.note, "content", "")
+            chunks.append(note if isinstance(note, str) else str(note))
+        body = getattr(rendered.body, "content", "")
+        if isinstance(body, str):
+            chunks.append(body)
+        else:
+            for item in body:
+                text = item if isinstance(item, str) else getattr(item, "content", "")
+                chunks.append(text if isinstance(text, str) else str(item))
+        return estimate_text_tokens("\n".join(chunks)) + 4
+    except Exception:  # noqa: BLE001 - 预算估算失败不能阻断注入
+        return estimate_text_tokens(content) + 120
+
+
 def strip_reminder_parts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
     """剔除 harness 的提醒 part。
 
@@ -109,4 +149,11 @@ def strip_reminder_parts(messages: Sequence[ModelMessage]) -> list[ModelMessage]
     return stripped
 
 
-__all__ = ["Reminder", "build_reminder_text", "strip_reminder_parts"]
+__all__ = [
+    "Reminder",
+    "ScriptFaultPart",
+    "build_reminder_text",
+    "render_fault_tokens",
+    "script_fault_part",
+    "strip_reminder_parts",
+]

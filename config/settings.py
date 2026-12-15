@@ -407,6 +407,28 @@ class MidTurnConfig(BaseModel):
         return value
 
 
+class FaultFeedbackConfig(BaseModel):
+    """脚本故障的主动诊断：每次发布最多一次额外模型请求。
+
+    ``enabled=false`` 只关闭主动诊断；同轮自然请求里的故障注入仍然生效。
+    ``reserve_tokens`` 是为故障诊断单独预留的 token（按实际渲染含标签计算），
+    不从普通提醒预算里扣；``cooldown_seconds`` 合并同一玩家连续到达的故障。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    reserve_tokens: int = Field(default=512, ge=64, le=512)
+    cooldown_seconds: float = Field(default=30.0, ge=0)
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _strict_bool(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("must be a boolean")
+        return value
+
+
 class DynamicJsConfig(BaseModel):
     """管理员动态 JS 执行器（``script_eval``）的开关与上限。
 
@@ -427,6 +449,7 @@ class DynamicJsConfig(BaseModel):
     audit_file: Path = Path("data/dynamic_js_audit.jsonl")
     notify_risk: bool = True
     allow_commands: bool = True
+    fault_feedback: FaultFeedbackConfig = Field(default_factory=FaultFeedbackConfig)
 
     @field_validator("enabled", "notify_risk", "allow_commands", mode="before")
     @classmethod
