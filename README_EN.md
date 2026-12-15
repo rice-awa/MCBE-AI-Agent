@@ -30,11 +30,9 @@ When you play with friends, everyone has their own conversations and model prefe
 
 ## Demo video
 
-<p align="center">
-  <a href="docs/assets/promo.mp4"><img src="docs/assets/promo-cover.jpg" width="100%" alt="MCBE AI Agent 45-second demo: inventory checks, block lookup, and a two-player Pong minigame built from one sentence"></a>
-</p>
+https://github.com/user-attachments/assets/894f823c-8a2e-43f8-8e96-95831ae956b0
 
-In 45 seconds: ask `@ai` about your inventory, identify the block under your crosshair, then build a two-player Pong minigame in front of you from one sentence. Click the cover to play. The footage is a gameplay simulation, not an in-game recording.
+In 45 seconds: ask `@ai` about your inventory, identify the block under your crosshair, then build a two-player Pong minigame in front of you from one sentence. The footage is a gameplay simulation, not an in-game recording.
 
 ## Quick start
 

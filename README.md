@@ -31,11 +31,9 @@
 
 ## 演示视频
 
-<p align="center">
-  <a href="docs/assets/promo.mp4"><img src="docs/assets/promo-cover.jpg" width="100%" alt="MCBE AI Agent 45 秒演示：查背包、辨认方块、一句话造出双人乒乓球小游戏"></a>
-</p>
+https://github.com/user-attachments/assets/894f823c-8a2e-43f8-8e96-95831ae956b0
 
-45 秒看完整流程：喊一句 `@ai` 查背包、辨认准星对着的方块，再用一句话让世界在你面前长出双人乒乓球小游戏。点封面播放。画面为玩法模拟，非实机录屏。
+45 秒看完整流程：喊一句 `@ai` 查背包、辨认准星对着的方块，再用一句话让世界在你面前长出双人乒乓球小游戏。画面为玩法模拟，非实机录屏。
 
 ## 快速开始
 
