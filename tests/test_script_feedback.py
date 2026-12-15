@@ -432,7 +432,7 @@ async def test_player_input_preempts_running_diagnosis(tmp_path: Path) -> None:
         faults = registry.pending_for(connection, "Alex", "c-1")
         assert faults and not faults[0].delivered
         # 玩家这一轮的新请求重新认领了它；没有被诊断吞掉。
-        assert faults[0].claimed
+        await _wait_until(lambda: bool(faults[0].claimed))
     finally:
         await app.shutdown()
 
