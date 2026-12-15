@@ -1,4 +1,5 @@
 import type { Phase } from "./health";
+import { inRestricted, isBeforeSignal } from "./release";
 import type { SystemLike, TimerOwner } from "./timers";
 
 type Members = Record<string, unknown>;
@@ -34,11 +35,13 @@ function view(base: Members, overrides: Members, project?: (key: string, value: 
 /** One view per invocation, shared by destructured bindings, workspace shims and descendants. */
 export function ownedModule(mc: Members, system: SystemLike, owner: TimerOwner): Members {
   owner.tick = () => system.currentTick;
+  owner.system = system;
   const runs = new Map<number, Resource>();
   const jobs = new Map<number, Resource>();
   const current = (r: Resource) => owner.live() && owner.resources.has(r);
 
   function invoke(resource: Resource, phase: Phase, callback: () => unknown, once: boolean, signal?: string) {
+    const restricted = signal !== undefined && isBeforeSignal(signal);
     const fail = (error: unknown) => {
       if (!current(resource)) return;
       if (phase !== "event") owner.release(resource);
@@ -57,11 +60,12 @@ export function ownedModule(mc: Members, system: SystemLike, owner: TimerOwner):
       if (once) owner.release(resource);
     };
     try {
-      const result = callback();
+      const result = inRestricted(restricted, () => callback());
       if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+        // After the first await the engine is no longer in restricted execution.
         void Promise.resolve(result).then(done).catch(fail);
-      } else done(result);
-    } catch (error) { fail(error); }
+      } else inRestricted(restricted, () => done(result));
+    } catch (error) { inRestricted(restricted, () => fail(error)); }
   }
 
   function signalView(base: Members, signal: string) {
@@ -70,20 +74,26 @@ export function ownedModule(mc: Members, system: SystemLike, owner: TimerOwner):
       subscribe: (callback: Callback, ...options: unknown[]) => {
         owner.checkCapacity();
         if (typeof callback !== "function") throw new TypeError("expected event callback");
+        let resource: Resource | undefined;
+        let result: unknown;
         const wrapped = (...args: unknown[]) => {
-          if (current(resource) && owner.scheduler.ready) invoke(resource, "event", () => callback(...args), false, signal);
+          if (resource && current(resource) && owner.scheduler.ready) {
+            invoke(resource, "event", () => callback(...args), false, signal);
+          }
         };
-        const resource: Resource = { listener: true, running: false, clear() {
-          bindings.delete(resource);
+        const bound: Resource = { listener: true, running: false, signal, clear() {
           const token = result as { unsubscribe?: () => void } | undefined;
+          if (!bindings.has(bound)) return;
           if (typeof token?.unsubscribe === "function") token.unsubscribe();
           else (base.unsubscribe as Callback).call(base, typeof result === "function" ? result : wrapped);
+          bindings.delete(bound);
         } };
-        const result = (base.subscribe as Callback).call(base, wrapped, ...options);
-        bindings.set(resource, [callback, result, wrapped]);
-        owner.add(resource);
-        if (!owner.live()) owner.release(resource);
-        const cancel = () => owner.release(resource);
+        resource = bound;
+        result = (base.subscribe as Callback).call(base, wrapped, ...options);
+        bindings.set(bound, [callback, result, wrapped]);
+        owner.add(bound);
+        if (!owner.live()) owner.release(bound);
+        const cancel = () => owner.release(bound);
         // Bedrock versions return either the callback or an unsubscribe token.
         return result ?? cancel;
       },

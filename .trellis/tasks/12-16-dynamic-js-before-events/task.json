@@ -3,7 +3,7 @@
   "name": "dynamic-js-before-events",
   "title": "补齐动态 JS 的 beforeEvents 订阅与生命周期管理",
   "description": "让临时订阅和世界级部署支持 world.beforeEvents，同步取消事件，并在受限执行阶段安全回收原生监听器。",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": null,

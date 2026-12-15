@@ -103,15 +103,27 @@ def test_missing_or_invalid_rule_file_is_an_error(tmp_path: Path) -> None:
 def test_subscription_signal_namespace() -> None:
     assert check_subscription_signal("world.afterEvents.itemUse") is None
     assert check_subscription_signal("system.afterEvents.scriptEventReceive") is None
-    assert (
-        check_subscription_signal("world.beforeEvents.playerBreakBlock").reason
-        == "BEFORE_EVENTS_UNSUPPORTED"
-    )
-    assert (
-        check_subscription_signal("world.afterEvents").reason
-        == "UNKNOWN_SIGNAL"
-    )
-    assert check_subscription_signal("dimension.afterEvents.foo").reason == "UNKNOWN_SIGNAL"
+    assert check_subscription_signal("world.beforeEvents.playerBreakBlock") is None
+    assert check_subscription_signal("world.beforeEvents.itemUse") is None
+    assert check_subscription_signal("world.beforeEvents.playerInteractWithBlock") is None
+    system_before = check_subscription_signal("system.beforeEvents.startup")
+    assert system_before is not None
+    assert system_before.reason == "BEFORE_EVENTS_UNSUPPORTED"
+    assert "world.beforeEvents" in system_before.detail
+    for signal in (
+        "world.afterEvents",
+        "world.beforeEvents",
+        "world.beforeEvents.",
+        "world.beforeEvents.item-use",
+        "world.beforeEvents.1bad",
+        "dimension.afterEvents.foo",
+        "dimension.beforeEvents.foo",
+        "world.events.itemUse",
+    ):
+        violation = check_subscription_signal(signal)
+        assert violation is not None, signal
+        assert violation.reason == "UNKNOWN_SIGNAL", signal
+        assert "world.beforeEvents" in violation.detail
 
 
 def test_check_subscription_combines_signal_and_handler(rules) -> None:
@@ -119,9 +131,27 @@ def test_check_subscription_combines_signal_and_handler(rules) -> None:
         check_subscription("world.afterEvents.itemUse", "ctx.log('ok')", rules)
         is None
     )
-    assert check_subscription(
-        "world.beforeEvents.playerBreakBlock", "ctx.log('ok')", rules
-    ) is not None
+    assert (
+        check_subscription(
+            "world.beforeEvents.playerBreakBlock", "ctx.log('ok')", rules
+        )
+        is None
+    )
+    assert (
+        check_subscription(
+            "system.beforeEvents.startup", "ctx.log('ok')", rules
+        ).reason
+        == "BEFORE_EVENTS_UNSUPPORTED"
+    )
+    assert (
+        check_subscription(
+            "world.beforeEvents.unknownEvent", "ctx.log('ok')", rules
+        )
+        is None
+    )
     assert check_subscription(
         "world.afterEvents.itemUse", "while (true) {}", rules
+    ) is not None
+    assert check_subscription(
+        "world.beforeEvents.playerBreakBlock", "while (true) {}", rules
     ) is not None

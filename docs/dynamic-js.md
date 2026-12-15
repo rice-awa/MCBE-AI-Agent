@@ -87,7 +87,7 @@
 
 [Agent](../services/agent/tools/dynamic_js.py) → [Gateway](../services/gateway/dynamic_code.py) → [Addon](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/)
 
-- 宿主检查开关、管理员和代码规则，经 MCBEWS/2 发送到 Addon。一次执行可以读取当前玩家和维度；订阅使用事件对象 `__ev`，只接受 `world.afterEvents.*` 或 `system.afterEvents.*`。个人订阅按触发玩家过滤，世界部署需要自行限定影响范围。
+- 宿主检查开关、管理员和代码规则，经 MCBEWS/2 发送到 Addon。一次执行可以读取当前玩家和维度；订阅使用事件对象 `__ev`，接受 `world.beforeEvents.*`、`world.afterEvents.*` 或 `system.afterEvents.*`（不支持 `system.beforeEvents.*`）。`beforeEvents` 可同步设置 `__ev.cancel = true` 取消事件，改世界需经 `system.run` 延后到可写阶段。个人订阅按触发玩家过滤，世界部署需要自行限定影响范围。
 - 默认单段代码上限 16 KiB，订阅上限 32，宿主等待 3 秒。世界部署记录保存在世界动态属性中，共用 24 KiB 预算。详见[配置参考](configuration.md)和[部署实现](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts)。
 - 工具不可用时，用 `python cli.py info` 检查工具列表，再核对功能开关、版本、Beta API 和玩家名。自定义工具白名单须包含所需工具，但不能替代功能开关。
 - 超时可能发生在写入之后，先检查世界和 `data/dynamic_js_audit.jsonl`，再决定是否重试。

@@ -1,12 +1,15 @@
 import type { CapabilityContext } from "../../sdk";
 import { utf8ByteLength } from "../../sdk";
 
-import { ownedModule } from "./native";
 import { Health, wireText } from "./health";
 import { checkCode } from "./guards";
 import { assertWorldReady, currentGeneration, currentHostEpoch, onWorldReload, isCurrentGeneration } from "./lifecycle";
 import { isEvalAvailable } from "./probe";
 import { MAX_CODE_BYTES, buildContext, createLogCollector, type EvalContext } from "./runtime";
+import { ownedModule } from "./native";
+import {
+  inRestricted, isBeforeSignal, isRestricted, releaseEngine, scheduleWritable,
+} from "./release";
 import { UNAVAILABLE_SYSTEM, cancelTimerOwner, createTimerOwner, type SystemLike, type TimerOwner } from "./timers";
 
 export const MAX_SUBSCRIPTIONS = 32;
@@ -81,17 +84,40 @@ function systemOf(mc: Record<string, unknown>): SystemLike {
   return system as SystemLike;
 }
 
-function resolveSignal(mc: Record<string, unknown>, signal: string): { event: EventLike } | { reason: string } {
-  if (signal.startsWith("world.beforeEvents") || signal.startsWith("system.beforeEvents")) {
-    return { reason: "BEFORE_EVENTS_UNSUPPORTED" };
-  }
+const SIGNAL_MEMBER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const SIGNAL_FORMS = "world.beforeEvents.*, world.afterEvents.* or system.afterEvents.*";
+
+function resolveSignal(
+  mc: Record<string, unknown>,
+  signal: string,
+): { event: EventLike } | { reason: string; message: string } {
   const parts = signal.split(".");
-  if (parts.length !== 3 || parts[1] !== "afterEvents" || (parts[0] !== "world" && parts[0] !== "system")) {
-    return { reason: "UNKNOWN_SIGNAL" };
+  if (parts.length !== 3 || !SIGNAL_MEMBER.test(parts[2])) {
+    return { reason: "UNKNOWN_SIGNAL", message: `cannot resolve signal: ${signal}; expected ${SIGNAL_FORMS}` };
   }
-  const root = (parts[0] === "world" ? mc.world : mc.system) as { afterEvents?: Record<string, unknown> } | undefined;
-  const event = root?.afterEvents?.[parts[2]] as EventLike | undefined;
-  if (!event || typeof event.subscribe !== "function") return { reason: "UNKNOWN_SIGNAL" };
+  const [rootName, family, member] = parts;
+  if (rootName === "system" && family === "beforeEvents") {
+    return {
+      reason: "BEFORE_EVENTS_UNSUPPORTED",
+      message: "system.beforeEvents cannot be registered dynamically; use world.beforeEvents.* or afterEvents.*",
+    };
+  }
+  const allowed =
+    (rootName === "world" && (family === "beforeEvents" || family === "afterEvents")) ||
+    (rootName === "system" && family === "afterEvents");
+  if (!allowed) {
+    return { reason: "UNKNOWN_SIGNAL", message: `cannot resolve signal: ${signal}; expected ${SIGNAL_FORMS}` };
+  }
+  const root = (rootName === "world" ? mc.world : mc.system) as
+    | { beforeEvents?: Record<string, unknown>; afterEvents?: Record<string, unknown> }
+    | undefined;
+  const event = root?.[family]?.[member] as EventLike | undefined;
+  if (!event || typeof event.subscribe !== "function") {
+    return {
+      reason: "UNKNOWN_SIGNAL",
+      message: `cannot resolve signal: ${signal}; event is unavailable; expected ${SIGNAL_FORMS}`,
+    };
+  }
   return { event };
 }
 
@@ -117,13 +143,19 @@ function notifyHit(entry: Subscription): void {
 
   const client = entry.client;
   if (!client || typeof client.notify !== "function") return;
-  try {
-    void Promise.resolve(client.notify("eval_event", { key: entry.key, signal: entry.signal, hits: entry.hits })).catch(
-      () => {}
-    );
-  } catch {
-    // Best-effort notification; a closed endpoint must not break dispatch.
-  }
+  const deliver = () => {
+    try {
+      void Promise.resolve(client.notify("eval_event", { key: entry.key, signal: entry.signal, hits: entry.hits })).catch(
+        () => {}
+      );
+    } catch {
+      // Best-effort notification; a closed endpoint must not break dispatch.
+    }
+  };
+  // The bridge notification sends a carrier command; defer it out of a
+  // restricted before-event callback to the next writable phase.
+  if (isRestricted() && scheduleWritable(entry.system, deliver)) return;
+  deliver();
 }
 
 function removeEntry(composite: string, reason?: "replaced" | "stopped"): Subscription | undefined {
@@ -241,7 +273,7 @@ export function registerSubscription(
     return {
       ok: false,
       reason: resolved.reason,
-      error: { code: resolved.reason, message: `cannot resolve signal: ${signal}` },
+      error: { code: resolved.reason, message: resolved.message },
     };
   }
 
@@ -252,15 +284,17 @@ export function registerSubscription(
   const world = owner.startsWith("world-deployment:");
   const publisher = world ? (typeof payload.player === "string" ? payload.player : "") :
     owner.startsWith("player:") ? owner.slice(7) : "";
+  const system = systemOf(mc);
   const health = new Health(publisher, {
     target: world ? "world" : "subscription", version,
     ...(world ? { deployment_id: key } : { key }),
     ...(temporaryRequestId ? { turn_id: temporaryRequestId } : {}),
     execution_id: typeof payload.execution_id === "string" ? payload.execution_id : "",
   });
+  health.system = system;
   const timerOwner = createTimerOwner(generation, health);
   timerOwner.scheduler.ready = false;
-  const system = systemOf(mc);
+  timerOwner.system = system;
   const handlerModule = ownedModule(mc, system, timerOwner);
   try {
     handler = compileHandler(handlerModule, code);
@@ -317,41 +351,49 @@ export function registerSubscription(
     if (isBusinessFailure(value)) failed("HANDLER_RETURNED_FALSE", (value as {reason?: unknown}).reason ?? "handler returned ok:false");
     else entry.successes++;
   };
+  const restricted = isBeforeSignal(signal);
   const callback = (event: unknown): void => {
     if (!live()) return;
-    entry.hits += 1;
-    entry.lastTriggerTick = typeof system.currentTick === "number" ? system.currentTick : undefined;
-    const eventPlayer = event as {
-      player?: { name?: unknown };
-      source?: { name?: unknown };
-      playerName?: unknown;
-      sourceName?: unknown;
-    } | null;
-    const triggerPlayer =
-      eventPlayer?.player?.name ??
-      eventPlayer?.source?.name ??
-      eventPlayer?.playerName ??
-      eventPlayer?.sourceName;
-    entry.lastTriggerPlayer = typeof triggerPlayer === "string" ? triggerPlayer : undefined;
-    if (entry.owner.startsWith("world-deployment:")) entry.lastTriggerPlayer = undefined;
-    if (entry.ownerOnly && entry.lastTriggerPlayer !== entry.owner.slice("player:".length)) {
+    inRestricted(restricted, () => {
+      entry.hits += 1;
+      entry.lastTriggerTick = typeof system.currentTick === "number" ? system.currentTick : undefined;
+      const eventPlayer = event as {
+        player?: { name?: unknown };
+        source?: { name?: unknown };
+        playerName?: unknown;
+        sourceName?: unknown;
+      } | null;
+      const triggerPlayer =
+        eventPlayer?.player?.name ??
+        eventPlayer?.source?.name ??
+        eventPlayer?.playerName ??
+        eventPlayer?.sourceName;
+      entry.lastTriggerPlayer = typeof triggerPlayer === "string" ? triggerPlayer : undefined;
+      if (entry.owner.startsWith("world-deployment:")) entry.lastTriggerPlayer = undefined;
+      if (entry.ownerOnly && entry.lastTriggerPlayer !== entry.owner.slice("player:".length)) {
+        notifyHit(entry);
+        return;
+      }
+      try {
+        const result = handler(handlerModule, event, ctx);
+        if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+          entry.asyncTasks += 1;
+          // Continuations after the first await run in the writable phase.
+          void Promise.resolve(result).then(
+            (value) => success(value),
+          ).catch(
+            (error) => failed("HANDLER_REJECTED", error),
+          ).finally(() => {
+            if (!live()) return;
+            entry.asyncTasks = Math.max(0, entry.asyncTasks - 1);
+            notifyHit(entry);
+          });
+        } else success(result);
+      } catch (error) {
+        failed("HANDLER_THROW", error);
+      }
       notifyHit(entry);
-      return;
-    }
-    try {
-      const result = handler(handlerModule, event, ctx);
-      if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-        entry.asyncTasks += 1;
-        void Promise.resolve(result).then(success).catch(error => failed("HANDLER_REJECTED", error)).finally(() => {
-          if (!live()) return;
-          entry.asyncTasks = Math.max(0, entry.asyncTasks - 1);
-          notifyHit(entry);
-        });
-      } else success(result);
-    } catch (error) {
-      failed("HANDLER_THROW", error);
-    }
-    notifyHit(entry);
+    });
   };
 
   let subscription: { unsubscribe?: () => void } | void;
@@ -366,12 +408,20 @@ export function registerSubscription(
   }
 
   timerOwner.rootListener = true;
+  let released = false;
   entry.unsub = (reason) => {
+    if (released) return;
+    released = true;
     cancelTimerOwner(timerOwner, system, reason);
-    try {
+    releaseEngine(entry, () => {
       if (subscription && typeof subscription.unsubscribe === "function") subscription.unsubscribe();
       else resolved.event.unsubscribe?.(callback);
-    } catch { /* Dispatch is already disabled. */ }
+    }, {
+      system,
+      onFailure: (error, attempts) => health.cleanupFailure(
+        error, system.currentTick ?? 0, { signal, attempts },
+      ),
+    });
   };
   if (!timerOwner.live() || context.cancellation?.cancelled || epoch !== currentHostEpoch() ||
     (lifecycleKey && (closedTemporaryRequests.has(lifecycleKey) ||

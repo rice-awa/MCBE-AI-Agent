@@ -24,11 +24,24 @@ function wrap({ signal, code, mode, grants }) {
   const tail = signal ? '}' : expr ? ');}' : '})();}';
   return { text: [...header, body, tail].join('\n'), offset: header.length };
 }
+const SIGNAL_FORMS = 'world.beforeEvents.*、world.afterEvents.* 与 system.afterEvents.*';
+function signalIssue(signal) {
+  if (!/^(world|system)\.(beforeEvents|afterEvents)\.[a-zA-Z_$][\w$]*$/.test(signal)) {
+    return { reason: 'UNKNOWN_SIGNAL', message: `请核对信号名；支持 ${SIGNAL_FORMS}。` };
+  }
+  if (signal.startsWith('system.beforeEvents.')) {
+    return { reason: 'BEFORE_EVENTS_UNSUPPORTED', message: '不支持 system.beforeEvents 订阅；请使用 world.beforeEvents.* 或 afterEvents。' };
+  }
+  return null;
+}
 function check(request) {
   const { signal } = request;
   const workspace = request.kind === 'workspace';
-  if (signal != null && !/^(world|system)\.afterEvents\.[a-zA-Z_$][\w$]*$/.test(signal)) {
-    return { reason: 'UNKNOWN_SIGNAL', diagnostics: [{ file: 'handler.js', line: 1, column: 1, code: 'UNKNOWN_SIGNAL', message: '请核对 afterEvents 事件名。' }] };
+  if (signal != null) {
+    const issue = signalIssue(signal);
+    if (issue) {
+      return { reason: issue.reason, diagnostics: [{ file: 'handler.js', line: 1, column: 1, code: issue.reason, message: issue.message }] };
+    }
   }
   const root = '/src/';
   const entry = root + (workspace ? request.entry : signal ? 'handler.js' : 'execute.js');
@@ -48,7 +61,7 @@ function check(request) {
       if (!signal || loc.line !== 3) throw Error('Invalid synthetic binding');
       line = column = 1;
       code = 'UNKNOWN_SIGNAL';
-      message = '请核对 afterEvents 事件名及目标版本。';
+      message = '请核对事件信号名及目标版本。';
     } else if (wrapped) {
       const lines = request.code.split(/\r\n?|\n|\u2028|\u2029/);
       if (line > lines.length) { line = lines.length; column = lines.at(-1).length + 1; }

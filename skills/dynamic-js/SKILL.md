@@ -128,7 +128,17 @@ ctx.every("pong-step", 1, () => {
 
 ## 订阅 hard rules
 
-- `signal` 只接受 `world.afterEvents.*` 与 `system.afterEvents.*`；`beforeEvents` 不支持。
+- `signal` 接受 `world.beforeEvents.*`、`world.afterEvents.*` 与 `system.afterEvents.*`；
+  `system.beforeEvents.*` 不支持（返回 `BEFORE_EVENTS_UNSUPPORTED`），不存在的事件名返回
+  `UNKNOWN_SIGNAL`。`beforeEvents` 能真正拦截事件；`afterEvents` 只能观察已发生的结果。
+- `beforeEvents` 回调在**受限执行阶段**运行：
+  - 取消必须在回调返回前（首次 `await` 之前）同步设置 `__ev.cancel = true`；异步让出后再设置无效。
+  - 直接调用改世界 API（如 `setBlock`、`spawnEntity`、`setDynamicProperty`、`sendMessage`）会抛错。
+    先复制出需要的数据，再放进 `system.run(() => { ... })`，在下一可写阶段执行；不要指望
+    `beforeEvents` 里的同步写入成功。
+  - 退回订阅（`unsubscribe` / 停用部署 / 替换部署）若发生在受限阶段，引擎解绑会延后到可写阶段；
+    不要依赖立即解绑后引擎不再派发。
+- `afterEvents` 回调在可写阶段运行，可以直接改世界；它无法取消已经发生的事件。
 - `key` 幂等：同 key 再次订阅会替换旧订阅；上限 32 个，超出淘汰最老。
 - 回调里事件对象是 `__ev`；注入与 `execute_js` 相同，但没有 `player` / `dimension` 快捷变量。
 - 回调/受管任务异常会记录为脚本运行时错误并关联当前执行与实例；由工具反馈给 Agent，修复原部署后再验证。不要用 `catch` 吞错或在 `catch` 中启动裸 `system.runInterval` 回退。
@@ -304,7 +314,59 @@ return { started: true };
 不要在回调里无条件 `system.runInterval`：桥接事件重复触发时会叠加出多套无法按 key
 回收的循环。物品事件用 `__ev.source` 与 `__ev.itemStack` 过滤（见示例 7）。
 
-### 10. 回执未知后的只读核对
+### 11. beforeEvents：拦截玩家破坏指定方块
+
+“玩家破坏钻石块时取消，并给目标玩家发一条提示”：用 `put_js_deployment` 持久化，
+signal：`world.beforeEvents.playerBreakBlock`。取消必须同步设置；世界写入和消息发送
+放进 `system.run`，在可写阶段执行。`OWNER_NAME` 替换为实际玩家名。
+
+```js
+const player = __ev.player;
+const block = __ev.block;
+if (!player || player.name !== "OWNER_NAME") {
+  return;
+}
+if (!block || block.typeId !== "minecraft:diamond_block") {
+  return;
+}
+__ev.cancel = true;
+const name = player.name;
+const pos = { x: block.x, y: block.y, z: block.z };
+system.run(() => {
+  world.setDynamicProperty("last_blocked", JSON.stringify({ name, pos }));
+});
+```
+
+`beforeEvents.itemUse` 同样可取消，但必须先核对 `__ev.player` 与 `__ev.itemStack`；
+不要把它当成 `afterEvents.itemUse` 的同步替代，也不要在回调里等待 Host 决策。
+
+### 10. beforeEvents：拦截玩家破坏指定方块
+
+“玩家破坏钻石块时取消，并记录现场”：用 `put_js_deployment` 持久化，
+signal：`world.beforeEvents.playerBreakBlock`。取消必须同步设置；改世界放进
+`system.run`，在可写阶段执行。`OWNER_NAME` 替换为实际玩家名。
+
+```js
+const breaker = __ev.player;
+const block = __ev.block;
+if (!breaker || breaker.name !== "OWNER_NAME") {
+  return;
+}
+if (!block || block.typeId !== "minecraft:diamond_block") {
+  return;
+}
+__ev.cancel = true;
+const name = breaker.name;
+const pos = { x: block.x, y: block.y, z: block.z };
+system.run(() => {
+  world.setDynamicProperty("last_blocked", JSON.stringify({ name, pos }));
+});
+```
+
+`beforeEvents.itemUse` 同样可取消，但必须先核对 `__ev.player` 与 `__ev.itemStack`；
+不要把它当成 `afterEvents.itemUse` 的同步替代，也不要在回调里等待 Host 决策。
+
+### 11. 回执未知后的只读核对
 
 回执超时或查询失败时，先用原 `deployment_id` / key 核对，不要再部署一次。下面只读，
 仅在已知目标方块操作前的状态和预期变化时，用它核对现场效果。
