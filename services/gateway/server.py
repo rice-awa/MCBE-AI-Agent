@@ -153,6 +153,7 @@ class HostGatewayServer:
             bind(
                 access=self._business.script_fault_access,
                 sink=self._business.build_private_sink,
+                provider=self._business.script_fault_provider,
             )
 
         self._task: asyncio.Task[None] | None = None

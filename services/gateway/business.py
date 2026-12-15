@@ -154,6 +154,15 @@ class HostBusiness:
             error_color=self._settings.minecraft.error_color,
         )
 
+    def script_fault_provider(
+        self, connection_id: UUID, player_name: str
+    ) -> str | None:
+        """诊断沿用该玩家当前选择的 provider 实例；未选择时为默认实例。"""
+
+        runtime = self._sessions.get(connection_id)
+        player = runtime.players.get(player_name) if runtime is not None else None
+        return player.current_provider if player is not None else None
+
     def script_fault_access(
         self, connection_id: UUID, player_name: str, conversation_id: str
     ) -> bool:

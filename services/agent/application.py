@@ -206,6 +206,11 @@ class AgentApplication:
         self._fault_deferred: set[PlayerKey] = set()
         self._fault_cooldown: dict[PlayerKey, float] = {}
         self._fault_access: Callable[[UUID, str, str], bool] | None = None
+        # 诊断沿用玩家当前选中的实例；未选择时用默认实例。
+        self._fault_provider = settings.providers.default
+        self._fault_provider_for: (
+            Callable[[UUID, str], str | None] | None
+        ) = None
         self._fault_sink: Callable[[UUID, str, str], EventSink] | None = None
         self._shutdown = False
 
@@ -1530,6 +1535,7 @@ class AgentApplication:
         *,
         access: Callable[[UUID, str, str], bool],
         sink: Callable[[UUID, str, str], EventSink],
+        provider: Callable[[UUID, str], str | None] | None = None,
     ) -> None:
         """Gateway 注入故障诊断的归属复核与私聊交付（广播 sink 有广播策略时）。
 
@@ -1539,6 +1545,7 @@ class AgentApplication:
 
         self._fault_access = access
         self._fault_sink = sink
+        self._fault_provider_for = provider
 
     def notify_script_fault(self, connection_id: UUID, player_name: str) -> None:
         """网关确认新故障后的轻量信号；不等待模型，也不阻塞钩子。
@@ -1695,8 +1702,13 @@ class AgentApplication:
                     {"status": "skipped", "reason": "budget"},
                 )
                 return
-            provider_name = self._settings.providers.default
-            provider_config = self._settings.provider()
+            selected = (
+                self._fault_provider_for(connection_id, player_name)
+                if self._fault_provider_for is not None
+                else None
+            )
+            provider_name = selected or self._fault_provider
+            provider_config = self._settings.provider(provider_name)
             record_request_start(
                 request_id=response_id,
                 player=player_name,
