@@ -12,6 +12,14 @@
 变量、解析 `${VAR}`、校验必填路径并构造 Pydantic `Settings`。进程环境变量覆盖同名 dotenv
 值。所有配置模型默认 `extra="forbid"`：拼错的字段会在启动时失败，而不是被静默忽略。
 
+## 游戏端 WebSocket TLS
+
+- `server.tls.enabled` 默认关闭；不读取证书文件，原有 WS 地址和端口保持不变。
+- 启用时，Host 在监听前加载 PEM 证书链和私钥，通过公开的
+  `WebsocketTransportConfig.ssl_context` 交给 SDK。证书加载错误必须中止启动，不回退到明文。
+  证书路径是配置，私钥内容不得写入配置、日志或仓库。
+- 单个监听端口只用一种传输模式。TLS 不改变 MCBEWS/2 协商、Addon 或玩家认证。
+
 ## Provider 实例
 
 `providers` 是命名实例字典：
@@ -278,6 +286,6 @@
   缺失配置。
 - 旧 `data/conversations`、Task Harness、Trace、旧 MCP 运行时等配置已删除；提供明确的未知
   字段错误即可，不恢复兼容读取。内置只读 `agent.mcp` 与 `skills/` 是本仓库当前契约。
-- `mcbe-ws-sdk==0.4.0` 是当前依赖；发布门禁使用 `tools/check_sdk_wheel.py` 验证 wheel
+- SDK 版本以 `requirements.txt` 为准；发布门禁使用 `tools/check_sdk_wheel.py` 验证 wheel
   metadata、MCBEWS/2 符号和已删除的 MCBEWS/1 符号，不得用 nested editable checkout 掩盖
   缺失 API。

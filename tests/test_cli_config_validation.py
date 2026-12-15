@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from cli import cli
 from config.settings import Settings, get_settings, load_settings
+from services.gateway.settings_map import build_gateway_settings
 
 
 def _example(tmp_path: Path) -> dict:
@@ -61,6 +62,82 @@ def test_info_command_lists_provider_instances(tmp_path, monkeypatch) -> None:
     assert "main" in result.output
     assert "openai-chat-completions" in result.output
     assert "test-model" in result.output
+
+
+def test_tls_is_disabled_by_default_and_ignores_certificate_files() -> None:
+    assert not Settings().server.tls.enabled
+    assert build_gateway_settings(Settings()).websocket.ssl_context is None
+
+    settings = Settings.model_validate({
+        "server": {"tls": {"enabled": False, "cert_file": "/missing.pem", "key_file": "/missing.key"}},
+    })
+    assert build_gateway_settings(settings).websocket.ssl_context is None
+
+
+@pytest.mark.parametrize(
+    "paths, missing",
+    [
+        ({}, "cert_file"),
+        ({"cert_file": "server.pem"}, "key_file"),
+        ({"cert_file": "   ", "key_file": "server.key"}, "cert_file"),
+    ],
+)
+def test_enabled_tls_requires_both_paths(paths: dict[str, str], missing: str) -> None:
+    with pytest.raises(ValidationError, match=rf"server\.tls[\s\S]+{missing}"):
+        Settings.model_validate({"server": {"tls": {"enabled": True, **paths}}})
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_info_reports_game_websocket_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    data = _example(tmp_path)
+    assert data["server"]["tls"]["enabled"] is False
+    if enabled:
+        data["server"]["tls"] = {
+            "enabled": True, "cert_file": "server.pem", "key_file": "server.key",
+        }
+        (tmp_path / "config.json").write_text(json.dumps(data), encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code == 0
+    assert ("WSS (TLS)" if enabled else "WS (明文)") in result.output
+
+
+@pytest.mark.parametrize("malformed", [False, True], ids=["missing", "invalid-pem"])
+def test_serve_rejects_bad_tls_before_starting_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, malformed: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    monkeypatch.setattr("cli.setup_logging", lambda **kwargs: None)
+    monkeypatch.setattr("config.observability.setup_logfire", lambda settings: None)
+
+    async def unexpected_listen(*args: object) -> None:
+        pytest.fail("invalid TLS configuration reached the WebSocket listener")
+
+    monkeypatch.setattr("services.gateway.server.McbeServer.run_lifetime", unexpected_listen)
+    data = _example(tmp_path)
+    data["server"]["tls"] = {
+        "enabled": True, "cert_file": "server.pem", "key_file": "server.key",
+    }
+    data["agent"]["system_prompt_file"] = str(
+        Path(__file__).resolve().parents[1] / "prompts/system.md"
+    )
+    (tmp_path / "config.json").write_text(json.dumps(data), encoding="utf-8")
+    if malformed:
+        (tmp_path / "server.pem").write_text("not a certificate", encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["serve"])
+
+    assert result.exit_code == 1
+    assert "TLS 配置错误" in result.output
+    assert "server.tls.cert_file / server.tls.key_file" in result.output
 
 
 def test_info_command_shows_mid_turn_mode(

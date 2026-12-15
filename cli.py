@@ -45,6 +45,7 @@ from services.auth.jwt_handler import JWTHandler
 from services.gateway.broadcast import BroadcastPolicy
 from services.gateway.dynamic_code import DynamicJsConfigurationError
 from services.gateway.server import HostGatewayServer
+from services.gateway.settings_map import TLSConfigurationError
 
 logger = get_logger(__name__)
 
@@ -435,6 +436,9 @@ def serve(
         if settings.agent.dynamic_js.enabled:
             _script_checker(ToolManager.from_settings(settings.agent), auto_install=True)
         asyncio.run(_run(settings))
+    except TLSConfigurationError as exc:
+        click.echo(f"❌ TLS 配置错误: {exc}", err=True)
+        raise SystemExit(1) from exc
     except PromptConfigurationError as exc:
         click.echo(f"❌ 提示词加载失败: {exc}", err=True)
         raise SystemExit(1) from exc
@@ -475,6 +479,7 @@ def info() -> None:
     _echo_weak_jwt_secret(settings)
     click.echo(f"版本: {__version__}")
     click.echo(f"服务器地址: {settings.host}:{settings.port}")
+    click.echo(f"WebSocket 传输: {'WSS (TLS)' if settings.server.tls.enabled else 'WS (明文)'}")
     click.echo(f"默认 provider: {settings.default_provider}")
     agent = settings.agent
     run_limit = f"{agent.run_timeout:g}s" if agent.run_timeout is not None else "不限"
