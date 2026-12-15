@@ -47,6 +47,8 @@ JSON 路径和变量名。
 | 配置路径 | 说明 | 示例配置值 |
 |--------|------|--------|
 | `server.host` / `server.port` | 监听地址 / 端口 | `0.0.0.0` / `8080` |
+| `server.tls.enabled` | 在同一个游戏连接端口启用 WSS；关闭时继续使用 WS | `false` |
+| `server.tls.cert_file` / `server.tls.key_file` | PEM 证书链 / 私钥路径；仅启用 TLS 时必填并读取 | `null` / `null` |
 | `auth.*` | JWT 密钥、过期时间、默认密码 | 见 `config.example.json` |
 | `providers.default` | 默认 provider 实例名 | `main` |
 | `providers.<name>.protocol` | 四协议之一 | 必填 |
@@ -98,6 +100,31 @@ JSON 路径和变量名。
 `dev_mode` 会跳过登录并将所有玩家视为管理员，仅限隔离的本地调试。
 工作区与导出设置见示例中的 `agent.workspace`，与动态 JS 分开启用。
 旧配置请参阅[升级指南](dev/migration-from-pre-refactor.md)。
+
+## 启用游戏连接 WSS
+
+默认还是明文 WS，现有 `/wsserver <IP>:8080` 不用改。要让 Host 直接提供 WSS，将
+以下字段合并到现有的 `config.json`：
+
+```json
+{
+  "server": {
+    "tls": {
+      "enabled": true,
+      "cert_file": "/path/to/fullchain.pem",
+      "key_file": "/path/to/privkey.pem"
+    }
+  }
+}
+```
+
+相对路径以启动 Host 的工作目录为准。使用游戏设备信任、与连接主机名匹配的证书及未加口令的
+私钥；限制私钥文件的读取权限。重启 `python cli.py serve` 后，在目标游戏里验证
+`/wsserver wss://你的域名:8080` 能进入 `READY_V2`。证书或私钥无法加载时会报错退出。
+启用后该端口只接受 WSS，不提供明文回退；更换证书后需要重启。
+
+WSS 加密传输，不认证连接方，也不实现游戏的 `enableencryption` 机制。请只向可信客户端
+开放监听端口，公开网络优先使用 VPN 或来源访问控制。
 
 ## 密钥
 

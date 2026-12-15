@@ -17,7 +17,11 @@ ss -tulpn | grep 8080          # Linux：确认端口在监听
 python cli.py info             # 确认 host/port 与 provider 配置
 ```
 
-确认游戏侧已启用 WebSocket、关闭加密，并使用 `ws://` 而不是 `wss://`。
+先用 `python cli.py info` 确认 WebSocket 传输模式。默认 WS 用 `/wsserver <IP>:8080`，
+游戏侧需启用 WebSocket 并关闭“需要加密的 WebSocket”。启用
+[WSS](configuration.md#启用游戏连接-wss) 后改用 `/wsserver wss://<域名>:8080`，
+并检查设备是否信任证书、连接主机名是否与证书匹配。若 TLS 已连通但游戏仍要求加密会话，
+检查游戏的“需要加密的 WebSocket”设置；它涉及独立的 `enableencryption` 机制。
 
 ## 模型请求失败
 

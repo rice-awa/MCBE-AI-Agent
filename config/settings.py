@@ -1144,11 +1144,32 @@ class AuthConfig(BaseModel):
         return cleaned
 
 
+class ServerTLSConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    cert_file: str | None = None
+    key_file: str | None = None
+
+    @model_validator(mode="after")
+    def _require_certificate_files(self) -> ServerTLSConfig:
+        if self.enabled:
+            missing = [
+                name
+                for name, path in (("cert_file", self.cert_file), ("key_file", self.key_file))
+                if not path or not path.strip()
+            ]
+            if missing:
+                raise ValueError(f"启用 server.tls 时必须填写：{', '.join(missing)}")
+        return self
+
+
 class ServerConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     host: str = "0.0.0.0"
     port: int = Field(default=8080, ge=1, le=65535)
+    tls: ServerTLSConfig = Field(default_factory=ServerTLSConfig)
 
 
 class Settings(BaseModel):

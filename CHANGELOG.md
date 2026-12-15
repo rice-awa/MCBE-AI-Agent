@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+- 支持原生 WSS：由 `mcbe-ws-sdk==0.4.4` 在现有端口提供 TLS，默认仍为明文 WS。
+  通过 `server.tls` 启用并配置 PEM 证书链及私钥。MCBEWS/2 和 Addon 不变。
+
 ## [2.8.0] - 2026-12-15
 
 ### MCBEWS/2 双向传输
