@@ -132,23 +132,19 @@ Set the corresponding key in `.env`, change `providers.default` in `config.json`
 
 ## Advanced gameplay
 
-You asked the assistant to check your building supplies. What if the game could **check each block as you place it and keep score**? With Dynamic JS, you describe the rules in chat. The assistant writes JavaScript and the Addon runs it in your world. You can tweak the rules without rebuilding the Addon.
+### Play table tennis with a friend
 
-**Dynamic JS is off by default and requires admin access.** Scripts can change your world. [Enable Dynamic JS in a copy of your world](docs/dynamic-js.en.md), then gather red, yellow, and blue wool for a rainbow bridge challenge.
+Find an open spot with a friend and have the admin type:
 
-### 1. Show the color of each block
+> @ai Build us a two-player table tennis game here using blocks.
 
-> @ai Create a personal rule called rainbow. Whenever I place wool, show its color on my screen. Ignore other blocks.
+Once the table, net, and paddles are in place, follow the assistant’s instructions and try a rally. Missing every shot? Just say:
 
-Place red wool, then stone. You should see “Red” only once. Now you know the game can recognize a move.
+> @ai Slow the ball down and make the paddles two blocks wider.
 
-### 2. Turn the color indicator into a scoring challenge
+Ready to keep score? Try `@ai First to 5 wins.`
 
-> @ai Update rainbow. Start with red and repeat red, yellow, blue. Show my progress and the next color after each correct block. On a mistake, reset the score but leave the blocks in place. Show a win message after nine correct blocks in a row.
-
-Place red wool and look for “1/9, next: yellow.” Try blue on purpose to check that the score resets. Then repeat red, yellow, blue three times and watch for the win message on the ninth block.
-
-When you're done, send `@ai Unsubscribe me from rainbow`. To let friends play or bring the rule back when you reopen the world, [save it as a world deployment](docs/dynamic-js.en.md#choose-a-lifetime).
+Before playing, have an admin [enable Dynamic JS in a copy of the world](docs/dynamic-js.en.md). Building changes blocks, and stopping the game won’t remove the table. [Stopping and troubleshooting](docs/dynamic-js.en.md#troubleshooting-table-tennis)
 
 ## Long-running tasks and recovery
 
@@ -195,10 +191,12 @@ In Chinese: [Commands](docs/commands.md) · [Configuration](docs/configuration.m
 
 ## Acknowledgements
 
-The design and parts of this project draw on the open-source projects below. Their exact use and full license texts are recorded in [NOTICE](NOTICE).
+See [NOTICE](NOTICE) for dependency and attribution details.
 
 | Project | Used for | License |
 | --- | --- | --- |
+| [Pydantic AI](https://github.com/pydantic/pydantic-ai) | Agent runtime and model integrations | [MIT](NOTICE) |
+| [Pydantic AI Harness](https://github.com/pydantic/pydantic-ai/tree/main/pydantic_ai_harness) | Context compaction, reminders, skills and workspace files | [MIT](NOTICE) |
 | [JaylyDev/interpreter](https://github.com/JaylyDev/interpreter) | Addon dynamic JS executor: `eval` capability, stack mapping, tick scheduling | [GPL-3.0](https://github.com/JaylyDev/interpreter/blob/main/LICENSE) |
 | `timers.ts` from [JaylyDev/GametestDB](https://github.com/JaylyDev/GametestDB) | Tick timer mapping | [MIT](https://github.com/JaylyDev/GametestDB/blob/main/LICENSE) |
 | [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) | Audit frontend trajectory view (compact ledger, timeline strip, inspector), following `packages/client/ui-trajectory` | [MIT](https://github.com/deepseek-ai/deepseek-harness/blob/master/LICENSE) |

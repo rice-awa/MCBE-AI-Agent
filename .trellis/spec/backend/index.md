@@ -15,7 +15,7 @@ MCP 与 `skills/dynamic-js` Agent Skill 已接入，Wiki 检索工具已回归�
 
 开始涉及服务端的任务前，先阅读：
 
-1. [`CLAUDE.md`](../../../CLAUDE.md)，确认 SDK、多人会话、流控和 Agent 约束。
+1. [`AGENTS.md`](../../../AGENTS.md)，确认 SDK、多人会话、流控和 Agent 约束。
 2. [`docs/dev/development.md`](../../../docs/dev/development.md)，确认目录与 provider 配置方式。
 3. 本索引中与改动路径对应的指南。
 

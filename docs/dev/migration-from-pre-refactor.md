@@ -157,7 +157,7 @@ harness + 审批流 + 独立 AgentWorker 队列）→ **MCBEWS/2** 单一线协�
   `c8a4300:services/agent/tools.py`。
 - 重构路线：`dfc93bd`（`docs/agent` 建立渐进式重构任务）、`acab7c8`（修订为 MCBEWS/2 +
   最小 Agent）、`67413d4`（重写最小 Agent 内核与应用）。
-- 当前实现：`CLAUDE.md`（当前）、`config.example.json`（当前）、
+- 当前实现：[`AGENTS.md`](../../AGENTS.md)（当前）、`config.example.json`（当前）、
   `services/agent/tools/manager.py`、`services/gateway/broadcast.py`、
   `services/agent/reminders.py`、`services/agent/error_feedback.py`、
   `services/agent/steering.py`。

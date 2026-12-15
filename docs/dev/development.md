@@ -6,9 +6,10 @@
 
 - Python 3.11+，建议使用虚拟环境
 - 依赖安装：`pip install -r requirements.txt`
-- `pydantic-ai` 与 `pydantic-ai-harness` 严格同版本配对（`2.77.x ↔ 0.77.x`），升级必须
-  同步；代码只使用 `pydantic_ai_harness.compaction` 与
-  `pydantic_ai_harness.system_reminders` 子模块。
+- [requirements.txt](../../requirements.txt) 中的 `pydantic-ai` 与 `pydantic-ai-harness` 要配套升级。
+  Harness 提供上下文压缩、系统提醒、技能加载和工作区文件工具。许可见 [NOTICE](../../NOTICE)。
+- 升级 `mcbe-ws-sdk` 时只改 `requirements.txt` 的固定版本。先确认对应的 SDK 标签和 wheel 已发布，
+  再按[构建指南](../build-addon.md)检出同版源码。CI、发布构建和 wheel 契约检查共用这个版本。
 - 配置初始化：`python cli.py init`（生成 `config.json` 与 `.env`，均不入库）
 
 常用命令：

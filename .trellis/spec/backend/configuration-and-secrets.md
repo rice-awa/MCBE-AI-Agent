@@ -267,7 +267,7 @@
 3. 如果 Settings 会映射给 SDK，在 `services/gateway/settings_map.py` 中显式转换。
 4. 增加相邻测试，覆盖默认值、缺失字段、环境变量引用和非法值
    （参考 [`tests/test_cli_config_validation.py`](../../../tests/test_cli_config_validation.py)）。
-5. 在 `README.md` / `CLAUDE.md` 的配置表中补充用户可见字段；密钥只写变量名。
+5. 在[配置表](../../../docs/configuration.md)中补充用户可见字段，涉及协作约束时同步更新 `AGENTS.md`；密钥只写变量名。
 
 新增敏感字段只放 `.env.example` 和配置引用中，不要把 API key、JWT secret、WebSocket
 密码、完整凭据或 token 写入 Python 默认值或日志。

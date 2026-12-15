@@ -6,7 +6,7 @@ Tell the assistant what should trigger a rule, what should happen, and who it sh
 
 ## Enable features in config.json
 
-**Dynamic JS execution, workspace access, and workspace export are all off by default and restricted to admins.** In the service's `config.json`, manually set the flags you need to `true`, save the file, and restart the service. The rainbow bridge challenge only needs the first flag.
+**Dynamic JS execution, workspace access, and workspace export are all off by default and restricted to admins.** In the service's `config.json`, manually set the flags you need to `true`, save the file, and restart the service. The table tennis game only needs the first flag.
 
 | Goal | Flag to enable | Requirements |
 | --- | --- | --- |
@@ -38,7 +38,7 @@ Save the file, start the service with `python cli.py serve --dev`, and connect y
 
 ### Standard mode: enable only Dynamic JS
 
-For the rainbow bridge challenge, add your player name (Alex in this example) to the existing `auth.admins` list. Grant access only to trusted admins. Update the fields below and keep your other settings. This example disables the `ctx.cmd` helper; scripts can still change the world through game APIs.
+For the table tennis game, add your player name (Alex in this example) to the existing `auth.admins` list. Grant access only to trusted admins. Update the fields below and keep your other settings. This example disables the `ctx.cmd` helper; scripts can still change the world through game APIs.
 
 ```json
 {
@@ -59,20 +59,22 @@ Save the file, start the service with `python cli.py serve`, connect your world,
 
 Try a read-only check: `@ai Run Dynamic JS once to read my coordinates and dimension. Don't change anything.` Compare the result with your in-game position.
 
-## Try a rainbow bridge challenge
+## Troubleshooting table tennis
 
-Send one prompt at a time and test each change.
+After building the [table tennis game](../README_EN.md#advanced-gameplay), stay in the same chat.
 
-1. **Trigger:** `@ai Save a world deployment called rainbow. Show me the color whenever I place wool. Ignore other players and other blocks.` Place red wool, then stone. Expect a single red indicator.
-2. **Rules:** `@ai Replace rainbow. Repeat red, yellow, blue. Show progress and the next color. Reset on mistakes. I win after nine correct blocks in a row.` Try red then blue to test the reset. Then repeat red, yellow, blue three times. Each block should count once.
-3. **Debug:** `@ai Check the hits, successes and last error for rainbow. Don't register it again.` A hit means an event was dispatched. Check the visible effect too.
-4. **Stop:** `@ai Disable the rainbow world deployment and check its status.` Place another block and check that the indicator is gone. `#stop` only cancels the current request.
+- **Only the table appeared:** `@ai Let us move left and right to hit the ball.` Take turns moving and check that each paddle follows its player.
+- **The ball froze:** `@ai Why did the ball stop?` Have the assistant check the existing game before starting another one so you don’t end up with two balls.
+- **End early:** `@ai Stop the table tennis game.` Check that serves and scoring stop. `#stop` only cancels the current request.
+
+Stopping the game leaves the table in place. To restore the original terrain, go back to your pre-game world copy.
 
 ## Choose a lifetime
 
 | Goal | Tools | Lifetime |
 | --- | --- | --- |
 | Run once | `execute_js` | No ongoing listener. World changes aren't rolled back. |
+| Game schedule | Pass `deployment_id` to `execute_js`; check `schedules` in `list_js_subscriptions` | Runs after the reply but does not resume on world reload. Stop your schedule with `disable_js_deployment` and `target="schedule"`. |
 | Temporary listener | `subscribe_js`, `list_js_subscriptions`, `unsubscribe_js` | Ends with the current turn. For actions after the reply, use a world rule even if it only affects you. |
 | World rule | `put_js_deployment`, `list_js_deployments`, `disable_js_deployment`, `delete_js_deployment` | Saves event code under a stable ID and attempts to restore it on world load. Disabling keeps the record; deleting removes it. |
 
