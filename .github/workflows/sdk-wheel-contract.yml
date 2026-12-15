@@ -14,7 +14,7 @@ on:
       - "docs/**"
       - "README*"
       - "MCBE-AI-Agent-addon/README.md"
-      - "CLAUDE.md"
+      - "AGENTS.md"
       - "config.example.json"
       - ".trellis/spec/**"
   pull_request:
@@ -30,15 +30,14 @@ on:
       - "docs/**"
       - "README*"
       - "MCBE-AI-Agent-addon/README.md"
-      - "CLAUDE.md"
+      - "AGENTS.md"
       - "config.example.json"
       - ".trellis/spec/**"
   workflow_dispatch:
     inputs:
       sdk_ref:
-        description: "SDK ref to build (release gate defaults to v0.4.3)"
+        description: "SDK ref override (defaults to the tag pinned in requirements.txt)"
         required: false
-        default: "refs/tags/v0.4.3"
 
 permissions:
   contents: read
@@ -64,14 +63,18 @@ jobs:
           version: 9
           run_install: false
 
-      # The SDK is a separate repository and is intentionally not installed
-      # from an editable checkout.  The v0.4.3 tag is a release gate: the Host
-      # contract must stay red until that artifact is published by the SDK repo.
+      - name: Resolve SDK tag from requirements.txt
+        id: sdk
+        working-directory: .
+        run: |
+          ref=$(python3 tools/check_sdk_wheel.py --print-sdk-ref)
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
       - name: Checkout SDK release source
         uses: actions/checkout@v7
         with:
           repository: rice-awa/mcbe-ws-sdk
-          ref: ${{ inputs.sdk_ref || 'refs/tags/v0.4.3' }}
+          ref: ${{ inputs.sdk_ref || steps.sdk.outputs.ref }}
           path: mcbe-ws-sdk
 
       - name: Install Addon dependencies for offline script replay
