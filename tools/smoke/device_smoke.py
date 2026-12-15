@@ -1097,10 +1097,9 @@ def enter_world(device: Device, cfg: Config, game: Game, world_dir: str) -> None
             game.tap(point)
             last_tap_at = now
             last_state = state
-        elif state == "unknown":
+        elif state == "unknown" and _screen_off(device):
             # 启动/Loading 画面：保持等待，屏幕若熄灭则重新点亮。
-            if _screen_off(device):
-                wake_device(device)
+            wake_device(device)
         time.sleep(1.5)
     if _world_open(device, world_dir):
         print("[PASS] 世界已打开")

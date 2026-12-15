@@ -166,6 +166,7 @@ class AgentApplication:
         self._generations: dict[PlayerKey, int] = defaultdict(int)
         self._pending: dict[PlayerKey, int] = defaultdict(int)
         self._tasks: dict[PlayerKey, set[asyncio.Task[None]]] = defaultdict(set)
+        self._stoppable_tasks: set[asyncio.Task[None]] = set()
         self._connection_tasks: dict[UUID, set[asyncio.Task[None]]] = defaultdict(set)
         self._cancelled_connections: set[UUID] = set()
         self._cancelled_order: deque[UUID] = deque()
@@ -325,6 +326,7 @@ class AgentApplication:
             )
         )
         self._tasks[player_key].add(task)
+        self._stoppable_tasks.add(task)
         self._connection_tasks[connection_id].add(task)
         task.add_done_callback(
             lambda finished: self._forget_task(
@@ -829,6 +831,9 @@ class AgentApplication:
                     ),
                 )
         finally:
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                self._stoppable_tasks.discard(current_task)
             if self._steer_inboxes.get(player_key) is steer_inbox:
                 self._steer_inboxes.pop(player_key, None)
             if (
@@ -1398,11 +1403,14 @@ class AgentApplication:
             return False
         player_key: PlayerKey = (connection_id, player)
         tasks = [
-            task for task in self._tasks.get(player_key, ()) if not task.done()
+            task
+            for task in self._tasks.get(player_key, ())
+            if not task.done() and task in self._stoppable_tasks
         ]
         if not tasks:
             return False
         for task in tasks:
+            self._stoppable_tasks.discard(task)
             task.cancel()
         waiter = asyncio.get_running_loop().create_task(
             self._await_stopped(player_key, tasks)
@@ -1515,7 +1523,8 @@ class AgentApplication:
         self._session_locks.pop(player_key, None)
         self._generations.pop(player_key, None)
         self._pending.pop(player_key, None)
-        self._tasks.pop(player_key, None)
+        for task in self._tasks.pop(player_key, ()):
+            self._stoppable_tasks.discard(task)
         # 运行时随连接/会话重置：上一轮错误提醒不跨重连保留（见 docs/dev/development.md）。
         self._last_outcome.pop(player_key, None)
         self._steer_inboxes.pop(player_key, None)
@@ -1528,6 +1537,7 @@ class AgentApplication:
         task: asyncio.Task[None],
         response_id: str,
     ) -> None:
+        self._stoppable_tasks.discard(task)
         bucket = self._tasks.get(player_key)
         if bucket is not None:
             bucket.discard(task)
