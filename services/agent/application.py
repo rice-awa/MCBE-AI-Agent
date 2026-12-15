@@ -1658,8 +1658,10 @@ class AgentApplication:
     async def _run_fault_diagnosis(
         self, connection_id: UUID, player_name: str, conversation: str
     ) -> None:
-        # 诊断任务不计入 ``_pending``：它让位给玩家输入，不自成队列负担。
-        """一次有界诊断：无工具、无历史写入、每个原发布请求最多一次。"""
+        """一次有界诊断：无工具、无历史写入、每个原发布请求最多一次。
+
+        诊断任务不计入 ``_pending``：它让位给玩家输入，不自成队列负担。
+        """
 
         player_key: PlayerKey = (connection_id, player_name)
         generation = self._generations[player_key]
@@ -1678,6 +1680,7 @@ class AgentApplication:
                 connection_id, world_id, player_name, conversation, response_id, budget
             )
             if inbox is None:
+                # 额度已用尽，或本轮补查后其实没有故障；不记冷却。
                 return
             self._fault_cooldown[player_key] = (
                 time.monotonic()
@@ -1692,12 +1695,14 @@ class AgentApplication:
                     {"status": "skipped", "reason": "budget"},
                 )
                 return
+            provider_name = self._settings.providers.default
+            provider_config = self._settings.provider()
             record_request_start(
                 request_id=response_id,
                 player=player_name,
                 conversation=conversation,
-                provider=self._settings.default_provider,
-                model=self._settings.provider().model,
+                provider=provider_name,
+                model=provider_config.model,
                 prompt="[script_fault]",
             )
             feedback_ids = [
@@ -1719,7 +1724,6 @@ class AgentApplication:
             run_sink = sink(connection_id, player_name, conversation)
             outcome: RunOutcome | None = None
             try:
-                config = self._settings.provider()
                 deps = AgentDeps(
                     connection_id=connection_id,
                     player_name=player_name,
@@ -1734,8 +1738,8 @@ class AgentApplication:
                 outcome = await run_agent(
                     self._diagnosis_agent,
                     instructions=self._diagnosis_instructions,
-                    model=self._model_for(config, None),
-                    model_settings=self._model_settings(None),
+                    model=self._model_for(provider_config, provider_name),
+                    model_settings=self._model_settings(provider_name),
                     prompt=None,
                     history=[ModelRequest(parts=[script_fault_part(content)])],
                     deps=deps,
@@ -1744,7 +1748,7 @@ class AgentApplication:
                     player_name=player_name,
                     conversation_id=conversation,
                     response_id=response_id,
-                    provider_name=self._settings.default_provider,
+                    provider_name=provider_name,
                     audit=step_event_recorder(response_id),
                 )
             except asyncio.CancelledError:
