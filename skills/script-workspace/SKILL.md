@@ -43,8 +43,54 @@ ctx.batch("floor", blocks, (block) => place(block));
 这里只示范三种用法；分批施工完成、核实场地后再启动游戏。每项保持短小，用
 `ctx.status("floor")` 查看进度，`ctx.stop("ball")` 停指定循环。单次延迟和周期的单位是游戏刻。
 正式游戏用 `run_workspace` 传稳定 `deployment_id`，成功注册后整体替换该部署；事件触发后再启动受管循环，局末停止循环但保留监听，以允许下一局重开。临时任务随整轮清理。
-停用该游戏用 `disable_js_deployment` 并显式指定 `target="schedule"`；默认目标是世界持久事件部署。
-查询 `list_js_subscriptions` 的 `schedules`，核实最近成功 tick 与实际玩法。注册成功不代表游戏已可玩。
+这只属于本人跨轮 schedule，不是世界持久工程，Host 不在线或世界重载后不会恢复。查询 `list_js_subscriptions` 的 `schedules`，核实最近成功 tick 与实际玩法。
+停用该调度用 `disable_js_deployment` 并显式指定 `target="schedule"`；默认目标是世界持久部署。
+注册成功不代表游戏已可玩。
+
+## 世界持久工程
+
+只有玩家明确要求“部署到世界，离线/重开世界也能运行”时，才用
+`run_workspace(lifecycle="persistent", deployment_id="<稳定 ID>")`。省略 `lifecycle` 不会写入世界；
+`persistent` 必须有 1-128 位字母、数字、下划线或连字符的稳定 ID。先用 `check_only=true` 预检不会
+写世界、不会分配版本。持久写入沿用 `put_js_deployment` 的工具开关，被禁用时会拒绝。
+
+- 保存的是通过工作区预检的同一份编译产物，支持多文件导入、顶层 `ctx.every` / `ctx.after` / `ctx.batch`
+  和事件触发后再启动循环。世界加载就绪后无需 Host、工作区磁盘或玩家即可恢复；依赖 Host 的
+  `ctx.cmd` 在离线时返回不可用，不缓存命令等重连重放。
+- 顶层初始化按幂等编写（重载或替换会重新执行顶层代码，但旧实例先释放）。每个启用版本只启动一份；
+  同 ID 更新先验证保存再替换，失败保留旧版。顶层已经产生的世界修改无法回滚。
+- 用 `list_js_deployments` 核对 `kind="workspace"` 记录的 `version`、`runtime_status`、`runtime.instance_id`、
+  `listeners`、`active_tasks` 和 `last_success_tick`。回执中的 `persistent` 只表示本次保存已确认，
+  `restore_on_reload` 只表示已安排恢复；两者都不证明首拍、事件触发或实际效果。
+- 回执 `unknown` 时先用原 `deployment_id` 和版本核对列表，不要换 ID 或盲目重放。恢复后的实例异常
+  沿用原发布账本与版本进入诊断；停用或删除用 `disable_js_deployment` / `delete_js_deployment` 的默认
+  `target="world"`，停用和删除后重载不会复活。
+
+最小多文件示例（`src/main.ts` 与 `src/tick.ts`；把 `OWNER_NAME` 换成实际玩家名或按需调整）：
+
+```ts
+// src/tick.ts
+import { world } from "@minecraft/server";
+
+let ticks = 0;
+export function step(): void {
+  ticks += 1;
+  if (ticks % 10 === 0) {
+    world.setDynamicProperty("workspace_ticks", String(ticks));
+  }
+}
+```
+
+```ts
+// src/main.ts
+import { ctx } from "@minecraft/agent";
+import { step } from "./tick";
+
+ctx.every("workspace-loop", 40, step);
+```
+
+顶层只注册受管任务，不写依赖 Host 的命令或一次性世界改动。
+
 导出时调度器随包交付，不需要宿主或安装名为 `@minecraft/agent` 的依赖。
 
 ## 报告

@@ -102,6 +102,10 @@ JSON 路径和变量名。
 
 `dev_mode` 会跳过登录并将所有玩家视为管理员，仅限隔离的本地调试。
 工作区与导出设置见示例中的 `agent.workspace`，与动态 JS 分开启用。
+`run_workspace` 的默认行为仍是临时执行（省略生命周期且无 ID）或跨轮 schedule（带 `deployment_id`）；
+只有显式 `lifecycle="persistent"` 且提供合法 `deployment_id` 才保存为世界部署。持久化沿用
+`put_js_deployment` 的工具开关，禁用该工具时持久路径也会拒绝；`check_only=true` 不写世界、不分配版本。
+世界部署记录保存在同一动态属性中（事件与工作区联合记录，共用 24 KiB 预算）。
 旧配置请参阅[升级指南](dev/migration-from-pre-refactor.md)。
 
 ## 启用游戏连接 WSS

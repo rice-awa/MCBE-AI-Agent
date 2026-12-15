@@ -110,8 +110,9 @@ export function registerEvalCapabilities(register: RegisterFn): void {
     (_capability, payload, context) =>
       deployWorldScript({
         deployment_id: String(payload.deployment_id ?? ""),
-        signal: String(payload.signal ?? ""),
+        signal: typeof payload.signal === "string" ? payload.signal : "",
         code: typeof payload.code === "string" ? payload.code : "",
+        kind: payload.kind === "workspace" ? "workspace" : "event",
         player: typeof payload.player === "string" ? payload.player : undefined,
         execution_id: typeof payload.execution_id === "string" ? payload.execution_id : undefined,
       }, context),
@@ -120,7 +121,10 @@ export function registerEvalCapabilities(register: RegisterFn): void {
       validate: (payload) => {
         if (typeof payload.deployment_id !== "string" || !payload.deployment_id.trim())
           return "deployment_id is required";
-        if (typeof payload.signal !== "string" || !payload.signal.trim()) return "signal is required";
+        if (payload.kind !== undefined && payload.kind !== "event" && payload.kind !== "workspace")
+          return "kind must be event or workspace";
+        if (payload.kind !== "workspace" && (typeof payload.signal !== "string" || !payload.signal.trim()))
+          return "signal is required";
         if (typeof payload.code !== "string") return "code is required";
         return null;
       },

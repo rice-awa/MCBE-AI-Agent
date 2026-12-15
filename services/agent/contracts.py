@@ -276,7 +276,18 @@ class DynamicCodeGateway(Protocol):
         player_name: str,
         *,
         deployment_id: str,
-        signal: str,
+        signal: str = "",
+        code: str,
+        request_id: str = "",
+        kind: str = "event",
+    ) -> DynamicCodeOutcome: ...
+
+    async def put_workspace_deployment(
+        self,
+        connection_id: UUID,
+        player_name: str,
+        *,
+        deployment_id: str,
         code: str,
         request_id: str = "",
     ) -> DynamicCodeOutcome: ...
@@ -411,9 +422,10 @@ class DynamicCodeBinding:
         player_name: str,
         *,
         deployment_id: str,
-        signal: str,
+        signal: str = "",
         code: str,
         request_id: str = "",
+        kind: str = "event",
     ) -> DynamicCodeOutcome:
         gateway = self._gateway
         if gateway is None:
@@ -425,6 +437,38 @@ class DynamicCodeBinding:
             signal=signal,
             code=code,
             request_id=request_id,
+            kind=kind,
+        )
+
+    async def put_workspace_deployment(
+        self,
+        connection_id: UUID,
+        player_name: str,
+        *,
+        deployment_id: str,
+        code: str,
+        request_id: str = "",
+    ) -> DynamicCodeOutcome:
+        gateway = self._gateway
+        if gateway is None:
+            return self._unavailable()
+        put = getattr(gateway, "put_workspace_deployment", None)
+        if callable(put):
+            return await put(
+                connection_id,
+                player_name,
+                deployment_id=deployment_id,
+                code=code,
+                request_id=request_id,
+            )
+        return await gateway.put_deployment(
+            connection_id,
+            player_name,
+            deployment_id=deployment_id,
+            signal="",
+            code=code,
+            request_id=request_id,
+            kind="workspace",
         )
 
     async def list_deployments(

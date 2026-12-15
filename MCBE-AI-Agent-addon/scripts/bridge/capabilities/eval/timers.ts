@@ -15,6 +15,8 @@ export class TimerOwner {
   cancelWaiters = new Set<() => void>();
   resources = new Set<Resource>();
   rootListener = false;
+  /** Long-lived owners such as workspace projects stay active without resources. */
+  keepAlive = false;
   tick: () => number | undefined = () => undefined;
   /** Raw scheduler used for deferred cleanup outside the user quota. */
   system?: SystemLike;
@@ -60,7 +62,11 @@ export class TimerOwner {
     const listeners = Number(this.rootListener) + [...this.resources].filter(r => r.listener).length;
     const running = [...this.resources].some(r => r.running) || this.scheduler.snapshot().some(
       p => p.status === "running" && p.completed > 0);
-    return this.health.summary(listeners, this.size - listeners, running, shared);
+    const summary = this.health.summary(listeners, this.size - listeners, running, shared);
+    if (this.keepAlive && !this.cancelled && summary.state === "stopped") {
+      return { ...summary, state: "registered" };
+    }
+    return summary;
   }
 
   activate() {

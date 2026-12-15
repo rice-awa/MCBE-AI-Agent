@@ -665,6 +665,7 @@ class AgentApplication:
                     workspace_lock=workspace.lock if workspace else None,
                     workspace_runtime=workspace,
                     export_service=binding.exporter if binding else None,
+                    workspace_persist_allowed="put_js_deployment" in available_tools,
                     skills=run_skills,
                 )
                 outcome: RunOutcome = await run_agent(

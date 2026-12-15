@@ -113,6 +113,8 @@ def test_system_prompt_prioritizes_player_outcomes_and_verified_effects() -> Non
         "当前上下文已有完整指南就直接用",
         "临时订阅在本轮结束时清理",
         "持久部署就绪后才请玩家试，看到效果后再说成功",
+        "不能宣称重开世界也能运行",
+        "只有玩家明确要求离线/重开世界仍运行的多文件工程",
         "先查原部署的触发和报错记录",
         "玩家主动要代码、排障或教学时",
         "不使用 Markdown 或 emoji",
