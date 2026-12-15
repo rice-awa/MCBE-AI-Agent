@@ -20,6 +20,7 @@ on:
       - 'MCBE-AI-Agent-addon/**'
       - 'requirements.txt'
       - 'pyproject.toml'
+      - '.github/workflows/ci-python.yml'
   workflow_dispatch:
 
 permissions:
@@ -59,11 +60,18 @@ jobs:
           version: 9
           run_install: false
 
+      - name: Resolve SDK tag from requirements.txt
+        id: sdk
+        working-directory: .
+        run: |
+          ref=$(python3 tools/check_sdk_wheel.py --print-sdk-ref)
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
       - name: Checkout SDK sources for Addon runtime fixtures
         uses: actions/checkout@v4
         with:
           repository: rice-awa/mcbe-ws-sdk
-          ref: refs/tags/v0.4.3
+          ref: ${{ steps.sdk.outputs.ref }}
           path: mcbe-ws-sdk
 
       - name: Prepare offline Addon replay fixtures

@@ -5,11 +5,19 @@ on:
     branches: [master, dev, beta]
     paths:
       - 'MCBE-AI-Agent-addon/**'
+      - 'requirements.txt'
+      - 'tools/check_sdk_wheel.py'
+      - '_version.py'
+      - 'scripts/sync-version.sh'
       - '.github/workflows/ci-build.yml'
   pull_request:
     branches: [master, dev, beta]
     paths:
       - 'MCBE-AI-Agent-addon/**'
+      - 'requirements.txt'
+      - 'tools/check_sdk_wheel.py'
+      - '_version.py'
+      - 'scripts/sync-version.sh'
       - '.github/workflows/ci-build.yml'
 
 concurrency:
@@ -28,13 +36,27 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify addon version matches Host
+        id: get_version
+        working-directory: .
+        run: |
+          bash scripts/sync-version.sh --check
+          python3 -c 'from _version import __version__; print(f"version={__version__}")' >> "$GITHUB_OUTPUT"
+
+      - name: Resolve SDK tag from requirements.txt
+        id: sdk
+        working-directory: .
+        run: |
+          ref=$(python3 tools/check_sdk_wheel.py --print-sdk-ref)
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
       # 产品 Addon 直接引用同 tag 的 SDK TS 源（tsconfig include 与 bridge 测试的
       # 相对 import），主仓库不跟踪 mcbe-ws-sdk/，CI 必须单独检出。
       - name: Checkout SDK source
         uses: actions/checkout@v4
         with:
           repository: rice-awa/mcbe-ws-sdk
-          ref: refs/tags/v0.4.3
+          ref: ${{ steps.sdk.outputs.ref }}
           path: mcbe-ws-sdk
 
       # SDK 的 TS 源直接 import @minecraft/server / @minecraft/server-gametest，
@@ -71,12 +93,6 @@ jobs:
         run: pnpm mcaddon
         env:
           PROJECT_NAME: MCBE-AI-Agent
-
-      - name: Get version from package.json
-        id: get_version
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

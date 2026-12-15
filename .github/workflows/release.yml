@@ -45,11 +45,18 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Resolve SDK tag from requirements.txt
+        id: sdk
+        working-directory: .
+        run: |
+          ref=$(python3 tools/check_sdk_wheel.py --print-sdk-ref)
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
       - name: Checkout matching SDK addon source
         uses: actions/checkout@v4
         with:
           repository: rice-awa/mcbe-ws-sdk
-          ref: refs/tags/v0.4.3
+          ref: ${{ steps.sdk.outputs.ref }}
           path: mcbe-ws-sdk
 
       - name: Setup pnpm

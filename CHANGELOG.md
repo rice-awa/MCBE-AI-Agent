@@ -90,6 +90,12 @@
 - 配置加载失败的提示改为先展示真实错误，再给出 provider 形状与 `command_tree` 提示，
   不再把与错因无关的长文案放在前面。
 
+### 构建与文档
+
+- CI 和发布构建从 `requirements.txt` 读取 SDK 标签，wheel 检查复用同一版本。Addon 构建按 `_version.py` 校验包版本与清单。
+- 合并仓库协作说明到 [AGENTS.md](AGENTS.md)，在 [NOTICE](NOTICE) 补充 Pydantic AI 与 Harness 的 MIT 许可。
+- 中英文 README 改用双人乒乓球演示跨轮调度，配套说明如何检查运行状态和中途停赛。
+
 ## [2.7.0] - 2026-12-10
 
 ### 🔐 登录与认证

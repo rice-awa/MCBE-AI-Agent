@@ -28,10 +28,10 @@ MCBE AI Agent 的 Minecraft Bedrock 侧组件：提供脚本桥接（Script Brid
 
 ## 构建与部署
 
-前置：Node.js 20+ 与 pnpm 9。
+首次构建先按[构建指南](../docs/build-addon.md)检出与 `requirements.txt` 匹配的 SDK 并安装其类型依赖。以下命令在 `MCBE-AI-Agent-addon/` 下运行。
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 
 # 构建（生产模式会去除 dev: 标签）
 pnpm build:production
@@ -45,8 +45,8 @@ pnpm local-deploy
 
 `local-deploy` 支持 `--watch` 模式监听变更自动编译部署。
 
-发布顺序：Host、Python SDK wheel、本 Addon 与它引用的 TS SDK 源必须来自同一发布版本；
-先验证 SDK 产物，再合并/发布 Host 和产品 Addon。本仓库不在此处宣称 SDK 已发布。
+先验证 SDK wheel 与同版本的 TS 源，再发布 Host 和产品 Addon。产品版本由根目录的
+`_version.py` 决定，在根目录运行 `bash scripts/sync-version.sh` 同步包版本和清单。
 
 发布前真实 MCBE smoke 需覆盖：`READY_V2` 后业务才执行、共享连接下的两名玩家、
 CJK+emoji 分片、`get_player_snapshot` 往返、断线重连不重放，以及旧 Addon/无 Addon 被拒绝。

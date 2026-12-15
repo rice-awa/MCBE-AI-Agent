@@ -134,23 +134,19 @@ python cli.py serve
 
 ## 进阶玩法
 
-刚才搭桥时，AI 帮你核对了材料。如果想让游戏在你**每放下一块羊毛时自动判断颜色、记录进度**，就可以用动态 JS。你在聊天里描述规则，AI 编写 JavaScript，交给当前世界的 Addon 运行。调整规则时不用重新打包。
+### 和朋友打一局乒乓球
 
-**动态 JS 默认关闭，仅限管理员。** 脚本可以修改世界。先[在世界副本中启用动态 JS](docs/dynamic-js.md)，再准备一些红、黄、蓝三色羊毛，试试下面的彩虹桥挑战。
+和朋友找块空地，由管理员在聊天栏里说：
 
-### 1. 先让游戏识别颜色
+> @ai 在这儿用方块搭个双人乒乓球小游戏
 
-> @ai 给我添加一个叫 rainbow 的个人规则。每次我放下羊毛，就在屏幕上显示它的颜色。忽略其他方块。
+让 AI 搭好球台、球网和球拍，按它说的方式试着接几球。觉得太难？直接接着说：
 
-放一块红羊毛，再放一块石头。你应该只看到一次“红色”提示。这样就知道游戏能识别你的搭桥动作了。
+> @ai 球慢点，球拍加宽两格
 
-### 2. 把颜色提示变成计分挑战
+打顺手了，再来一句 `@ai 谁先拿 5 分谁赢`。
 
-> @ai 修改 rainbow：从红色开始，按红、黄、蓝循环铺羊毛。每放对一块就显示进度和下一个颜色。放错时进度归零，保留已经铺好的方块。连续放对 9 块就显示通关。
-
-先放红色，预期看到“1/9，下一块：黄色”。故意放一块蓝色，检查进度是否归零。接着按红、黄、蓝的顺序铺三轮，看看第 9 块放下时能否通关。
-
-玩完后发送 `@ai 取消我的 rainbow 订阅`。想让朋友也能参加，或下次打开世界时继续玩？参见[如何保存为世界规则](docs/dynamic-js.md#哪些规则会留下来)。
+开玩前先[在世界副本中启用动态 JS](docs/dynamic-js.md)。搭建会改动方块，停赛不会自动拆掉球台。[怎么停赛或排查问题？](docs/dynamic-js.md#乒乓球调试)
 
 ## 长程任务与断点续做
 
@@ -195,10 +191,12 @@ python cli.py serve
 
 ## 致谢
 
-本项目的设计和部分实现参考了下面这些开源项目，具体使用范围与许可全文见 [NOTICE](NOTICE)。
+依赖与设计参考的使用范围见 [NOTICE](NOTICE)。
 
 | 项目 | 用在哪里 | 许可证 |
 | --- | --- | --- |
+| [Pydantic AI](https://github.com/pydantic/pydantic-ai) | Agent 运行与模型接入 | [MIT](NOTICE) |
+| [Pydantic AI Harness](https://github.com/pydantic/pydantic-ai/tree/main/pydantic_ai_harness) | 上下文压缩、系统提醒、技能加载与工作区文件工具 | [MIT](NOTICE) |
 | [JaylyDev/interpreter](https://github.com/JaylyDev/interpreter) | Addon 动态 JS 执行器：`eval` 能力、错误栈映射、按刻调度 | [GPL-3.0](https://github.com/JaylyDev/interpreter/blob/main/LICENSE) |
 | [JaylyDev/GametestDB](https://github.com/JaylyDev/GametestDB) 的 `timers.ts` | 按刻计时映射 | [MIT](https://github.com/JaylyDev/GametestDB/blob/main/LICENSE) |
 | [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) | 审计前端轨迹界面（紧凑账本、时间概览条、右侧 inspector），参考 `packages/client/ui-trajectory` | [MIT](https://github.com/deepseek-ai/deepseek-harness/blob/master/LICENSE) |

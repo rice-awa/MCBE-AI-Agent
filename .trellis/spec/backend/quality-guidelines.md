@@ -7,7 +7,7 @@
   Ruff 启用 `E/F/W/I/UP/B/C4/SIM`，mypy 使用 strict，pytest 默认排除 `live` marker，
   `asyncio_mode = "auto"`。
 - 依赖和运行命令以 [`requirements.txt`](../../../requirements.txt)、`README.md` 和
-  `CLAUDE.md` 为准，不在单个任务中引入未配置的新工具链。
+  `AGENTS.md` 为准，不在单个任务中引入未配置的新工具链。
 
 ## 测试要求
 
