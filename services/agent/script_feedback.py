@@ -104,6 +104,8 @@ class Publication:
     workspace: bool = False
     source_map: SourceMap | None = None
     instance: str = ''
+    #: 已被替换或恢复换代退下的实例；旧实例故障不能重新接管当前版本。
+    retired: frozenset[str] = frozenset()
     version: int | None = None
     #: 发布时该连接的活动会话；只有原会话可以接收或主动诊断这批故障。
     conversation: str = ''
@@ -281,10 +283,9 @@ class ScriptRegistry:
             if r.instance == instance:
                 return True
             # 只有持久部署可从定向、已鉴权的查询中恢复为新实例。
-            if r.target != 'world' or r.superseded or any(
-                old.execution == r.execution and old.world == r.world and old.instance == instance
-                for old in self._records
-            ):
+            if (r.target != 'world' or r.superseded or instance in r.retired
+                    or any(old.execution == r.execution and old.world == r.world
+                           and old.instance == instance for old in self._records)):
                 return False
             # 在原位置换代，避免把恢复误当作晚于其他 pending 的新发布。
             if runtime.get('state') in ('stopped', 'replaced', 'completed'):
@@ -293,7 +294,7 @@ class ScriptRegistry:
             r.expires = time.monotonic() + _RECENT_SECONDS
             index = self._records.index(r)
             newer = replace(r, superseded=False, errors={}, buffered=[], overflow=False,
-                            diagnosis_used=False)
+                            diagnosis_used=False, retired=r.retired | {r.instance})
             self._records.insert(index, newer)
             if len(self._records) > _MAX_RECORDS:
                 self._records.remove(next(item for item in self._records if item.superseded))
@@ -313,15 +314,42 @@ class ScriptRegistry:
         r.buffered.clear()
         return True
 
+    def _adopt_world_instance(self, r: Publication, instance: object) -> Publication | None:
+        """持久部署恢复出新实例时，在原位置换代并接受同版本故障。"""
+
+        if (r.target != 'world' or r.superseded or not _identifier(instance)
+                or instance in r.retired):
+            return None
+        if any(old.execution == r.execution and old.world == r.world and old.instance == instance
+               for old in self._records):
+            return None
+        r.superseded = True
+        r.expires = time.monotonic() + _RECENT_SECONDS
+        index = self._records.index(r)
+        newer = replace(r, superseded=False, errors={}, buffered=[], overflow=False,
+                        diagnosis_used=False, instance=instance,
+                        retired=r.retired | ({r.instance} if r.instance else set()))
+        self._records.insert(index, newer)
+        if len(self._records) > _MAX_RECORDS:
+            victim = next((item for item in self._records if item.superseded and item is not newer), None)
+            if victim is not None:
+                self._records.remove(victim)
+        return newer
+
     def receive(self, connection: UUID, data: Mapping[str, Any]) -> bool:
         self._prune()
         world = self.world(connection)
-        for r in self._records:
-            if r.world != world or (r.instance and data.get('instance_id') != r.instance):
+        for r in list(self._records):
+            if r.world != world or r.superseded:
                 continue
             item = r.parse(data)
             if item is None:
                 continue
+            if r.instance and data.get('instance_id') != r.instance:
+                newer = self._adopt_world_instance(r, data.get('instance_id'))
+                if newer is None:
+                    continue
+                r = newer
             if r.instance:
                 if r.accept(item):
                     self._revision += 1

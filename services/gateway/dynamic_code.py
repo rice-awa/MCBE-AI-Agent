@@ -85,6 +85,8 @@ class DynamicJsConfigurationError(ValueError):
 _ENVELOPE_UNAVAILABLE_REASONS = frozenset(
     {"WORLD_NOT_READY", "EVAL_UNAVAILABLE", "BUSY"}
 )
+#: 存储状态无法确认时，请求可能已经落盘；必须按未知处理，不能当拒绝重放。
+_ENVELOPE_UNKNOWN_REASONS = frozenset({"STORAGE_STATE_UNKNOWN"})
 _REMOTE_UNAVAILABLE_CODES = frozenset(
     {"UNSUPPORTED_METHOD", "UNSUPPORTED_CAPABILITY"}
 )
@@ -148,6 +150,8 @@ def _envelope_reason(result: dict[str, object]) -> str:
 
 
 def _status_for_envelope(reason: str, code: str) -> DynamicCodeStatus:
+    if reason in _ENVELOPE_UNKNOWN_REASONS or code in _ENVELOPE_UNKNOWN_REASONS:
+        return DynamicCodeStatus.UNKNOWN
     if reason in _ENVELOPE_UNAVAILABLE_REASONS:
         return DynamicCodeStatus.UNAVAILABLE
     if code in _REMOTE_UNAVAILABLE_CODES:
@@ -167,8 +171,10 @@ def _status_for_remote_code(code: str) -> tuple[DynamicCodeStatus, str]:
 
 def public_deployments(result: dict[str, Any]) -> dict[str, Any]:
     public = {k: result[k] for k in ("schema", "storage_bytes", "size") if k in result}
-    fields = ("deployment_id", "schema", "version", "signal", "enabled", "status", "updated_at",
-              "runtime_status", "hits", "successes", "failures", "async_tasks", "last_trigger_tick")
+    fields = ("deployment_id", "schema", "kind", "version", "signal", "enabled", "status",
+              "updated_at", "runtime_status", "hits", "successes", "failures", "async_tasks",
+              "last_trigger_tick", "listeners", "active_tasks", "completed", "last_success_tick",
+              "task_failures", "event_failures")
     rows = []
     for raw in result.get("deployments", []):
         if not isinstance(raw, dict):
@@ -628,37 +634,73 @@ class V2DynamicCodeGateway:
         player_name: str,
         *,
         deployment_id: str,
-        signal: str,
+        signal: str = "",
         code: str,
         request_id: str = "",
+        kind: str = "event",
     ) -> DynamicCodeOutcome:
+        if kind not in ("event", "workspace"):
+            return DynamicCodeOutcome(
+                status=DynamicCodeStatus.REJECTED,
+                reason="INVALID_PARAMS",
+                message="部署类型必须是 event 或 workspace。",
+            )
         grants = ["world_write"]
         rejection = await self._authorize(
             connection_id, player_name, code=code, mode="", grants=grants
         )
         if rejection is not None:
             return rejection
-        violation = check_subscription_signal(signal)
-        if violation is not None:
-            return self._violation_outcome(violation)
+        if kind == "event":
+            violation = check_subscription_signal(signal)
+            if violation is not None:
+                return self._violation_outcome(violation)
         if not deployment_id or len(deployment_id) > 128:
             return DynamicCodeOutcome(
                 status=DynamicCodeStatus.REJECTED,
                 reason="INVALID_DEPLOYMENT_ID",
                 message="deployment_id 必须是 1 到 128 个字符。",
             )
+        params: dict[str, object] = {
+            "deployment_id": deployment_id,
+            "code": code,
+            "player": player_name,
+            "execution_id": uuid4().hex,
+        }
+        if kind == "workspace":
+            params["kind"] = "workspace"
+        else:
+            params["signal"] = signal
         result, outcome = await self._publish(
             connection_id, player_name, request=request_id, target="world", key=deployment_id,
             method="eval_deployment_put",
-            params={"deployment_id": deployment_id, "signal": signal, "code": code, "player": player_name, "execution_id": uuid4().hex},
+            params=params,
             kind="deployment_put",
             code=code,
-            mode="deployment",
+            mode="function" if kind == "workspace" else "deployment",
             grants=grants,
         )
         if result is None:
             return outcome
-        return self._deployment_outcome(result, "deployment_put")
+        return self._deployment_outcome(result, "deployment_put", kind=kind)
+
+    async def put_workspace_deployment(
+        self,
+        connection_id: UUID,
+        player_name: str,
+        *,
+        deployment_id: str,
+        code: str,
+        request_id: str = "",
+    ) -> DynamicCodeOutcome:
+        return await self.put_deployment(
+            connection_id,
+            player_name,
+            deployment_id=deployment_id,
+            code=code,
+            request_id=request_id,
+            kind="workspace",
+        )
 
     async def list_deployments(
         self, connection_id: UUID, player_name: str
@@ -755,16 +797,29 @@ class V2DynamicCodeGateway:
 
     @staticmethod
     def _deployment_outcome(
-        result: dict[str, Any], operation: str
+        result: dict[str, Any], operation: str, *, kind: str = "event"
     ) -> DynamicCodeOutcome:
+        data = {key: value for key, value in result.items() if key != "ok"}
+        if operation == "deployment_put" and kind == "workspace":
+            data.setdefault("kind", "workspace")
+            data.setdefault("target", "world")
+            data["lifecycle"] = "persistent"
+            data["persistent"] = True
+            data["restore_on_reload"] = True
+        message = {
+            "deployment_put": (
+                "已保存到世界并注册，世界重载后会恢复；尚未验证首拍、触发或实际效果。"
+                "请用 list_js_deployments 核对版本、实例和最近成功刻。"
+                if kind == "workspace"
+                else "仅确认持久化与注册，尚未验证触发或实际效果。请用 list_js_deployments 核对。"
+            ),
+            "deployment_list": "hits 是事件派发数；回调正常返回也可能只做了过滤，不证明目标效果。",
+        }.get(operation, "")
         return DynamicCodeOutcome(
             status=DynamicCodeStatus.EXECUTED,
             value_type="deployment",
-            message={
-                "deployment_put": "仅确认持久化与注册，尚未验证触发或实际效果。请用 list_js_deployments 核对。",
-                "deployment_list": "hits 是事件派发数；回调正常返回也可能只做了过滤，不证明目标效果。",
-            }.get(operation, ""),
-            data={key: value for key, value in result.items() if key != "ok"},
+            message=message,
+            data=data,
             execution_phase="persisted",
             side_effects="deployment_state",
         )

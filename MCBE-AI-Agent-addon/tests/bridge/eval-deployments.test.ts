@@ -146,7 +146,7 @@ describe("world-level eval deployments", () => {
     const result = await listWorldDeployments();
     expect(result).not.toHaveProperty("storage_bytes");
     expect(() => encodeResult(result)).not.toThrow();
-    expect(decodeResult(encodeResult(result))).toMatchObject({ ok: true, schema: 1, deployments: [] });
+    expect(decodeResult(encodeResult(result))).toMatchObject({ ok: true, schema: 2, deployments: [] });
   });
 
   it("projects public fields through the real codec and never exposes stored code", async () => {

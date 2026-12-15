@@ -2,6 +2,7 @@ import type { CapabilityContext } from "../../sdk";
 import { utf8ByteLength } from "../../sdk";
 
 import { Health, wireText } from "./health";
+import { resetWorkspaceDeploymentsForTests } from "./workspaceDeployments";
 import { checkCode } from "./guards";
 import { assertWorldReady, currentGeneration, currentHostEpoch, onWorldReload, isCurrentGeneration } from "./lifecycle";
 import { isEvalAvailable } from "./probe";
@@ -433,6 +434,10 @@ export function registerSubscription(
     commit?.();
   } catch (error) {
     entry.unsub();
+    const reason = (error as { reason?: unknown } | null)?.reason;
+    if (typeof reason === "string" && reason.startsWith("STORAGE_")) {
+      return { ok: false, reason, error: errorSummary(error) };
+    }
     return { ok: false, reason: "STORAGE_WRITE_FAILED", error: errorSummary(error) };
   }
   removeEntry(composite, "replaced");
@@ -567,4 +572,5 @@ export function resetSubscriptionsForTests(): void {
   for (const composite of [...registry.keys()]) removeEntry(composite);
   playerLeaveRegistered = false;
   closedTemporaryRequests.clear();
+  resetWorkspaceDeploymentsForTests();
 }

@@ -1296,3 +1296,240 @@ async def test_temporary_subscription_cleanup_is_scoped_to_player_and_request(
     assert cleaned.data == {"removed": 0}
     assert repeated.data == {"removed": 0}
     assert len(bridge.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_workspace_deployment_uses_world_kind_payload_and_reports_persistence(
+    tmp_path: Path,
+) -> None:
+    bridge = FakeBridge()
+    connection_id = uuid4()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        assert method == "eval_deployment_put"
+        return {
+            "result": {
+                "ok": True,
+                "kind": "workspace",
+                "deployment_id": params["deployment_id"],
+                "version": 3,
+                "status": "ready",
+                "persistent": True,
+                "restore_on_reload": True,
+                "runtime": {
+                    "target": "world", "deployment_id": params["deployment_id"],
+                    "version": 3, "instance_id": "i-workspace", "state": "registered",
+                    "listeners": 1, "active_tasks": 2, "completed": 0,
+                    "last_success_tick": None,
+                },
+            }
+        }
+
+    bridge.handler = handler
+    gateway = _gateway(bridge, tmp_path)
+
+    outcome = await gateway.put_workspace_deployment(
+        connection_id,
+        "Admin",
+        deployment_id="project",
+        code="ctx.log('workspace');",
+        request_id="turn-1",
+    )
+
+    assert outcome.status is DynamicCodeStatus.EXECUTED
+    assert bridge.calls[0][1] == "eval_deployment_put"
+    params = bridge.calls[0][2]
+    assert params == {
+        "deployment_id": "project",
+        "kind": "workspace",
+        "code": "ctx.log('workspace');",
+        "player": "Admin",
+        "execution_id": params["execution_id"],
+    }
+    assert params["execution_id"]
+    assert "signal" not in params
+    assert outcome.data is not None
+    assert outcome.data["persistent"] is True
+    assert outcome.data["restore_on_reload"] is True
+    assert outcome.data["lifecycle"] == "persistent"
+    assert outcome.data["kind"] == "workspace"
+    assert outcome.data["target"] == "world"
+    assert outcome.data["version"] == 3
+    assert outcome.data["runtime"]["instance_id"] == "i-workspace"
+    assert outcome.execution_phase == "persisted"
+    assert outcome.side_effects == "deployment_state"
+    assert "重载" in outcome.message and "尚未验证" in outcome.message
+
+    # Event deployments keep their existing payload shape without a kind field.
+    bridge.calls.clear()
+    bridge.handler = lambda method, params: asyncio.sleep(0, result={
+        "result": {"ok": True, "deployment_id": params["deployment_id"], "version": 1, "status": "ready"}
+    })
+    event = await gateway.put_deployment(
+        connection_id, "Admin", deployment_id="event", signal="world.afterEvents.itemUse",
+        code="ctx.log(__ev)",
+    )
+    assert event.status is DynamicCodeStatus.EXECUTED
+    assert set(bridge.calls[0][2]) == {"deployment_id", "signal", "code", "player", "execution_id"}
+    assert "kind" not in bridge.calls[0][2]
+
+
+@pytest.mark.asyncio
+async def test_workspace_deployment_storage_unknown_is_reported_unknown(
+    tmp_path: Path,
+) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "result": {
+                "ok": False,
+                "reason": "STORAGE_STATE_UNKNOWN",
+                "error": {"code": "STORAGE_STATE_UNKNOWN", "message": "storage state is unknown"},
+            }
+        }
+
+    bridge.handler = handler
+    gateway = _gateway(bridge, tmp_path)
+    connection_id = uuid4()
+
+    outcome = await gateway.put_workspace_deployment(
+        connection_id, "Admin", deployment_id="project", code="ctx.log('workspace');"
+    )
+
+    assert outcome.status is DynamicCodeStatus.UNKNOWN
+    assert outcome.reason == "STORAGE_STATE_UNKNOWN"
+    assert outcome.execution_phase == "not_started"
+    # Unknown keeps the publication for reconciliation; it is not discarded as rejected.
+    assert len(gateway.scripts.owned(connection_id, "Admin")) == 1
+
+
+@pytest.mark.asyncio
+async def test_deployment_list_projects_workspace_fields_without_code(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "result": {
+                "ok": True,
+                "schema": 2,
+                "deployments": [
+                    {
+                        "deployment_id": "project",
+                        "schema": 1,
+                        "kind": "workspace",
+                        "version": 2,
+                        "enabled": True,
+                        "status": "ready",
+                        "updated_at": 123,
+                        "runtime_status": "ready",
+                        "listeners": 2,
+                        "active_tasks": 1,
+                        "completed": 4,
+                        "last_success_tick": 77,
+                        "task_failures": 0,
+                        "event_failures": 0,
+                        "code": "SOURCE_MARKER",
+                        "error": "private details",
+                        "runtime": {
+                            "target": "world", "instance_id": "i1", "state": "running",
+                            "listeners": 2, "active_tasks": 1, "completed": 4,
+                            "last_success_tick": 77, "task_failures": 0,
+                            "event_failures": 0, "errors_truncated": False,
+                            "private": "hidden",
+                        },
+                    }
+                ],
+            }
+        }
+
+    bridge.handler = handler
+    gateway = _gateway(bridge, tmp_path)
+    outcome = await gateway.list_deployments(uuid4(), "Admin")
+
+    assert outcome.status is DynamicCodeStatus.EXECUTED
+    assert outcome.data is not None
+    [row] = outcome.data["deployments"]
+    assert row["kind"] == "workspace"
+    assert row["listeners"] == 2 and row["active_tasks"] == 1
+    assert row["last_success_tick"] == 77
+    assert row["runtime"] == {
+        "target": "world", "instance_id": "i1", "state": "running",
+        "listeners": 2, "active_tasks": 1, "completed": 4,
+        "last_success_tick": 77, "task_failures": 0,
+        "event_failures": 0, "errors_truncated": False,
+    }
+    assert "code" not in row and "error" not in row
+    assert "private" not in row["runtime"]
+
+
+@pytest.mark.asyncio
+async def test_restored_workspace_instance_fault_correlates_to_original_version(
+    tmp_path: Path,
+) -> None:
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    connection_id = uuid4()
+    gateway.scripts.bind(connection_id, "world-1")
+    executions: list[str] = []
+
+    async def deploy(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        executions.append(params["execution_id"])
+        return {
+            "result": {
+                "ok": True,
+                "kind": "workspace",
+                "deployment_id": "project",
+                "version": 1,
+                "status": "ready",
+                "runtime": {
+                    "target": "world", "deployment_id": "project", "version": 1,
+                    "execution_id": params["execution_id"], "instance_id": "i1",
+                    "state": "registered", "listeners": 1, "active_tasks": 0,
+                },
+            }
+        }
+
+    bridge.handler = deploy
+    put = await gateway.put_workspace_deployment(
+        connection_id, "Admin", deployment_id="project", code="ctx.log('workspace');"
+    )
+    assert put.status is DynamicCodeStatus.EXECUTED
+    assert len(executions) == 1
+    execution_id = executions[0]
+
+    fault = {
+        "target": "world", "deployment_id": "project", "execution_id": execution_id,
+        "version": 1, "seq": 1, "phase": "run", "tick": 5,
+        "error": {"name": "Error", "message": "restored boom", "frames": [{"line": 1}]},
+        "faulted_task_stopped": True, "occurrences": 1,
+    }
+    old_version = {
+        **fault, "version": 0, "seq": 2, "instance_id": "i-old",
+        "error": {"name": "Error", "message": "old version boom", "frames": [{"line": 1}]},
+    }
+
+    async def recover(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        assert method == "eval_registry"
+        assert params == {"player": "Admin", "execution_id": execution_id}
+        return {
+            "result": {
+                "ok": True,
+                "instances": [{
+                    "target": "world", "deployment_id": "project", "execution_id": execution_id,
+                    "version": 1, "instance_id": "i2", "state": "registered",
+                }],
+                "errors": [{**fault, "instance_id": "i2"}, {**old_version, "instance_id": "i2"}],
+            }
+        }
+
+    bridge.handler = recover
+    inbox = await gateway.script_inbox(connection_id, "world-1", "Admin", "req-1", 512)
+    assert inbox is not None
+    pending = gateway.scripts.pending_for(connection_id, "Admin", "")
+    assert len(pending) == 1
+    assert pending[0].payload["instance_id"] == "i2"
+    assert pending[0].payload["version"] == 1
+    assert pending[0].payload["message"] == "restored boom"
+    assert pending[0].payload["deployment_id"] == "project"
+    assert pending[0].payload["execution_id"] == execution_id

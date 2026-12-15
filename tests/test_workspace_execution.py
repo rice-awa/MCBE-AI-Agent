@@ -256,3 +256,257 @@ async def test_resume_runs_requested_artifact_and_binds_exact_snapshot(
     operation = ctx.deps.progress.task.operations[-1]
     assert operation["compile_hash"] == new["compile_hash"]
     assert operation["execution_id"] == sent["execution_id"]
+
+
+# ---------------------------------------------------------------------------
+# B：工作区工程显式持久化到世界
+# ---------------------------------------------------------------------------
+
+
+class _FakePersistentDynamic:
+    def __init__(self, outcome: DynamicCodeOutcome) -> None:
+        self.outcome = outcome
+        self.execute = AsyncMock()
+        self.put_deployment = AsyncMock()
+        self.put_workspace_deployment = AsyncMock(return_value=outcome)
+
+
+def _persistent_ctx(root: Path, compiler: str, outcome: DynamicCodeOutcome) -> Any:
+    ctx = _context(root, compiler)
+    fake = _FakePersistentDynamic(outcome)
+    ctx.deps.dynamic_js = fake
+    ctx.deps.workspace_persist_allowed = True
+    return ctx, fake
+
+
+@pytest.mark.asyncio
+async def test_persistent_workspace_deploys_checked_artifact_with_explicit_receipt(
+    tmp_path: Path, binary: Path,
+) -> None:
+    root = tmp_path / "ws"
+    (root / "nested/src").mkdir(parents=True)
+    (root / "nested/src/main.ts").write_text(
+        'import { ctx } from "@minecraft/agent"; ctx.every("loop", 40, () => {});',
+        encoding="utf-8",
+    )
+    outcome = DynamicCodeOutcome(
+        DynamicCodeStatus.EXECUTED,
+        data={
+            "deployment_id": "project",
+            "version": 2,
+            "status": "ready",
+            "kind": "workspace",
+            "target": "world",
+            "lifecycle": "persistent",
+            "persistent": True,
+            "restore_on_reload": True,
+            "runtime": {
+                "target": "world", "deployment_id": "project", "version": 2,
+                "instance_id": "i9", "state": "registered", "listeners": 1,
+                "active_tasks": 1, "completed": 0, "last_success_tick": None,
+            },
+        },
+    )
+    ctx, fake = _persistent_ctx(root, str(binary), outcome)
+
+    result = await run_workspace(ctx, deployment_id="project", lifecycle="persistent")
+
+    fake.put_workspace_deployment.assert_awaited_once()
+    fake.execute.assert_not_awaited()
+    fake.put_deployment.assert_not_awaited()
+    args = fake.put_workspace_deployment.await_args.kwargs
+    assert args["deployment_id"] == "project"
+    assert args["request_id"] == "turn-a"
+    assert result["ok"] is True and result["status"] == "executed"
+    assert result["run_status"] == "executed"
+    assert result["persistent"] is True and result["restore_on_reload"] is True
+    assert result["lifecycle"] == "persistent" and result["target"] == "world"
+    assert result["kind"] == "workspace" and result["deployment_id"] == "project"
+    assert result["version"] == 2 and result["instance_id"] == "i9"
+    assert result["listeners"] == 1 and result["active_tasks"] == 1
+    assert result["last_success_tick"] is None
+    assert result["effect_verified"] is False
+    assert result["compile_status"] == "succeeded" and result["preflight_status"] == "succeeded"
+    assert "list_js_deployments" in str(result["message"])
+
+
+@pytest.mark.asyncio
+async def test_check_only_never_persists_or_allocates_version(
+    tmp_path: Path, binary: Path,
+) -> None:
+    root = tmp_path / "ws"
+    (root / "nested/src").mkdir(parents=True)
+    (root / "nested/src/main.ts").write_text(
+        'import { ctx } from "@minecraft/agent"; ctx.every("loop", 40, () => {});', encoding="utf-8"
+    )
+    outcome = DynamicCodeOutcome(DynamicCodeStatus.EXECUTED, data={"version": 9})
+    ctx, fake = _persistent_ctx(root, str(binary), outcome)
+
+    result = await run_workspace(
+        ctx, check_only=True, deployment_id="project", lifecycle="persistent"
+    )
+
+    fake.put_workspace_deployment.assert_not_awaited()
+    fake.execute.assert_not_awaited()
+    assert result["ok"] is True and result["status"] == "checked"
+    assert result["lifecycle"] == "persistent"
+    assert result["persistent"] is False and result["restore_on_reload"] is False
+    assert "version" not in result and "instance_id" not in result
+    assert result["run_status"] == "not_started"
+    assert result["execution_phase"] == "not_started" and result["side_effects"] == "none"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "reason"),
+    [
+        ({"lifecycle": "temporary", "deployment_id": "project"}, "INVALID_PARAMS"),
+        ({"lifecycle": "schedule"}, "INVALID_PARAMS"),
+        ({"lifecycle": "persistent"}, "DEPLOYMENT_ID_REQUIRED"),
+        ({"lifecycle": "persistent", "deployment_id": "   "}, "INVALID_DEPLOYMENT_ID"),
+        ({"lifecycle": "persistent", "deployment_id": "bad/id"}, "INVALID_DEPLOYMENT_ID"),
+        ({"lifecycle": "forever", "deployment_id": "project"}, "INVALID_PARAMS"),
+    ],
+)
+async def test_invalid_lifecycle_combinations_never_dispatch(
+    tmp_path: Path, kwargs: dict[str, Any], reason: str,
+) -> None:
+    ctx, fake = _persistent_ctx(tmp_path / "ws", "esbuild", DynamicCodeOutcome(DynamicCodeStatus.EXECUTED))
+
+    result = await run_workspace(ctx, **kwargs)
+
+    fake.execute.assert_not_awaited()
+    fake.put_workspace_deployment.assert_not_awaited()
+    fake.put_deployment.assert_not_awaited()
+    assert result["ok"] is False and result["status"] == "rejected"
+    assert result["reason"] == reason
+    assert result["compile_status"] == "not_started"
+    assert result["run_status"] == "not_started"
+    assert result["persistent"] is False and result["restore_on_reload"] is False
+
+
+@pytest.mark.asyncio
+async def test_persistent_requires_tool_permission_and_preflight(
+    tmp_path: Path, binary: Path,
+) -> None:
+    root = tmp_path / "ws"
+    (root / "nested/src").mkdir(parents=True)
+    source = root / "nested/src/main.ts"
+    source.write_text(
+        'import { ctx } from "@minecraft/agent"; ctx.every("loop", 40, () => {});', encoding="utf-8"
+    )
+    outcome = DynamicCodeOutcome(DynamicCodeStatus.EXECUTED, data={"version": 1})
+    ctx, fake = _persistent_ctx(root, str(binary), outcome)
+    ctx.deps.workspace_persist_allowed = False
+    denied = await run_workspace(ctx, deployment_id="project", lifecycle="persistent")
+    assert denied["reason"] == "PERSISTENCE_DISABLED"
+    fake.put_workspace_deployment.assert_not_awaited()
+    fake.execute.assert_not_awaited()
+
+    ctx.deps.workspace_persist_allowed = True
+    source.write_text("globalThis.value = 1;", encoding="utf-8")
+    rejected = await run_workspace(ctx, deployment_id="project", lifecycle="persistent")
+    assert rejected["reason"] == "GUARD_REJECTED"
+    assert rejected["run_status"] == "not_started"
+    fake.put_workspace_deployment.assert_not_awaited()
+    fake.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_persistent_unknown_and_failed_receipts_stay_distinct(
+    tmp_path: Path, binary: Path,
+) -> None:
+    root = tmp_path / "ws"
+    (root / "nested/src").mkdir(parents=True)
+    (root / "nested/src/main.ts").write_text(
+        'import { ctx } from "@minecraft/agent"; ctx.every("loop", 40, () => {});', encoding="utf-8"
+    )
+
+    unknown_outcome = DynamicCodeOutcome(
+        DynamicCodeStatus.UNKNOWN, reason="TIMEOUT", execution_phase="unknown", side_effects="possible"
+    )
+    ctx, _ = _persistent_ctx(root, str(binary), unknown_outcome)
+    unknown = await run_workspace(ctx, deployment_id="project", lifecycle="persistent")
+    assert unknown["ok"] is False and unknown["run_status"] == "unknown"
+    assert unknown["persistent"] == "unknown" and unknown["restore_on_reload"] == "unknown"
+    assert unknown["execution_phase"] == "unknown" and unknown["side_effects"] == "possible"
+    assert "list_js_deployments" in str(unknown["message"]) and "project" in str(unknown["message"])
+    assert "不要直接重放" in str(unknown["message"])
+
+    failed_outcome = DynamicCodeOutcome(
+        DynamicCodeStatus.REJECTED, reason="STORAGE_BUDGET_EXCEEDED", message="容量不足"
+    )
+    ctx, _ = _persistent_ctx(root, str(binary), failed_outcome)
+    failed = await run_workspace(ctx, deployment_id="project", lifecycle="persistent")
+    assert failed["ok"] is False and failed["run_status"] == "rejected"
+    assert failed["persistent"] is False and failed["restore_on_reload"] is False
+    assert failed["reason"] == "STORAGE_BUDGET_EXCEEDED"
+
+
+@pytest.mark.asyncio
+async def test_default_schedule_and_temporary_receipts_do_not_claim_persistence(
+    tmp_path: Path, binary: Path,
+) -> None:
+    root = tmp_path / "ws"
+    (root / "nested/src").mkdir(parents=True)
+    (root / "nested/src/main.ts").write_text(
+        'import { ctx } from "@minecraft/agent"; ctx.every("loop", 40, () => {});', encoding="utf-8"
+    )
+    outcome = DynamicCodeOutcome(
+        DynamicCodeStatus.EXECUTED, execution_phase="registered", side_effects="possible",
+        data={"runtime": {"target": "schedule", "deployment_id": "ball", "instance_id": "s1"}},
+    )
+    ctx, fake = _persistent_ctx(root, str(binary), outcome)
+    fake.execute = AsyncMock(return_value=outcome)
+
+    schedule = await run_workspace(ctx, deployment_id="ball")
+    assert schedule["ok"] is True and schedule["lifecycle"] == "schedule"
+    assert schedule["target"] == "schedule" and schedule["deployment_id"] == "ball"
+    assert schedule["persistent"] is False and schedule["restore_on_reload"] is False
+    assert "list_js_subscriptions" in str(schedule["message"])
+    assert "不是世界持久部署" in str(schedule["message"])
+    assert fake.execute.await_args.kwargs["deployment_id"] == "ball"
+    fake.put_workspace_deployment.assert_not_awaited()
+
+    temporary = await run_workspace(ctx)
+    assert temporary["lifecycle"] == "temporary" and temporary["target"] == "temporary"
+    assert temporary["persistent"] is False and temporary["restore_on_reload"] is False
+    assert "轮次结束会清理" in str(temporary["message"])
+    assert "deployment_id" not in fake.execute.await_args.kwargs
+    fake.put_workspace_deployment.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_persistent_workspace_runs_through_progress_guard(
+    tmp_path: Path, binary: Path,
+) -> None:
+    root = tmp_path / "ws"
+    (root / "nested/src").mkdir(parents=True)
+    (root / "nested/src/main.ts").write_text(
+        'import { ctx } from "@minecraft/agent"; ctx.every("loop", 40, () => {});', encoding="utf-8"
+    )
+    outcome = DynamicCodeOutcome(
+        DynamicCodeStatus.EXECUTED,
+        data={"version": 1, "runtime": {"instance_id": "i1", "listeners": 0, "active_tasks": 1}},
+    )
+    ctx, fake = _persistent_ctx(root, str(binary), outcome)
+    ctx.deps.progress = await ProgressStore(tmp_path / "progress.db").bind(
+        world_id="one", player_name="Alice", conversation_id="c", is_admin=True, prompt="部署到世界",
+    )
+
+    async def invoke(name: str, args: Any, context: Any, tool: Any) -> Any:
+        return await run_workspace(context, **args)
+
+    guard = ProgressGuard(wrapped=cast(Any, SimpleNamespace(call_tool=invoke)))
+    result = await guard.call_tool(
+        "run_workspace", {"deployment_id": "project", "lifecycle": "persistent"}, ctx, cast(Any, None)
+    )
+
+    assert result["ok"] is True and result["persistent"] is True
+    fake.put_workspace_deployment.assert_awaited_once()
+    fake.execute.assert_not_awaited()
+    operation = ctx.deps.progress.task.operations[-1]
+    assert operation["tool"] == "run_workspace"
+    assert operation["compile_hash"] == result["compile_hash"]
+    assert operation["state"] == "acknowledged"
+    assert operation["execution_phase"] == "persisted"

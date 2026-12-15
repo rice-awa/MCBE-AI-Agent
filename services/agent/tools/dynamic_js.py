@@ -37,7 +37,8 @@ async def execute_js(
 ) -> dict[str, object]:
     """执行一段短小的 @minecraft/server JavaScript（仅管理员，一次性调用）。
 
-    回复后让玩家触发的事件用 put_js_deployment；多文件 TypeScript 工程用工作区工具。
+    回复后让玩家触发的事件用 put_js_deployment；多文件 TypeScript 工程用工作区工具，
+    需要离线/重开世界仍运行时用 run_workspace(lifecycle="persistent")。
     可用 ``read_skill`` 查阅 dynamic-js Skill。已有与当前版本匹配的可靠示例
     可直接复用；只对不确定且会改变实现的 API 成员用 sapi-docs MCP 核对名称与签名。
 
@@ -206,7 +207,9 @@ async def put_js_deployment(
 async def list_js_deployments(ctx: RunContext[AgentDeps]) -> dict[str, object]:
     """核对世界持久部署的版本、恢复状态和当前监听的运行记录（仅管理员）。
 
-    对比同一版本操作前后的 hits、successes、failures 和 last_error。缺失的计数表示未知。
+    记录用 kind 区分事件部署（event）和工作区持久工程（workspace）。对比同一版本操作前后的
+    hits、successes、failures、last_error，以及工作区的运行实例、listeners、active_tasks 和
+    last_success_tick。缺失的计数表示未知。
     hits 统计事件派发，回调提前返回也可能计入 successes；目标效果需单独验证。
     """
 
@@ -220,7 +223,7 @@ async def list_js_deployments(ctx: RunContext[AgentDeps]) -> dict[str, object]:
 async def disable_js_deployment(
     ctx: RunContext[AgentDeps], deployment_id: str, target: DeploymentTarget = "world"
 ) -> dict[str, object]:
-    """停用世界持久部署（world）；停止本人游戏调度必须指定 target=schedule。"""
+    """停用世界持久部署（world，含事件与工作区工程）；停止本人游戏调度必须指定 target=schedule。"""
 
     normalized_id = deployment_id.strip()
     if not normalized_id:
@@ -236,7 +239,7 @@ async def disable_js_deployment(
 async def delete_js_deployment(
     ctx: RunContext[AgentDeps], deployment_id: str, target: DeploymentTarget = "world"
 ) -> dict[str, object]:
-    """删除世界持久部署（world）；移除本人游戏调度必须指定 target=schedule。"""
+    """删除世界持久部署（world，含事件与工作区工程）；移除本人游戏调度必须指定 target=schedule。"""
 
     normalized_id = deployment_id.strip()
     if not normalized_id:

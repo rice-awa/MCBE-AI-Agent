@@ -75,7 +75,13 @@ when_to_use: 管理员需要一段短小、当前世界即时执行的 JavaScrip
 需要回复后继续运行、跨轮保留的玩法，用 `put_js_deployment` 持久化事件部署；持续轮询用
 `execute_js` 传固定 `deployment_id`（如 `pong-main`）。同玩家同 ID 成功注册后整体替换
 旧版，不会叠加第二个循环；不要与持久事件部署重名。同一玩法的修复、重开和重启都沿用原
-ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。
+ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。这类跨轮 schedule 只在
+Host 与当前世界会话期间有效，不随世界重载恢复，也不能对玩家说成“重开世界也能运行”。
+
+完整多文件 TypeScript 工程要离线持久化时，用 `run_workspace(lifecycle="persistent", deployment_id="…")`
+（见 `script-workspace` Skill）；它保存到世界，加载就绪后无需 Host 即可恢复，列表里 `kind="workspace"`。
+事件部署与工作区工程在世界存储中共享 ID 空间，同名会拒绝。`list_js_deployments` 区分
+`kind="event"` 与 `kind="workspace"`，记录版本、运行实例、监听数、活动任务和最近成功刻。
 
 周期用 `ctx.every(key, ticks, step)`；一次延迟用 `ctx.after(ticks, step)`；施工用
 `ctx.batch("court", blocks, (block, index) => place(block))`。单项工作要短，每刻可能处理多项。
@@ -83,7 +89,7 @@ ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。
 `scheduled` 只代表排程，检查 `last_success_tick`、`completed`、`total`、`error` 和实际效果。注册成功、事件命中、过滤通过、首拍成功是不同阶段；只有可区分的游戏状态变化才证明玩法生效。
 订阅事件中只在目标玩家与物品都匹配后启动循环；同一部署内用固定循环 key，开局前 `ctx.stop(key)` 再 `ctx.every(key, ...)` 可重开且不叠加。局末只停循环，保留事件订阅以便下一局。外部停止玩家调度用
 `disable_js_deployment(deployment_id="pong-main", target="schedule")`。
-停用或删除时省略 `target` 表示世界持久事件部署；找不到调度时不要切换目标重试。
+停用或删除时省略 `target` 表示世界持久部署（事件或工作区工程）；找不到调度时不要切换目标重试。
 
 ### 测试与诊断
 
@@ -95,6 +101,7 @@ ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。
 - `hits` 没增加：没观察到该事件，先核对触发动作和事件语义。缺少计数表示未知，不能当成零。
 - `failures` 增加：看 `last_error`，修正原部署。其他事件能触发，不能证明这个事件也会触发。
 - `successes` 增加：回调可能因玩家或物品不匹配而提前返回。再核对目标玩家和可区分的世界变化。
+- `kind="workspace"` 的行来自工作区持久工程；看 `runtime_status`、`runtime.instance_id`、`listeners`、`active_tasks` 和 `last_success_tick`，与事件部署的 `hits`/`failures` 分开解读。恢复出的新实例沿用原版本与执行关联，旧版本实例的故障不应用于当前版本。
 
 诊断用途 `purpose="diagnostic"` 禁止持久化，不要改标为正式功能重试。诊断优先只读；确需定时验证时用受管调度，不传 `deployment_id`，
 设置有限次数和自停条件。需要玩家操作时，只保留正式绑定，给出一个动作和预期效果。

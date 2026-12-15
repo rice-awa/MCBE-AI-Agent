@@ -432,6 +432,72 @@ async def test_player_input_preempts_running_diagnosis(tmp_path: Path) -> None:
         faults = registry.pending_for(connection, "Alex", "c-1")
         assert faults and not faults[0].delivered
         # 玩家这一轮的新请求重新认领了它；没有被诊断吞掉。
+        await _wait_until(lambda: bool(faults[0].claimed))
         assert faults[0].claimed
     finally:
         await app.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# B：持久工作区恢复后的实例与版本归属
+# ---------------------------------------------------------------------------
+
+
+def _world_fault(instance: str, **extra: Any) -> dict[str, Any]:
+    payload = {
+        "target": "world", "deployment_id": "project", "execution_id": "e1",
+        "instance_id": instance, "version": 1, "phase": "run",
+    }
+    payload.update(extra)
+    return fault(**payload)
+
+
+def test_world_restored_instance_fault_adopts_new_instance_same_version() -> None:
+    registry = ScriptRegistry()
+    connection = uuid4()
+    entry = registry.begin(connection, "Alex", "turn", "world", "project", "e1", workspace=True)
+    assert registry.confirm(entry, {
+        "target": "world", "deployment_id": "project", "execution_id": "e1",
+        "instance_id": "i1", "version": 1, "state": "registered",
+    })
+    assert registry.receive(connection, _world_fault("i1"))
+    # A restored instance reports before any registry reconcile: adopt in place.
+    assert registry.receive(connection, _world_fault("i2", seq=2))
+    claimable = registry.claimable(connection, "Alex", "")
+    assert [item.payload["instance_id"] for item in claimable] == ["i2"]
+    assert claimable[0].payload["version"] == 1
+    assert claimable[0].payload["deployment_id"] == "project"
+    assert claimable[0].payload["execution_id"] == "e1"
+    # The old instance is superseded and cannot add new faults to the new record.
+    assert not registry.receive(connection, _world_fault("i1", seq=3))
+    # Another world publication cannot steal an instance already bound to a record.
+    other = registry.begin(connection, "Alex", "turn", "world", "project2", "e2", workspace=True)
+    assert registry.confirm(other, {
+        "target": "world", "deployment_id": "project2", "execution_id": "e2",
+        "instance_id": "i3", "version": 1, "state": "registered",
+    })
+    stolen = _world_fault("i2", seq=4, deployment_id="project2", execution="e2")
+    assert not registry.receive(connection, stolen)
+
+
+def test_world_faults_from_wrong_version_or_schedule_instance_are_rejected() -> None:
+    registry = ScriptRegistry()
+    connection = uuid4()
+    entry = registry.begin(connection, "Alex", "turn", "world", "project", "e1", workspace=True)
+    assert registry.confirm(entry, {
+        "target": "world", "deployment_id": "project", "execution_id": "e1",
+        "instance_id": "i1", "version": 2, "state": "registered",
+    })
+    assert not registry.receive(connection, _world_fault("i2", version=1))
+    assert not registry.receive(connection, _world_fault("i2", version=3))
+    assert registry.receive(connection, _world_fault("i2", version=2))
+
+    schedule = registry.begin(connection, "Alex", "turn", "schedule", "ball", "e2")
+    assert registry.confirm(schedule, {
+        "target": "schedule", "deployment_id": "ball", "execution_id": "e2",
+        "instance_id": "s1", "state": "running",
+    })
+    schedule_fault = fault(
+        target="schedule", deployment_id="ball", execution="e2", instance="s2", seq=1,
+    )
+    assert not registry.receive(connection, schedule_fault)
