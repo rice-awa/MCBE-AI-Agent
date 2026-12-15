@@ -24,7 +24,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from pydantic_ai import Agent, ModelSettings
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.messages import ModelMessage, ModelRequest
 from pydantic_ai.models import Model
 from pydantic_ai_harness.skills import SkillCatalog
 
@@ -68,7 +68,12 @@ from services.agent.mcp import McpRuntime, McpServerStatus, start_mcp
 from services.agent.progress import ProgressCapability, ProgressRun, ProgressStore
 from services.agent.prompts import load_system_prompt
 from services.agent.providers import ModelRegistry
-from services.agent.reminders import Reminder, build_reminder_text
+from services.agent.reminders import (
+    Reminder,
+    build_reminder_text,
+    render_fault_tokens,
+    script_fault_part,
+)
 from services.agent.skills import (
     available_model_skills,
     build_skills,
@@ -96,6 +101,12 @@ _HISTORY_TURNS_FOR_DDUI = 20
 _SESSION_ACTIONS = frozenset({"list", "new", "clear", "resume", "history"})
 #: 审计里保存的注入文本预览上限；完整文本只存在于本次请求。
 _REMINDER_PREVIEW_CHARS = 200
+#: 主动诊断的固定补充指令：只解释、不执行，也不要求玩家重复输入。
+_DIAGNOSIS_INSTRUCTIONS = (
+    "本轮由宿主自动发起，玩家没有输入新的消息。上面是原脚本运行故障的诊断数据："
+    "请直接告知发布者故障位置、已停止的任务范围和下一步排查建议。"
+    "不要声称已修改脚本或世界，不要重放原操作，也不要要求玩家重新描述问题。"
+)
 
 
 class AgentApplication:
@@ -155,6 +166,17 @@ class AgentApplication:
         )
         self._mcp = McpRuntime()
         self._agent = self._build_agent()
+        # 诊断只使用固定指令与空工具：不能借故障获得写入能力、重放或连续修复。
+        self._diagnosis_instructions = (
+            f"{instructions}\n\n{_DIAGNOSIS_INSTRUCTIONS}"
+            if instructions
+            else _DIAGNOSIS_INSTRUCTIONS
+        )
+        self._diagnosis_agent = build_agent(
+            settings,
+            instructions=self._diagnosis_instructions,
+            tools=ToolManager(enabled=(), disabled=(), hidden_note_names=frozenset()),
+        )
         self._skill_names: tuple[str, ...] = ()
         # 已渲染的 Skill 正文，由 read_skill 按需返回；start() 之前为空。
         self._skills: dict[str, str] = {}
@@ -178,6 +200,13 @@ class AgentApplication:
         # 每个活跃 run 的中途消息入口；run 结束（或取消）时注销。
         self._steer_inboxes: dict[PlayerKey, SteerInbox] = {}
         self._active_responses: dict[PlayerKey, str] = {}
+        # 脚本故障主动诊断：每玩家至多一项在跑，冷却期内到达的故障合并。
+        self._fault_tasks: dict[PlayerKey, asyncio.Task[None]] = {}
+        # 运行/排队期间到达的故障信号：轮次收尾后再复核，不打断当前请求。
+        self._fault_deferred: set[PlayerKey] = set()
+        self._fault_cooldown: dict[PlayerKey, float] = {}
+        self._fault_access: Callable[[UUID, str, str], bool] | None = None
+        self._fault_sink: Callable[[UUID, str, str], EventSink] | None = None
         self._shutdown = False
 
     # -- 生命周期 ---------------------------------------------------------
@@ -229,6 +258,9 @@ class AgentApplication:
         self._world_ids.clear()
         self._tasks.clear()
         self._connection_tasks.clear()
+        for task in list(self._fault_tasks.values()):
+            task.cancel()
+        self._fault_tasks.clear()
         for task in list(self._notice_tasks):
             task.cancel()
         if self._notice_tasks:
@@ -274,6 +306,9 @@ class AgentApplication:
         player_key: PlayerKey = (connection_id, player)
         if self._pending[player_key] >= self._settings.agent.max_pending_per_player:
             return SubmitResult.busy()
+
+        # 玩家输入优先：正在跑的主动诊断让位，让这条消息不必等待诊断结束。
+        self._cancel_fault_task(player_key)
 
         # 活跃 run 期间的第二条消息：steer 模式注入当前 run，不创建新 task、
         # 不改变 response_id、不递增 generation；其余情况走普通 queue 路径。
@@ -334,6 +369,11 @@ class AgentApplication:
             )
         )
         return SubmitResult.ok(response_id)
+
+    def _cancel_fault_task(self, player_key: PlayerKey) -> None:
+        task = self._fault_tasks.get(player_key)
+        if task is not None and not task.done():
+            task.cancel()
 
     def _notify_steered(self, player_key: PlayerKey, sink: EventSink) -> None:
         """steer 受理后的灰色提示；同步受理路径不能等待 sink，交给后台任务。"""
@@ -501,6 +541,8 @@ class AgentApplication:
                 model_settings = self._model_settings(provider_name)
 
                 compaction = self._settings.agent.compaction
+                # 脚本故障诊断有独立的结构化预留，先于任何历史裁剪占位。
+                fault_reserve = self._fault_reserve(run_is_admin)
                 needs_emergency_trim = False
                 if compaction.enabled:
                     # 摘要式压缩：超阈值时把最旧整轮折叠成摘要，并按 keep_tokens 保留
@@ -516,6 +558,7 @@ class AgentApplication:
                         response_id=response_id,
                         sink=sink,
                         player_name=player_name,
+                        fault_reserve=fault_reserve,
                     )
 
                 # 提醒在压缩之后组装：压缩阈值口径不含提醒文本；提醒只通过
@@ -580,6 +623,7 @@ class AgentApplication:
                         output_reserve=agent_cfg.output_reserve_for(config.context_window),
                         instructions=self._instructions,
                         reserve_text=reminder_text or "",
+                        reserve_tokens=fault_reserve,
                     )
 
                 steer_inbox = SteerInbox(
@@ -592,7 +636,9 @@ class AgentApplication:
                 inbox = None
                 if run_is_admin and agent_cfg.dynamic_js.enabled:
                     inbox = await self._dynamic_code.script_inbox(
-                        connection_id, world_id, player_name, response_id, agent_cfg.reminder_max_tokens
+                        connection_id, world_id, player_name, response_id,
+                        self._fault_reserve(run_is_admin),
+                        conversation_id=conversation,
                     )
                 run_deps = AgentDeps(
                     connection_id=connection_id,
@@ -644,6 +690,11 @@ class AgentApplication:
 
                 # 补充已独立交给模型；在交出玩家锁前收完后台写入，不改运行终态。
                 await steer_inbox.flush()
+
+                # 故障只能由真正送达模型且成功收尾的请求消费；否则退回认领，
+                # 交给下一次自然请求或主动诊断，避免取消/失败吞掉待处理项。
+                if inbox is not None and not outcome.success:
+                    inbox.release(outcome.error_code or "LLM_ERROR")
 
                 # 失败/超时/使用量超限：立即记录失败终态，部分输出进入审计。
                 if not outcome.success:
@@ -776,6 +827,8 @@ class AgentApplication:
                 # 标记放在 emit 之后：stop 落在「审计已 ok、事件还没发出去」的窗口时，
                 # 取消处理仍会补一个终态，玩家不会被晾在没有收尾的流里。
                 terminal_sent = True
+                if inbox is not None:
+                    inbox.release("turn_completed")
         except asyncio.CancelledError:
             # ``#stop`` / 断线：尚未送达的 steer 消息直接丢弃，不自动续跑新的一轮。
             discard_steer = True
@@ -897,6 +950,15 @@ class AgentApplication:
                     LastOutcome.from_error("LLM_ERROR", "本轮运行异常中断")
                 )
             self._pending[player_key] = max(0, self._pending.get(player_key, 1) - 1)
+            if (
+                player_key in self._fault_deferred
+                and self._pending[player_key] == 0
+            ):
+                # 最后一问的请求已发出后到达的故障：本轮已无法自然注入，
+                # 收尾后交给一次有界诊断（每个原发布请求最多一次）。
+                self._fault_deferred.discard(player_key)
+                if not self._is_stale(player_key, generation):
+                    self._schedule_fault_check(connection_id, player_name)
             if steer_inbox is not None:
                 if self._active_responses.get(player_key) == response_id:
                     self._active_responses.pop(player_key, None)
@@ -921,6 +983,7 @@ class AgentApplication:
         response_id: str,
         sink: EventSink,
         player_name: str,
+        fault_reserve: int = 0,
     ) -> tuple[list[ModelMessage], bool]:
         """启用压缩时的历史准备：超阈值才摘要，失败/超时降级，取消原样传播。
 
@@ -939,6 +1002,7 @@ class AgentApplication:
             context_window=config.context_window,
             output_reserve=agent_cfg.output_reserve_for(config.context_window),
             instructions=self._instructions,
+            reserve_tokens=fault_reserve,
         )
         if plan is None:
             # 未超阈值、没有可用预算，或尾部已覆盖全部历史：历史原样送入模型。
@@ -1284,6 +1348,8 @@ class AgentApplication:
                     )
                 await self.cancel_player(connection_id, player)
                 self._active[player_key] = resolved
+                # 恢复到原对话后才补查断线期间保留的待送达故障。
+                self._schedule_fault_check(connection_id, player)
                 meta = await asyncio.to_thread(
                     self._store.get_meta, player, resolved
                 )
@@ -1451,6 +1517,274 @@ class AgentApplication:
     ) -> str | None:
         return self._active.get((connection_id, player_name))
 
+    # -- 脚本故障主动诊断 -------------------------------------------------
+    def bind_fault_support(
+        self,
+        *,
+        access: Callable[[UUID, str, str], bool],
+        sink: Callable[[UUID, str, str], EventSink],
+    ) -> None:
+        """Gateway 注入故障诊断的归属复核与私聊交付（广播 sink 有广播策略时）。
+
+        ``access`` 复核连接、认证、管理员与原会话；``sink`` 只返回私聊交付，
+        不带广播包装。
+        """
+
+        self._fault_access = access
+        self._fault_sink = sink
+
+    def notify_script_fault(self, connection_id: UUID, player_name: str) -> None:
+        """网关确认新故障后的轻量信号；不等待模型，也不阻塞钩子。
+
+        实时通知、回执前缓冲的确认和重连补查都走这一个入口；它只判断是否值得
+        唤醒，归属复核留给诊断任务自己。
+        """
+
+        self._schedule_fault_check(connection_id, player_name)
+
+    def _fault_reserve(self, run_is_admin: bool) -> int:
+        """故障诊断占用的结构性预留；关闭主动诊断或非管理员时为 0。"""
+
+        config = self._settings.agent.dynamic_js
+        if not run_is_admin or not config.enabled or not config.fault_feedback.enabled:
+            return 0
+        return config.fault_feedback.reserve_tokens
+
+    def _schedule_fault_check(self, connection_id: UUID, player_name: str) -> None:
+        if self._shutdown or connection_id in self._cancelled_connections:
+            return
+        player = (player_name or "").strip()
+        if not player:
+            return
+        player_key: PlayerKey = (connection_id, player)
+        if player_key in self._fault_tasks:
+            # 同一玩家同时至多一项；同批到达的故障由它一次性处理。
+            return
+        if self._active.get(player_key) is None:
+            # 没有活跃会话（例如刚重连）时不主动选旧对话：等 resume 后再检查。
+            return
+        task = asyncio.get_running_loop().create_task(
+            self.check_script_faults(connection_id, player),
+            name=f"script-fault:{connection_id}:{player}",
+        )
+        self._fault_tasks[player_key] = task
+        self._stoppable_tasks.add(task)
+        self._connection_tasks[connection_id].add(task)
+        task.add_done_callback(
+            lambda finished: self._forget_fault_task(player_key, connection_id, finished)
+        )
+
+    def _forget_fault_task(
+        self, player_key: PlayerKey, connection_id: UUID, task: asyncio.Task[None]
+    ) -> None:
+        if self._fault_tasks.get(player_key) is task:
+            self._fault_tasks.pop(player_key, None)
+        self._stoppable_tasks.discard(task)
+        bucket = self._connection_tasks.get(connection_id)
+        if bucket is not None:
+            bucket.discard(task)
+            if not bucket:
+                self._connection_tasks.pop(connection_id, None)
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            logger.warning(
+                "script_fault_check_failed",
+                connection_id=str(connection_id),
+                player_name=player_key[1],
+                error_type=type(exc).__name__,
+            )
+
+    async def check_script_faults(
+        self, connection_id: UUID, player_name: str, *, conversation_id: str = ""
+    ) -> None:
+        """玩家输入优先：队列空且冷却结束后，为待处理故障发一次受限诊断。"""
+
+        player_key: PlayerKey = (connection_id, (player_name or "").strip())
+        config = self._settings.agent.dynamic_js
+        feedback = config.fault_feedback
+        if not config.enabled or not feedback.enabled:
+            return
+        if conversation_id and self._active.get(player_key) != conversation_id:
+            # 恢复到原对话后显式补查：只在该会话确实是当前活动会话时进行。
+            return
+        conversation = self._active.get(player_key)
+        if not conversation or not self._trusted(player_key, conversation):
+            return
+        if self._pending.get(player_key, 0) > 0:
+            # 玩家还有排队/运行中的轮次：自然请求会消费故障，不另起诊断。
+            return
+        cooldown_until = self._fault_cooldown.get(player_key, 0.0)
+        now = time.monotonic()
+        if now < cooldown_until:
+            # 冷却期合并：到期后再确认是否仍有待处理项。
+            await asyncio.sleep(min(cooldown_until - now, feedback.cooldown_seconds))
+            if not self._trusted(player_key, conversation):
+                return
+            if self._pending.get(player_key, 0) > 0:
+                return
+        await self._run_fault_diagnosis(connection_id, player_name, conversation)
+
+    def _trusted(self, player_key: PlayerKey, conversation: str) -> bool:
+        """诊断前复核：连接仍开放、会话未切换、权限仍有效。"""
+
+        connection_id, player_name = player_key
+        if self._shutdown or connection_id in self._cancelled_connections:
+            return False
+        if self._active.get(player_key) != conversation:
+            return False
+        access = self._fault_access
+        if access is None or self._fault_sink is None:
+            return False
+        try:
+            return bool(access(connection_id, player_name, conversation))
+        except Exception as exc:  # noqa: BLE001 - 复核失败按不可信处理
+            logger.warning(
+                "script_fault_access_failed",
+                connection_id=str(connection_id),
+                error_type=type(exc).__name__,
+            )
+            return False
+
+    async def _run_fault_diagnosis(
+        self, connection_id: UUID, player_name: str, conversation: str
+    ) -> None:
+        # 诊断任务不计入 ``_pending``：它让位给玩家输入，不自成队列负担。
+        """一次有界诊断：无工具、无历史写入、每个原发布请求最多一次。"""
+
+        player_key: PlayerKey = (connection_id, player_name)
+        generation = self._generations[player_key]
+        world_id = self._world_ids.get(connection_id)
+        budget = self._settings.agent.dynamic_js.fault_feedback.reserve_tokens
+        async with self._lock_for(player_key):
+            # 等锁期间玩家可能已经提交新一轮：自然请求优先，本次直接让位。
+            if (
+                self._is_stale(player_key, generation)
+                or self._pending.get(player_key, 0) > 0
+                or not self._trusted(player_key, conversation)
+            ):
+                return
+            response_id = uuid4().hex
+            inbox = await self._dynamic_code.start_fault_diagnosis(
+                connection_id, world_id, player_name, conversation, response_id, budget
+            )
+            if inbox is None:
+                return
+            self._fault_cooldown[player_key] = (
+                time.monotonic()
+                + self._settings.agent.dynamic_js.fault_feedback.cooldown_seconds
+            )
+            content = inbox.select()
+            if not content:
+                # 没有可容纳的故障：不发空请求，额度已在账本里用掉。
+                inbox.release("budget")
+                record_step_event(
+                    response_id, "step.script_followup",
+                    {"status": "skipped", "reason": "budget"},
+                )
+                return
+            record_request_start(
+                request_id=response_id,
+                player=player_name,
+                conversation=conversation,
+                provider=self._settings.default_provider,
+                model=self._settings.provider().model,
+                prompt="[script_fault]",
+            )
+            feedback_ids = [
+                str(getattr(f, "payload", {}).get("feedback_id", ""))
+                for f in inbox.selected
+            ]
+            record_step_event(
+                response_id,
+                "step.script_followup",
+                {
+                    "status": "started",
+                    "feedback_ids": feedback_ids,
+                    "chars": len(content),
+                    "tokens": render_fault_tokens(content),
+                },
+            )
+            sink = self._fault_sink
+            assert sink is not None  # ``_trusted`` 已确认存在
+            run_sink = sink(connection_id, player_name, conversation)
+            outcome: RunOutcome | None = None
+            try:
+                config = self._settings.provider()
+                deps = AgentDeps(
+                    connection_id=connection_id,
+                    player_name=player_name,
+                    request_id=response_id,
+                    snapshots=self._snapshots,
+                    world=self._world,
+                    wiki=self._wiki,
+                    dynamic_js=self._dynamic_code,
+                    command_denylist=tuple(self._settings.agent.command_denylist),
+                    is_admin=True,
+                )
+                outcome = await run_agent(
+                    self._diagnosis_agent,
+                    instructions=self._diagnosis_instructions,
+                    model=self._model_for(config, None),
+                    model_settings=self._model_settings(None),
+                    prompt=None,
+                    history=[ModelRequest(parts=[script_fault_part(content)])],
+                    deps=deps,
+                    settings=self._settings,
+                    sink=run_sink,
+                    player_name=player_name,
+                    conversation_id=conversation,
+                    response_id=response_id,
+                    provider_name=self._settings.default_provider,
+                    audit=step_event_recorder(response_id),
+                )
+            except asyncio.CancelledError:
+                inbox.release("cancelled")
+                record_request_finished(
+                    request_id=response_id, success=False, code="CANCELLED",
+                    message="脚本故障诊断已取消",
+                )
+                record_step_event(
+                    response_id, "step.script_followup", {"status": "cancelled"}
+                )
+                raise
+            except Exception as exc:  # noqa: BLE001 - 诊断失败不改原会话
+                inbox.release("error")
+                record_request_finished(
+                    request_id=response_id, success=False, code="LLM_ERROR",
+                    message=sanitize_error(exc),
+                )
+                record_step_event(
+                    response_id, "step.script_followup",
+                    {"status": "failed", "reason": sanitize_error(exc)},
+                )
+                return
+            if outcome.success:
+                inbox.delivered(inbox.content)
+                record_request_finished(
+                    request_id=response_id, success=True, text=outcome.text,
+                    usage=outcome.usage,
+                )
+                record_step_event(
+                    response_id, "step.script_followup",
+                    {"status": "delivered", "feedback_ids": feedback_ids},
+                )
+                return
+            inbox.release(outcome.error_code or "LLM_ERROR")
+            record_request_finished(
+                request_id=response_id,
+                success=False,
+                text=outcome.partial_text,
+                code=outcome.error_code,
+                message=outcome.error_message,
+            )
+            record_step_event(
+                response_id, "step.script_followup",
+                {
+                    "status": "failed",
+                    "code": outcome.error_code,
+                    "feedback_ids": feedback_ids,
+                },
+            )
+
     # -- 内部 -------------------------------------------------------------
     def _lock_for(self, player_key: PlayerKey) -> asyncio.Lock:
         lock = self._locks.get(player_key)
@@ -1541,6 +1875,12 @@ class AgentApplication:
         self._last_outcome.pop(player_key, None)
         self._steer_inboxes.pop(player_key, None)
         self._active_responses.pop(player_key, None)
+        self._fault_cooldown.pop(player_key, None)
+        self._fault_deferred.discard(player_key)
+        fault_task = self._fault_tasks.pop(player_key, None)
+        if fault_task is not None:
+            self._stoppable_tasks.discard(fault_task)
+            fault_task.cancel()
 
     def _forget_task(
         self,

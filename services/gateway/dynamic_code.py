@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import json
 import time
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -59,6 +60,8 @@ from services.gateway.auth import is_admin
 logger = get_logger(__name__)
 
 _OWNER_PREFIX = "player:"
+#: 轮次 → 会话映射的有界记忆；长期在线玩家也不会无限增长。
+_MAX_TURN_CONVERSATIONS = 512
 _CANCEL_METHOD = "eval_cancel"
 _REGISTRY_METHOD = "eval_registry"
 _CANCEL_TIMEOUT_SECONDS = 2.0
@@ -207,10 +210,18 @@ class V2DynamicCodeGateway:
         # must not send a second cancel and audit it twice.
         self._cancelled_executions: set[str] = set()
         self._temporary_requests: dict[tuple[str, str], UUID] = {}
+        # 每次发布时的活动会话：故障只回原对话，断线重连不自动选旧对话。
+        self._turn_conversations: dict[tuple[str, str], str] = {}
+        self._turn_conversation_order: deque[tuple[str, str]] = deque()
+        # 补查时暂停逐条信号，结束后按是否有新故障只发一次。
+        self._suppress_faults = 0
+        # 已由 AgentApplication 绑定；未绑定时故障仍进入账本，只是不唤醒诊断。
+        self._fault_listener = None
 
     async def _publish(
         self, connection_id: UUID, player_name: str, *, request: str, target: str,
         key: str, params: dict[str, object], code: str, mode: str, grants: list[str],
+        conversation: str = "",
         **call: Any,
     ) -> tuple[dict[str, Any] | None, DynamicCodeOutcome]:
         # 只有工作区的同快照产物有这个内部类型；模型参数不能跳过检查。
@@ -233,8 +244,12 @@ class V2DynamicCodeGateway:
         execution = call.get("execution_id") or uuid4().hex
         params["execution_id"] = execution
         params["code"] = str(code)
+        if request and (turn_conversation := self._turn_conversations.get((player_name, request))):
+            # 会话由本轮开始时的 ``script_inbox`` 登记；调用点不能自行指定。
+            conversation = turn_conversation
         record = self.scripts.begin(connection_id, player_name, request, target, key, execution,
-                                    workspace=isinstance(code, WorkspaceCode), source_map=source_map)
+                                    workspace=isinstance(code, WorkspaceCode), source_map=source_map,
+                                    conversation=conversation)
         if record is None:
             return None, DynamicCodeOutcome(status=DynamicCodeStatus.REJECTED,
                                             reason="SCRIPT_REGISTRY_LIMIT",
@@ -273,6 +288,18 @@ class V2DynamicCodeGateway:
                 if isinstance(error, dict) and record.matches(error):
                     self.scripts.receive(connection_id, error)
 
+    async def _reconcile_quiet(self, connection_id: UUID, player_name: str) -> None:
+        """补查时不逐条发信号；有新故障就只发一次。"""
+
+        before = self.scripts.revision
+        self._suppress_faults += 1
+        try:
+            await self._reconcile(connection_id, player_name)
+        finally:
+            self._suppress_faults -= 1
+        if self.scripts.revision != before:
+            self._notify_faults()
+
     async def _reconcile(self, connection_id: UUID, player_name: str) -> None:
         records = [r for r in self.scripts.owned(connection_id, player_name) if not r.superseded]
         if not records:
@@ -285,18 +312,79 @@ class V2DynamicCodeGateway:
         except TimeoutError:
             logger.warning("script_recovery_timeout", connection_id=str(connection_id))
 
+    def set_fault_listener(self, listener) -> None:
+        self.scripts.set_fault_listener(listener)
+
     def receive_runtime_error(self, connection_id: UUID, payload: Mapping[str, Any]) -> bool:
-        return self.scripts.receive(connection_id, payload)
+        accepted = self.scripts.receive(connection_id, payload)
+        if accepted:
+            self._notify_faults()
+        return accepted
+
+    def _notify_faults(self) -> None:
+        if self._suppress_faults or self._fault_listener is None:
+            return
+        for connection_id in tuple(self._scripts_connections()):
+            for player_name in self.scripts.players_with_pending(connection_id):
+                self._fault_listener(connection_id, player_name)
+
+    def _scripts_connections(self) -> set[UUID]:
+        """当前有连接映射的世界入口；断线后不再主动唤醒（重连走 resume）。"""
+
+        return set(self.scripts.connections())
 
     async def script_inbox(
         self, connection_id: UUID, world_id: str | None, player_name: str, request_id: str,
-        budget: int,
+        budget: int, *, conversation_id: str = '',
     ) -> ScriptInbox | None:
         if not self._config.enabled or not is_admin(self._settings, player_name):
             return None
         self.scripts.bind(connection_id, world_id)
         await self._reconcile(connection_id, player_name)
-        return ScriptInbox(self.scripts, connection_id, player_name, request_id, budget)
+        conversation = conversation_id or self._turn_conversations.get(
+            (player_name, request_id), ""
+        )
+        if conversation_id:
+            key = (player_name, request_id)
+            if key not in self._turn_conversations:
+                self._turn_conversation_order.append(key)
+                while len(self._turn_conversation_order) > _MAX_TURN_CONVERSATIONS:
+                    self._turn_conversations.pop(
+                        self._turn_conversation_order.popleft(), None
+                    )
+            self._turn_conversations[key] = conversation_id
+        return ScriptInbox(self.scripts, connection_id, player_name, request_id, budget,
+                           conversation=conversation)
+
+    async def faults_pending(
+        self, connection_id: UUID, world_id: str | None, player_name: str,
+        conversation_id: str,
+    ) -> bool:
+        """只读检查：该会话是否仍有可消费的故障。不递归补查，不产生信号。"""
+
+        if not self._config.enabled or not is_admin(self._settings, player_name):
+            return False
+        self.scripts.bind(connection_id, world_id)
+        return self.scripts.has_pending(connection_id, player_name, conversation_id)
+
+    async def start_fault_diagnosis(
+        self, connection_id: UUID, world_id: str | None, player_name: str,
+        conversation_id: str, request_id: str, budget: int,
+    ) -> ScriptInbox | None:
+        """主动诊断入口：占用一次诊断额度并认领该发布请求的故障。"""
+
+        if not self._config.enabled or not is_admin(self._settings, player_name):
+            return None
+        if not self._config.fault_feedback.enabled:
+            return None
+        self.scripts.bind(connection_id, world_id)
+        await self._reconcile_quiet(connection_id, player_name)
+        record = self.scripts.take_diagnosis(connection_id, player_name, conversation_id)
+        if record is None:
+            return None
+        inbox = ScriptInbox(self.scripts, connection_id, player_name, request_id, budget,
+                            conversation=conversation_id, execution=record.execution)
+        return inbox
 
     # -- public capabilities --------------------------------------------------
 

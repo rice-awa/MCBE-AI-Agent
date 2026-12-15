@@ -85,6 +85,9 @@ JSON 路径和变量名。
 | `agent.dynamic_js.max_code_bytes` / `timeout_ms` / `max_subscriptions` | 代码字节上限、Host 请求截止与订阅上限 | `16384` / `3000` / `32` |
 | `agent.dynamic_js.guards_file` / `audit_file` | 双端共享准入规则与审计路径；网关构造时无条件校验 | 见示例 |
 | `agent.dynamic_js.notify_risk` / `allow_commands` | 首次执行风险提示 / 是否授予 `ctx.cmd` | `true` / `true` |
+| `agent.dynamic_js.fault_feedback.enabled` | 脚本故障的主动诊断：末次请求后或轮次结束后补一次受限诊断；关闭后仅在同轮自然请求中注入 | `true` |
+| `agent.dynamic_js.fault_feedback.reserve_tokens` | 故障诊断独立预留的 token（按实际渲染含标签计算，不从提醒预算扣） | `512` |
+| `agent.dynamic_js.fault_feedback.cooldown_seconds` | 同一玩家故障唤醒的冷却期，期间到达的故障合并处理 | `30` |
 | `flow_control.*` | 出站长文本分片与刷新节奏 | 见示例 |
 | `websocket.*` | ping / 队列 / 大小限制 | 见示例 |
 | `minecraft.command_tree` | 层级命令树：稳定节点 ID + `aliases` / `type` / `children` | 见示例 |

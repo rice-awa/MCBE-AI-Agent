@@ -98,7 +98,12 @@
       "guards_file": "MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/guards.rules.json",
       "audit_file": "data/dynamic_js_audit.jsonl",
       "notify_risk": true,
-      "allow_commands": true
+      "allow_commands": true,
+      "fault_feedback": {
+        "enabled": true,
+        "reserve_tokens": 512,
+        "cooldown_seconds": 30
+      }
     },
     "workspace": {
       "enabled": false,

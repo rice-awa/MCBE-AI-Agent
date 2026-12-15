@@ -81,6 +81,7 @@ def resolve_threshold(
     context_window: int,
     output_reserve: int,
     instructions: str,
+    reserve_tokens: int = 0,
 ) -> int | None:
     """本次压缩的触发阈值；``None`` 表示没有可用预算，不触发。
 
@@ -92,6 +93,7 @@ def resolve_threshold(
         context_window=context_window,
         output_reserve=output_reserve,
         instructions=instructions,
+        reserve_tokens=reserve_tokens,
     )
     if budget <= 0:
         return None
@@ -334,6 +336,7 @@ def compaction_plan(
     context_window: int,
     output_reserve: int,
     instructions: str,
+    reserve_tokens: int = 0,
 ) -> CompactionPlan | None:
     """返回本次压缩的阈值与尾部保留量；不该压缩时返回 ``None``。
 
@@ -348,6 +351,7 @@ def compaction_plan(
         context_window=context_window,
         output_reserve=output_reserve,
         instructions=instructions,
+        reserve_tokens=reserve_tokens,
     )
     if threshold is None:
         return None
