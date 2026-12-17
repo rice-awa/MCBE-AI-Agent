@@ -95,7 +95,9 @@ def _normalize_lifecycle(
     normalized_id = deployment_id.strip() if isinstance(deployment_id, str) else None
     if deployment_id is not None and not normalized_id:
         return None, None, "INVALID_DEPLOYMENT_ID"
-    if normalized_id is not None and not _DEPLOYMENT_ID.fullmatch(normalized_id):
+    if normalized_id is not None and (len(normalized_id) > 128 or (
+        lifecycle == "persistent" and not _DEPLOYMENT_ID.fullmatch(normalized_id)
+    )):
         return None, None, "INVALID_DEPLOYMENT_ID"
     if lifecycle is None:
         effective = "schedule" if normalized_id is not None else "temporary"
@@ -147,27 +149,27 @@ def _persistent_result(
         result["restore_on_reload"] = True
         result["execution_phase"] = "persisted"
         result["side_effects"] = "deployment_state"
-        result["message"] = (
+        result["message"] = outcome.message or (
             "工作区工程已保存到世界并注册为持久部署；世界重载后会恢复，"
             "但尚未验证首拍、触发或实际效果。请用 list_js_deployments 核对版本、"
             "运行实例和最近成功刻。"
         )
-    elif outcome.status is DynamicCodeStatus.UNKNOWN:
-        result["persistent"] = "unknown"
-        result["restore_on_reload"] = "unknown"
-        result["ok"] = False
-        result["execution_phase"] = "unknown"
-        result["side_effects"] = "possible"
-        result["message"] = (
-            "持久化结果未知，可能已保存到世界，也可能只留下部分状态。"
-            f"请先用 list_js_deployments 核对 deployment_id={deployment_id} 的版本与状态，"
-            "不要直接重放。"
-        )
     else:
-        result["persistent"] = False
-        result["restore_on_reload"] = False
-        if not result.get("message"):
-            result["message"] = "持久化未完成，旧版本保持不变。"
+        saved = data.get("persisted", "unknown" if outcome.status is DynamicCodeStatus.UNKNOWN else False)
+        result["persistent"] = saved
+        result["restore_on_reload"] = saved
+        message = outcome.message or outcome.reason
+        if outcome.status is DynamicCodeStatus.UNKNOWN or saved == "unknown":
+            message += f" 结果未知；请先用 list_js_deployments 核对 {deployment_id} 的版本与执行 ID，不要直接重放。"
+        elif saved is True:
+            message += " 新版本已保存，但未确认运行；请用 list_js_deployments 核对。"
+        else:
+            message += " 本次发布未保存新版本。"
+            if data.get("previous_verified") is True:
+                message += " 旧存储值已回读确认。"
+        if outcome.side_effects == "possible":
+            message += " 入口可能已改动世界，勿盲目重试。"
+        result["message"] = message.strip()
     return result
 
 
@@ -192,7 +194,7 @@ async def run_workspace(
         return _rejected(
             error,
             "生命周期参数不合法：temporary 不能带 deployment_id；"
-            "schedule/persistent 必须带 1-128 位字母、数字、下划线或连字符的 deployment_id。",
+            "schedule/persistent 必须带 1–128 字符的 deployment_id；仅 persistent 限 ASCII 字母、数字、下划线和连字符。",
             lifecycle,
         )
     if effective == "persistent" and getattr(ctx.deps, "workspace_persist_allowed", None) is False:
@@ -236,25 +238,10 @@ async def run_workspace(
 
     if effective == "persistent":
         assert normalized_id is not None
-        put = getattr(ctx.deps.dynamic_js, "put_workspace_deployment", None)
-        if callable(put):
-            outcome = await put(
-                ctx.deps.connection_id,
-                ctx.deps.player_name,
-                deployment_id=normalized_id,
-                code=code,
-                request_id=ctx.deps.request_id,
-            )
-        else:
-            outcome = await ctx.deps.dynamic_js.put_deployment(
-                ctx.deps.connection_id,
-                ctx.deps.player_name,
-                deployment_id=normalized_id,
-                signal="",
-                code=code,
-                request_id=ctx.deps.request_id,
-                kind="workspace",
-            )
+        outcome = await ctx.deps.dynamic_js.put_workspace_deployment(
+            ctx.deps.connection_id, ctx.deps.player_name, deployment_id=normalized_id,
+            code=code, request_id=ctx.deps.request_id, execution_id=run.execution_id if run else "",
+        )
         return _persistent_result(outcome, normalized_id, checked)
 
     outcome = await ctx.deps.dynamic_js.execute(
@@ -275,22 +262,17 @@ async def run_workspace(
     if effective == "schedule":
         result["target"] = "schedule"
         result["deployment_id"] = normalized_id
-        if outcome.status is DynamicCodeStatus.EXECUTED and result.get("ok") is True:
-            result["message"] = (
-                "已登记为本人跨轮 schedule；它不是世界持久部署，Host 不在线或世界重载后不会自动恢复。"
-                "请用 list_js_subscriptions 核对运行实例和最近成功刻。"
-            )
+        if outcome.execution_phase == "registered" and result["ok"]:
+            note = "已登记为本人跨轮 schedule；请用 list_js_subscriptions 核对实例和首拍。"
+        elif result["ok"]:
+            note = "入口已完成，未确认有新的调度资源。"
         else:
-            result["message"] = (
-                "跨轮 schedule 未确认登记成功；它不是世界持久部署。"
-                "请用 list_js_subscriptions 核对，不要声称会随世界重载恢复。"
-            )
+            note = "跨轮调度未确认；请用 list_js_subscriptions 核对，不要直接重放。"
+        result["message"] = f"{outcome.message} {note}它不是世界持久部署。".strip()
     else:
         result["target"] = "temporary"
-        if outcome.status is DynamicCodeStatus.EXECUTED and result.get("ok") is True:
-            result["message"] = "本轮临时执行已开始；不是世界持久部署，轮次结束会清理。"
-        else:
-            result["message"] = "本轮临时执行未确认成功；它不是世界持久部署，也不会写入世界。"
+        note = "本轮临时资源在轮次结束会清理；这不撤销已经发生的世界改动。"
+        result["message"] = f"{outcome.message} {note}".strip()
     return result
 
 

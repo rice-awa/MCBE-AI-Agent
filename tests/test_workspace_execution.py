@@ -507,6 +507,87 @@ async def test_persistent_workspace_runs_through_progress_guard(
     fake.execute.assert_not_awaited()
     operation = ctx.deps.progress.task.operations[-1]
     assert operation["tool"] == "run_workspace"
+    assert operation["execution_id"] == fake.put_workspace_deployment.await_args.kwargs["execution_id"]
     assert operation["compile_hash"] == result["compile_hash"]
     assert operation["state"] == "acknowledged"
     assert operation["execution_phase"] == "persisted"
+
+
+@pytest.mark.parametrize(("lifecycle","key","valid"), [
+    (None, "球场.v1", True), ("schedule", "球场.v1", True),
+    ("schedule", "球"*128, True), ("schedule", "球"*129, False),
+    ("persistent", "球场.v1", False), ("schedule", "  ", False),
+])
+async def test_schedule_id_compatibility(tmp_path, binary, lifecycle, key, valid):
+    ctx = _context(tmp_path / "ws", str(binary))
+    (tmp_path / "ws/nested/src/main.ts").write_text("console.log(1);")
+    ctx.deps.dynamic_js.execute.return_value = DynamicCodeOutcome(
+        DynamicCodeStatus.EXECUTED, execution_phase="completed")
+    result = await run_workspace(ctx, lifecycle=lifecycle, deployment_id=key)
+    assert result["ok"] is valid, result
+    if valid:
+        assert ctx.deps.dynamic_js.execute.await_args.kwargs["deployment_id"] == key
+        assert "已登记" not in result["message"] and result["execution_phase"] == "completed"
+    else:
+        ctx.deps.dynamic_js.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("lifecycle", "receipt", "status", "state", "saved"), [
+    ("temporary", {"ok":False,"reason":"EXECUTION_TIMEOUT","phase":"running"}, "unknown", "unknown", False),
+    ("persistent", {"ok":False,"reason":"GUARD_REJECTED","phase":"not_started"}, "rejected", "failed",False),
+    ("persistent", {"ok":False,"reason":"ENTRY_FAILED","phase":"running","persisted":False}, "failed","partial",False),
+    ("persistent", {"ok":False,"reason":"ENTRY_TIMEOUT","phase":"running","persisted":False}, "unknown","unknown",False),
+    ("persistent", {"ok":False,"reason":"STORAGE_WRITE_FAILED","phase":"completed","persisted":False}, "failed","partial",False),
+    ("persistent", {"ok":False,"reason":"STORAGE_STATE_UNKNOWN","phase":"completed","persisted":"unknown"}, "unknown","unknown","unknown"),
+    ("persistent", {"ok":False,"reason":"REQUEST_CLOSED","phase":"completed","persisted":True}, "failed","partial",True),
+    ("persistent", {"ok":True}, "unknown","unknown","unknown"),
+    ("persistent", None, "executed","acknowledged",True),
+])
+async def test_guard_binding_and_wire_receipt(tmp_path, binary, lifecycle, receipt, status, state, saved):
+    from services.agent.contracts import DynamicCodeBinding
+    from services.agent.tools.run_workspace import artifact_version
+    from services.gateway.dynamic_code import V2DynamicCodeGateway
+
+    ctx = _context(tmp_path / "ws", str(binary))
+    (tmp_path / "ws/nested/src/main.ts").write_text("console.log(1);")
+    calls = []
+    class Bridge:
+        async def request(self, connection, method, params):
+            calls.append((method, params))
+            assert method in {"eval_execute","eval_deployment_put"}
+            return {"result": receipt if receipt is not None else {
+                "ok":True, "kind":"workspace", "deployment_id":"project", "version":3, "status":"ready",
+                "persistent":True, "restore_on_reload":True,
+                "runtime":{"target":"world", "version":3, "deployment_id":"project", "instance_id":"i3",
+                           "execution_id":params["execution_id"], "state":"registered"}}}
+    settings = Settings.model_validate({"auth":{"admins":["Alice"]},"agent":{"dynamic_js":{
+        "enabled":True, "audit_file":str(tmp_path/"audit.jsonl")}}})
+    gateway = V2DynamicCodeGateway(Bridge(), settings)
+    binding = DynamicCodeBinding()
+    binding.bind(gateway)
+    ctx.deps.dynamic_js = binding
+    await binding.script_inbox(ctx.deps.connection_id, "world", "Alice", ctx.deps.request_id, 512,
+                               conversation_id="origin")
+    run = ctx.deps.progress = await ProgressStore(tmp_path/"progress.db").bind(
+        world_id="world", player_name="Alice", conversation_id="origin", is_admin=True, prompt="测试")
+    async def invoke(name, args, ctx, tool):
+        return await run_workspace(ctx, **args)
+    guard = ProgressGuard(wrapped=cast(Any, SimpleNamespace(call_tool=invoke)))
+    result = await guard.call_tool("run_workspace", {"lifecycle":lifecycle, **(
+        {"deployment_id":"project"} if lifecycle == "persistent" else {})}, ctx, None)
+    op = run.task.operations[-1]
+    assert len(calls) == 1, result
+    params = calls[0][1]
+    assert op["execution_id"] == params["execution_id"] == result["execution_id"]
+    assert op["compile_hash"] == artifact_version(params["code"]) == result["compile_hash"]
+    assert (result["status"], op["state"], result["persistent"]) == (status, state, saved)
+    if lifecycle == "persistent":
+        import json
+        line = json.loads(gateway._config.audit_file.read_text(encoding="utf-8").splitlines()[-1])
+        assert (line["execution_id"], line["status"], line["ok"]) == (
+            op["execution_id"], status, status == "executed")
+    if receipt is None:
+        record, = gateway.scripts.records_for(ctx.deps.connection_id, "Alice", "origin")
+        assert (record.execution, record.version, record.instance) == (op["execution_id"], 3, "i3")
+    if status == "unknown":
+        assert "重放" in result["message"] and "不会写入世界" not in result["message"]

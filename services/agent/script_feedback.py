@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -45,13 +45,20 @@ class Fault:
     #: 已认领本次消费的请求 ID；空串表示仍可由自然注入或主动诊断接管。
     claimed: str = ''
 
+    def audit_fields(self) -> dict[str, Any]:
+        # Identifiers and lifecycle facts only; never copy diagnostic text, source or a stack.
+        return {k: self.payload[k] for k in (
+            "feedback_id", "origin_request_id", "execution_id", "instance_id", "target",
+            "version", "seq", "phase", "occurrences", "faulted_task_stopped",
+        ) if k in self.payload}
+
     def received(self) -> None:
         record_step_event(self.payload['origin_request_id'], 'script.runtime_error',
-                          {**self.payload, 'status': 'received'})
+                          {**self.audit_fields(), 'status': 'received'})
 
     def report(self, request_id: str, status: str, **extra: Any) -> None:
         record_step_event(request_id, 'step.script_feedback',
-                          {**self.payload, 'status': status, **extra})
+                          {**self.audit_fields(), 'status': status, **extra})
 
     def available(self) -> bool:
         return not self.delivered and not self.claimed
@@ -196,24 +203,12 @@ class Publication:
 
 
 class ScriptRegistry:
-    """发布记录、故障归属与一次性认领。
-
-    ``revision`` 在每次接入新故障时递增；网关据此只发一个轻量信号，不需要
-    扫描全部记录，也不会在补查里递归唤起补查。
-    """
+    """发布记录、故障归属与一次性认领。只通知本次新增故障的连接和发布者。"""
 
     def __init__(self) -> None:
         self._worlds: dict[UUID, str] = {}
         self._records: list[Publication] = []
-        self._revision = 0
-        self._fault_listener = None
-
-    @property
-    def revision(self) -> int:
-        return self._revision
-
-    def set_fault_listener(self, listener) -> None:
-        self._fault_listener = listener
+        self.on_fault: Callable[[UUID, str], None] | None = None
 
     def world(self, connection: UUID) -> str:
         return self._worlds.get(connection, f'connection:{connection}')
@@ -258,7 +253,10 @@ class ScriptRegistry:
         if not self._reserve():
             return None
         publication = Publication(world, player, request, target, key, execution, workspace,
-                                  source_map, conversation=conversation)
+                                  source_map, conversation=conversation,
+                                  diagnosis_used=any(r.diagnosis_used for r in self._records
+                                      if (r.world, r.player, r.conversation, r.request) ==
+                                      (world, player, conversation, request)))
         self._records.append(publication)
         return publication
 
@@ -269,18 +267,21 @@ class ScriptRegistry:
     def stop(self, world: str, player: str, target: str, key: str, *, except_record: Publication | None = None) -> None:
         for r in self._records:
             if r is except_record:
-                continue
+                break  # a late receipt must not retire a newer in-flight candidate
             if (r.world == world and r.target == target and r.key == key
                     and (target == 'world' or r.player == player) and not r.superseded):
                 r.superseded = True
                 r.expires = time.monotonic() + _RECENT_SECONDS
 
-    def confirm(self, r: Publication, runtime: object) -> bool:
-        if r not in self._records or not isinstance(runtime, dict) or not r.matches(runtime):
+    def confirm(self, r: Publication, runtime: object, *, connection: UUID | None = None) -> bool:
+        if r not in self._records or r.superseded or not isinstance(runtime, dict) or not r.matches(runtime):
             return False
         instance = runtime['instance_id']
         if r.instance:
             if r.instance == instance:
+                if runtime.get('state') in ('stopped', 'replaced', 'completed'):
+                    r.superseded = True
+                    r.expires = time.monotonic() + _RECENT_SECONDS
                 return True
             # 只有持久部署可从定向、已鉴权的查询中恢复为新实例。
             if (r.target != 'world' or r.superseded or instance in r.retired
@@ -294,7 +295,7 @@ class ScriptRegistry:
             r.expires = time.monotonic() + _RECENT_SECONDS
             index = self._records.index(r)
             newer = replace(r, superseded=False, errors={}, buffered=[], overflow=False,
-                            diagnosis_used=False, retired=r.retired | {r.instance})
+                            retired=r.retired | {r.instance})
             self._records.insert(index, newer)
             if len(self._records) > _MAX_RECORDS:
                 self._records.remove(next(item for item in self._records if item.superseded))
@@ -307,34 +308,22 @@ class ScriptRegistry:
             self.stop(r.world, r.player, r.target, r.key, except_record=r)
             if r.target != 'subscription' or not r.request:
                 r.expires = float('inf')
+        added = False
         for item in r.buffered:
-            if (item['instance_id'] == instance and item.get('version') == r.version
+            if (not r.superseded and item['instance_id'] == instance and item.get('version') == r.version
                     and r.accept(item)):
-                self._revision += 1
+                added = True
         r.buffered.clear()
+        if added and connection is not None and self.world(connection) == r.world:
+            self._notify(connection, r)
         return True
 
-    def _adopt_world_instance(self, r: Publication, instance: object) -> Publication | None:
-        """持久部署恢复出新实例时，在原位置换代并接受同版本故障。"""
-
-        if (r.target != 'world' or r.superseded or not _identifier(instance)
-                or instance in r.retired):
-            return None
-        if any(old.execution == r.execution and old.world == r.world and old.instance == instance
-               for old in self._records):
-            return None
-        r.superseded = True
-        r.expires = time.monotonic() + _RECENT_SECONDS
-        index = self._records.index(r)
-        newer = replace(r, superseded=False, errors={}, buffered=[], overflow=False,
-                        diagnosis_used=False, instance=instance,
-                        retired=r.retired | ({r.instance} if r.instance else set()))
-        self._records.insert(index, newer)
-        if len(self._records) > _MAX_RECORDS:
-            victim = next((item for item in self._records if item.superseded and item is not newer), None)
-            if victim is not None:
-                self._records.remove(victim)
-        return newer
+    def unverified_instance(self, connection: UUID, data: Mapping[str, Any]) -> Publication | None:
+        """Only a trusted registry read, never a fault packet, may replace a known instance."""
+        self._prune()
+        return next((r for r in self._records if r.world == self.world(connection) and not r.superseded
+                     and r.target == 'world' and r.instance and r.instance != data.get('instance_id')
+                     and r.parse(data) is not None and data['instance_id'] not in r.retired), None)
 
     def receive(self, connection: UUID, data: Mapping[str, Any]) -> bool:
         self._prune()
@@ -346,14 +335,9 @@ class ScriptRegistry:
             if item is None:
                 continue
             if r.instance and data.get('instance_id') != r.instance:
-                newer = self._adopt_world_instance(r, data.get('instance_id'))
-                if newer is None:
-                    continue
-                r = newer
+                continue
             if r.instance:
-                if r.accept(item):
-                    self._revision += 1
-                    self._notify()
+                self.accept_verified(connection, r, item)
             elif len(r.buffered) < _MAX_ERRORS:
                 r.buffered.append(item)
             else:
@@ -361,23 +345,13 @@ class ScriptRegistry:
             return True
         return False
 
-    def _notify(self) -> None:
-        if self._fault_listener is not None:
-            self._fault_listener()
+    def accept_verified(self, connection: UUID, record: Publication, item: dict[str, Any]) -> None:
+        if record.accept(item):
+            self._notify(connection, record)
 
-    def connections(self) -> tuple[UUID, ...]:
-        return tuple(self._worlds)
-
-    def players_with_pending(self, connection: UUID) -> list[str]:
-        """该连接所属世界里仍有待送达故障的发布者。"""
-
-        self._prune()
-        world = self.world(connection)
-        return sorted({
-            r.player for r in self._records
-            if r.world == world and not r.superseded
-            and any(f.available() for f in r.errors.values())
-        })
+    def _notify(self, connection: UUID, record: Publication) -> None:
+        if record.conversation and record.request and self.on_fault is not None:
+            self.on_fault(connection, record.player)
 
     def owned(self, connection: UUID, player: str) -> list[Publication]:
         self._prune()
@@ -387,37 +361,34 @@ class ScriptRegistry:
         return [f for r in self.owned(connection, player) if not r.superseded
                 for f in r.errors.values() if not f.delivered]
 
-    def _records_for(self, connection: UUID, player: str, conversation: str) -> list[Publication]:
+    def records_for(self, connection: UUID, player: str, conversation: str) -> list[Publication]:
         self._prune()
         return [r for r in self._records
                 if r.world == self.world(connection) and r.player == player
                 and not r.superseded
-                and (not conversation or not r.conversation or r.conversation == conversation)]
+                and conversation and r.conversation == conversation]
 
     def pending_for(self, connection: UUID, player: str, conversation: str) -> list[Fault]:
-        return [f for r in self._records_for(connection, player, conversation) for f in r.errors.values()]
+        return [f for r in self.records_for(connection, player, conversation) for f in r.errors.values()]
 
     def claimable(
-        self, connection: UUID, player: str, conversation: str, execution: str = ''
+        self, connection: UUID, player: str, conversation: str, origin_request: str = ''
     ) -> list[Fault]:
         """本会话仍可被消费的故障，按到达顺序（发布顺序 + ``seq``）排列。
 
-        ``execution`` 只取某个原发布请求的故障：主动诊断合并同一批错误。
+        ``origin_request`` 只取某个原发布请求的故障：主动诊断合并同一批错误。
         """
 
-        return [f for r in self._records_for(connection, player, conversation)
-                if not execution or r.execution == execution
+        return [f for r in self.records_for(connection, player, conversation)
+                if not origin_request or r.request == origin_request
                 for f in r.errors.values() if f.available()]
+
+    def diagnosis_due(self, connection: UUID, player: str, conversation: str) -> bool:
+        return any(not r.diagnosis_used and any(f.available() for f in r.errors.values())
+                   for r in self.records_for(connection, player, conversation))
 
     def has_pending(self, connection: UUID, player: str, conversation: str) -> bool:
         return bool(self.claimable(connection, player, conversation))
-
-    def claim(self, connection: UUID, player: str, conversation: str, request: str) -> list[Fault]:
-        claimed: list[Fault] = []
-        for fault in self.claimable(connection, player, conversation):
-            if fault.claim(request):
-                claimed.append(fault)
-        return claimed
 
     def release(self, faults: list[Fault], request: str, reason: str) -> None:
         for fault in faults:
@@ -434,11 +405,14 @@ class ScriptRegistry:
     def take_diagnosis(self, connection: UUID, player: str, conversation: str) -> Publication | None:
         """占用一次主动诊断额度；每个原发布请求最多一次。"""
 
-        for record in self._records_for(connection, player, conversation):
+        for record in self.records_for(connection, player, conversation):
             if record.diagnosis_used:
                 continue
             if any(f.available() for f in record.errors.values()):
-                record.diagnosis_used = True
+                for sibling in self._records:
+                    if ((sibling.world, sibling.player, sibling.conversation, sibling.request)
+                            == (record.world, record.player, record.conversation, record.request)):
+                        sibling.diagnosis_used = True
                 return record
         return None
 
@@ -454,22 +428,34 @@ class ScriptInbox:
     budget: int
     conversation: str = ''
     #: 只处理某个原发布请求的故障；空串表示本会话全部。
-    execution: str = ''
+    origin_request: str = ''
+    allowed: Callable[[], bool] | None = None
     selected: list[Fault] = field(default_factory=list)
     content: str = ""
-    claimed: bool = False
 
-    def select(self) -> str:
+    def more_diagnoses(self) -> bool:
+        return self.registry.diagnosis_due(self.connection, self.player, self.conversation)
+
+    def still_owned(self) -> bool:
+        if self.allowed and not self.allowed():
+            return False
+        current = self.registry.pending_for(self.connection, self.player, self.conversation)
+        return all(any(fault is item for item in current) for fault in self.selected)
+
+    def select(self, *, available: int | None = None) -> str:
         """认领并排版本请求可容纳的故障；放不下时保留待处理并记原因。"""
 
+        if not self.still_owned():
+            self.release("ownership_changed")
+            return ""
         if self.selected:
             # 同一请求的后续模型请求只补新到故障；已认领的不再重复注入。
             return self.content
         self.selected.clear()
         lines: list[str] = []
         for fault in self.registry.claimable(
-                self.connection, self.player, self.conversation, self.execution):
-            line = _fit(fault, lines, self.budget)
+                self.connection, self.player, self.conversation, self.origin_request):
+            line = _fit(fault, lines, self.budget if available is None else min(self.budget, available))
             if line is None:
                 fault.report(self.request, 'skipped', reason='budget')
                 continue
@@ -478,11 +464,7 @@ class ScriptInbox:
             self.selected.append(fault)
             lines.append(line)
         self.content = '\n'.join(lines)
-        self.claimed = bool(self.selected)
         return self.content
-
-    def has_content(self) -> bool:
-        return bool(self.content)
 
     def delivered(self, content: str) -> None:
         if not self.selected or content != self.content:

@@ -1319,6 +1319,7 @@ async def test_workspace_deployment_uses_world_kind_payload_and_reports_persiste
                 "runtime": {
                     "target": "world", "deployment_id": params["deployment_id"],
                     "version": 3, "instance_id": "i-workspace", "state": "registered",
+                    "execution_id": params["execution_id"],
                     "listeners": 1, "active_tasks": 2, "completed": 0,
                     "last_success_tick": None,
                 },
@@ -1454,7 +1455,7 @@ async def test_deployment_list_projects_workspace_fields_without_code(tmp_path: 
     assert row["listeners"] == 2 and row["active_tasks"] == 1
     assert row["last_success_tick"] == 77
     assert row["runtime"] == {
-        "target": "world", "instance_id": "i1", "state": "running",
+        "target": "world", "state": "running",
         "listeners": 2, "active_tasks": 1, "completed": 4,
         "last_success_tick": 77, "task_failures": 0,
         "event_failures": 0, "errors_truncated": False,
@@ -1471,6 +1472,7 @@ async def test_restored_workspace_instance_fault_correlates_to_original_version(
     gateway = _gateway(bridge, tmp_path)
     connection_id = uuid4()
     gateway.scripts.bind(connection_id, "world-1")
+    await gateway.script_inbox(connection_id, "world-1", "Admin", "origin", 512, conversation_id="c1")
     executions: list[str] = []
 
     async def deploy(method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -1481,7 +1483,7 @@ async def test_restored_workspace_instance_fault_correlates_to_original_version(
                 "kind": "workspace",
                 "deployment_id": "project",
                 "version": 1,
-                "status": "ready",
+                "status": "ready", "persistent": True, "restore_on_reload": True,
                 "runtime": {
                     "target": "world", "deployment_id": "project", "version": 1,
                     "execution_id": params["execution_id"], "instance_id": "i1",
@@ -1492,7 +1494,7 @@ async def test_restored_workspace_instance_fault_correlates_to_original_version(
 
     bridge.handler = deploy
     put = await gateway.put_workspace_deployment(
-        connection_id, "Admin", deployment_id="project", code="ctx.log('workspace');"
+        connection_id, "Admin", deployment_id="project", code="ctx.log('workspace');", request_id="origin"
     )
     assert put.status is DynamicCodeStatus.EXECUTED
     assert len(executions) == 1
@@ -1524,12 +1526,243 @@ async def test_restored_workspace_instance_fault_correlates_to_original_version(
         }
 
     bridge.handler = recover
-    inbox = await gateway.script_inbox(connection_id, "world-1", "Admin", "req-1", 512)
+    inbox = await gateway.script_inbox(connection_id, "world-1", "Admin", "req-1", 512, conversation_id="c1")
     assert inbox is not None
-    pending = gateway.scripts.pending_for(connection_id, "Admin", "")
+    pending = gateway.scripts.pending_for(connection_id, "Admin", "c1")
     assert len(pending) == 1
     assert pending[0].payload["instance_id"] == "i2"
     assert pending[0].payload["version"] == 1
     assert pending[0].payload["message"] == "restored boom"
     assert pending[0].payload["deployment_id"] == "project"
     assert pending[0].payload["execution_id"] == execution_id
+
+
+@pytest.mark.parametrize("mode", ["original", "foreign", "changed"])
+async def test_scoped_lists_keep_public_status_and_drop_foreign_faults(tmp_path, mode):
+    original = mode == "original"
+    access = True
+    from services.agent.tools.deps import AgentDeps
+    from services.agent.tools.dynamic_js import list_js_deployments, list_js_subscriptions
+    from services.agent.contracts import DynamicCodeBinding
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    gateway.set_fault_listener(lambda *args: None, access=lambda *args: access)
+    binding = DynamicCodeBinding()
+    binding.bind(gateway)
+    cid = uuid4()
+    gateway.scripts.bind(cid, "WorldA")
+    faults = []
+    for target, key in [("world","project"),("schedule","pong")]:
+        entry = gateway.scripts.begin(cid,"Admin","req",target,key,"execute"+key,conversation="A")
+        runtime = {"target":target,"deployment_id":key,"execution_id":"execute"+key,"instance_id":"i"+key,
+                   "version":1,"state":"registered"}
+        assert gateway.scripts.confirm(entry,runtime)
+        event = {**runtime,"seq":1,"occurrences":1,"tick":1,"phase":"interval","faulted_task_stopped":True,
+                 "error":{"name":"TypeError","message":"Private diagnostic:"+key}}
+        assert gateway.receive_runtime_error(cid,event)
+        faults.append(runtime)
+    async def handler(method, args):
+        nonlocal access
+        if args.get("execution_id"):
+            if mode == "changed":
+                access = False  # auth/active session changed while bridge read was pending
+            return {"result":{"ok":True,"instances":[]}}
+        if method == "eval_deployment_list":
+            return {"result":{"ok":True, "deployments":[{"deployment_id":"project","status":"ready","version":1,
+                "error":"PRIVATE_TEST_TOKEN","runtime":{"target":"world","instance_id":"iproject","state":"registered"}},
+                {"deployment_id":"project","version":2,"runtime":{"target":"world","instance_id":"ireplacement","state":"running"}}]}}
+        return {"result":{"ok":True,"entries":[{"owner":"player:Admin","key":"events","last_error":"Raw private stack"}],
+            "schedules":[{"deployment_id":"pong","owner":"player:Admin","request_id":"executepong","turn_id":"req",
+                          "instance_id":"ipong","status":"running","error":"Raw private stack"}], "instances":faults}}
+    bridge.handler = handler
+    deps = SimpleNamespace(dynamic_js=binding,connection_id=cid,player_name="Admin",conversation_id="B" if mode == "foreign" else "A")
+    ctx = SimpleNamespace(deps=deps)
+    for read, key in [(list_js_deployments,"project"),(list_js_subscriptions,"pong")]:
+        access = True
+        out = await read(ctx)
+        assert out["ok"] and key in str(out)
+        assert "ireplacement" not in str(out)
+        assert ("Private diagnostic:"+key in str(out)) == original
+        assert ("execute"+key in str(out)) == original
+        assert "PRIVATE_TEST_TOKEN" not in str(out)
+        assert "Raw private stack" not in str(out)
+    deps.player_name = "Guest"
+    assert not (await list_js_deployments(ctx))["ok"]
+    assert not (await list_js_subscriptions(ctx))["ok"]
+
+@pytest.mark.asyncio
+async def test_pending_recovery_does_not_silence_other_player(tmp_path):
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    cid = uuid4()
+    gateway.scripts.bind(cid, "A")
+    wake = []
+    gateway.set_fault_listener(lambda c, player: wake.append((c, player)))
+    entered, release = asyncio.Event(), asyncio.Event()
+    async def handler(method, args):
+        assert method == "eval_registry" and args == {"player":"Admin", "execution_id":"p1"}
+        entered.set()
+        await release.wait()
+        return {"result":{"ok":True, "instances":[], "errors":[packets["Admin"]]}}
+    packets = {}
+    for p, i in (("Admin","1"),("Bob","2")):
+        runtime = {"target":"schedule","deployment_id":"court","execution_id":"p"+i,"instance_id":"i"+i}
+        pub = gateway.scripts.begin(cid,p,"turn"+i,"schedule","court","p"+i,conversation=p+"-c")
+        assert gateway.scripts.confirm(pub,runtime,connection=cid)
+        packets[p] = {**runtime,"seq":1,"occurrences":1,"tick":4,"phase":"interval","faulted_task_stopped":True,
+                      "error":{"name":"Error","message":"offline fixture"}}
+    bridge.handler = handler
+    recovery = asyncio.create_task(gateway.reconcile_faults(cid,"A","Admin","Admin-c"))
+    try:
+        await asyncio.wait_for(entered.wait(),5)
+        assert gateway.receive_runtime_error(cid,packets["Bob"])
+        assert wake == [(cid,"Bob")]
+    finally:
+        release.set()
+        await recovery
+    assert wake == [(cid,"Bob"),(cid,"Admin")]
+    assert gateway.receive_runtime_error(cid,packets["Bob"])
+    assert len(wake) == 2 and len(bridge.calls) == 1
+
+@pytest.mark.parametrize("target", ["schedule", "temporary"])
+async def test_explicitly_foreign_runtime_is_not_a_registration(tmp_path, target):
+    bridge = FakeBridge()
+    gw = _gateway(bridge,tmp_path)
+    cid = uuid4()
+    cid_key = "court" if target == "schedule" else ""
+    existing = gw.scripts.begin(cid,"Admin","previous",target,cid_key,"prior",conversation="c")
+    def runtime(execution, instance):
+        return {"target":target, "deployment_id":cid_key, "execution_id":execution, "instance_id":instance, "state":"running"}
+    assert gw.scripts.confirm(existing,runtime("prior","before"))
+    async def handler(method, params):
+        assert method == "eval_execute"
+        return {"result":{"ok":True, "phase":"completed", "runtime":runtime("foreign","mismatch")}}
+    bridge.handler = handler
+    out = await gw.execute(cid,"Admin", mode="function", code="ctx.log('ok');", execution_id="next",
+                           **({"deployment_id":cid_key} if cid_key else {}))
+    assert out.status is DynamicCodeStatus.UNKNOWN and out.execution_phase == "unknown"
+    assert out.side_effects == "possible" and "重放" in out.message and len(bridge.calls) == 1
+    assert existing.instance == "before" and not existing.superseded
+    assert "foreign" not in str(out.data)
+
+
+@pytest.mark.parametrize("restored", [False, True])
+async def test_unseen_world_instance_requires_authoritative_confirmation(tmp_path, restored):
+    bridge = FakeBridge()
+    gw = _gateway(bridge,tmp_path)
+    cid = uuid4()
+    gw.scripts.bind(cid,"test-world")
+    wake = []
+    gw.set_fault_listener(lambda *key: wake.append(key), access=lambda *args: True)
+    record = gw.scripts.begin(cid,"Admin","origin","world","court","e",conversation="c")
+    def runtime(i, state="running"):
+        return {"target":"world","deployment_id":"court","execution_id":"e","instance_id":i,
+                "version":2,"state":state}
+    assert gw.scripts.confirm(record,runtime("C"),connection=cid)
+    packet = {**runtime("B"), "seq":1,"tick":1,"occurrences":1,"phase":"run","faulted_task_stopped":True,
+              "error":{"name":"Error","message":"offline fixture"}}
+    entered, release = asyncio.Event(), asyncio.Event()
+    async def handler(method, params):
+        assert method == "eval_registry" and params == {"player":"Admin","execution_id":"e"}
+        entered.set()
+        await release.wait()
+        return {"result":{"ok":True,"instances":([runtime("C","stopped"),runtime("B")] if restored else [runtime("C")]),
+                          "errors":[packet] if restored else []}}
+    bridge.handler = handler
+    assert gw.receive_runtime_error(cid,packet)
+    await asyncio.wait_for(entered.wait(),5)
+    assert gw.receive_runtime_error(cid,packet)
+    assert not wake and not record.superseded
+    release.set()
+    await asyncio.gather(*gw._instance_checks.values())
+    active, = gw.scripts.records_for(cid,"Admin","c")
+    assert active.instance == ("B" if restored else "C") and len(wake) == int(restored)
+    assert len(bridge.calls) == 1
+    gw.receive_runtime_error(cid,packet)
+    assert not gw._instance_checks and len(wake) == int(restored)
+
+
+@pytest.mark.parametrize("code", ["REGISTRATION_FAILED", "HANDLER_RETURNED_FALSE", "HANDLER_THROW", "HANDLER_REJECTED"])
+def test_public_event_codes_are_still_visible(code):
+    result = dynamic_code.public_deployments({"deployments":[{"kind":"event","error":code,"last_error":"PRIVATE_BODY"}]})
+    assert result["deployments"] == [{"kind":"event","error":code}]
+
+
+async def test_unstarted_instance_check_is_released_on_immediate_disconnect(tmp_path):
+    bridge = FakeBridge()
+    gw = _gateway(bridge,tmp_path)
+    cid = uuid4()
+    gw.scripts.bind(cid,"test-world")
+    gw.set_fault_listener(lambda *args: None, access=lambda *args: True)
+    pub = gw.scripts.begin(cid,"Admin","req","world","court","e",conversation="c")
+    entry = {"target":"world","deployment_id":"court","execution_id":"e","version":1}
+    assert gw.scripts.confirm(pub,{**entry,"instance_id":"A","state":"running"},connection=cid)
+    assert gw.receive_runtime_error(cid,{**entry,"instance_id":"B","seq":1,"phase":"run","tick":1,
+        "occurrences":1,"faulted_task_stopped":True,"error":{"name":"Error","message":"offline fixture"}})
+    task, = gw._instance_checks.values()
+    # Intentionally no yield between scheduling and connection closure.
+    gw.disconnect(cid)
+    assert not gw._instance_checks
+    await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled() and not bridge.calls
+
+
+async def test_unavailable_instance_check_dedupes_only_that_signal(tmp_path):
+    bridge = FakeBridge()
+    gw = _gateway(bridge,tmp_path)
+    cid = uuid4()
+    gw.scripts.bind(cid,"test-world")
+    wake = []
+    gw.set_fault_listener(lambda *args: wake.append(args), access=lambda *args: True)
+    pub = gw.scripts.begin(cid,"Admin","req","world","court","e",conversation="c")
+    entry = {"target":"world","deployment_id":"court","execution_id":"e","version":1}
+    assert gw.scripts.confirm(pub,{**entry,"instance_id":"A","state":"running"},connection=cid)
+    event = {**entry,"instance_id":"B","seq":1,"phase":"run","tick":1,"occurrences":1,
+             "faulted_task_stopped":True,"error":{"name":"Error","message":"offline fixture"}}
+    async def recover(method, params):
+        if len(bridge.calls) == 1:
+            raise TimeoutError
+        return {"result":{"ok":True,"instances":[{**entry,"instance_id":"B","state":"running"}],"errors":[]}}
+    bridge.handler = recover
+    assert gw.receive_runtime_error(cid,event)
+    await asyncio.gather(*gw._instance_checks.values())
+    assert not gw.receive_runtime_error(cid,event)
+    assert not wake and pub.instance == "A"
+    assert gw.receive_runtime_error(cid,{**event,"seq":2})
+    await asyncio.gather(*gw._instance_checks.values())
+    assert len(bridge.calls) == 2 and len(wake) == 1
+    assert gw.scripts.records_for(cid,"Admin","c")[0].instance == "B"
+
+
+async def test_other_publication_waits_for_a_verification_slot(tmp_path):
+    gw = _gateway(bridge := FakeBridge(), tmp_path)
+    gw._instance_slots = asyncio.Semaphore(1)
+    cid = uuid4()
+    gw.scripts.bind(cid,"test-world")
+    wake = []
+    gw.set_fault_listener(lambda *args: wake.append(args), access=lambda *args: True)
+    events = {}
+    for number in (1, 2):
+        key = f"e{number}"
+        pub = gw.scripts.begin(cid,"Admin",f"turn{number}","world",key,key,conversation="c")
+        base = {"target":"world","deployment_id":key,"execution_id":key,"version":1}
+        assert gw.scripts.confirm(pub,{**base,"instance_id":"old"+key,"state":"running"},connection=cid)
+        events[key] = {**base,"instance_id":"new"+key,"seq":1,"phase":"run","tick":1,"occurrences":1,
+                       "faulted_task_stopped":True,"error":{"name":"Error","message":"fixture"}}
+    entered, release = asyncio.Event(), asyncio.Event()
+    async def recover(method,params):
+        event = events[params["execution_id"]]
+        if event is events["e1"]:
+            entered.set()
+            await release.wait()
+        return {"result":{"ok":True,"instances":[{**event,"state":"running"}],"errors":[event]}}
+    bridge.handler = recover
+    assert gw.receive_runtime_error(cid,events["e1"])
+    await asyncio.wait_for(entered.wait(),5)
+    assert gw.receive_runtime_error(cid,events["e2"])
+    assert gw.receive_runtime_error(cid,events["e2"])
+    assert len(bridge.calls) == 1
+    release.set()
+    await asyncio.gather(*gw._instance_checks.values())
+    assert len(wake) == 2 and len(bridge.calls) == 2
+    assert not gw._instance_checks

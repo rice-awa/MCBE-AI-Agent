@@ -121,3 +121,5 @@ usage 只出现在完成帧。
 [`tests/test_gateway_v2.py`](../../../tests/test_gateway_v2.py)、
 [`tests/test_agent_minimal.py`](../../../tests/test_agent_minimal.py)。检查历史、锁、
 provider、上下文和 UI 响应是否都落在正确的玩家桶中。
+
+脚本故障以可信世界、发布玩家、原会话、发布执行 ID 和有效运行实例核对。不同会话即使属于同一管理员也不共享错误正文。显式恢复后复用世界身份查询；模型已消费、私聊已提交是不同的证据，均不能代替实机效果验证。

@@ -58,6 +58,7 @@ from pydantic_ai_harness.system_reminders import SystemReminders
 from config.logging import get_logger
 from config.settings import Settings
 from services.agent.budgets import RunBudget, maintain_lease
+from services.agent.context import estimate_tokens, token_budget
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
 from services.agent.reminders import (
     ScriptFaultPart,
@@ -191,13 +192,16 @@ def _deps_reminder(ctx: RunContext[AgentDeps]) -> str | None:
 class ScriptFeedbackCapability(AbstractCapability[AgentDeps]):
     """只替换本次请求的尾消息；不 enqueue，不触发 redirect，也不写入历史。"""
 
+    def __init__(self, input_budget: int) -> None:
+        self.input_budget = input_budget
+
     async def before_model_request(
         self, ctx: RunContext[AgentDeps], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         inbox = ctx.deps.script_inbox
         messages = request_context.messages
         if (inbox and messages and isinstance(tail := messages[-1], ModelRequest)
-                and (content := inbox.select())):
+                and (content := inbox.select(available=self.input_budget - estimate_tokens(messages)))):
             # 预算由故障自己的预留额决定，不再从普通提醒的剩余量里扣。
             part = script_fault_part(content)
             request_context.messages = [*messages[:-1], replace(tail, parts=[*tail.parts, part])]
@@ -247,7 +251,6 @@ def build_agent(
         toolsets=list(toolsets) if toolsets else None,
         retries=settings.agent.agent_retries,
         capabilities=[
-            ScriptFeedbackCapability(),
             SystemReminders(dynamic_reminders=[_deps_reminder]),
             SteeringCapability(),
             *(capabilities or ()),
@@ -415,6 +418,7 @@ async def run_agent(
     instructions: str = "",
     audit: AuditStepSink | None = None,
     workspace: WorkspaceBackend | None = None,
+    request_limit: int | None = None,
 ) -> RunOutcome:
     """流式运行一次 Agent，返回唯一终态。
 
@@ -480,7 +484,8 @@ async def run_agent(
         )
 
     provider = settings.provider(provider_name or None)
-    budget = RunBudget(settings.agent, provider.context_window, instructions)
+    budget = RunBudget(settings.agent, provider.context_window, instructions,
+                       reserve_tokens=deps.script_inbox.budget if deps.script_inbox else 0)
     request_settings: ModelSettings = {
         "request_timeout": settings.request_timeout_for(provider_name or None),
         **(model_settings or {}),
@@ -493,13 +498,17 @@ async def run_agent(
             deps=deps,
             model=model,
             model_settings=request_settings,
-            capabilities=[budget],
+            capabilities=[budget, ScriptFeedbackCapability(token_budget(
+                context_window=provider.context_window,
+                output_reserve=settings.agent.output_reserve_for(provider.context_window),
+                instructions=instructions,
+            ))],
             # 让 Logfire 的 trace 与宿主 response_id / 会话一一对应，便于审计。
             run_id=response_id or None,
             conversation_id=conversation_id or None,
             metadata=metadata or None,
             usage_limits=UsageLimits(
-                request_limit=settings.agent.request_limit,
+                request_limit=request_limit if request_limit is not None else settings.agent.request_limit,
                 tool_calls_limit=settings.agent.tool_calls_limit,
             ),
             timeout=settings.agent.run_timeout,

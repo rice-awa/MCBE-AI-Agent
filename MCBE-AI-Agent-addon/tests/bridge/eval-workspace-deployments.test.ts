@@ -20,6 +20,7 @@ import {
   WORLD_DEPLOYMENTS_MAX_BYTES,
   WORLD_DEPLOYMENTS_PROPERTY,
 } from "../../scripts/bridge/capabilities/eval/deployments";
+import * as workspace from "../../scripts/bridge/capabilities/eval/workspaceDeployments";
 import { markWorldReady, resetLifecycleForTests } from "../../scripts/bridge/capabilities/eval/lifecycle";
 import { resetProbeForTests } from "../../scripts/bridge/capabilities/eval/probe";
 import { handleEvalRegistry, resetSubscriptionsForTests } from "../../scripts/bridge/capabilities/eval/subscriptions";
@@ -225,9 +226,10 @@ describe("workspace world deployments", () => {
 
     const failed = await deployWorkspaceDeployment({
       deployment_id: "project",
-      code: 'throw new Error("candidate failed");',
+      code: 'world.setDynamicProperty("entry", "ran"); throw new Error("candidate failed");',
     });
-    expect(failed).toMatchObject({ ok: false, reason: "ENTRY_FAILED" });
+    expect(values.get("entry")).toBe("ran");
+    expect(failed).toMatchObject({ ok: false, reason: "ENTRY_FAILED", phase: "running", side_effects: "possible", persisted: false });
     expect(values.get(WORLD_DEPLOYMENTS_PROPERTY)).toBe(stored);
     expect(values.get("v")).toBe("1");
     expect(vi.getTimerCount()).toBe(1);
@@ -251,6 +253,19 @@ describe("workspace world deployments", () => {
     });
   });
 
+  it.each(["business", "timeout"] as const)("reports entered %s without claiming persistence", async (kind) => {
+    values.set("wait", new Promise<void>(() => {}));
+    const write = 'world.setDynamicProperty("started", true); ';
+    const code = write + (kind === "business" ? 'return {ok:false,reason:"fixture"};' : 'await world.getDynamicProperty("wait");');
+    const reply = deployWorkspaceDeployment({ deployment_id: "test", code });
+    await until(() => values.get("started") === true);
+    if (kind === "timeout") await vi.advanceTimersByTimeAsync(3100);
+    expect(await reply).toMatchObject({ ok: false, reason: kind === "timeout" ? "ENTRY_TIMEOUT" : "ENTRY_FAILED",
+      phase: "running", side_effects: "possible", persisted: false });
+    expect(values.get(WORLD_DEPLOYMENTS_PROPERTY)).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("restores a persisted read-back mismatch and reports unknown when rollback cannot be confirmed", async () => {
     await deployWorkspaceDeployment({ deployment_id: "project", code: 'ctx.every("loop", 40, () => {});' });
     const stored = String(values.get(WORLD_DEPLOYMENTS_PROPERTY));
@@ -265,7 +280,8 @@ describe("workspace world deployments", () => {
     };
     const mismatch = await deployWorkspaceDeployment({ deployment_id: "project", code: 'ctx.every("new", 40, () => {});' });
     worldRecord.setDynamicProperty = originalSet;
-    expect(mismatch).toMatchObject({ ok: false, reason: "STORAGE_WRITE_FAILED" });
+    expect(mismatch).toMatchObject({ ok: false, reason: "STORAGE_WRITE_FAILED",
+      previous_verified: true, phase: "completed", side_effects: "possible", persisted: false });
     expect(values.get(WORLD_DEPLOYMENTS_PROPERTY)).toBe(stored);
     expect(vi.getTimerCount()).toBe(1);
 
@@ -276,7 +292,8 @@ describe("workspace world deployments", () => {
     };
     const unknown = await deployWorkspaceDeployment({ deployment_id: "project", code: 'ctx.every("again", 40, () => {});' });
     worldRecord.setDynamicProperty = originalSet;
-    expect(unknown).toMatchObject({ ok: false, reason: "STORAGE_STATE_UNKNOWN" });
+    expect(unknown).toMatchObject({ ok: false, reason: "STORAGE_STATE_UNKNOWN",
+      phase: "completed", side_effects: "possible", persisted: "unknown" });
     expect(values.get(WORLD_DEPLOYMENTS_PROPERTY)).toBe("rollback-also-broken");
     await expect(deployWorkspaceDeployment({ deployment_id: "other", code: LOOP_CODE }))
       .resolves.toMatchObject({ ok: false, reason: "STORAGE_STATE_UNKNOWN" });
@@ -318,7 +335,7 @@ describe("workspace world deployments", () => {
   it("restores the same version once per reload without a host, player or workspace disk", async () => {
     await deployWorkspaceDeployment({
       deployment_id: "project",
-      code: LOOP_CODE,
+      code: 'world.setDynamicProperty("starts",(Number(world.getDynamicProperty("starts")) || 0)+1);' + LOOP_CODE,
     });
     // Keep only the world dynamic property: drop runtime instances and host client.
     resetSubscriptionsForTests();
@@ -326,8 +343,10 @@ describe("workspace world deployments", () => {
     expect(vi.getTimerCount()).toBe(0);
     expect(handleEvalRegistry().size).toBe(0);
 
+    expect(values.get("starts")).toBe(1);
+    await Promise.all([restoreWorldDeployments(), restoreWorldDeployments()]);
     await restoreWorldDeployments();
-    await restoreWorldDeployments();
+    expect(values.get("starts")).toBe(2);
     expect(vi.getTimerCount()).toBe(1);
     const listed = await listWorldDeployments();
     expect(listed).toMatchObject({
@@ -339,8 +358,37 @@ describe("workspace world deployments", () => {
     expect(values.get("ticks")).toBe("2");
   });
 
+  it.each(["disabled", "failed", "removed", "replaced"] as const)(
+    "skips stale %s records before entering top-level code", async (state) => {
+      let resume!: () => void;
+      values.set("barrier", new Promise<void>((resolve) => { resume = resolve; }));
+      const record = (id: string, code: string) => ({
+        deployment_id: id, kind: "workspace", schema: 1, version: 1,
+        enabled: true, status: "ready", updated_at: 1, code, execution_id: id,
+      });
+      const first = record("first", 'world.setDynamicProperty("entered", true); await world.getDynamicProperty("barrier");');
+      const second = record("second", 'world.setDynamicProperty("stale", true);' + LOOP_CODE);
+      values.set(WORLD_DEPLOYMENTS_PROPERTY, JSON.stringify({schema: 2, deployments: [first, second]}));
+      const restore = restoreWorldDeployments();
+      await until(() => values.get("entered") === true);
+      const rows = state === "removed" ? [first] : [first, {...second,
+        enabled: state !== "disabled", status: state === "replaced" ? "ready" : state,
+        execution_id: state === "replaced" ? "new-publish" : second.execution_id,
+      }];
+      values.set(WORLD_DEPLOYMENTS_PROPERTY, JSON.stringify({schema: 2, deployments: rows}));
+      resume();
+      await restore;
+      expect(values.get("stale")).toBeUndefined();
+      expect(__listenerCount("world.afterEvents.itemUse")).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  );
+
   it("does not revive disabled or deleted deployments after reload", async () => {
-    await deployWorkspaceDeployment({ deployment_id: "project", code: LOOP_CODE });
+    const code = 'world.setDynamicProperty("init", true);' + LOOP_CODE;
+    await deployWorkspaceDeployment({ deployment_id: "project", code });
+    expect(values.get("init")).toBe(true);
+    values.delete("init");
     await setWorldDeploymentEnabled("project", false);
     expect(vi.getTimerCount()).toBe(0);
     resetSubscriptionsForTests();
@@ -349,6 +397,7 @@ describe("workspace world deployments", () => {
     expect(await listWorldDeployments()).toMatchObject({
       deployments: [{ deployment_id: "project", enabled: false, status: "disabled", runtime_status: "disabled" }],
     });
+    expect(values.get("init")).toBeUndefined();
 
     await deployWorkspaceDeployment({ deployment_id: "removed", code: LOOP_CODE });
     expect(vi.getTimerCount()).toBe(1);
@@ -391,6 +440,73 @@ describe("workspace world deployments", () => {
     await restore;
     expect(vi.getTimerCount()).toBe(0);
     expect(values.get("revived")).toBeUndefined();
+  });
+
+  it.each(["finish", "disable", "delete"] as const)("coalesces explicit enables without blocking %s", async (action) => {
+    let release!: () => void;
+    values.set("gate", new Promise<void>((resolve) => { release = resolve; }));
+    const code = 'world.setDynamicProperty("starts", (Number(world.getDynamicProperty("starts")) || 0)+1);'
+      + 'await world.getDynamicProperty("gate");' + LOOP_CODE;
+    values.set(WORLD_DEPLOYMENTS_PROPERTY, JSON.stringify({schema:2, deployments:[{
+      kind:"workspace", schema:1, deployment_id:"court", execution_id:"e1", version:1,
+      enabled:false, status:"disabled", updated_at:1, code,
+    }]}));
+    const first = setWorldDeploymentEnabled("court", true);
+    const duplicate = setWorldDeploymentEnabled("court", true);
+    await until(() => values.has("starts"));
+    await settle();
+    if (action === "disable") expect(await setWorldDeploymentEnabled("court", false)).toMatchObject({ok:true});
+    if (action === "delete") expect(await removeWorldDeployment("court")).toMatchObject({ok:true});
+    release();
+    const replies = await Promise.all([first, duplicate]);
+    expect(values.get("starts")).toBe(1);
+    expect(replies.map(r => r.ok)).toEqual([action === "finish", action === "finish"]);
+    expect(vi.getTimerCount()).toBe(action === "finish" ? 1 : 0);
+  });
+
+  it("invalidates an enable that finished entry before disable committed", async () => {
+    let release!: () => void;
+    let finished = false;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const run = workspace.startWorkspaceCandidate;
+    vi.spyOn(workspace, "startWorkspaceCandidate").mockImplementationOnce(async (...args) => {
+      const candidate = await run(...args);
+      finished = true; // no longer in pending candidates, not inside the storage commit
+      await gate;
+      return candidate;
+    });
+    values.set(WORLD_DEPLOYMENTS_PROPERTY, JSON.stringify({schema:2, deployments:[{
+      kind:"workspace", schema:1, deployment_id:"court", execution_id:"e1", version:1,
+      enabled:false, status:"disabled", updated_at:1, code:LOOP_CODE,
+    }]}));
+    const enable = setWorldDeploymentEnabled("court", true);
+    await until(() => finished);
+    expect(await setWorldDeploymentEnabled("court", false)).toMatchObject({ok:true, enabled:false});
+    release();
+    expect(await enable).toMatchObject({ok:false, reason:"REQUEST_CLOSED"});
+    expect(await listWorldDeployments()).toMatchObject({deployments:[{enabled:false,status:"disabled"}]});
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("releases only the replaced candidate while its entry is suspended", async () => {
+    let release!: () => void;
+    values.set("gate", new Promise<void>((resolve) => { release = resolve; }));
+    await deployWorkspaceDeployment({ deployment_id: "court", code: LOOP_CODE, execution_id: "old" });
+    const stored = JSON.parse(String(values.get(WORLD_DEPLOYMENTS_PROPERTY)));
+    stored.deployments[0].code = 'world.setDynamicProperty("waiting", true); await world.getDynamicProperty("gate");' + LOOP_CODE;
+    values.set(WORLD_DEPLOYMENTS_PROPERTY, JSON.stringify(stored));
+    resetSubscriptionsForTests();
+    const restore = restoreWorldDeployments();
+    await until(() => values.get("waiting") === true);
+    const replacement = await deployWorkspaceDeployment({deployment_id: "court", execution_id: "new",
+      code: 'ctx.every("new",40,()=>{world.setDynamicProperty("onlynew", true)});'});
+    expect(replacement).toMatchObject({ok:true,version:2});
+    release();
+    await restore;
+    vi.advanceTimersByTime(40);
+    expect(values.get("onlynew")).toBe(true);
+    expect(values.get("ticks")).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(1);
   });
 
   it("does not activate a restored candidate deleted while its entry is pending", async () => {
