@@ -76,23 +76,28 @@ def make_tellraw_sender(
     *,
     target: str,
     log_raw: bool = False,
+    require_submission: bool = False,
 ) -> TellrawSender:
     """Build an async ``(text, color)`` tellraw sender for one player."""
 
     async def send(text: str, color: str = "") -> None:
-        if state is None:
-            return
-        delivery = build_outbound_delivery(state, flow, log_raw=log_raw)
+        delivery = build_outbound_delivery(state, flow, log_raw=log_raw) if state is not None else None
         if delivery is None:
+            if require_submission:
+                raise RuntimeError("private delivery unavailable")
             return
         try:
-            await delivery.send_tellraw(
+            count = await delivery.send_tellraw(
                 text,
                 color=color,
                 source="agent",
                 target=target,
             )
-        except Exception as exc:  # noqa: BLE001 - delivery is best effort
+            if require_submission and not count:
+                raise RuntimeError("no private payload submitted")
+        except Exception as exc:  # noqa: BLE001 - ordinary chat is best effort
+            if require_submission:
+                raise
             logger.warning(
                 "agent_tellraw_failed",
                 connection_id=str(state.id),

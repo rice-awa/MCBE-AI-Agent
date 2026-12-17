@@ -40,7 +40,7 @@ export type WorkspaceInstance = {
 
 export type WorkspaceStartResult =
   | { ok: true; instance: WorkspaceInstance }
-  | { ok: false; reason: string; message: string };
+  | { ok: false; entered: boolean; reason: string; message: string };
 
 /** Upper bound for top-level workspace setup before it is treated as failed. */
 export const WORKSPACE_ENTRY_TIMEOUT_MS = 3000;
@@ -95,11 +95,11 @@ export async function startWorkspaceCandidate(
 ): Promise<WorkspaceStartResult> {
   const code = record.code;
   if (utf8ByteLength(code) > MAX_CODE_BYTES) {
-    return { ok: false, reason: "CODE_TOO_LARGE", message: `code exceeds ${MAX_CODE_BYTES} bytes` };
+    return { ok: false, entered: false, reason: "CODE_TOO_LARGE", message: `code exceeds ${MAX_CODE_BYTES} bytes` };
   }
   const guard = checkCode(code);
   if (!guard.ok) {
-    return { ok: false, reason: "GUARD_REJECTED", message: guard.message };
+    return { ok: false, entered: false, reason: "GUARD_REJECTED", message: guard.message };
   }
 
   const system = systemOf(mc);
@@ -136,7 +136,7 @@ export async function startWorkspaceCandidate(
     runner = compileRunner(handlerModule, code, "function");
   } catch (error) {
     cancelTimerOwner(timerOwner, system);
-    return { ok: false, reason: "SYNTAX_ERROR", message: errorText(error) };
+    return { ok: false, entered: false, reason: "SYNTAX_ERROR", message: errorText(error) };
   }
 
   const startedAt = Date.now();
@@ -202,18 +202,18 @@ export async function startWorkspaceCandidate(
     if (expired || Date.now() - startedAt >= timeoutMs) {
       if (!expired) health.failure({ phase: "timeout" }, new Error("workspace entry timeout"), system.currentTick);
       cancelTimerOwner(timerOwner, system);
-      return { ok: false, reason: "ENTRY_TIMEOUT", message: "workspace entry timeout" };
+      return { ok: false, entered: true, reason: "ENTRY_TIMEOUT", message: "workspace entry timeout" };
     }
     if (timerOwner.cancelled || !isCurrentGeneration(generation)) {
       cancelTimerOwner(timerOwner, system);
-      return { ok: false, reason: "REQUEST_CLOSED", message: "workspace entry closed" };
+      return { ok: false, entered: true, reason: "REQUEST_CLOSED", message: "workspace entry closed" };
     }
     if (typeof value === "object" && value !== null && (value as { ok?: unknown }).ok === false) {
       const detail = (value as { reason?: unknown }).reason;
       const failure = new Error(typeof detail === "string" ? detail : "workspace entry returned ok:false");
       health.failure({ phase: "run" }, failure, system.currentTick);
       cancelTimerOwner(timerOwner, system);
-      return { ok: false, reason: "ENTRY_FAILED", message: errorText(failure) };
+      return { ok: false, entered: true, reason: "ENTRY_FAILED", message: errorText(failure) };
     }
     return {
       ok: true,
@@ -232,15 +232,15 @@ export async function startWorkspaceCandidate(
     if (timedOut) {
       if (!expired) health.failure({ phase: "timeout" }, new Error("workspace entry timeout"), system.currentTick);
       cancelTimerOwner(timerOwner, system);
-      return { ok: false, reason: "ENTRY_TIMEOUT", message: "workspace entry timeout" };
+      return { ok: false, entered: true, reason: "ENTRY_TIMEOUT", message: "workspace entry timeout" };
     }
     if (timerOwner.cancelled || !isCurrentGeneration(generation)) {
       cancelTimerOwner(timerOwner, system);
-      return { ok: false, reason: "REQUEST_CLOSED", message: "workspace entry closed" };
+      return { ok: false, entered: true, reason: "REQUEST_CLOSED", message: "workspace entry closed" };
     }
     health.failure({ phase: "run" }, error, system.currentTick);
     cancelTimerOwner(timerOwner, system);
-    return { ok: false, reason: "ENTRY_FAILED", message: errorText(error) };
+    return { ok: false, entered: true, reason: "ENTRY_FAILED", message: errorText(error) };
   }
 }
 

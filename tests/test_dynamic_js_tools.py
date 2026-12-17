@@ -97,11 +97,11 @@ class FakeDynamicCode:
         self.calls.append(("put", {"deployment_id": deployment_id, "code": code, "kind": kind}))
         return self.outcome
 
-    async def put_workspace_deployment(self, connection_id: UUID, player_name: str, *, deployment_id: str, code: str, request_id: str = "") -> DynamicCodeOutcome:
+    async def put_workspace_deployment(self, connection_id: UUID, player_name: str, *, deployment_id: str, code: str, request_id: str = "", execution_id: str = "") -> DynamicCodeOutcome:
         self.calls.append(("put_workspace", {"deployment_id": deployment_id, "code": code}))
         return self.outcome
 
-    async def list_deployments(self, connection_id: UUID, player_name: str) -> DynamicCodeOutcome:
+    async def list_deployments(self, connection_id: UUID, player_name: str, *, conversation_id: str = "") -> DynamicCodeOutcome:
         return self.outcome
 
     async def disable_deployment(
@@ -134,7 +134,7 @@ class FakeDynamicCode:
         return self.outcome
 
     async def list_subscriptions(
-        self, connection_id: UUID, player_name: str
+        self, connection_id: UUID, player_name: str, *, conversation_id: str = ""
     ) -> DynamicCodeOutcome:
         self.calls.append(
             (

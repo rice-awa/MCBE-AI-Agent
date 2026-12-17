@@ -137,6 +137,8 @@ class HostBusiness:
     ) -> EventSink:
         """私聊交付（不含广播包装）：故障诊断只发给发布者本人。"""
 
+        if not player_name.strip() or player_name.strip().startswith("@"):
+            raise ValueError("private player target required")
         state = (
             self._manager.get_connection(connection_id)
             if self._manager is not None
@@ -148,7 +150,7 @@ class HostBusiness:
             player_name=player_name,
             conversation_id=conversation_id,
             tellraw=make_tellraw_sender(
-                state, self._flow, target=player_name or "@a", log_raw=self._log_raw
+                state, self._flow, target=player_name, log_raw=False, require_submission=True
             ),
             agent_color=self._settings.minecraft.agent_color,
             error_color=self._settings.minecraft.error_color,

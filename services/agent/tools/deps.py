@@ -40,6 +40,7 @@ class AgentDeps:
     world: WorldGateway
     wiki: WikiGateway
     request_id: str = ""
+    conversation_id: str = ""
     # Fail closed: an unbound binding reports UNAVAILABLE instead of executing.
     dynamic_js: DynamicCodeGateway = field(default_factory=DynamicCodeBinding)
     # Fail closed: a run path that forgets to inject settings still gets the

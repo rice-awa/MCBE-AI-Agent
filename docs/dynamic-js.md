@@ -77,7 +77,7 @@
 | 跨轮游戏调度 | `execute_js` 指定 `deployment_id`，用 `list_js_subscriptions` 查看 `schedules` | 回复后继续运行，不随世界重新加载而恢复。用 `disable_js_deployment` 指定 `target="schedule"` 停止自己的调度 |
 | 本轮临时监听 | `subscribe_js`、`list_js_subscriptions`、`unsubscribe_js` | 本轮结束自动清理。要在回复后触发，即使只针对自己，也用世界规则 |
 | 世界规则 | `put_js_deployment`、`list_js_deployments`、`disable_js_deployment`、`delete_js_deployment` | 用稳定 ID 保存事件代码，在世界加载时尝试恢复；停用保留记录，删除移除记录 |
-| 工作区持久工程 | `run_workspace(lifecycle="persistent", deployment_id="…")`、`list_js_deployments`、`disable_js_deployment`、`delete_js_deployment` | 显式保存通过预检的完整工作区编译产物；世界加载就绪后无需 Host、工作区磁盘或玩家即可恢复顶层周期任务与事件监听。默认省略生命周期仍只是临时执行或跨轮 schedule，不会写入世界 |
+| 工作区持久工程 | `run_workspace(lifecycle="persistent", deployment_id="…")`、`list_js_deployments`、`disable_js_deployment`、`delete_js_deployment` | 显式保存通过预检的完整工作区编译产物；世界加载就绪后无需 Host、工作区磁盘或玩家即可恢复顶层周期任务与事件监听。默认省略生命周期仍只是临时执行或跨轮 schedule，不保存部署记录，但脚本仍可能改动世界 |
 
 世界部署列表用 `kind` 区分 `event`（事件部署）与 `workspace`（工作区工程），记录版本、运行实例、监听数、活动任务和最近成功刻。替换或重载后计数重新开始，缺失不代表零。回调即使只过滤掉其他玩家也可能计为成功。
 重新进入世界后检查状态并重新测试。保存规则不等于保存分数，跨重启续玩需要另行设计进度存储。工作区持久工程离线运行时没有依赖 Host 的命令通道（`ctx.cmd` 返回不可用），也不会自动修复脚本错误。
@@ -90,8 +90,8 @@
 
 - 宿主检查开关、管理员和代码规则，经 MCBEWS/2 发送到 Addon。一次执行可以读取当前玩家和维度；订阅使用事件对象 `__ev`，接受 `world.beforeEvents.*`、`world.afterEvents.*` 或 `system.afterEvents.*`（不支持 `system.beforeEvents.*`）。`beforeEvents` 可同步设置 `__ev.cancel = true` 取消事件，改世界需经 `system.run` 延后到可写阶段。个人订阅按触发玩家过滤，世界部署需要自行限定影响范围。
 - 默认单段代码上限 16 KiB，订阅上限 32，宿主等待 3 秒。世界部署记录保存在同一个世界动态属性中（带版本的事件/工作区联合记录，旧事件记录原样可读），共用 24 KiB 预算；损坏、未知版本或超限时不会覆盖原记录，替换先完成写后读回校验再释放旧实例。详见[配置参考](configuration.md)和[部署实现](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts)。
-- `run_workspace` 回执分开返回 `persistent`（本次保存已确认）、`restore_on_reload`（是否安排恢复）、版本、运行实例、监听数、活动任务和最近成功刻。未知状态返回 `"unknown"`，先用 `list_js_deployments` 核对原 ID 与版本，不要盲目重放。恢复出的实例发生异常时沿用原发布账本、版本与执行关联进入故障诊断。
+- `run_workspace` 回执分开返回 `persistent`（本次保存已确认）、`restore_on_reload`（是否安排恢复）、版本、运行实例、监听数、活动任务和最近成功刻。未知状态返回 `"unknown"`，先用 `list_js_deployments` 核对原部署 ID、版本与发布执行 ID，不要盲目重放。恢复出的实例发生异常时沿用原发布账本、版本与执行关联进入故障诊断。
 - 工具不可用时，用 `python cli.py info` 检查工具列表，再核对功能开关、版本、Beta API 和玩家名。自定义工具白名单须包含所需工具，但不能替代功能开关。
 - 超时可能发生在写入之后，先检查世界和 `data/dynamic_js_audit.jsonl`，再决定是否重试。
-- **脚本报错会主动找你。** 同轮后续请求仍会先拿到故障；如果异常发生在最后一次模型请求之后、或回复已经结束时，服务会为发布者补一次诊断（不要求你再发消息），说明位置、已停止的任务和排查方向。诊断不调用工具，不修改世界，也不写入对话历史；关闭 `agent.dynamic_js.fault_feedback.enabled` 可只保留同轮注入。故障只回原对话和发布者本人：重连、切到其他对话或撤权后都不会自动联系。
+- **脚本报错会主动找你。** 同轮后续请求仍会先拿到故障；如果异常发生在最后一次模型请求之后、或回复已经结束时，服务会为发布者补一次诊断（不要求你再发消息），说明位置、已停止的任务和排查方向。诊断不调用工具，不修改世界，也不写入对话历史；关闭 `agent.dynamic_js.fault_feedback.enabled` 可只保留同轮注入。故障只回原对话和发布者本人：新连接不会自动选旧对话。同一 Host 进程内，显式恢复原对话后，会先核实世界身份再补查；切换对话或撤权后不投递。模型消费和私聊提交分别记录，提交并不表示客户端已读。
 - [动态脚本编写约束](../skills/dynamic-js/SKILL.md) · [技术设计与早期验证记录](dev/mcbe-dynamic-js-eval.md)

@@ -147,7 +147,7 @@ class HostGatewayServer:
         self._business.register()
         # 故障账本只在确认新故障后发一个轻量信号；是否真正诊断由
         # ``AgentApplication`` 按玩家队列、会话与权限复核决定。
-        self._dynamic_code.set_fault_listener(self._notify_script_faults)
+        self._dynamic_code.set_fault_listener(self._notify_script_faults, access=self._business.script_fault_access)
         bind = getattr(agent_app, "bind_fault_support", None)
         if bind is not None:
             bind(

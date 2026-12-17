@@ -156,7 +156,7 @@ async def list_js_subscriptions(
     """
 
     outcome = await ctx.deps.dynamic_js.list_subscriptions(
-        ctx.deps.connection_id, ctx.deps.player_name
+        ctx.deps.connection_id, ctx.deps.player_name, conversation_id=ctx.deps.conversation_id
     )
     return _result(outcome)
 
@@ -215,7 +215,7 @@ async def list_js_deployments(ctx: RunContext[AgentDeps]) -> dict[str, object]:
 
     return _result(
         await ctx.deps.dynamic_js.list_deployments(
-            ctx.deps.connection_id, ctx.deps.player_name
+            ctx.deps.connection_id, ctx.deps.player_name, conversation_id=ctx.deps.conversation_id
         )
     )
 

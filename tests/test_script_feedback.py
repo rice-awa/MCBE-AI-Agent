@@ -162,8 +162,8 @@ class _GatewayStub:
         return ScriptInbox(self.scripts, connection_id, player_name, request_id, budget,
                            conversation=conversation_id)
 
-    async def faults_pending(self, connection_id, world_id, player_name, conversation_id):
-        return self.scripts.has_pending(connection_id, player_name, conversation_id)
+    def fault_diagnosis_due(self, connection_id, player_name, conversation_id):
+        return self.scripts.diagnosis_due(connection_id, player_name, conversation_id)
 
     async def start_fault_diagnosis(self, connection_id, world_id, player_name,
                                     conversation_id, request_id, budget):
@@ -172,7 +172,7 @@ class _GatewayStub:
             return None
         self.diagnoses += 1
         return ScriptInbox(self.scripts, connection_id, player_name, request_id, budget,
-                           conversation=conversation_id, execution=record.execution)
+                           conversation=conversation_id, origin_request=record.request)
 
     async def cleanup(self, player_name, request_id):
         return DynamicCodeOutcome(status=DynamicCodeStatus.EXECUTED)
@@ -499,15 +499,17 @@ def _world_fault(instance: str, **extra: Any) -> dict[str, Any]:
 def test_world_restored_instance_fault_adopts_new_instance_same_version() -> None:
     registry = ScriptRegistry()
     connection = uuid4()
-    entry = registry.begin(connection, "Alex", "turn", "world", "project", "e1", workspace=True)
+    entry = registry.begin(connection, "Alex", "turn", "world", "project", "e1", workspace=True, conversation="c-1")
     assert registry.confirm(entry, {
         "target": "world", "deployment_id": "project", "execution_id": "e1",
         "instance_id": "i1", "version": 1, "state": "registered",
     })
     assert registry.receive(connection, _world_fault("i1"))
-    # A restored instance reports before any registry reconcile: adopt in place.
+    # A packet alone cannot take over the current instance; a targeted live row can.
+    assert not registry.receive(connection, _world_fault("i2", seq=2))
+    assert registry.confirm(entry, _world_fault("i2", state="registered"), connection=connection)
     assert registry.receive(connection, _world_fault("i2", seq=2))
-    claimable = registry.claimable(connection, "Alex", "")
+    claimable = registry.claimable(connection, "Alex", "c-1")
     assert [item.payload["instance_id"] for item in claimable] == ["i2"]
     assert claimable[0].payload["version"] == 1
     assert claimable[0].payload["deployment_id"] == "project"
@@ -527,13 +529,15 @@ def test_world_restored_instance_fault_adopts_new_instance_same_version() -> Non
 def test_world_faults_from_wrong_version_or_schedule_instance_are_rejected() -> None:
     registry = ScriptRegistry()
     connection = uuid4()
-    entry = registry.begin(connection, "Alex", "turn", "world", "project", "e1", workspace=True)
+    entry = registry.begin(connection, "Alex", "turn", "world", "project", "e1", workspace=True, conversation="c-1")
     assert registry.confirm(entry, {
         "target": "world", "deployment_id": "project", "execution_id": "e1",
         "instance_id": "i1", "version": 2, "state": "registered",
     })
     assert not registry.receive(connection, _world_fault("i2", version=1))
     assert not registry.receive(connection, _world_fault("i2", version=3))
+    assert not registry.receive(connection, _world_fault("i2", version=2))
+    assert registry.confirm(entry, _world_fault("i2", version=2, state="registered"), connection=connection)
     assert registry.receive(connection, _world_fault("i2", version=2))
 
     schedule = registry.begin(connection, "Alex", "turn", "schedule", "ball", "e2")
@@ -545,3 +549,323 @@ def test_world_faults_from_wrong_version_or_schedule_instance_are_rejected() -> 
         target="schedule", deployment_id="ball", execution="e2", instance="s2", seq=1,
     )
     assert not registry.receive(connection, schedule_fault)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("before_receipt", "send_mode"), [(True,"ok"), (False,"ok"),
+    (False,"failed"), (False,"zero"), (False,"disconnected"), (False,"revoked")])
+async def test_business_fault_wakes_only_publisher_after_last_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before_receipt: bool, send_mode: str,
+) -> None:
+    """真实 Host 回调 + 真实最终模型请求 + 私聊交付，只替换 SDK 的发送边界。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from mcbe_ws_sdk import CapabilityContext
+    from services.agent.contracts import DynamicCodeBinding
+    from services.gateway.server import HostGatewayServer
+
+    connection = uuid4()
+    world = str(uuid4())
+    settings = _admin_settings(tmp_path)
+    model_entered, resume = asyncio.Event(), asyncio.Event()
+    seen: list[str] = []
+    async def stream(messages, info):
+        seen.append(str(messages))
+        if len(seen) == 1:
+            model_entered.set()
+            await resume.wait()
+            yield "原回答"
+        else:
+            assert not info.function_tools
+            if send_mode == "revoked":
+                settings.auth.admins.clear()
+            yield "球已停"
+    binding, snapshot = DynamicCodeBinding(), SnapshotBinding()
+    app = AgentApplication(settings, snapshot, dynamic_code=binding,
+                           model_factory=lambda config: FunctionModel(stream_function=stream))
+    server = HostGatewayServer(settings, None, app, snapshot, WorldBinding(), binding)
+    server.sessions.create(connection)
+    server.sessions.player(connection, "Alex").authenticated = True
+    app._world_ids[connection] = world
+    audit = []
+    monkeypatch.setattr("services.agent.application.record_step_event", lambda *args: audit.append(args))
+    sent = AsyncMock(return_value=0 if send_mode == "zero" else 1,
+                     side_effect=RuntimeError("private text not for audit") if send_mode == "failed" else None)
+    monkeypatch.setattr(server.server.manager, "get_connection",
+                        lambda cid: None if send_mode == "disconnected" else SimpleNamespace(id=cid))
+    monkeypatch.setattr("services.gateway.delivery.build_outbound_delivery",
+                        lambda *args, **kwargs: SimpleNamespace(send_tellraw=sent))
+    async def post():
+        return await server._v2.registry.dispatch("host.script.runtime_error", fault(),
+                                                  context=CapabilityContext(connection_id=str(connection)))
+
+    async def bridge(cid, method, params):
+        if method == "eval_execute":
+            assert params["execution_id"] == "e1"
+            if before_receipt:
+                assert await post() == {"ok": True}
+                assert not app._fault_deferred
+            return {"result":{"ok":True, "phase":"completed", "runtime": {
+                "target":"schedule", "deployment_id":"court", "execution_id":"e1",
+                "instance_id":"i1", "state":"registered"}}}
+        return {"result":{"ok":True, "instances":[]}}
+    monkeypatch.setattr(server._v2, "request", bridge)
+    collector = _Collector()
+    try:
+        turn = app.submit(connection_id=connection, player_name="Alex", conversation_id="c-1",
+                          text="开始", sink=collector)
+        await asyncio.wait_for(model_entered.wait(), 5)
+        # Publish through the same checked TypeScript/gateway path as a tool. No manual wake.
+        outcome = await server._dynamic_code.execute(connection, "Alex", mode="function",
+            code="ctx.every('ball',40,()=>{});", deployment_id="court", execution_id="e1", turn_id=turn.response_id)
+        assert outcome.status is DynamicCodeStatus.EXECUTED, outcome
+        assert await post() == {"ok":True}
+        assert await post() == {"ok":True}
+        resume.set()
+        await collector.wait_terminal()
+        await _wait_until(lambda: any(step == "step.script_followup" and
+            data["status"].startswith("notification_") for _, step, data in audit))
+        assert len(seen) == 2 and "落点无效" in seen[-1]
+        assert not server._dynamic_code.scripts.pending(connection, "Alex")
+        if send_mode in {"ok","zero","failed"}:
+            assert sent.await_count == 1 and sent.await_args.args == ("球已停",)
+            assert sent.await_args.kwargs["target"] == "Alex"
+        else:
+            sent.assert_not_awaited()
+        steps = [data for _, step, data in audit if step == "step.script_followup"]
+        expected = {"ok":"notification_submitted","revoked":"notification_skipped"}.get(send_mode,"notification_failed")
+        assert [s["status"] for s in steps] == ["started","model_consumed",expected]
+        assert steps[-1]["origin_request_id"] == turn.response_id and steps[-1]["feedback_ids"]
+        assert "private text" not in str(steps) and "落点无效" not in str(steps)
+        assert len(collector.terminals) == 1
+    finally:
+        resume.set()
+        await app.shutdown()
+
+@pytest.mark.parametrize("active", [True, False])
+@pytest.mark.parametrize("reminder_budget", [400, 2048])
+async def test_natural_request_keeps_separate_budgets(tmp_path, active, reminder_budget):
+    from services.agent.error_feedback import LastOutcome
+    reg = ScriptRegistry()
+    cid = uuid4()
+    gateway = _GatewayStub(reg)
+    seen = []
+    settings = _admin_settings(tmp_path, fault_feedback={"enabled":active,"reserve_tokens":256})
+    settings.agent.reminder_max_tokens = reminder_budget
+    async def stream(messages, info):
+        seen.append(str(messages))
+        yield "好"
+    app = AgentApplication(settings, _Snapshots(), dynamic_code=gateway,
+                           model_factory=lambda config: FunctionModel(stream_function=stream))
+    collector = _Collector()
+    try:
+        c = await app.ensure_session(cid, "Alex")
+        app._world_ids[cid] = "world"
+        _confirmed(reg, cid, c)
+        reg.receive(cid, _site_fault("测试故障" + "长" * 200))
+        app._last_outcome[cid, "Alex"] = LastOutcome.cancelled()
+        # The ordinary reminder nearly fills the 400-token budget; faults have their own limit.
+        app._store.latest_durable_reminders = lambda *a: [Reminder("scene", "场景"+"甲"*315)]
+        app.submit(connection_id=cid, player_name="Alex", conversation_id=c, text="查询", sink=collector)
+        await collector.wait_terminal()
+        assert len(seen) == 1 and "测试故障" in seen[0] and "上一轮对话被中断" in seen[0]
+        assert "场景" in seen[0] and not reg.pending(cid, "Alex") and gateway.diagnoses == 0
+    finally:
+        await app.shutdown()
+
+
+def test_one_diagnosis_per_origin_across_publications_and_instances():
+    registry = ScriptRegistry()
+    cid = uuid4()
+    for execution, key in (("e1","court"), ("e2","court2")):
+        entry = registry.begin(cid, "Alex", "turn", "world", key, execution, conversation="C")
+        runtime = _world_fault("i"+execution, execution_id=execution, deployment_id=key)
+        assert registry.confirm(entry, runtime)
+        assert registry.receive(cid, runtime)
+    record = registry.take_diagnosis(cid, "Alex", "C")
+    assert record
+    assert registry.take_diagnosis(cid, "Alex", "C") is None
+    current = next(r for r in registry.records_for(cid, "Alex", "C") if r.key == "court")
+    assert registry.confirm(current, _world_fault("new", deployment_id="court", state="registered"), connection=cid)
+    assert registry.receive(cid, _world_fault("new", deployment_id="court"))
+    assert registry.take_diagnosis(cid, "Alex", "C") is None
+    assert not registry.claimable(cid, "Alex", "")
+    assert len(registry.claimable(cid, "Alex", "C", "turn")) == 2
+
+
+@pytest.mark.parametrize(("lookup","expected_queries","expected_sends"), [
+    ("same",1,1), ("different",0,0), ("unavailable",0,0),
+])
+async def test_reconnect_resume_is_first_action(tmp_path, monkeypatch, lookup, expected_queries, expected_sends):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from mcbe_ws_sdk import CapabilityContext
+    from services.agent.contracts import DynamicCodeBinding
+    from services.gateway.server import HostGatewayServer
+
+    old, new, world = uuid4(), uuid4(), str(uuid4())
+    seen, methods = [], []
+    async def stream(messages, info):
+        seen.append(str(messages))
+        yield "阿历克斯，球"
+        yield "已停。🏓" * 40 + "尾段"
+    settings = _admin_settings(tmp_path)
+    binding, snapshot = DynamicCodeBinding(), SnapshotBinding()
+    app = AgentApplication(settings, snapshot, dynamic_code=binding,
+                           model_factory=lambda cfg: FunctionModel(stream_function=stream))
+    server = HostGatewayServer(settings, None, app, snapshot, WorldBinding(), binding)
+    gw = server._dynamic_code
+    sent = AsyncMock(return_value=2)
+    monkeypatch.setattr(server.server.manager, "get_connection", lambda cid: SimpleNamespace(id=cid))
+    monkeypatch.setattr("services.gateway.delivery.build_outbound_delivery",
+                        lambda *args, **kwargs: SimpleNamespace(send_tellraw=sent))
+    async def bridge(cid, method, params):
+        assert cid == new
+        methods.append(method)
+        if method == "get_world_identity":
+            return {"result":{"ok":lookup != "unavailable",
+                              "world_id":world if lookup == "same" else str(uuid4())}}
+        assert method == "eval_registry" and params["execution_id"] == "e1"
+        return {"result":{"ok":True, "instances":[{"target":"world","deployment_id":"project",
+            "version":1, "execution_id":"e1","instance_id":"restored","state":"registered"}],
+            "errors":[_world_fault("restored")]}}
+    monkeypatch.setattr(server._v2, "request", bridge)
+    try:
+        c = await app.ensure_session(old, "Alex")
+        gw.scripts.bind(old, world)
+        record = gw.scripts.begin(old,"Alex","turn","world","project","e1",conversation=c)
+        assert gw.scripts.confirm(record,_world_fault("original"),connection=old)
+        await app.cancel_connection(old)
+        assert gw.scripts.world(old) != world
+        server.sessions.create(new)
+        for player in ["Alex", "Bob"]:
+            server.sessions.player(new, player).authenticated = True
+        assert not app.active_conversation(new, "Alex") and new not in app._world_ids
+        resumed = await server._v2.registry.dispatch("host.session.request",
+            {"player_name":"Alex","action":"resume","conversation_id":c},
+            context=CapabilityContext(connection_id=str(new)))
+        assert resumed["ok"]
+        await _wait_until(lambda: "get_world_identity" in methods and not app._fault_tasks)
+        assert methods.count("get_world_identity") == 1 and methods.count("eval_registry") == expected_queries
+        assert sent.await_count == len(seen) == expected_sends
+        if expected_sends:
+            assert sent.await_args.args[0] == "阿历克斯，球" + "已停。🏓"*40 + "尾段"
+            assert sent.await_args.kwargs["target"] == "Alex" and "落点无效" in seen[0]
+            assert not gw.receive_runtime_error(new, _world_fault("original", seq=3))
+        assert not app.active_conversation(new, "Bob")
+    finally:
+        await app.shutdown()
+
+@pytest.mark.parametrize("player_during_cooldown", [False, True])
+async def test_new_origin_while_diagnosing_and_player_priority(tmp_path, player_during_cooldown):
+    """Different origins have different quotas; a full player queue never creates another diagnostic."""
+    reg = ScriptRegistry()
+    gateway = _GatewayStub(reg)
+    cid = uuid4()
+    settings = _admin_settings(tmp_path, fault_feedback={"cooldown_seconds": 120 if player_during_cooldown else 0})
+    settings.agent.max_pending_per_player = 1
+    seen = []
+    first_request, release = asyncio.Event(), asyncio.Event()
+    player_request, finish_player = asyncio.Event(), asyncio.Event()
+    async def stream(messages, info):
+        seen.append(str(messages))
+        if len(seen) == 1:
+            first_request.set()
+            await release.wait()
+        elif player_during_cooldown:
+            player_request.set()
+            await finish_player.wait()
+        yield "球已停"
+    app = AgentApplication(settings, _Snapshots(), dynamic_code=gateway,
+                           model_factory=lambda config: FunctionModel(stream_function=stream))
+    private, ordinary = _Collector(), _Collector()
+    app.bind_fault_support(access=lambda *args: True, sink=lambda *args: private)
+    conversation = await app.ensure_session(cid, "Alex")
+    app._world_ids[cid] = "world"
+    reg.bind(cid, "world")
+    reg.on_fault = app.notify_script_fault
+    try:
+        for n in (1, 2):
+            key = f"court{n}"
+            row = reg.begin(cid, "Alex", f"turn{n}", "schedule", key, f"e{n}", conversation=conversation)
+            assert reg.confirm(row, fault(f"e{n}", f"i{n}", deployment_id=key))
+        assert reg.receive(cid, fault("e1", "i1", deployment_id="court1", error={"name": "Error", "message": "第一球"}))
+        await asyncio.wait_for(first_request.wait(), 5)
+        assert reg.receive(cid, fault("e2", "i2", deployment_id="court2", error={"name": "Error", "message": "第二球"}))
+        assert (cid, "Alex") in app._fault_deferred
+        release.set()
+        await private.wait_terminal()
+        if player_during_cooldown:
+            # First diagnosis has finished; the second has not entered the model.
+            await _wait_until(lambda: (cid, "Alex") in app._fault_tasks and not app._fault_deferred)
+            assert len(seen) == 1
+            kwargs = dict(connection_id=cid, player_name="Alex", conversation_id=conversation, sink=ordinary)
+            assert app.submit(**kwargs, text="玩家查询").accepted
+            await asyncio.wait_for(player_request.wait(), 5)
+            assert app.submit(**kwargs, text="额外输入").reason == "BUSY"
+            finish_player.set()
+            await ordinary.wait_terminal()
+        else:
+            await _wait_until(lambda: len(private.terminals) == 2)
+        assert len(seen) == 2 and "第一球" in seen[0] and "第二球" in seen[1]
+        assert ("玩家查询" in seen[1]) == player_during_cooldown
+        assert not reg.has_pending(cid, "Alex", conversation)
+        assert len(private.terminals) == (1 if player_during_cooldown else 2)
+        assert gateway.diagnoses == (1 if player_during_cooldown else 2)
+        await _wait_until(lambda: not app._fault_tasks and not app._fault_deferred)
+    finally:
+        release.set()
+        finish_player.set()
+        await app.shutdown()
+
+
+async def test_tiny_provider_refuses_empty_diagnosis_and_keeps_fault(tmp_path, monkeypatch):
+    reg = ScriptRegistry()
+    gateway = _GatewayStub(reg)
+    seen, audit = [], []
+    app = _answer_app(tmp_path, reg, gateway, seen, "不应发送")
+    app._settings.provider("main").context_window = 20
+    monkeypatch.setattr("services.agent.application.record_step_event", lambda *args: audit.append(args))
+    cid = uuid4()
+    conversation = await app.ensure_session(cid, "Alex")
+    reg.bind(cid, "world")
+    app._world_ids[cid] = "world"
+    reg.on_fault = app.notify_script_fault
+    try:
+        _confirmed(reg, cid, conversation)
+        assert reg.receive(cid, _site_fault("很长" * 200))
+        await _wait_until(lambda: any(data.get("reason") == "budget" for _, _, data in audit))
+        assert len(seen) == 0 and reg.has_pending(cid, "Alex", conversation)
+        assert gateway.diagnoses == 1 and not reg.take_diagnosis(cid, "Alex", conversation)
+    finally:
+        await app.shutdown()
+
+async def test_diagnosis_timeout_releases_claim_without_retry(tmp_path, monkeypatch):
+    reg = ScriptRegistry()
+    cid = uuid4()
+    gateway = _GatewayStub(reg)
+    calls, steps = [], []
+    async def stream(messages, info):
+        calls.append(str(messages))
+        await asyncio.Event().wait()
+        yield "不应送达"
+    settings = _admin_settings(tmp_path)
+    settings.agent.idle_timeout = .3
+    app = AgentApplication(settings, _Snapshots(), dynamic_code=gateway,
+                           model_factory=lambda config: FunctionModel(stream_function=stream))
+    private = _Collector()
+    app.bind_fault_support(access=lambda *args: True, sink=lambda *args: private)
+    monkeypatch.setattr("services.agent.application.record_step_event", lambda *args: steps.append(args))
+    conversation = await app.ensure_session(cid, "Alex")
+    reg.bind(cid, "world")
+    app._world_ids[cid] = "world"
+    reg.on_fault = app.notify_script_fault
+    try:
+        _confirmed(reg, cid, conversation)
+        assert reg.receive(cid, fault())
+        await _wait_until(lambda: any(data.get("status") == "failed" for _, _, data in steps))
+        assert len(calls) == 1 and gateway.diagnoses == 1 and not private.events
+        assert reg.has_pending(cid, "Alex", conversation) and not reg.diagnosis_due(cid, "Alex", conversation)
+        assert reg.receive(cid, fault(occurrences=2))
+        await _wait_until(lambda: not app._fault_tasks and not app._fault_deferred)
+    finally:
+        await app.shutdown()
