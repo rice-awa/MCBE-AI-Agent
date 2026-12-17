@@ -1,0 +1,5 @@
+{"file":".trellis/spec/backend/session-and-identity.md","reason":"R2–R6：世界、玩家、会话及执行关联边界"}
+{"file":".trellis/spec/backend/runtime-architecture.md","reason":"复用玩家队列、Agent 依赖与 Gateway 分工"}
+{"file":".trellis/spec/backend/error-handling.md","reason":"取消清理和未发送、失败、未知的映射"}
+{"file":".trellis/spec/addon/bridge-protocol.md","reason":"恢复失败的定向查询沿用 MCBEWS/2"}
+{"file":".trellis/spec/addon/state-testing-and-build.md","reason":"候选资源、世界恢复和实际状态测试"}
