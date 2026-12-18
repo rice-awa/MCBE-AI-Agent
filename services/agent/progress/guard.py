@@ -49,7 +49,7 @@ def _state(result: dict[str, Any], name: str) -> str:
         return "partial"
     if result.get("ok") is True:
         return "acknowledged"
-    if name == "run_workspace" and result.get("remote_receipt") is True:
+    if name in _WORLD and name != "run_command" and result.get("remote_receipt") is True:
         return "partial" if result.get("side_effects") == "possible" else "failed"
     if name == "run_command":
         if status == "unavailable":

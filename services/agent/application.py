@@ -466,6 +466,8 @@ class AgentApplication:
         streamed: list[str] = []
         # 本轮的 steer 入口；注册前到达的消息走普通 queue。
         steer_inbox: SteerInbox | None = None
+        inbox = None
+        release_reason = "LLM_ERROR"
         discard_steer = False
         run_deps: AgentDeps | None = None
         progress: ProgressRun | None = None
@@ -637,7 +639,6 @@ class AgentApplication:
                 self._steer_inboxes[player_key] = steer_inbox
                 self._active_responses[player_key] = response_id
 
-                inbox = None
                 if run_is_admin and agent_cfg.dynamic_js.enabled:
                     inbox = await self._dynamic_code.script_inbox(
                         connection_id, world_id, player_name, response_id,
@@ -700,10 +701,7 @@ class AgentApplication:
                 # 补充已独立交给模型；在交出玩家锁前收完后台写入，不改运行终态。
                 await steer_inbox.flush()
 
-                # 故障只能由真正送达模型且成功收尾的请求消费；否则退回认领，
-                # 交给下一次自然请求或主动诊断，避免取消/失败吞掉待处理项。
-                if inbox is not None and not outcome.success:
-                    inbox.release(outcome.error_code or "LLM_ERROR")
+                release_reason = "turn_completed" if outcome.success else outcome.error_code or "LLM_ERROR"
 
                 # 失败/超时/使用量超限：立即记录失败终态，部分输出进入审计。
                 if not outcome.success:
@@ -836,9 +834,8 @@ class AgentApplication:
                 # 标记放在 emit 之后：stop 落在「审计已 ok、事件还没发出去」的窗口时，
                 # 取消处理仍会补一个终态，玩家不会被晾在没有收尾的流里。
                 terminal_sent = True
-                if inbox is not None:
-                    inbox.release("turn_completed")
         except asyncio.CancelledError:
+            release_reason = "cancelled"
             # ``#stop`` / 断线：尚未送达的 steer 消息直接丢弃，不自动续跑新的一轮。
             discard_steer = True
             # 写入已提交但终态尚未记录：回滚该轮，避免取消的轮次留在 JSONL。
@@ -905,6 +902,8 @@ class AgentApplication:
                     ),
                 )
         finally:
+            if inbox is not None:
+                inbox.release(release_reason)
             current_task = asyncio.current_task()
             if current_task is not None:
                 self._stoppable_tasks.discard(current_task)

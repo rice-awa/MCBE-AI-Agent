@@ -20,6 +20,7 @@ import {
   WORLD_DEPLOYMENTS_MAX_BYTES,
   WORLD_DEPLOYMENTS_PROPERTY,
 } from "../../scripts/bridge/capabilities/eval/deployments";
+import { registryResult } from "../../scripts/bridge/capabilities/eval";
 import * as workspace from "../../scripts/bridge/capabilities/eval/workspaceDeployments";
 import { markWorldReady, resetLifecycleForTests } from "../../scripts/bridge/capabilities/eval/lifecycle";
 import { resetProbeForTests } from "../../scripts/bridge/capabilities/eval/probe";
@@ -462,6 +463,74 @@ describe("workspace world deployments", () => {
     expect(values.get("starts")).toBe(1);
     expect(replies.map(r => r.ok)).toEqual([action === "finish", action === "finish"]);
     expect(vi.getTimerCount()).toBe(action === "finish" ? 1 : 0);
+  });
+
+  it.each(["entered", "returned", "recreate", "replace", "rollback"])("guards republication: %s", async action => {
+    await workspace.loadWorkspaceModule();
+    await deployWorkspaceDeployment({deployment_id:"court", execution_id:"e1", code:LOOP_CODE});
+    await setWorldDeploymentEnabled("court", false);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    values.set("gate", gate);
+    let finished = false;
+    const run = workspace.startWorkspaceCandidate;
+    vi.spyOn(workspace, "startWorkspaceCandidate").mockImplementationOnce(async (...args) => {
+      const result = await run(...args);
+      finished = true;
+      await gate;
+      return result;
+    });
+    const code = 'world.setDynamicProperty("entered", true);'
+      + (action === "entered" ? 'await world.getDynamicProperty("gate");' : "") + LOOP_CODE;
+    const pending = deployWorkspaceDeployment({deployment_id:"court", execution_id:"e2", code});
+    await until(() => action === "entered" ? values.has("entered") : finished);
+    const newer = action === "replace" || action === "recreate";
+    if (action === "recreate") await removeWorldDeployment("court");
+    if (newer) {
+      expect(await deployWorkspaceDeployment({deployment_id:"court", execution_id:"e3",
+        code:'ctx.every("new",40,()=>world.setDynamicProperty("new",true));'})).toMatchObject({ok:true});
+    } else {
+      const write = worldRecord.setDynamicProperty;
+      if (action === "rollback") worldRecord.setDynamicProperty = () => { throw Error("write"); };
+      expect(await setWorldDeploymentEnabled("court", false)).toMatchObject({ok:action !== "rollback"});
+      worldRecord.setDynamicProperty = write;
+    }
+    release();
+    const reply = await pending;
+    if (action === "rollback") {
+      expect(reply).toMatchObject({ok:true, version:2});
+      return;
+    }
+    expect(reply).toMatchObject({ok:false, reason:"REQUEST_CLOSED", persisted:false, side_effects:"possible"});
+    expect(JSON.parse(String(values.get(WORLD_DEPLOYMENTS_PROPERTY))).deployments[0]).toMatchObject(
+      newer ? {execution_id:"e3"} : {execution_id:"e1", version:1, enabled:false, status:"disabled"});
+    vi.advanceTimersByTime(100);
+    expect(values.get("ticks")).toBeUndefined();
+    expect(values.has("new")).toBe(newer);
+    expect(vi.getTimerCount()).toBe(Number(newer));
+  });
+
+  it.each(["run", "timeout"])("attests failed restore: %s", async phase => {
+    const code = 'if(world.getDynamicProperty("once")){world.setDynamicProperty("again",true);'
+      + (phase === "run" ? 'throw Error("restore-marker");' : 'await new Promise(()=>{});')
+      + '}world.setDynamicProperty("once",true);' + LOOP_CODE;
+    const query = {player:"Alex", execution_id:"e1"};
+    expect(await deployWorkspaceDeployment({...query, deployment_id:"project", code})).toMatchObject({ok:true});
+    resetSubscriptionsForTests();
+    const restore = restoreWorldDeployments();
+    await until(() => values.has("again"));
+    if (phase === "timeout") await vi.advanceTimersByTimeAsync(3100);
+    await restore;
+    expect(vi.getTimerCount()).toBe(0);
+    expect(await listWorldDeployments()).toMatchObject({deployments:[{status:"failed"}]});
+    const result = registryResult(query);
+    expect(result.errors).toMatchObject([{phase}]);
+    expect(result.instances).toContainEqual(expect.objectContaining({
+      state:"stopped", restore_failure:phase === "run" ? "ENTRY_FAILED" : "ENTRY_TIMEOUT",
+      instance_id:result.errors[0].instance_id,
+    }));
+    await setWorldDeploymentEnabled("project",false);
+    expect(JSON.stringify(registryResult(query))).not.toContain("restore_failure");
   });
 
   it("invalidates an enable that finished entry before disable committed", async () => {

@@ -71,7 +71,18 @@ type WorldStorage = {
 const DEPLOYMENT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const SAFE_ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
-const runtimeStatus = new Map<string, string>();
+type RestoreFailure = { instanceId: string; reason: string };
+const runtimeStatus = new Map<string, string | RestoreFailure>();
+
+function statusText(id: string) {
+  const status = runtimeStatus.get(id);
+  return typeof status === "object" ? `failed:${status.reason}` : status;
+}
+
+export function restoreFailureFor(id: unknown, instance: unknown) {
+  const status = typeof id === "string" && runtimeStatus.get(id);
+  return typeof status === "object" && status.instanceId === instance ? status.reason : undefined;
+}
 const enabling = new Map<string, { identity: string; token: symbol; result: Promise<Record<string, unknown>> }>();
 let recoveryHookRegistered = false;
 let lastRecoveryGeneration = -1;
@@ -486,7 +497,7 @@ async function deployWorkspaceScript(input: {
   const candidate = started.instance;
 
   const committed = await withStorageLock(() => {
-    if (generation !== currentGeneration() || epoch !== currentHostEpoch()) {
+    if (!candidate.timerOwner.live() || generation !== currentGeneration() || epoch !== currentHostEpoch()) {
       return { ok: false as const, reason: "REQUEST_CLOSED", error: "request closed" };
     }
     const unavailable = storageUnavailable();
@@ -861,7 +872,7 @@ function listRow(item: WorldDeployment): Record<string, unknown> {
     const stats = item.enabled && item.status === "ready"
       ? workspaceStats(item.deployment_id, item.version)
       : undefined;
-    const failure = runtimeStatus.get(item.deployment_id);
+    const failure = statusText(item.deployment_id);
     const row: Record<string, unknown> = {
       deployment_id: item.deployment_id,
       schema: item.schema,
@@ -884,7 +895,7 @@ function listRow(item: WorldDeployment): Record<string, unknown> {
   const stats = item.enabled && item.status === "ready"
     ? deploymentStats(ownerOf(item.deployment_id), item.deployment_id, item.version, item.signal)
     : undefined;
-  const failure = runtimeStatus.get(item.deployment_id);
+  const failure = statusText(item.deployment_id);
   const row: Record<string, unknown> = {
     deployment_id: item.deployment_id,
     schema: item.schema,
@@ -971,11 +982,12 @@ async function restoreWorkspaceRecord(
     if (live?.generation === generation && live.version === item.version && live.timerOwner.live()) return;
     return {store, item};
   };
+  const recovery: { valid: boolean; finish?: () => void; instanceId?: string } = { valid: true };
   const launch = await withStorageLock(() => {
     const current = eligible();
     // Enter the runner in this synchronous segment, but never hold the lock while
     // waiting for the entry: disable/delete must be able to cancel the candidate.
-    return current && { result: startWorkspaceCandidate(workspaceMc, current.item, generation) };
+    return current && { result: startWorkspaceCandidate(workspaceMc, current.item, generation, undefined, recovery) };
   });
   if (!launch) return;
   const started = await launch.result;
@@ -983,7 +995,7 @@ async function restoreWorkspaceRecord(
   try {
     await withStorageLock(() => {
       const current = eligible();
-      if (!current) return;
+      if (!current || !recovery.valid) return;
       const {store, item} = current;
       if (started.ok) {
         activated = activateWorkspaceInstance(started.instance);
@@ -994,13 +1006,15 @@ async function restoreWorkspaceRecord(
         };
         try {
           writeStore(world, store.deployments.map((row) => row === item ? failed : row), store.raw);
-          runtimeStatus.set(id, `failed:${started.reason}`);
+          runtimeStatus.set(id, recovery.instanceId
+            ? { instanceId: recovery.instanceId, reason: started.reason } : `failed:${started.reason}`);
         } catch {
           runtimeStatus.set(id, "failed:status persistence failed");
         }
       }
     });
   } finally {
+    recovery.finish?.();
     if (started.ok && !activated) releaseWorkspaceInstance(started.instance);
   }
 }

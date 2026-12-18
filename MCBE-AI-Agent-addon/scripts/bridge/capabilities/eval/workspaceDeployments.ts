@@ -35,6 +35,7 @@ export type WorkspaceInstance = {
   generation: number;
   timerOwner: TimerOwner;
   health: Health;
+  finishPending: () => void;
   system: SystemLike;
 };
 
@@ -92,6 +93,7 @@ export async function startWorkspaceCandidate(
   record: WorkspaceDeploymentRecord,
   generation: number,
   timeoutMs = WORKSPACE_ENTRY_TIMEOUT_MS,
+  recovery?: { valid: boolean; finish?: () => void; instanceId?: string },
 ): Promise<WorkspaceStartResult> {
   const code = record.code;
   if (utf8ByteLength(code) > MAX_CODE_BYTES) {
@@ -172,6 +174,7 @@ export async function startWorkspaceCandidate(
   const pendingEntry: PendingCandidate = {
     timerOwner,
     clear: () => {
+      if (recovery) recovery.valid = false;
       cancelTimerOwner(timerOwner, system);
       clearWatchdog();
     },
@@ -190,6 +193,11 @@ export async function startWorkspaceCandidate(
     if (current.size === 0) pending.delete(record.deployment_id);
   };
 
+  if (recovery) {
+    recovery.finish = done;
+    recovery.instanceId = health.instance_id;
+  }
+  let accepted = false;
   try {
     const runPromise = runner(ctx, handlerModule, { player: undefined, dimension: undefined });
     const value = await Promise.race([
@@ -198,7 +206,7 @@ export async function startWorkspaceCandidate(
         throw new Error("workspace entry cancelled");
       }),
     ]);
-    done();
+    clearWatchdog();
     if (expired || Date.now() - startedAt >= timeoutMs) {
       if (!expired) health.failure({ phase: "timeout" }, new Error("workspace entry timeout"), system.currentTick);
       cancelTimerOwner(timerOwner, system);
@@ -215,9 +223,11 @@ export async function startWorkspaceCandidate(
       cancelTimerOwner(timerOwner, system);
       return { ok: false, entered: true, reason: "ENTRY_FAILED", message: errorText(failure) };
     }
+    accepted = true;
     return {
       ok: true,
       instance: {
+        finishPending: done,
         deploymentId: record.deployment_id,
         version: record.version,
         generation,
@@ -227,7 +237,7 @@ export async function startWorkspaceCandidate(
       },
     };
   } catch (error) {
-    done();
+    clearWatchdog();
     const timedOut = expired || Date.now() - startedAt >= timeoutMs;
     if (timedOut) {
       if (!expired) health.failure({ phase: "timeout" }, new Error("workspace entry timeout"), system.currentTick);
@@ -241,11 +251,15 @@ export async function startWorkspaceCandidate(
     health.failure({ phase: "run" }, error, system.currentTick);
     cancelTimerOwner(timerOwner, system);
     return { ok: false, entered: true, reason: "ENTRY_FAILED", message: errorText(error) };
+  } finally {
+    // Successful entries and recovery failures remain revocable until commit.
+    if (!accepted && !recovery) done();
   }
 }
 
 export function activateWorkspaceInstance(instance: WorkspaceInstance): boolean {
   if (!isCurrentGeneration(instance.generation) || instance.timerOwner.cancelled) return false;
+  instance.finishPending();
   const previous = registry.get(instance.deploymentId);
   if (previous && previous !== instance) releaseWorkspaceInstance(previous, "replaced");
   instance.timerOwner.scheduler.ready = true;
@@ -258,6 +272,7 @@ export function releaseWorkspaceInstance(
   instance: WorkspaceInstance,
   reason: "replaced" | "stopped" = "stopped",
 ): void {
+  instance.finishPending();
   if (registry.get(instance.deploymentId) === instance) registry.delete(instance.deploymentId);
   cancelTimerOwner(instance.timerOwner, instance.system, reason);
 }
