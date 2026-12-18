@@ -1,5 +1,7 @@
 # 脚本可靠性复审：离线验收记录
 
+后续独立复审发现并修复了五个问题，修复候选 `e9fa06c` 的反例与第 5 节复跑结果见[复审报告](review.md)。下文保留原候选的历史观测。
+
 代码基线 `cf6c96b`，从仅新增任务文档的 `dev@7965c7e` 建立
 `fix/script-reliability-followup`。实现与测试候选 `58feaa1`，产品版本 2.8.0。
 [上一任务记录](../12-17-script-reliability-fixes/evidence.md)保留原观测；本次补验 W1、W2 和 F1/F2/F4/F5 的遗漏时序。
