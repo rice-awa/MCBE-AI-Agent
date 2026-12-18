@@ -465,6 +465,30 @@ describe("workspace world deployments", () => {
     expect(vi.getTimerCount()).toBe(action === "finish" ? 1 : 0);
   });
 
+  it.each(["publish", "enable"])("invalidates %s while the engine module loads", async action => {
+    const module = await workspace.loadWorkspaceModule();
+    const code = 'world.setDynamicProperty("entered",true);' + LOOP_CODE;
+    expect(await deployWorkspaceDeployment({deployment_id:"court", execution_id:"e1", code})).toMatchObject({ok:true});
+    await setWorldDeploymentEnabled("court", false);
+    values.delete("entered");
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const load = vi.spyOn(workspace, "loadWorkspaceModule").mockImplementationOnce(async () => {
+      await gate;
+      return module;
+    });
+    const pending = action === "publish"
+      ? deployWorkspaceDeployment({deployment_id:"court", execution_id:"e2", code})
+      : setWorldDeploymentEnabled("court", true);
+    await until(() => load.mock.calls.length > 0);
+    expect(await setWorldDeploymentEnabled("court", false)).toMatchObject({ok:true, enabled:false});
+    release();
+    expect(await pending).toMatchObject({ok:false, reason:"REQUEST_CLOSED"});
+    expect(values.has("entered")).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(await listWorldDeployments()).toMatchObject({deployments:[{version:1, enabled:false}]});
+  });
+
   it.each(["entered", "returned", "recreate", "replace", "rollback"])("guards republication: %s", async action => {
     await workspace.loadWorkspaceModule();
     await deployWorkspaceDeployment({deployment_id:"court", execution_id:"e1", code:LOOP_CODE});
@@ -529,7 +553,14 @@ describe("workspace world deployments", () => {
       state:"stopped", restore_failure:phase === "run" ? "ENTRY_FAILED" : "ENTRY_TIMEOUT",
       instance_id:result.errors[0].instance_id,
     }));
-    await setWorldDeploymentEnabled("project",false);
+    if (phase === "run") {
+      expect(await removeWorldDeployment("project")).toMatchObject({ok:true});
+    } else {
+      expect(await setWorldDeploymentEnabled("project",false)).toMatchObject({ok:true});
+    }
+    expect(JSON.stringify(registryResult(query))).not.toContain("restore_failure");
+    expect(await deployWorkspaceDeployment({...query, execution_id:"e2", deployment_id:"project",
+      code:LOOP_CODE})).toMatchObject({ok:true});
     expect(JSON.stringify(registryResult(query))).not.toContain("restore_failure");
   });
 

@@ -1537,7 +1537,7 @@ async def test_restored_workspace_instance_fault_correlates_to_original_version(
     assert pending[0].payload["execution_id"] == execution_id
 
 
-@pytest.mark.parametrize("mode", ["original", "foreign", "changed", "world", "missing"])
+@pytest.mark.parametrize("mode", ["original", "foreign", "changed", "world", "missing", "rebound"])
 async def test_scoped_lists_keep_public_status_and_drop_foreign_faults(tmp_path, mode):
     original = mode == "original"
     access = True
@@ -1567,6 +1567,8 @@ async def test_scoped_lists_keep_public_status_and_drop_foreign_faults(tmp_path,
             if mode == "changed":
                 access = False  # auth/active session changed while bridge read was pending
             return {"result":{"ok":True,"instances":[]}}
+        if mode == "rebound":
+            gateway.scripts.bind(cid, "WorldA")
         if method == "eval_deployment_list":
             return {"result":{"ok":True, "deployments":[{"deployment_id":"project","status":"ready","version":1,
                 "error":"PRIVATE_TEST_TOKEN","runtime":{"target":"world","instance_id":"iproject","state":"registered"}},
@@ -1583,6 +1585,8 @@ async def test_scoped_lists_keep_public_status_and_drop_foreign_faults(tmp_path,
     ctx = SimpleNamespace(deps=deps)
     for read, key in [(list_js_deployments,"project"),(list_js_subscriptions,"pong")]:
         access = True
+        if mode == "rebound":
+            gateway.scripts.bind(cid, "WorldB")
         out = await read(ctx)
         assert out["ok"] and key in str(out)
         assert "ireplacement" not in str(out)
@@ -1716,7 +1720,7 @@ async def test_unstarted_instance_check_is_released_on_immediate_disconnect(tmp_
     assert task.cancelled() and not bridge.calls
 
 
-@pytest.mark.parametrize("during", [False, True, "early", "disconnect"])
+@pytest.mark.parametrize("during", [False, True, "early", "disconnect", "late", "successor"])
 async def test_unavailable_instance_check_dedupes_only_that_signal(tmp_path, during):
     bridge = FakeBridge()
     gw = _gateway(bridge,tmp_path)
@@ -1734,30 +1738,42 @@ async def test_unavailable_instance_check_dedupes_only_that_signal(tmp_path, dur
     async def recover(method, params):
         if len(bridge.calls) == 1:
             entered.set()
-            await release.wait()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                if during != "late":
+                    raise
+                return {"result":{"ok":True, "instances":[{**event, "state":"running"}], "errors":[event]}}
             if during == "early":
                 return {"result": {"ok": True, "instances": [{**entry, "instance_id": "A", "state": "stopped"}]}}
+            if during == "successor":
+                return {"result": {"ok": True, "instances": [{**entry, "instance_id": "B", "state": "running"}]}}
             raise TimeoutError
-        return {"result":{"ok":True,"instances":[{**entry,"instance_id":"B","state":"running"}],"errors":[]}}
+        return {"result":{"ok":True,"instances":[{**entry,"instance_id":latest,"state":"running"}],"errors":[]}}
     bridge.handler = recover
+    latest = "C" if during == "successor" else "B"
     assert gw.receive_runtime_error(cid,event)
     await asyncio.wait_for(entered.wait(), 5)
     if during:
         for count in (1, 5, 2):
-            assert gw.receive_runtime_error(cid, {**event, "seq": 2, "occurrences": count})
+            assert gw.receive_runtime_error(cid, {**event, "instance_id":latest, "seq": 2, "occurrences": count})
         assert gw.receive_runtime_error(cid, {**event, "instance_id": "foreign"})
-    if during == "disconnect":
+    if during in ("disconnect", "late"):
         tasks = tuple(gw._instance_checks.values())
         gw.disconnect(cid)
+        if during == "late":
+            gw.scripts.bind(cid, "test-world")
         await asyncio.gather(*tasks, return_exceptions=True)
-        assert not gw._instance_checks and not gw._checking_events and not wake
+        assert not gw._instance_checks and not gw._checking_events and not wake and not pub.superseded
         return
     release.set()
     await asyncio.gather(*gw._instance_checks.values())
     if during:
         assert len(bridge.calls) == 2 and len(wake) == 2
         current, = gw.scripts.records_for(cid, "Admin", "c")
-        assert current.instance == "B" and current.errors[2].payload["occurrences"] == 5
+        assert current.instance == latest and current.errors[2].payload["occurrences"] == 5
+        if during == "successor":
+            assert set(current.errors) == {2}
         assert not gw._instance_checks and not gw._instance_slots.locked()
         return
     assert not gw.receive_runtime_error(cid,event)

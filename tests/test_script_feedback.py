@@ -275,6 +275,7 @@ async def test_natural_stop_releases_only_unconsumed(tmp_path, active, action):
 
     app = AgentApplication(settings, _Snapshots(), dynamic_code=gateway,
                            model_factory=lambda cfg: FunctionModel(stream_function=stream))
+    app.bind_fault_support(access=lambda *args: True, sink=lambda *args: _Collector())
     try:
         c = await app.ensure_session(cid, "Alex")
         app._world_ids[cid] = "world"
@@ -286,6 +287,8 @@ async def test_natural_stop_releases_only_unconsumed(tmp_path, active, action):
             sink = _Collector()
             app.submit(connection_id=cid, player_name="Alex", conversation_id=c, text="查询", sink=sink)
             if not n:
+                app.notify_script_fault(cid, "Alex")
+                assert ((cid, "Alex") in app._fault_deferred) == active
                 await asyncio.wait_for(entered.wait(), 5)
                 if action in ("switch", "disconnect"):
                     if action == "switch":
@@ -305,13 +308,14 @@ async def test_natural_stop_releases_only_unconsumed(tmp_path, active, action):
             if not n:
                 assert first.available() == (not after_response)
         assert seen[0] and seen[-2:] == [not after_response, False]
-        assert first.delivered and not gateway.diagnoses
+        assert first.delivered and not gateway.diagnoses and not app._fault_tasks
     finally:
         await app.shutdown()
 
 
 @pytest.mark.parametrize("tool", ["list_js_deployments", "list_js_subscriptions"])
-async def test_list_history_private_once(tmp_path, monkeypatch, tool):
+@pytest.mark.parametrize("replay", ["revoked", "other_world"])
+async def test_list_history_private_once(tmp_path, monkeypatch, tool, replay):
     import json
     from pydantic_ai.models.function import DeltaToolCall
     from services.agent.contracts import DynamicCodeBinding
@@ -379,7 +383,12 @@ async def test_list_history_private_once(tmp_path, monkeypatch, tool):
                 old = "".join(json.dumps(json.loads(line, object_hook=legacy), ensure_ascii=False) + "\n" for line in raw.splitlines())
                 assert "OLD_PRIVATE" in old
                 path.write_text(old)
-                settings.auth.admins.clear()
+                if replay == "revoked":
+                    settings.auth.admins.clear()
+                else:
+                    app._world_ids[cid] = str(uuid4())
+                    reg.bind(cid, app._world_ids[cid])
+                    assert not reg.records_for(cid, "Alex", c)
         assert len(seen) == 3 and path.read_text().splitlines()[1] == old.splitlines()[1]
         for history in (compact[-1], seen[-1]):
             assert "PRIVATE" not in history and history.count("pair") >= 2 and "hits" in history
@@ -835,6 +844,7 @@ def test_one_diagnosis_per_origin_across_publications_and_instances():
     ("same",1,1), ("burst",2,1), ("different",0,0), ("unavailable",0,0),
     *((phase + order, 1, 1) for phase in ("run", "timeout") for order in ("only", "first", "last")),
     ("disabled", 1, 0), ("deleted", 1, 0), ("replaced", 1, 0), ("unverified", 1, 0),
+    ("boolean_version", 1, 0),
 ])
 async def test_reconnect_resume_is_first_action(tmp_path, monkeypatch, lookup, expected_queries, expected_sends):
     from types import SimpleNamespace
@@ -858,6 +868,8 @@ async def test_reconnect_resume_is_first_action(tmp_path, monkeypatch, lookup, e
             sample["instances"] = [failed]
     elif lookup == "replaced":
         failed["version"] += 1
+    elif lookup == "boolean_version":
+        failed["version"] = True
     old, new, world = uuid4(), uuid4(), str(uuid4())
     seen, methods = [], []
     async def stream(messages, info):

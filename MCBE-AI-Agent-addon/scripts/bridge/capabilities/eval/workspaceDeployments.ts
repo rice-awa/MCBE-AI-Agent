@@ -47,8 +47,20 @@ export type WorkspaceStartResult =
 export const WORKSPACE_ENTRY_TIMEOUT_MS = 3000;
 
 const registry = new Map<string, WorkspaceInstance>();
-type PendingCandidate = { timerOwner: TimerOwner; clear: () => void };
-const pending = new Map<string, Set<PendingCandidate>>();
+const pending = new Map<string, Set<() => void>>();
+
+export function trackWorkspaceCandidate(id: string, cancel: () => void): () => void {
+  let bucket = pending.get(id);
+  if (!bucket) {
+    bucket = new Set();
+    pending.set(id, bucket);
+  }
+  bucket.add(cancel);
+  return () => {
+    const current = pending.get(id);
+    if (current?.delete(cancel) && !current.size) pending.delete(id);
+  };
+}
 
 function moduleOf(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
@@ -171,26 +183,14 @@ export async function startWorkspaceCandidate(
     }
     watchdog = undefined;
   };
-  const pendingEntry: PendingCandidate = {
-    timerOwner,
-    clear: () => {
-      if (recovery) recovery.valid = false;
-      cancelTimerOwner(timerOwner, system);
-      clearWatchdog();
-    },
-  };
-  let bucket = pending.get(record.deployment_id);
-  if (!bucket) {
-    bucket = new Set();
-    pending.set(record.deployment_id, bucket);
-  }
-  bucket.add(pendingEntry);
+  const untrack = trackWorkspaceCandidate(record.deployment_id, () => {
+    if (recovery) recovery.valid = false;
+    cancelTimerOwner(timerOwner, system);
+    clearWatchdog();
+  });
   const done = () => {
     clearWatchdog();
-    const current = pending.get(record.deployment_id);
-    if (!current) return;
-    current.delete(pendingEntry);
-    if (current.size === 0) pending.delete(record.deployment_id);
+    untrack();
   };
 
   if (recovery) {
@@ -305,8 +305,8 @@ export function cancelPendingWorkspaceCandidates(
   for (const id of ids) {
     const bucket = pending.get(id);
     if (!bucket) continue;
-    for (const entry of [...bucket]) entry.clear();
     pending.delete(id);
+    for (const cancel of bucket) cancel();
   }
 }
 

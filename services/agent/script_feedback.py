@@ -132,7 +132,10 @@ class Publication:
             return False
         if self.target == 'subscription' and self.key != data.get('key'):
             return False
-        return (self.version is None or self.version == data.get('version')) and _identifier(data.get('instance_id'))
+        version = data.get('version')
+        if version is not None and not _number(version):
+            return False
+        return (self.version is None or self.version == version) and _identifier(data.get('instance_id'))
 
     def buffer(self, item: dict[str, Any], pending: list[dict[str, Any]]) -> bool:
         for other in pending:

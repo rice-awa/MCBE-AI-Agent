@@ -268,7 +268,8 @@ class V2DynamicCodeGateway:
         return result, outcome
 
     async def _recover(self, connection_id: UUID, record: Publication, *,
-                       checking: list[dict[str, Any]] | None = None) -> str | None:
+                       checking: list[dict[str, Any]] | None = None,
+                       still_current: Callable[[], bool] | None = None) -> None:
         # 查询也只用本机发布账本中的玩家和执行 ID；不信任通知声称的触发者。
         params = {"player": record.player, "execution_id": record.execution}
         try:
@@ -280,6 +281,8 @@ class V2DynamicCodeGateway:
         if not isinstance(result, dict) or result.get("ok") is not True:
             return
         instances = result.get("instances")
+        if still_current is not None and not still_current():
+            return
         if not isinstance(instances, list) or record.world != self.scripts.world(connection_id):
             return
         if record.superseded or (self._private_access is not None and not self._can_read_private(
@@ -294,10 +297,8 @@ class V2DynamicCodeGateway:
         if not live and isinstance(errors, list) and self.scripts.confirm_restore_failure(
                 connection_id, record, matching, errors):
             return
-        verified = None
         if len(live) == 1:
-            if self.scripts.confirm(record, live[0], connection=connection_id):
-                verified = _string(live[0]["instance_id"])
+            self.scripts.confirm(record, live[0], connection=connection_id)
         elif not live and not (checking and len(checking) > 1):
             # A first snapshot may predate the second signal. Defer retirement
             # until the bounded trailing read, not an indefinite polling loop.
@@ -309,7 +310,6 @@ class V2DynamicCodeGateway:
             for error in errors:
                 if isinstance(error, dict) and record.matches(error):
                     self.scripts.receive(connection_id, error)
-        return verified
 
     async def reconcile_faults(self, connection_id: UUID, world_id: str | None, player_name: str,
                                conversation_id: str) -> None:
@@ -363,8 +363,6 @@ class V2DynamicCodeGateway:
         signal = (*instance, event["seq"])
         pending = self._checking_events.get(key)
         if pending is not None and not self._instance_checks[key].done():
-            if (*instance, 0) in self._checked_instances:
-                return False
             if signal in self._checked_instances and not any(
                     (x["instance_id"], x["seq"]) == signal[-2:] for x in pending):
                 return False
@@ -373,7 +371,7 @@ class V2DynamicCodeGateway:
             if signal not in self._checked_instances:
                 self._checked_instances.append(signal)
             return True
-        if (*instance, 0) in self._checked_instances or signal in self._checked_instances:
+        if signal in self._checked_instances:
             return False
         self._checked_instances.append(signal)
         pending = [event]
@@ -386,16 +384,18 @@ class V2DynamicCodeGateway:
 
         async def verify() -> None:
             # A distinct signal during the first query earns one trailing read.
+            current = pub
             for attempt in range(2):
                 async with self._instance_slots:
-                    if not valid() or pub.superseded:
+                    if not valid() or current.superseded:
                         return
                     try:
                         async with asyncio.timeout(2):
-                            verified = await self._recover(
-                                connection_id, pub, checking=pending if not attempt else None)
+                            await self._recover(
+                                connection_id, current, checking=pending if not attempt else None,
+                                still_current=valid)
                     except TimeoutError:
-                        verified = None
+                        pass
                 if not valid():
                     return
                 current = next((r for r in self.scripts.records_for(connection_id, pub.player, pub.conversation)
@@ -405,13 +405,10 @@ class V2DynamicCodeGateway:
                 for item in pending:
                     if current.instance == item["instance_id"]:
                         self.scripts.accept_verified(connection_id, current, item)
-                if all(current.instance == item["instance_id"] for item in pending):
-                    return
-                if attempt or len(pending) == 1 or current is not pub:
-                    if verified:
-                        for item in pending:
-                            if verified != item["instance_id"]:
-                                self._checked_instances.append((*key, item["instance_id"], 0))
+                # A snapshot confirming B may predate a signal from C. Only
+                # new, still unverified signals warrant the trailing request.
+                if not any(item["instance_id"] != current.instance and item["instance_id"] not in current.retired
+                           for item in pending[1:]):
                     return
 
         def finished(task: asyncio.Task[None]) -> None:
@@ -797,45 +794,42 @@ class V2DynamicCodeGateway:
     async def list_deployments(
         self, connection_id: UUID, player_name: str, *, conversation_id: str = ""
     ) -> DynamicCodeOutcome:
-        rejection = await self._authorize(
-            connection_id, player_name, code="", mode="", grants=()
-        )
-        if rejection is not None:
-            return rejection
-        result, outcome = await self._call(
-            connection_id,
-            player_name,
-            method="eval_deployment_list",
-            params={},
-            kind="deployment_list",
-            code="",
-            mode="",
-            grants=(),
-        )
-        if result is None:
-            return outcome
+        listed = await self._read_list(connection_id, player_name, conversation_id, world=True)
+        if isinstance(listed, DynamicCodeOutcome):
+            return listed
         # 世界共享列表只允许公共状态；私有故障另外从已验证归属的账本提取。
-        owned = await self._list_records(connection_id, player_name, conversation_id, world=True)
-        if isinstance(owned, DynamicCodeOutcome):
-            return owned
+        result, owned = listed
         result = public_deployments(result, owned)
         self._attach_faults(result, owned)
         return self._deployment_outcome(result, "deployment_list")
 
-    async def _list_records(
+    async def _read_list(
         self, connection_id: UUID, player_name: str, conversation_id: str, *, world: bool,
-    ) -> tuple[Publication, ...] | DynamicCodeOutcome:
+    ) -> tuple[dict[str, Any], tuple[Publication, ...]] | DynamicCodeOutcome:
+        if rejection := await self._authorize(connection_id, player_name, code="", mode="", grants=()):
+            return rejection
         scope = self.scripts.world(connection_id)
         allowed = self._can_read_private(connection_id, player_name, conversation_id)
-        if allowed:
+
+        def same_scope() -> bool:
+            return (allowed and scope == self.scripts.world(connection_id)
+                    and self._can_read_private(connection_id, player_name, conversation_id))
+
+        result, outcome = await self._call(
+            connection_id, player_name, method="eval_deployment_list" if world else _REGISTRY_METHOD,
+            params={} if world else {"player": player_name}, kind="deployment_list" if world else "registry",
+            code="", mode="", grants=(), audit=world,
+        )
+        if result is None:
+            return outcome
+        if same_scope():
             await self._reconcile(connection_id, player_name, conversation_id)
         if rejection := await self._authorize(connection_id, player_name, code="", mode="", grants=()):
             return rejection
-        if (not allowed or scope != self.scripts.world(connection_id)
-                or not self._can_read_private(connection_id, player_name, conversation_id)):
-            return ()
-        return tuple(r for r in self.scripts.records_for(connection_id, player_name, conversation_id)
-                     if (r.target == "world") == world)
+        if not same_scope():
+            return result, ()
+        return result, tuple(r for r in self.scripts.records_for(connection_id, player_name, conversation_id)
+                             if (r.target == "world") == world)
 
     @staticmethod
     def _attach_faults(result: dict[str, Any], records: tuple[Publication, ...]) -> None:
@@ -1010,34 +1004,11 @@ class V2DynamicCodeGateway:
     async def list_subscriptions(
         self, connection_id: UUID, player_name: str, *, conversation_id: str = ""
     ) -> DynamicCodeOutcome:
-        rejection = await self._authorize(
-            connection_id,
-            player_name,
-            code="",
-            mode="",
-            grants=(),
-        )
-        if rejection is not None:
-            return rejection
-
-        result, outcome = await self._call(
-            connection_id,
-            player_name,
-            method=_REGISTRY_METHOD,
-            params={"player": player_name},
-            kind="registry",
-            code="",
-            mode="",
-            grants=(),
-            audit=False,
-        )
-        if result is None:
-            return outcome
-
+        listed = await self._read_list(connection_id, player_name, conversation_id, world=False)
+        if isinstance(listed, DynamicCodeOutcome):
+            return listed
+        result, owned = listed
         owner = _owner(player_name)
-        owned = await self._list_records(connection_id, player_name, conversation_id, world=False)
-        if isinstance(owned, DynamicCodeOutcome):
-            return owned
 
         def scoped(runtime: object) -> bool:
             return isinstance(runtime, dict) and any(
