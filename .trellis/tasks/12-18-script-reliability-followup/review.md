@@ -44,3 +44,11 @@
 - [原记录](evidence.md) 的数量属于旧候选。原始修复前的红测是历史记录，不能从实现与测试合在一笔的提交推断执行先后。本次独立复现的是上表五个问题。三个任务文档的离线勾选按修复后结果保留，实机项仍未勾选，task.json 不改为完成。
 - **需明确的边界**：若只有旧实例终态、没有可靠恢复证据也没有独立新信号，当前按终态处理，不主动轮询。若希望跨这种空窗继续保留发布归属，需要先定义 Addon 的“恢复中”证据和保留期限，不能把任意 stopped 当作故障。
 - **发布前未核销**：本次本地 Addon 源码依赖为 SDK v0.4.1，protocol:check 只证明源码可用。旧候选另有 v0.4.4 记录，不能外推到本次修复。发布前需用匹配版本复验，并在获授权的 MCBE 1.26.30 独立世界做双玩家停用重进、离线重载、重连恢复和私聊可见性验证。SDK 交付调用不等于玩家实际看见。
+
+## 2026-12-19 合入后补验
+
+合并提交 `9c99680` 的 [CI Build](https://github.com/rice-awa/MCBE-AI-Agent/actions/runs/50492299715) 检出 SDK v0.4.4，Addon 298 项通过，构建成功；[SDK Wheel Contract](https://github.com/rice-awa/MCBE-AI-Agent/actions/runs/50492299800) 使用同版 wheel 跑完 Host，1007 项通过。上节的 SDK 同版复验已完成。独立的 [CI Python](https://github.com/rice-awa/MCBE-AI-Agent/actions/runs/50492299760) 在 Ruff 阶段停止，8 项中 5 项在合入前已存在。
+
+### R5 交错回归
+
+普通补查先取得 A 的 stopped 快照，B 的核验尚在等待时返回，原实现会淘汰发布，导致 B 的合法故障无人接收。新增 `test_ordinary_reconcile_overlaps_instance_check`：初测 5 失败、3 通过。修复后单、双信号分别覆盖两种返回顺序、真实终态和断线重绑，8 项均通过；旧终态携带的旧错误也不再触发额外唤醒。最终相关测试 18 项通过，CI 同范围 Ruff 通过。此次本地全量 `pytest -q --tb=short` 已出现失败，提交时尚未结束，不能沿用上一提交的全量结果。未实机验证。

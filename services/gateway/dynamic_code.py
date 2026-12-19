@@ -44,13 +44,18 @@ from services.agent.contracts import (
     DynamicCodeOutcome,
     DynamicCodeStatus,
 )
-from services.agent.dynamic_js.public import ENTRY_FIELDS, SCHEDULE_FIELDS, public, public_deployments
 from services.agent.dynamic_js.guards import (
     GuardRules,
     GuardViolation,
     check_code,
     check_subscription_signal,
     load_guard_rules,
+)
+from services.agent.dynamic_js.public import (
+    ENTRY_FIELDS,
+    SCHEDULE_FIELDS,
+    public,
+    public_deployments,
 )
 from services.agent.script_feedback import Publication, ScriptInbox, ScriptRegistry
 from services.agent.script_preflight import check_js
@@ -170,8 +175,6 @@ def _status_for_remote_code(code: str) -> tuple[DynamicCodeStatus, str]:
     return DynamicCodeStatus.UNKNOWN, code or "REMOTE_ERROR"
 
 
-
-
 class V2DynamicCodeGateway:
     """Gate, forward, classify and audit dynamic-JS capability calls."""
 
@@ -181,6 +184,7 @@ class V2DynamicCodeGateway:
         self._config = settings.agent.dynamic_js
         self.scripts = ScriptRegistry()
         self._private_access: Callable[[UUID, str, str], bool] | None = None
+        self._reconcile_scopes: dict[UUID, object] = {}
         self._instance_checks: dict[tuple[UUID, str], asyncio.Task[None]] = {}
         self._checking_events: dict[tuple[UUID, str], list[dict[str, Any]]] = {}
         self._instance_slots = asyncio.Semaphore(32)
@@ -299,13 +303,20 @@ class V2DynamicCodeGateway:
             return
         if len(live) == 1:
             self.scripts.confirm(record, live[0], connection=connection_id)
-        elif not live and not (checking and len(checking) > 1):
-            # A first snapshot may predate the second signal. Defer retirement
-            # until the bounded trailing read, not an indefinite polling loop.
+        elif not live:
+            # 普通补查可能早于新实例的第一条通知。核验在途时只让核验任务
+            # 确认旧实例终态；有独立新信号时等它的最后一次有界尾查。
             for row in matching:
-                if row.get("instance_id") == record.instance and row.get("state") in terminal:
-                    self.scripts.confirm(record, row, connection=connection_id)
-                    break
+                if row.get("instance_id") != record.instance or row.get("state") not in terminal:
+                    continue
+                verifier = self._instance_checks.get((connection_id, record.execution))
+                if verifier and not verifier.done() and verifier is not asyncio.current_task():
+                    return
+                if checking and len(checking) > 1:
+                    return
+                self.scripts.confirm(record, row, connection=connection_id)
+                # 终态快照内残留的旧错误不触发诊断。
+                return
         if isinstance(errors, list):
             for error in errors:
                 if isinstance(error, dict) and record.matches(error):
@@ -321,6 +332,7 @@ class V2DynamicCodeGateway:
 
     def disconnect(self, connection_id: UUID) -> None:
         self.scripts.disconnect(connection_id)
+        self._reconcile_scopes.pop(connection_id, None)
         for key, task in tuple(self._instance_checks.items()):
             if key[0] == connection_id:
                 self._instance_checks.pop(key, None)
@@ -331,11 +343,21 @@ class V2DynamicCodeGateway:
         records = self.scripts.records_for(connection_id, player_name, conversation_id)
         if not records:
             return
+        # 即使重连复用连接标识和世界，断线前的普通补查也不能写回账本。
+        scope = self._reconcile_scopes.setdefault(connection_id, object())
+
+        def valid() -> bool:
+            return self._reconcile_scopes.get(connection_id) is scope
+
         # 不为每拍轮询；在相关轮次或显式查看时做有界只读核对。
         try:
             async with asyncio.timeout(2):
                 for i in range(0, len(records), 4):
-                    await asyncio.gather(*(self._recover(connection_id, r) for r in records[i:i+4]))
+                    if not valid():
+                        return
+                    await asyncio.gather(*(
+                        self._recover(connection_id, r, still_current=valid) for r in records[i:i+4]
+                    ))
         except TimeoutError:
             logger.warning("script_recovery_timeout", connection_id=str(connection_id))
 

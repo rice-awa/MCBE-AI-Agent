@@ -304,7 +304,7 @@ async def test_natural_stop_releases_only_unconsumed(tmp_path, active, action):
                 assert app.request_stop(cid, "Alex")
             terminal = await sink.wait_terminal()
             assert type(terminal).__name__ == ("RunCompleted" if n else "RunFailed")
-            await _wait_until(lambda: not app._tasks.get((cid, "Alex")))
+            await _wait_until(lambda cid=cid: not app._tasks.get((cid, "Alex")))
             if not n:
                 assert first.available() == (not after_response)
         assert seen[0] and seen[-2:] == [not after_response, False]
@@ -317,7 +317,9 @@ async def test_natural_stop_releases_only_unconsumed(tmp_path, active, action):
 @pytest.mark.parametrize("replay", ["revoked", "other_world"])
 async def test_list_history_private_once(tmp_path, monkeypatch, tool, replay):
     import json
+
     from pydantic_ai.models.function import DeltaToolCall
+
     from services.agent.contracts import DynamicCodeBinding
     from services.gateway.server import HostGatewayServer
 
@@ -707,7 +709,9 @@ async def test_business_fault_wakes_only_publisher_after_last_request(
     """真实 Host 回调 + 真实最终模型请求 + 私聊交付，只替换 SDK 的发送边界。"""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
+
     from mcbe_ws_sdk import CapabilityContext
+
     from services.agent.contracts import DynamicCodeBinding
     from services.gateway.server import HostGatewayServer
 
@@ -847,13 +851,14 @@ def test_one_diagnosis_per_origin_across_publications_and_instances():
     ("boolean_version", 1, 0),
 ])
 async def test_reconnect_resume_is_first_action(tmp_path, monkeypatch, lookup, expected_queries, expected_sends):
+    import json
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
+
     from mcbe_ws_sdk import CapabilityContext
+
     from services.agent.contracts import DynamicCodeBinding
     from services.gateway.server import HostGatewayServer
-
-    import json
 
     sample = json.loads((Path(__file__).parent / "fixtures/restore-failures.json").read_text())[
         int(lookup.startswith("timeout"))]
@@ -988,7 +993,10 @@ async def test_new_origin_while_diagnosing_and_player_priority(tmp_path, player_
             # First diagnosis has finished; the second has not entered the model.
             await _wait_until(lambda: (cid, "Alex") in app._fault_tasks and not app._fault_deferred)
             assert len(seen) == 1
-            kwargs = dict(connection_id=cid, player_name="Alex", conversation_id=conversation, sink=ordinary)
+            kwargs = {
+                "connection_id": cid, "player_name": "Alex",
+                "conversation_id": conversation, "sink": ordinary,
+            }
             assert app.submit(**kwargs, text="玩家查询").accepted
             await asyncio.wait_for(player_request.wait(), 5)
             assert app.submit(**kwargs, text="额外输入").reason == "BUSY"

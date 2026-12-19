@@ -1541,9 +1541,8 @@ async def test_restored_workspace_instance_fault_correlates_to_original_version(
 async def test_scoped_lists_keep_public_status_and_drop_foreign_faults(tmp_path, mode):
     original = mode == "original"
     access = True
-    from services.agent.tools.deps import AgentDeps
-    from services.agent.tools.dynamic_js import list_js_deployments, list_js_subscriptions
     from services.agent.contracts import DynamicCodeBinding
+    from services.agent.tools.dynamic_js import list_js_deployments, list_js_subscriptions
     bridge = FakeBridge()
     gateway = _gateway(bridge, tmp_path)
     gateway.set_fault_listener(lambda *args: None, access=lambda *args: access)
@@ -1718,6 +1717,73 @@ async def test_unstarted_instance_check_is_released_on_immediate_disconnect(tmp_
     assert not gw._instance_checks
     await asyncio.gather(task, return_exceptions=True)
     assert task.cancelled() and not bridge.calls
+
+
+@pytest.mark.parametrize("order", ["ordinary_first", "verification_first", "terminal", "disconnect"])
+@pytest.mark.parametrize("count", [1, 2])
+async def test_ordinary_reconcile_overlaps_instance_check(tmp_path, order, count):
+    bridge = FakeBridge()
+    gw = _gateway(bridge, tmp_path)
+    cid = uuid4()
+    gw.scripts.bind(cid, "test-world")
+    wake = []
+    gw.set_fault_listener(lambda *args: wake.append(args), access=lambda *args: True)
+    pub = gw.scripts.begin(cid, "Admin", "req", "world", "court", "e", conversation="c")
+    entry = {"target": "world", "deployment_id": "court", "execution_id": "e", "version": 1}
+    old = {**entry, "instance_id": "A", "state": "running"}
+    assert gw.scripts.confirm(pub, old, connection=cid)
+    event = {
+        **entry, "instance_id": "B", "seq": 1, "phase": "run", "tick": 1, "occurrences": 1,
+        "faulted_task_stopped": True, "error": {"name": "Error", "message": "offline fixture"},
+    }
+    ordinary_started, check_started = asyncio.Event(), asyncio.Event()
+    release_ordinary, release_check = asyncio.Event(), asyncio.Event()
+
+    async def recover(method, params):
+        if len(bridge.calls) == 1:
+            ordinary_started.set()
+            await release_ordinary.wait()
+        else:
+            check_started.set()
+            await release_check.wait()
+            if order != "terminal":
+                live = {**entry, "instance_id": "B", "state": "running"}
+                return {"result": {"ok": True, "instances": [live], "errors": [event]}}
+        return {"result": {
+            "ok": True, "instances": [{**old, "state": "stopped"}],
+            "errors": [{**event, "instance_id": "A"}],
+        }}
+
+    bridge.handler = recover
+    ordinary = asyncio.create_task(gw.reconcile_faults(cid, "test-world", "Admin", "c"))
+    await asyncio.wait_for(ordinary_started.wait(), 5)
+    assert gw.receive_runtime_error(cid, event)
+    await asyncio.wait_for(check_started.wait(), 5)
+    if count == 2:
+        assert gw.receive_runtime_error(cid, {**event, "seq": 2})
+    check, = gw._instance_checks.values()
+    if order == "disconnect":
+        gw.disconnect(cid)
+        gw.scripts.bind(cid, "test-world")
+    if order == "verification_first":
+        release_check.set()
+        await check
+    release_ordinary.set()
+    await ordinary
+    release_check.set()
+    await asyncio.gather(check, return_exceptions=order == "disconnect")
+
+    assert not gw._instance_checks and not gw._checking_events
+    assert len(bridge.calls) == (3 if order == "terminal" and count == 2 else 2)
+    records = gw.scripts.records_for(cid, "Admin", "c")
+    if order == "terminal":
+        assert not records and not wake
+    elif order == "disconnect":
+        assert records == [pub] and not pub.superseded and not wake
+    else:
+        current, = records
+        assert current.instance == "B" and set(current.errors) == set(range(1, count + 1))
+        assert wake == [(cid, "Admin")] * count
 
 
 @pytest.mark.parametrize("during", [False, True, "early", "disconnect", "late", "successor"])
