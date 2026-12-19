@@ -29,28 +29,11 @@
 
 ## 开发规范（Git 工作流）
 
-仓库只维护两个长期主线：
-
-- `master`：稳定发布线，只接收已经在 `dev` 验证过的内容，并在发布时打 tag。
-- `dev`：日常集成线，也是功能 / 修复 PR 的默认目标。
-
-整体流向：
-
-```
-feature/* / fix/* / refactor/*  →  dev  →  master
-                                      ↘
-                                      beta（仅用于独立实验产物）
-```
-
-### 变更路径
-
-1. **小而低风险的改动**可以直接提交到 `dev`，例如错别字、少量文档整理、简单配置调整或不影响行为的测试补充。提交前仍需运行相关检查，并确认 `dev` 工作树已同步。
-2. **新功能、非简单 bug 修复、协议 / 架构 / 多模块改动**从最新 `dev` 创建主题分支：
-   `git fetch origin && git switch -c <type>/<name> origin/dev`。
-3. 主题分支完成自测后合入 `dev`，默认使用 `git merge --no-ff` 保留分支拓扑。同一主题的实现、测试和文档应放在同一个分支 / PR 中，不要为配套文档另开分支。
-4. 普通文档改动不再默认创建 `docs/*` 分支：小改动直接进 `dev`，与功能或修复相关的文档跟随对应主题分支；只有需要单独评审的大型文档工程才例外开分支。
-5. 只有经过 `dev` 验证的内容才能从 `dev` 合入 `master`；功能 / 修复分支不得直接合入 `master`。
-6. `master` 和 `dev` 不提交无关的临时调试内容；紧急生产修复如必须从 `master` 拉出，合入后要立即把同一修复同步回 `dev`。
+- 日常改动从最新 `dev` 拉主题分支：`git fetch origin && git switch -c <type>/<name> origin/dev`。
+- 自测后开 PR 到 `dev`：写清动机、改动和验证结果，相关测试、文档一起提交，CI 通过后合并；
+  默认保留分支拓扑（merge commit）。用户可感知的变化记到 `CHANGELOG.md` 的 `Unreleased`。
+- 错字等低风险小改可在确认已同步后直提 `dev`；功能与修复分支不要直接合入 `master`。
+- `master` 是稳定线：发版走 `dev → master` PR；若紧急修复先合入 `master`，要合回 `dev`。
 
 ### 分支命名
 
@@ -393,10 +376,12 @@ JSON 路径和变量名。唯一例外是 `providers.<name>.api_key`：整串为
 
 ## 发布与实机验收
 
-发布前更新 `_version.py`，运行 `bash scripts/sync-version.sh` 同步 Addon，再用 `bash scripts/sync-version.sh --check` 校验。
-
-SDK 是独立仓库。发布顺序：先验证 SDK wheel（PyPI artifact、manifest、wheel-installed
-contract），再合并/发布 Host 与产品 Addon。本仓库不自动 push、tag 或上传 PyPI。
+1. 在发版 PR 更新 `_version.py`，运行 `bash scripts/sync-version.sh` 并提交同步改动。
+   将 `Unreleased` 整理到 `## [X.Y.Z]` 下，写 `### 版本亮点`（3–5 条用户可感知变化），
+   有升级要求时加 `### 升级必读`。
+2. 合入 `master` 且 CI 通过后，维护者在确认过的提交上打 `vX.Y.Z` 标签，只推送该标签。
+   GitHub Actions 会测试、验包并发布；手动运行 Release 仅演练，失败可重跑，不要移动已发布的标签。
+3. SDK 单独发布，先验 SDK wheel 和契约；本仓库不会替你打 tag，也不上传 PyPI。涉及游戏行为的发布先做实机验收。
 
 真实 MCBE smoke 必须检查：`READY_V2` 后业务才执行、事件 `sender` 与 ScriptEvent
 source 可信、两名玩家各自的认证与 `AI` / `@ai` 聊天、`AI 对话 list/new/resume <数字>`
