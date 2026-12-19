@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { __emitAfterEvent, __resetMinecraftServerMock, __setMockPlayers, system, world } from "@minecraft/server";
 import type { CapabilityContext } from "../../scripts/bridge/sdk";
+import { registerEvalCapabilities } from "../../scripts/bridge/capabilities/eval";
 import {
   deployWorldScript, removeWorldDeployment, resetDeploymentStateForTests,
 } from "../../scripts/bridge/capabilities/eval/deployments";
@@ -52,6 +53,23 @@ afterEach(() => {
   resetSubscriptionsForTests();
   resetTimersForTests();
   vi.useRealTimers();
+});
+
+it("returns the stopped schedule execution only for the matching player", async () => {
+  const ctx = { caller: { kind: "server" }, requestVersion: 2, metadata: {}, client: { notify: vi.fn() } } as unknown as CapabilityContext;
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  registerEvalCapabilities((name, handler) => {
+    handlers.set(name, handler as (...args: unknown[]) => unknown);
+  });
+  const payload = { player: player.name, deployment_id: "probe-sched" };
+  expect(await handleEvalExecute({ ...payload, code: fixture("probe.js"), request_id: "probe",
+    execution_id: "actual", turn_id: "t5" }, ctx)).toMatchObject({ ok: true });
+  const stop = handlers.get("eval_deployment_disable")!;
+  expect(stop({}, { ...payload, target: "schedule", player: "Other" })).toMatchObject({ removed: false });
+  expect(stop({}, { ...payload, target: "schedule" })).toEqual({
+    ok: true, target: "schedule", deployment_id: "probe-sched", removed: true,
+    enabled: false, stopped_execution_id: "actual",
+  });
 });
 
 it("26 T7→T8→T9：同 ID 更新时收回上一局，球从球拍层移到独立层", async () => {

@@ -90,8 +90,9 @@ async def test_acquire_by_free_lock_then_second_player_is_busy() -> None:
     assert first.state.expires_in == pytest.approx(300)
     assert second.acquired is False
     assert second.state.holder == "Alice"
-    assert await lock.held_by("Alice") is True
-    assert await lock.held_by("Bob") is False
+    assert await lock.held_by("Alice", first.state.lease_token)
+    assert not await lock.held_by("Alice", None)
+    assert not await lock.held_by("Bob", first.state.lease_token)
 
 
 @pytest.mark.asyncio
@@ -114,7 +115,7 @@ async def test_release_only_by_holder_without_force() -> None:
     acquired = await lock.acquire("Alice")
 
     assert await lock.release("Bob") is False
-    assert await lock.held_by("Alice") is True
+    assert await lock.held_by("Alice", acquired.state.lease_token)
 
     assert await lock.release("Alice") is False
     assert await lock.release("Alice", lease_token=acquired.state.lease_token) is True
@@ -140,12 +141,12 @@ async def test_lease_expiry_frees_the_lock() -> None:
     clock = _Clock()
     lock = WorkspaceLock(50, clock=clock)
 
-    await lock.acquire("Alice")
+    token = (await lock.acquire("Alice")).state.lease_token
     clock.advance(49)
-    assert await lock.held_by("Alice") is True
+    assert await lock.held_by("Alice", token)
 
     clock.advance(1)
-    assert await lock.held_by("Alice") is False
+    assert not await lock.held_by("Alice", token)
     assert (await lock.status()).holder is None
 
     second = await lock.acquire("Bob")
@@ -187,12 +188,12 @@ async def test_cancel_player_releases_only_that_players_lock(tmp_path: Path) -> 
     await lock.acquire("Alice")
 
     await app.cancel_player(connection_id, "Bob")
-    assert await lock.held_by("Alice") is True
+    assert (await lock.status()).holder == "Alice"
 
     await app.cancel_player(uuid4(), "Alice")
-    assert await lock.held_by("Alice")
+    assert (await lock.status()).holder == "Alice"
     await app.cancel_player(connection_id, "Alice")
-    assert await lock.held_by("Alice") is False
+    assert not (await lock.status()).held
     await app.shutdown()
 
 
@@ -208,7 +209,7 @@ async def test_cancel_connection_releases_the_players_lock(tmp_path: Path) -> No
 
     await app.cancel_connection(connection_id)
 
-    assert await lock.held_by("Alice") is False
+    assert not (await lock.status()).held
     await app.shutdown()
 
 

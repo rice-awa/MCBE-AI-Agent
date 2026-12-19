@@ -4,12 +4,12 @@
 
 ## 批次
 
-- [ ] [工作区写锁、构建与导出](../12-19-workspace-export/implement.md)
-- [ ] [脚本执行、停用与回执](../12-19-script-lifecycle/implement.md)
-- [ ] [个人订阅、查询与工具提示](../12-19-script-subscriptions/implement.md)
-- [ ] [Gateway 与进度层职责重构](../12-19-script-boundaries/implement.md)
+- [x] [工作区写锁、构建与导出](../12-19-workspace-export/implement.md)
+- [x] [脚本执行、停用与回执](../12-19-script-lifecycle/implement.md)
+- [x] [个人订阅、查询与工具提示](../12-19-script-subscriptions/implement.md)
+- [x] [Gateway 与进度层职责重构](../12-19-script-boundaries/implement.md)
 - [ ] [双玩家实机、重载与独立双包验收](../12-19-script-world-acceptance/implement.md)（未实机验证，等待授权测试环境）
-- [ ] 汇总逐项证据到父任务 evidence.md，注明版本、覆盖的 AC、遗留风险及变更后的使用条件；同步面向玩家的文档和 CHANGELOG.md 的 Unreleased。
+- [x] 汇总逐项证据到父任务 evidence.md，注明版本、覆盖的 AC、遗留风险及变更后的使用条件；同步面向玩家的文档和 CHANGELOG.md 的 Unreleased。
 
 ## 集成门槛
 

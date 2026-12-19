@@ -6,6 +6,7 @@ import { ownedModule } from "./native";
 import { checkCode } from "./guards";
 import { assertWorldReady, currentGeneration, currentHostEpoch, invalidateHost, onWorldReload } from "./lifecycle";
 import { isEvalAvailable } from "./probe";
+import { watchEntry } from "./release";
 import { clearHostSubscriptions, clearTemporarySubscriptions } from "./subscriptions";
 import {
   MAX_CODE_BYTES,
@@ -198,18 +199,18 @@ async function execute(
   const timerOwner = createTimerOwner(generation, health);
   timerOwner.scheduler.ready = !deploymentId;
   let committed = false;
-  let watchdog: number | undefined;
+  let clearWatchdog: (() => void) | undefined;
   let expired = false;
   const execution: Execution = { timerOwner, system: null, owner, turnId, deploymentId };
 
   running = true;
   activeExecutions.set(requestId, execution);
 
-  const unregisterCancellation = context.cancellation?.onCancel(() => {
-    cancelTimerOwner(timerOwner, execution.system ?? undefined);
-  });
-
+  let unregisterCancellation: (() => void) | undefined;
   try {
+    unregisterCancellation = context.cancellation?.onCancel(() => {
+      cancelTimerOwner(timerOwner, execution.system ?? undefined);
+    });
     if (timerOwner.cancelled) {
       return {
         ok: false,
@@ -251,16 +252,13 @@ async function execute(
     const started = begin();
     const timeout = typeof payload.timeout_ms === "number" && payload.timeout_ms > 0
       ? Math.min(3000, payload.timeout_ms) : 3000;
-    const monitor = () => {
-      const remaining = timeout - (Date.now() - started);
-      if (remaining > 0) {
-        watchdog = system.runTimeout(monitor, Math.max(1, Math.ceil(remaining / 50)));
-        return;
-      }
-      expired = true;
-      cancelTimerOwner(timerOwner);
-    };
-    if (system !== UNAVAILABLE_SYSTEM) monitor();
+    if (system !== UNAVAILABLE_SYSTEM) {
+      clearWatchdog = watchEntry(system, started + timeout, () => {
+        if (timerOwner.cancelled) return;
+        expired = true;
+        cancelTimerOwner(timerOwner);
+      });
+    }
 
     const player = resolvePlayer(mc, playerName);
     const dimension = resolveDimension(mc, player);
@@ -357,12 +355,15 @@ async function execute(
       return result;
     }
   } finally {
-    if (!expired && watchdog !== undefined) execution.system?.clearRun(watchdog);
-    if (!committed) cancelTimerOwner(timerOwner);
-    unregisterCancellation?.();
-    if (playerName) clearTemporarySubscriptions(`player:${playerName}`, requestId);
-    running = false;
-    activeExecutions.delete(requestId);
+    try {
+      clearWatchdog?.();
+      if (!committed) cancelTimerOwner(timerOwner);
+      if (playerName) clearTemporarySubscriptions(`player:${playerName}`, requestId);
+    } finally {
+      activeExecutions.delete(requestId);
+      running = false;
+      unregisterCancellation?.();
+    }
   }
 }
 

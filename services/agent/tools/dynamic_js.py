@@ -153,6 +153,8 @@ async def list_js_subscriptions(
     返回 ``size`` 与 ``entries``（``key`` / ``signal`` / ``owner`` / ``hits``）；
     ``hits`` 表示事件派发次数，不代表回调成功或业务效果已发生。不会返回订阅代码，
     也不包含其他玩家的订阅。schedules 给出游戏调度的进度和最近成功 tick。
+    size、schedule_size 分别是本人订阅和调度总数。truncated=true 时只返回部分记录，
+    缺项不能证明已停止，不要据此重复发布。
     """
 
     outcome = await ctx.deps.dynamic_js.list_subscriptions(

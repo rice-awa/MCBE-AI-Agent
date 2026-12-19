@@ -16,7 +16,7 @@ when_to_use: 玩家要求维护现有脚本工程、拆分模块、处理编译�
 
 - `workspace_status` 可查看入口（默认 `src/main.ts`）及预检器准备状态。Host 使用锁定的 TypeScript Compiler API 与项目锁定的 Bedrock SAPI 声明对源码做语义检查；这不是仅打包。若预检器未准备，读取 `typecheck_recovery` 并按指引恢复，不能把 unavailable 当通过或绕过检查。按需查看已有代码，保留项目约定。
 - 只改满足请求所需的文件。写入遇到版本冲突时，合并当前文件的改动，不用旧快照覆盖新内容。
-- 真实类型诊断在下发前阻止运行；修正诊断后再调用。`run_workspace` 成功回执只证明已提交执行，事件等待、过滤命中、首拍成功和可观察玩法效果分别核验。运行超时/取消或未知回执时先查同一部署状态，不换 ID、不盲目重放；运行时脚本错误随 `script.runtime_error` 回到相关模型请求，可用 `eval_registry` 补查当前执行/实例。
+- 真实类型诊断在下发前阻止运行；修正诊断后再调用。`run_workspace` 成功回执只证明已提交执行，事件等待、过滤命中、首拍成功和可观察玩法效果分别核验。超时、取消或收到 `script.runtime_error` 时，按原 ID 和实例核对：跨轮调度查 `list_js_subscriptions`，世界部署查 `list_js_deployments`。查询工具不可用或列表截断且未找到目标时，说明无法核实，不换 ID、不盲目重放。
 - 要在当前世界游玩时验证实际行为；要交付工程时参照 addon-export 指南。
 
 ## 模块与运行
@@ -55,8 +55,8 @@ ctx.batch("floor", blocks, (block) => place(block));
 写世界、不会分配版本。持久写入沿用 `put_js_deployment` 的工具开关，被禁用时会拒绝。
 
 - 保存的是通过工作区预检的同一份编译产物，支持多文件导入、顶层 `ctx.every` / `ctx.after` / `ctx.batch`
-  和事件触发后再启动循环。世界加载就绪后无需 Host、工作区磁盘或玩家即可恢复；依赖 Host 的
-  `ctx.cmd` 在离线时返回不可用，不缓存命令等重连重放。
+  和事件触发后再启动循环。世界加载就绪后无需 Host、工作区磁盘或玩家即可恢复。
+  工作区 `@minecraft/agent` 的 `ctx` 只提供调度能力，不提供普通动态 JS 的命令接口。
 - 顶层初始化按幂等编写（重载或替换会重新执行顶层代码；替换先运行候选入口，写入验证后才切换受管资源）。每个启用版本只启动一份；
   同 ID 更新先验证保存再替换，只有确实回读到旧值时才能确认旧记录仍在；存储未知时先核对。顶层已经产生的世界修改无法回滚。
 - 用 `list_js_deployments` 核对 `kind="workspace"` 记录的 `version`、`runtime_status`、`runtime.instance_id`、
@@ -66,7 +66,7 @@ ctx.batch("floor", blocks, (block) => place(block));
   沿用原发布账本与版本进入诊断；停用或删除用 `disable_js_deployment` / `delete_js_deployment` 的默认
   `target="world"`，停用和删除后重载不会复活。
 
-最小多文件示例（`src/main.ts` 与 `src/tick.ts`；把 `OWNER_NAME` 换成实际玩家名或按需调整）：
+最小多文件示例（`src/main.ts` 与 `src/tick.ts`）：
 
 ```ts
 // src/tick.ts

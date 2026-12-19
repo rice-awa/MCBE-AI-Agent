@@ -28,7 +28,6 @@ from services.agent.export.compiler import (
     artifact_dir,
     compile_workspace,
     find_esbuild,
-    scan_workspace_imports,
     source_files,
 )
 from services.agent.export.dev_project import build_dev_project
@@ -52,6 +51,7 @@ from services.agent.export.templates import (
     load_templates,
     workspace_module_versions,
 )
+from services.agent.workspace_io import async_snapshot, disk_io
 
 if TYPE_CHECKING:
     from config.settings import ExportConfig, Settings
@@ -136,12 +136,14 @@ class WorkspaceExporter:
         world_id: UUID | None = None,
         templates: AddonTemplates | None = None,
         snapshot: Callable[[], AbstractContextManager[Path]] | None = None,
+        compiler_version: Callable[[], str | None] | None = None,
         compiler_path: Callable[[], str | None] | None = None,
     ) -> None:
         self._config = config
         self._root = _resolve_path(root)
         self._lock = lock
         self._snapshot_factory = snapshot
+        self._compiler_version = compiler_version
         self._compiler_path = compiler_path
         self._audit_file = Path(audit_file)
         self._templates = templates or export_templates(config)
@@ -264,32 +266,27 @@ class WorkspaceExporter:
             player_name, lease_token, request_id=request_id
         )
         if not acquisition.acquired:
-            holder = acquisition.state.holder or "其他玩家"
+            holder = acquisition.state.holder
             return await self._audit(
                 connection_id,
                 player_name,
                 normalized,
                 ExportOutcome.rejected(
                     ExportErrorCode.BUSY,
-                    f"工作区写锁由 {holder} 持有，导出未开始。",
+                    f"工作区写锁由 {holder} 持有，导出未开始。"
+                    if holder else "工作区写入租约已失效，导出未开始。",
                     mode=normalized,
                 ),
             )
         newly_acquired = not acquisition.renewed
         acquired_token = acquisition.state.lease_token
         try:
-            if not await self._lease_matches(
-                player_name, acquired_token, request_id
+            async with self._lock.maintain(
+                player_name, lambda: acquired_token, request_id
             ):
-                outcome = ExportOutcome.rejected(
-                    ExportErrorCode.BUSY,
-                    "工作区写入租约已失效，导出未开始。",
-                    mode=normalized,
-                )
-            else:
                 try:
-                    with self._snapshot() as snapshot_root:
-                        lease_valid = await self._lease_matches(
+                    async with async_snapshot(self._snapshot()) as snapshot_root:
+                        lease_valid = await self._lock.held_by(
                             player_name, acquired_token, request_id
                         )
                         snapshot_entry = self._entry_rel(snapshot_root)
@@ -305,22 +302,18 @@ class WorkspaceExporter:
                                 f"快照入口不存在或越出工作区: {self._config.entry}",
                                 mode=normalized,
                             )
-                        elif not source_files(snapshot_root):
-                            outcome = ExportOutcome.rejected(
-                                ExportErrorCode.INVALID_PARAMS,
-                                "工作区没有可导出的 TypeScript 源文件。",
-                                mode=normalized,
-                            )
                         else:
                             outcome = await self._export_locked(
                                 source_root=snapshot_root,
                                 entry_rel=snapshot_entry,
                                 mode=ExportMode(normalized),
                                 player_name=player_name,
+                                lease_token=acquired_token,
+                                request_id=request_id,
                                 display_name=display_name,
                                 description=display_description,
                             )
-                except RuntimeError:
+                except (RuntimeError, OSError):
                     outcome = ExportOutcome.failed(
                         ExportErrorCode.IO_ERROR,
                         "工作区快照创建失败，导出未开始。请重读工作区后重试。",
@@ -358,18 +351,6 @@ class WorkspaceExporter:
             return None
         return relative.as_posix()
 
-    async def _lease_matches(
-        self, player_name: str, lease_token: str | None, request_id: str | None
-    ) -> bool:
-        if not await self._lock.held_by(player_name, lease_token):
-            return False
-        state = await self._lock.status()
-        return (
-            state.holder == player_name
-            and state.lease_token == lease_token
-            and state.request_id == request_id
-        )
-
     @contextmanager
     def _snapshot(self) -> Iterator[Path]:
         """提供一次导出期间稳定的源码树。"""
@@ -406,6 +387,8 @@ class WorkspaceExporter:
         entry_rel: str,
         mode: ExportMode,
         player_name: str,
+        lease_token: str | None,
+        request_id: str | None,
         display_name: str,
         description: str,
     ) -> ExportOutcome:
@@ -413,16 +396,10 @@ class WorkspaceExporter:
         staging: Path | None = None
         warnings: tuple[str, ...] = ()
         try:
-            scan = scan_workspace_imports(source_root)
-            if scan.third_party:
-                raise _ExportFailure(
-                    ExportErrorCode.THIRD_PARTY_IMPORT,
-                    "工作区引用了 @minecraft/* 之外的依赖，无法导出："
-                    + "、".join(scan.third_party),
-                )
-
-            path = self._compiler_path() if self._compiler_path else None
-            esbuild = find_esbuild(path or config.esbuild_path)
+            versions = await disk_io(
+                lambda: workspace_module_versions(source_root, installed_root=self._root)
+            )
+            esbuild = self._compiler_path() if self._compiler_path else find_esbuild(config.esbuild_path)
             artifact = None
             if esbuild is None:
                 if mode is ExportMode.RUNTIME:
@@ -442,6 +419,7 @@ class WorkspaceExporter:
                     esbuild_path=esbuild,
                     timeout_seconds=config.compile_timeout_seconds,
                     cache_root=self._root,
+                    compiler_version=self._compiler_version() if self._compiler_version else None,
                 )
 
             self._prepare_output_root()
@@ -455,7 +433,6 @@ class WorkspaceExporter:
                 if mode is ExportMode.RUNTIME
                 else DEFAULT_DEV_DESCRIPTION
             )
-            versions = workspace_module_versions(source_root)
             staging = Path(
                 tempfile.mkdtemp(
                     prefix=f".tmp-{export_id}-", dir=str(self._output_root)
@@ -475,7 +452,7 @@ class WorkspaceExporter:
                     self._templates,
                     pack_name=pack_name,
                     js=artifact.js,
-                    modules=scan.minecraft_modules,
+                    modules=artifact.modules,
                     script_eval=config.script_eval,
                     include_pack_icon=config.include_pack_icon,
                     display_name=pack_title,
@@ -483,21 +460,27 @@ class WorkspaceExporter:
                     versions=versions,
                 )
             else:
-                header_uuid = build_dev_project(
+                sources = await disk_io(lambda: source_files(source_root))
+                modules = artifact.modules if artifact else ()
+                if not artifact and await disk_io(
+                    lambda: any(b"@minecraft/server-ui" in p.read_bytes() for p in sources)
+                ):
+                    modules = ("@minecraft/server-ui",)
+                header_uuid = await disk_io(lambda: build_dev_project(
                     payload,
                     self._templates,
                     pack_name=pack_name,
                     source_root=source_root,
                     entry_rel=entry_rel,
-                    source_files=source_files(source_root),
-                    modules=scan.minecraft_modules,
+                    source_files=sources,
+                    modules=modules,
                     include_pack_icon=config.include_pack_icon,
                     display_name=pack_title,
                     description=pack_description,
                     versions=versions,
-                )
+                ))
 
-            file_count, byte_count = _directory_stats(payload)
+            file_count, byte_count = await disk_io(lambda: _directory_stats(payload))
             if byte_count > config.max_export_bytes:
                 self._discard_new_compile_cache(artifact)
                 raise _ExportFailure(
@@ -530,7 +513,7 @@ class WorkspaceExporter:
                     entry=entry_rel, workspace=str(self._root)
                 ),
                 created_at=datetime.now().astimezone().isoformat(
-                    timespec="seconds"
+                    timespec="microseconds"
                 ),
                 player=player_name,
             )
@@ -545,6 +528,10 @@ class WorkspaceExporter:
                     f"导出目录已存在: {final}",
                     warnings=warnings,
                 )
+            if not await self._lock.held_by(player_name, lease_token, request_id):
+                raise _ExportFailure(
+                    ExportErrorCode.BUSY, "工作区写入租约已失效，未发布导出包。"
+                )
             try:
                 staging.rename(final)
             except OSError as exc:
@@ -556,7 +543,10 @@ class WorkspaceExporter:
                     ) from exc
                 raise
             staging = None
-            self._prune()
+            self._prune(final)
+        except asyncio.CancelledError:
+            self._remove_staging(staging)
+            raise
         except _ExportFailure as exc:
             self._remove_staging(staging)
             return ExportOutcome.failed(
@@ -621,28 +611,37 @@ class WorkspaceExporter:
     ) -> None:
         """导出失败时清掉本次新写的编译缓存；命中既有缓存则保留。"""
 
-        if artifact is None or artifact.cached:
+        if artifact is None or not artifact.new_directory:
             return
         shutil.rmtree(
             artifact_dir(self._root, artifact.compile_hash), ignore_errors=True
         )
 
-    def _prune(self) -> None:
-        """只清理匹配导出 id 的旧目录，按名称保留最新 ``keep_exports`` 份。"""
-
+    def _prune(self, current: Path) -> None:
+        """仅清理同世界可确认的历史产物，本次发布始终保留。"""
+        entries = []
         try:
-            entries = [
-                path
-                for path in self._output_root.iterdir()
-                if path.is_dir() and EXPORT_ID_PATTERN.fullmatch(path.name)
-            ]
-        except OSError as exc:
+            for path in self._output_root.iterdir():
+                if (path == current or path.is_symlink() or not path.is_dir()
+                        or not EXPORT_ID_PATTERN.fullmatch(path.name)):
+                    continue
+                metadata = path / "export_meta.json"
+                meta = ExportMeta.model_validate_json(metadata.read_bytes())
+                if meta.export_id != path.name or not (path / "payload").is_dir():
+                    raise ValueError("导出记录与目录不一致")
+                entries.append((datetime.fromisoformat(meta.created_at).timestamp(),
+                                metadata.stat().st_mtime_ns, path))
+        except (OSError, ValueError, OverflowError) as exc:
             logger.warning(
-                "export_prune_failed", path=str(self._output_root), error=str(exc)
+                "export_prune_failed", path=str(self._output_root), error=type(exc).__name__
             )
             return
-        entries.sort(key=lambda item: item.name, reverse=True)
-        for old in entries[self._config.keep_exports :]:
+        entries.sort(key=lambda item: item[:2], reverse=True)
+        keep = self._config.keep_exports - 1
+        if 0 < keep < len(entries) and entries[keep - 1][:2] == entries[keep][:2]:
+            logger.warning("export_prune_failed", path=str(self._output_root), error="历史导出时间相同")
+            return
+        for _, _, old in entries[keep:]:
             try:
                 shutil.rmtree(old)
             except OSError as exc:
@@ -708,6 +707,7 @@ def build_exporter(
         audit_file=settings.agent.dynamic_js.audit_file,
         snapshot=getattr(workspace, "snapshot", None),
         compiler_path=lambda: workspace.compiler.path,
+        compiler_version=lambda: workspace.compiler.version,
     )
 
 

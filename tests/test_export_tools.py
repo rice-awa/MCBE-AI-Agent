@@ -248,5 +248,5 @@ async def test_tool_forwards_workspace_lease_token(make_exporter) -> None:
     )
 
     assert result["ok"] is True
-    assert await lock.held_by("Alice", lease.state.lease_token) is True
+    assert await lock.held_by("Alice", lease.state.lease_token, request_id)
     assert (await lock.status()).request_id == request_id

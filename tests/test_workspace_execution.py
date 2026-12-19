@@ -47,6 +47,7 @@ def _context(root: Path, compiler: str = "esbuild") -> Any:
     runtime.ensure_root()
     return SimpleNamespace(tool_call_id="test", deps=SimpleNamespace(
         tool_timings={}, workspace_runtime=runtime, workspace_lock=runtime.lock, is_admin=True,
+        workspace_lease_token=None,
         connection_id=uuid4(), player_name="Alice", request_id="turn-a",
         dynamic_js=SimpleNamespace(execute=AsyncMock()), progress=None, notify_execution=None,
     ))

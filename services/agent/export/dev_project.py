@@ -148,6 +148,15 @@ def build_dev_project(
     }
     package = templates.rendered_json("dev/package.json.tmpl", package_values)
     _validate_package_json(package)
+    ui = "@minecraft/server-ui"
+    if ui not in dependencies and any(
+        ui.encode() in path.read_bytes() for path in source_files if path.suffix != ".json"
+    ):
+        for item in templates.dependencies((ui,), versions):
+            if item["module_name"] == ui:
+                dev_dependencies = package["devDependencies"]
+                assert isinstance(dev_dependencies, dict)
+                dev_dependencies[ui] = item["version"]
     _write_json(project_root / "package.json", package)
     (project_root / ".env").write_text(
         templates.render("dev/.env.tmpl", package_values), encoding="utf-8"
@@ -164,6 +173,9 @@ def build_dev_project(
     if not isinstance(tsconfig, dict):
         raise _project_error("tsconfig.json 根节点必须是对象")
     _validate_tsconfig(tsconfig)
+    tsconfig["include"] = [f"scripts/{entry_rel}", "scripts/**/*.d.ts"]
+    tsconfig["compilerOptions"].update(allowJs=True, resolveJsonModule=True, jsx="preserve")
+    _write_json(project_root / "tsconfig.json", tsconfig)
     if any(b"@minecraft/agent" in path.read_bytes() for path in source_files):
         (project_root / "agent.ts").write_text(standalone_scheduler(), encoding="utf-8")
         tsconfig["compilerOptions"].setdefault("paths", {})["@minecraft/agent"] = [

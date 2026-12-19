@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from services.agent.script_feedback import Publication
 
-ENTRY_FIELDS = ("key", "signal", "owner", "owner_only", "hits", "successes", "failures",
+ENTRY_FIELDS = ("key", "signal", "owner", "owner_only", "hits", "filtered", "successes", "failures",
                 "async_tasks", "version", "last_trigger_tick")
 SCHEDULE_FIELDS = ("deployment_id", "owner", "key", "kind", "status", "last_success_tick",
                    "completed", "total", "generation")

@@ -166,15 +166,20 @@ export function schedules(player: unknown) {
 }
 
 export function stopDeployment(player: unknown, id: string, reason: "replaced" | "stopped" = "stopped"): boolean {
-  if (!id || typeof player !== "string") return false;
+  return stopSchedule(player, id, reason).removed;
+}
+
+export function stopSchedule(player: unknown, id: string, reason: "replaced" | "stopped" = "stopped") {
+  if (!id || typeof player !== "string") return { removed: false };
   for (const entry of registry) {
     if (entry.owner === "player:" + player && entry.deployment_id === id) {
       cancelTimerOwner(entry.timerOwner, undefined, reason);
       registry.delete(entry);
-      return true;
+      const execution = entry.timerOwner.health.identity.execution_id;
+      return { removed: true, ...(execution ? { stopped_execution_id: execution } : {}) };
     }
   }
-  return false;
+  return { removed: false };
 }
 
 export function clearTemporaryTimers(requestId: string, owner?: string): number {

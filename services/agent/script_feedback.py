@@ -279,11 +279,13 @@ class ScriptRegistry:
         if publication in self._records:
             self._records.remove(publication)
 
-    def stop(self, world: str, player: str, target: str, key: str, *, except_record: Publication | None = None) -> None:
+    def stop(self, world: str, player: str, target: str, key: str, *,
+             execution: str | None = None, except_record: Publication | None = None) -> None:
         for r in self._records:
             if r is except_record:
                 break  # a late receipt must not retire a newer in-flight candidate
             if (r.world == world and r.target == target and r.key == key
+                    and (execution is None or r.execution == execution)
                     and (target == 'world' or r.player == player) and not r.superseded):
                 r.superseded = True
                 r.expires = time.monotonic() + _RECENT_SECONDS

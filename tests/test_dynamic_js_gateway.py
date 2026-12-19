@@ -84,6 +84,65 @@ def _audit(path: Path) -> list[dict[str, Any]]:
     ]
 
 
+@pytest.mark.parametrize("target", ["world", "schedule"])
+async def test_stop_receipt_keeps_original_world_and_owner(tmp_path, target):
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    registry = gateway.scripts
+    cid = uuid4()
+    registry.bind(cid, "original")
+    owner = "Other" if target == "world" else "Admin"
+    old = registry.begin(cid, owner, "a", target, "key", "old")
+    other = registry.begin(cid, "Other", "b", "schedule", "key", "other")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def handler(method, params):
+        entered.set()
+        await release.wait()
+        return {"result": {"ok": True, "deployment_id": "key", "target": target,
+                           "removed": True, "stopped_execution_id": "old"}}
+
+    bridge.handler = handler
+    task = asyncio.create_task(gateway.delete_deployment(
+        cid, "Admin", deployment_id="key", target=target))
+    await asyncio.wait_for(entered.wait(), 2)
+    pending = registry.begin(cid, owner, "c", target, "key", "candidate")
+    registry.disconnect(cid)
+    registry.bind(cid, "different")
+    foreign = registry.begin(cid, owner, "d", target, "key", "old")
+    release.set()
+    result = await task
+    assert result.status is DynamicCodeStatus.EXECUTED
+    assert "stopped_execution_id" not in result.data
+    assert old.superseded and not any(r.superseded for r in (other, pending, foreign))
+    assert not registry.confirm(old, {"target": target, "deployment_id": "key",
+                                      "execution_id": "old", "instance_id": "stale"})
+
+
+@pytest.mark.parametrize("response", ["INVALID_PARAMS", "timeout", "closed", "legacy"])
+async def test_unattested_stop_does_not_retire(tmp_path, response):
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    cid = uuid4()
+    old = gateway.scripts.begin(cid, "Admin", "a", "world", "key", "old")
+
+    async def handler(method, params):
+        if response == "timeout":
+            raise RequestTimeoutError("p.stop.1")
+        if response == "closed":
+            raise RequestClosedError()
+        if response == "legacy":
+            return {"result": {"ok": True, "deployment_id": "key", "enabled": False}}
+        return {"result": {"ok": False, "reason": response}}
+
+    bridge.handler = handler
+    result = await gateway.disable_deployment(cid, "Admin", deployment_id="key")
+    assert result.status is {"legacy": DynamicCodeStatus.EXECUTED,
+                             "INVALID_PARAMS": DynamicCodeStatus.REJECTED}.get(
+                                 response, DynamicCodeStatus.UNKNOWN)
+    assert not old.superseded
+
+
 @pytest.mark.asyncio
 async def test_disabled_does_not_touch_the_bridge(tmp_path: Path) -> None:
     bridge = FakeBridge()
@@ -558,112 +617,134 @@ async def test_unsupported_before_events_deployment_is_rejected_without_a_reques
 
 
 @pytest.mark.asyncio
-async def test_unsubscribe_requires_ownership(tmp_path: Path) -> None:
+async def test_unsubscribe_exact_owner_and_late_receipt(tmp_path: Path) -> None:
     bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    cid = uuid4()
+    gateway.scripts.bind(cid, "world")
+    key = "界" * 124 + "159"
+    old = gateway.scripts.begin(cid, "Admin", "a", "subscription", key, "old")
+    other = gateway.scripts.begin(cid, "Other", "b", "subscription", key, "other")
+    records = {"player:Admin": "old", "player:Other": "other"}
+    pending = []
 
     async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "eval_registry":
-            return {
-                "result": {
-                    "ok": True,
-                    "entries": [
-                        {"key": "demo", "signal": "s", "owner": "player:Other", "hits": 1}
-                    ],
-                }
-            }
-        return {"result": {"ok": True, "key": "demo", "removed": True}}
+            return {"result": {"ok": True, "size": 160, "truncated": True, "entries": []}}
+        assert method == "eval_unsubscribe"
+        assert params == {"key": key, "owner": "player:Admin"}
+        removed = records.pop(params["owner"], None)
+        if removed:
+            pending.append(gateway.scripts.begin(cid, "Admin", "c", "subscription", key, "new"))
+        return {"result": {"ok": True, **params, "removed": bool(removed), "stopped_execution_id": removed}}
 
     bridge.handler = handler
-    audit_path = tmp_path / "dynamic_js_audit.jsonl"
-    gateway = _gateway(bridge, tmp_path)
-
-    outcome = await gateway.unsubscribe(uuid4(), "Admin", key="demo")
-
-    assert outcome.status is DynamicCodeStatus.REJECTED
-    assert outcome.reason == "NOT_FOUND"
-    assert [call[1] for call in bridge.calls] == ["eval_registry"]
-    [line] = _audit(audit_path)
-    assert line["kind"] == "unsubscribe"
-    assert line["reason"] == "NOT_FOUND"
-
-
-@pytest.mark.asyncio
-async def test_unsubscribe_removes_an_owned_entry(tmp_path: Path) -> None:
-    bridge = FakeBridge()
-
-    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
-        if method == "eval_registry":
-            return {
-                "result": {
-                    "ok": True,
-                    "entries": [
-                        {"key": "demo", "signal": "s", "owner": "player:Admin", "hits": 1}
-                    ],
-                }
-            }
-        return {"result": {"ok": True, "key": "demo", "removed": True}}
-
-    bridge.handler = handler
-    gateway = _gateway(bridge, tmp_path)
-
-    outcome = await gateway.unsubscribe(uuid4(), "Admin", key="demo")
-
+    denied = await gateway.unsubscribe(cid, "Other", key=key)
+    assert denied.status is DynamicCodeStatus.REJECTED and not bridge.calls
+    outcome = await gateway.unsubscribe(cid, "Admin", key=key)
     assert outcome.status is DynamicCodeStatus.EXECUTED
-    assert outcome.data == {"key": "demo", "removed": True}
-    assert [call[1] for call in bridge.calls] == [
-        "eval_registry",
-        "eval_unsubscribe",
-    ]
-    assert bridge.calls[1][2] == {"key": "demo", "owner": "player:Admin"}
+    assert outcome.data == {"key": key, "removed": True}
+    assert old.superseded and not other.superseded and not pending[0].superseded
+    again = await gateway.unsubscribe(cid, "Admin", key=key)
+    assert again.status is DynamicCodeStatus.REJECTED and again.reason == "NOT_FOUND"
+    assert records == {"player:Other": "other"} and not pending[0].superseded
+    assert [call[1] for call in bridge.calls] == ["eval_unsubscribe"] * 2
+    assert _audit(tmp_path / "dynamic_js_audit.jsonl")[-1]["reason"] == "NOT_FOUND"
 
 
 @pytest.mark.asyncio
-async def test_another_admin_cannot_unsubscribe_someone_elses_key(
-    tmp_path: Path,
-) -> None:
+async def test_another_admin_cannot_unsubscribe_someone_elses_key(tmp_path: Path) -> None:
     bridge = FakeBridge()
-    audit_path = tmp_path / "dynamic_js_audit.jsonl"
-
-    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
-        if method == "eval_registry":
-            return {
-                "result": {
-                    "ok": True,
-                    "entries": [
-                        {
-                            "key": "demo",
-                            "signal": "s",
-                            "owner": "player:Admin",
-                            "hits": 1,
-                        }
-                    ],
-                }
-            }
-        return {"result": {"ok": True, "key": "demo", "removed": True}}
-
-    bridge.handler = handler
-    settings = Settings.model_validate(
-        {
-            "auth": {"admins": ["Admin", "Bob"]},
-            "agent": {
-                "dynamic_js": {
-                    "enabled": True,
-                    "guards_file": str(GUARDS_FILE),
-                    "audit_file": str(audit_path),
-                }
-            },
-        }
-    )
+    settings = _settings(tmp_path)
+    settings.auth.admins = ["Admin", "Bob"]
     gateway = V2DynamicCodeGateway(bridge, settings)
 
-    outcome = await gateway.unsubscribe(uuid4(), "Bob", key="demo")
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {"result": {"ok": True, **params, "removed": params["owner"] == "player:Admin"}}
 
-    assert outcome.status is DynamicCodeStatus.REJECTED
+    bridge.handler = handler
+    cid = uuid4()
+    outcome = await gateway.unsubscribe(cid, "Bob", key="demo")
     assert outcome.reason == "NOT_FOUND"
-    assert [call[1] for call in bridge.calls] == ["eval_registry"]
-    [line] = _audit(audit_path)
-    assert line["kind"] == "unsubscribe"
-    assert line["reason"] == "NOT_FOUND"
+    assert bridge.calls == [(cid, "eval_unsubscribe", {"key": "demo", "owner": "player:Bob"})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["SAPI_TYPE_ERROR", "TYPECHECK_UNAVAILABLE", "SCRIPT_REGISTRY_LIMIT"])
+async def test_no_cleanup_before_dispatch(tmp_path, monkeypatch, reason):
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    async def check(*args, **kwargs):
+        return {"typecheck_status": "passed" if reason == "SCRIPT_REGISTRY_LIMIT" else "failed",
+                "reason": reason}
+    monkeypatch.setattr("services.gateway.dynamic_code.check_js", check)
+    monkeypatch.setattr(gateway.scripts, "begin", lambda *args, **kwargs: None)
+    connection = uuid4()
+    result = await gateway.execute(connection, "Admin", code="return 1", mode="function", turn_id="t")
+    assert result.reason == reason
+    result = await gateway.subscribe(connection, "Admin", key="k", signal="world.afterEvents.itemUse",
+                                     code="return 1", temporary=True, request_id="t")
+    assert result.reason == reason
+    await gateway.cleanup("Admin", "t")
+    assert not bridge.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_mixed_turn_keeps_one_cleanup_after_rejection(tmp_path, monkeypatch, cancel):
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    connection = uuid4()
+    dispatched = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def check(code, **kwargs):
+        return ({"typecheck_status": "passed"} if code == "return 1" else
+                {"typecheck_status": "failed", "reason": "SAPI_TYPE_ERROR"})
+
+    async def handler(method, params):
+        if method == "eval_execute":
+            dispatched.set()
+            await finish.wait()
+        return {"result": {"ok": True}}
+
+    monkeypatch.setattr(dynamic_code, "check_js", check)
+    bridge.handler = handler
+    await gateway.subscribe(connection, "Admin", key="k", signal="world.afterEvents.itemUse",
+                            code="return 1", temporary=True, request_id="t")
+    task = asyncio.create_task(gateway.execute(
+        connection, "Admin", code="return 1", mode="function", turn_id="t"))
+    await asyncio.wait_for(dispatched.wait(), 2)
+    if cancel:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finish.set()
+    if not cancel:
+        await task
+    rejected = await gateway.execute(connection, "Admin", code="return 2", mode="function", turn_id="t")
+    assert rejected.reason == "SAPI_TYPE_ERROR"
+    await gateway.cleanup("Admin", "t")
+    await gateway.cleanup("Admin", "t")
+    assert [method for _, method, _ in bridge.calls if method != "eval_cancel"] == [
+        "eval_subscribe", "eval_execute", "eval_cleanup",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size,count,schedules", [(0, 0, 0), (3, 1, 0), (3, 0, 0), (0, 0, 1)])
+async def test_registry_preserves_scoped_totals(tmp_path, size, count, schedules):
+    bridge = FakeBridge()
+    async def handler(method, params):
+        return {"result": {"ok": True, "owner": "player:Admin", "size": size,
+                           "entries": [{"owner": "player:Admin", "key": "a"}] * count,
+                           "schedule_size": schedules, "schedules": [],
+                           "truncated": size > count or bool(schedules)}}
+    bridge.handler = handler
+    data = (await _gateway(bridge, tmp_path).list_subscriptions(uuid4(), "Admin")).data
+    assert data["size"] == size and len(data["entries"]) == count
+    assert data["schedule_size"] == schedules and data["schedules"] == []
+    assert data.get("truncated", False) == (size > count or bool(schedules))
 
 
 @pytest.mark.asyncio

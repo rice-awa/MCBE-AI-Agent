@@ -6,9 +6,9 @@
 
 ## T07 · 按信号识别个人事件并精确取消订阅
 
-- [ ] 构造信号夹具与长 key 列表，分别核对主动触发者和受影响对象。
-- [ ] 修改归属提取和公开计数；删除预查及仅为预查存在的辅助方法。
-- [ ] 把断言从调用顺序改为 owner 隔离、删除结果和 RPC 次数。
+- [x] 构造信号夹具与长 key 列表，分别核对主动触发者和受影响对象。
+- [x] 修改归属提取和公开计数；删除预查及仅为预查存在的辅助方法。
+- [x] 把断言从调用顺序改为 owner 隔离、删除结果和 RPC 次数。
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_dynamic_js_gateway.py tests/test_dynamic_js_tools.py
@@ -17,9 +17,9 @@
 
 ## T08 · 保留查询截断语义，按真实派发安排清理
 
-- [ ] 固定 60 KiB 边界，核对 Addon、Gateway、工具、进度的四层输出。
-- [ ] 移动登记点；用桥调用记录覆盖先成功后拒绝及在途取消。
-- [ ] 同步工具说明和诊断提示，区分未列全与确实为空。
+- [x] 固定 60 KiB 边界，核对 Addon、Gateway、工具、进度的四层输出。
+- [x] 移动登记点；用桥调用记录覆盖先成功后拒绝及在途取消。
+- [x] 同步工具说明和诊断提示，区分未列全与确实为空。
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_dynamic_js_gateway.py tests/test_script_feedback.py tests/test_progress.py
@@ -28,9 +28,9 @@
 
 ## T10 · 让精简白名单下的 Skill 对应实际可用工具
 
-- [ ] 用离线模型记录真实工具名、目录和 read_skill 返回，覆盖白名单、黑名单及权限切换。
-- [ ] 收敛目录与可读正文条件，校正文档示例及不可用时的提示。
-- [ ] 对照实际工具 schema 和预检声明，确认不引入额外命令能力。
+- [x] 用离线模型记录真实工具名、目录和 read_skill 返回，覆盖白名单、黑名单及权限切换。
+- [x] 收敛目录与可读正文条件，校正文档示例及不可用时的提示。
+- [x] 对照实际工具 schema 和预检声明，确认不引入额外命令能力。见 [T10 离线证据](evidence-t10.md)。
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_skills.py tests/test_agent_prompts.py tests/test_dynamic_js_tools.py tests/test_workspace_tools.py tests/test_script_preflight.py

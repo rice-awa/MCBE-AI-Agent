@@ -88,7 +88,7 @@ export function __flushRuns(): void {
   if (runs.size > 0) scheduleRunFlush();
 }
 
-export function __emitScriptEvent(event: { id: string; message: string }): void {
+export function __emitScriptEvent(event: { id: string; message: string; sourceEntity?: unknown }): void {
   for (const subscriber of [...subscribersFor(systemAfterSubscribers, "scriptEventReceive")]) {
     subscriber(event);
   }
@@ -467,6 +467,8 @@ export const world = {
   },
   afterEvents: {
     itemUse: afterEventHub("itemUse"),
+    entityHitEntity: afterEventHub("entityHitEntity"),
+    entityHurt: afterEventHub("entityHurt"),
     playerLeave: afterEventHub("playerLeave"),
     playerSpawn: afterEventHub("playerSpawn"),
   },

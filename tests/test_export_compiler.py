@@ -17,7 +17,7 @@ from uuid import uuid4
 
 import pytest
 
-from services.agent.export.compiler import compile_workspace, scan_workspace_imports
+from services.agent.export.compiler import compile_workspace
 from services.agent.workspace_compiler import VERSION
 
 
@@ -44,11 +44,11 @@ async def test_export_bundles_scheduler_with_only_native_system(workspace_root: 
         'ctx.every("ball", 1, () => console.log("tick"));',
         encoding="utf-8",
     )
-    assert "@minecraft/agent" not in scan_workspace_imports(workspace_root).minecraft_modules
     artifact = await compile_workspace(
         workspace_root, "src/main.ts", esbuild_path=str(binary.resolve()), timeout_seconds=10
     )
     bundle = artifact.js.decode()
+    assert "@minecraft/agent" not in artifact.modules
     assert "@minecraft/agent" not in bundle and "__ctx" not in bundle
     simulation = bundle.replace(
         'import { system } from "@minecraft/server";',

@@ -62,14 +62,14 @@ async def test_lease_renewal_never_reacquires_or_extends_a_new_generation() -> N
     now = 8
     assert await lock.renew("Alice", first, "a")
     now = 12
-    assert await lock.held_by("Alice", first)
+    assert await lock.held_by("Alice", first, "a")
     now = 20
     assert not await lock.renew("Alice", first, "a")
     second = (await lock.acquire("Alice", request_id="b")).state.lease_token
     assert second and second != first
     assert not await lock.renew("Alice", first, "a")
     assert not await lock.release("Alice", lease_token=first, request_id="a")
-    assert await lock.held_by("Alice", second)
+    assert await lock.held_by("Alice", second, "b")
 
 
 # ---------------------------------------------------------------------------

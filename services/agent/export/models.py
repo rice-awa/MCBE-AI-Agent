@@ -79,6 +79,9 @@ class CompileArtifact:
     compile_hash: str
     byte_count: int
     cached: bool = False
+    modules: tuple[str, ...] = ()
+    inputs: tuple[str, ...] = ()
+    new_directory: bool = False
 
 
 class ExportCompileMeta(BaseModel):

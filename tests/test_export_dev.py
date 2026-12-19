@@ -94,7 +94,7 @@ async def test_dev_export_contains_buildable_project(
     )
     assert tsconfig["compilerOptions"]["target"] == "ES2022"
     assert tsconfig["compilerOptions"]["strict"] is True
-    assert tsconfig["include"] == ["scripts/**/*.ts"]
+    assert tsconfig["include"] == ["scripts/src/main.ts", "scripts/**/*.d.ts"]
 
     pack_name = meta["pack_name"]
     build_config = (project / "just.config.ts").read_text(

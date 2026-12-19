@@ -109,7 +109,7 @@ async def test_export_renews_and_preserves_callers_workspace_lease(
     )
 
     assert outcome.ok is True
-    assert await lock.held_by("Admin", lease_token) is True
+    assert await lock.held_by("Admin", lease_token, request_id)
     assert (await lock.status()).request_id == request_id
 
 

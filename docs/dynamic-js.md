@@ -80,16 +80,25 @@
 | 工作区持久工程 | `run_workspace(lifecycle="persistent", deployment_id="…")`、`list_js_deployments`、`disable_js_deployment`、`delete_js_deployment` | 显式保存通过预检的完整工作区编译产物；世界加载就绪后无需 Host、工作区磁盘或玩家即可恢复顶层周期任务与事件监听。默认省略生命周期仍只是临时执行或跨轮 schedule，不保存部署记录，但脚本仍可能改动世界 |
 
 世界部署列表用 `kind` 区分 `event`（事件部署）与 `workspace`（工作区工程），记录版本、运行实例、监听数、活动任务和最近成功刻。替换或重载后计数重新开始，缺失不代表零。回调即使只过滤掉其他玩家也可能计为成功。
-重新进入世界后检查状态并重新测试。保存规则不等于保存分数，跨重启续玩需要另行设计进度存储。工作区持久工程离线运行时没有依赖 Host 的命令通道（`ctx.cmd` 返回不可用），也不会自动修复脚本错误。
+重新进入世界后检查状态并重新测试。保存规则不等于保存分数，跨重启续玩需要另行设计进度存储。工作区工程使用 `@minecraft/agent` 调度，没有动态 JS 的命令通道。
+
+个人订阅列表中的 `filtered` 表示未确认由本人触发而被过滤的次数。`size` 和 `schedule_size` 分别是本人订阅和调度的总数。看到 `truncated=true` 时，即使返回的列表为空，也不能据此判断任务已停止或重新发布。知道订阅的 key 就能直接取消，不必先列出全部订阅。
 
 关闭服务端功能前，先让 AI 停用或删除已有的世界部署并确认结果。单独关闭服务端开关不会清除世界中保存的代码，也不会撤销已经发生的变化。
+
+## 把工作区交给别人
+
+让 AI 用 `export_workspace` 导出：玩游戏选 `runtime` 双包，继续开发选 `dev` 工程。只需开启工作区和导出。导出会自动申请并续期写锁；如果本轮已经持锁，导出后仍可继续编辑。同名玩家的另一连接不能借用这把锁。
+
+运行包按入口实际引用打包本地 JS 和 JSON，支持同一行导入 server 和 server-ui，不支持引用第三方包。源码工程保留快照内全部脚本和 JSON，包括仅用于类型检查的文件，分享前请检查其中的数据。这不改变 `run_workspace` 的输入限制。缺少 esbuild 时只能交付带警告的源码工程，依赖尚未验证，需在独立目录安装依赖并构建。
 
 ## 技术细节与排错
 
 [Agent](../services/agent/tools/dynamic_js.py) → [Gateway](../services/gateway/dynamic_code.py) → [Addon](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/)
 
 - 宿主检查开关、管理员和代码规则，经 MCBEWS/2 发送到 Addon。一次执行可以读取当前玩家和维度；订阅使用事件对象 `__ev`，接受 `world.beforeEvents.*`、`world.afterEvents.*` 或 `system.afterEvents.*`（不支持 `system.beforeEvents.*`）。`beforeEvents` 可同步设置 `__ev.cancel = true` 取消事件，改世界需经 `system.run` 延后到可写阶段。个人订阅按触发玩家过滤，世界部署需要自行限定影响范围。
-- 默认单段代码上限 16 KiB，订阅上限 32，宿主等待 3 秒。世界部署记录保存在同一个世界动态属性中（带版本的事件/工作区联合记录，旧事件记录原样可读），共用 24 KiB 预算；损坏、未知版本或超限时不会覆盖原记录，替换先完成写后读回校验再释放旧实例。详见[配置参考](configuration.md)和[部署实现](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts)。
+- 默认单段代码上限 16 KiB，订阅上限 32，宿主等待 3 秒。事件和工作区部署共用一个世界动态属性，按序列化后的 UTF-8 计算，上限 24 KiB（24,576 字节）。发布时为每条启用记录预留停用空间：时间戳等长时，从 `ready` 改为 `disabled` 并关闭启用标记共增加 4 字节；旧时间戳变长还要另计。替换时先写入并读回校验，再释放旧实例。
+- **旧存档报空间不足时，停用失败的部署仍在运行。** 先确认哪些部署不再需要，删除它们释放空间，再重试停用。系统不会自动删除部署，也不会覆盖损坏或版本未知的记录。详见[配置参考](configuration.md)和[部署实现](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts)。
 - `run_workspace` 回执分开返回 `persistent`（本次保存已确认）、`restore_on_reload`（是否安排恢复）、版本、运行实例、监听数、活动任务和最近成功刻。未知状态返回 `"unknown"`，先用 `list_js_deployments` 核对原部署 ID、版本与发布执行 ID，不要盲目重放。恢复出的实例发生异常时沿用原发布账本、版本与执行关联进入故障诊断。
 - 工具不可用时，用 `python cli.py info` 检查工具列表，再核对功能开关、版本、Beta API 和玩家名。自定义工具白名单须包含所需工具，但不能替代功能开关。
 - 超时可能发生在写入之后，先检查世界和 `data/dynamic_js_audit.jsonl`，再决定是否重试。
