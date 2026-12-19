@@ -1,0 +1,5 @@
+{"file":".trellis/spec/backend/runtime-architecture.md","reason":"T01、T09：核对 runtime-architecture 约束"}
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"T01、T05、T06、T09：核对 quality-guidelines 约束"}
+{"file":"docs/dev/review/dynamic-js-workspace-review-20261219.md","reason":"T01、T05、T06、T09：核对审查反例与兼容边界"}
+{"file":".trellis/spec/backend/session-and-identity.md","reason":"T05：核对 session-and-identity 约束"}
+{"file":".trellis/spec/backend/error-handling.md","reason":"T06、T09：核对 error-handling 约束"}

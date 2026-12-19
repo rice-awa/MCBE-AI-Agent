@@ -27,11 +27,11 @@
 
 ## 原归档五项校准
 
-- [工作区持久化 B](../archive/2026-12/12-16-workspace-persistence/prd.md)：B1 对照旧 ID；B2 加顶层计数；B3 前后两次资格复核；B4 验实际副作用和回读，不沿用旧勾选作为证明。B5 原授权/预检/资源释放保留。
-- [主动送达 A](../archive/2026-12/12-16-script-fault-followup/prd.md)：A1 最后一次请求、A2–A4 预算/原会话/关闭开关、A5 私聊均改为真实输入或提交边界作证。
-- [父任务](../archive/2026-12/12-16-script-reliability/prd.md)：A+B 离线联测覆盖恢复后新实例沿原版本、会话、玩家私聊；不是两个子函数返回成功就算通过。
-- [世界身份](../archive/2026-12/12-16-persistent-world-identity/prd.md)：本次只补重连身份解析与归属，不解释历史 UUID 变号，不归并目录；原调查和实机项保留。
-- [beforeEvents](../archive/2026-12/12-16-dynamic-js-before-events/prd.md)：按原有断言重跑同步取消、玩家隔离、受限阶段解绑与重载清理，不改该能力或规则。
+- [工作区持久化 B](../12-16-workspace-persistence/prd.md)：B1 对照旧 ID；B2 加顶层计数；B3 前后两次资格复核；B4 验实际副作用和回读，不沿用旧勾选作为证明。B5 原授权/预检/资源释放保留。
+- [主动送达 A](../12-16-script-fault-followup/prd.md)：A1 最后一次请求、A2–A4 预算/原会话/关闭开关、A5 私聊均改为真实输入或提交边界作证。
+- [父任务](../12-16-script-reliability/prd.md)：A+B 离线联测覆盖恢复后新实例沿原版本、会话、玩家私聊；不是两个子函数返回成功就算通过。
+- [世界身份](../12-16-persistent-world-identity/prd.md)：本次只补重连身份解析与归属，不解释历史 UUID 变号，不归并目录；原调查和实机项保留。
+- [beforeEvents](../12-16-dynamic-js-before-events/prd.md)：按原有断言重跑同步取消、玩家隔离、受限阶段解绑与重载清理，不改该能力或规则。
 
 ## 复核与尚缺证据
 

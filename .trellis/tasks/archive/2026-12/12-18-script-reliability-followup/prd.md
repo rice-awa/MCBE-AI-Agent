@@ -42,7 +42,7 @@
 
 ### R6 · P2 · 远端明确拒绝，进度仍写未发送（原 W2 的共享路径）
 
-令离线桥对 `execute_js` 返回 `ok:false, reason:INVALID_PARAMS`。实际 Gateway 输出 rejected、remote_receipt=true，`services/agent/progress/guard.py:44–65` 却返回 not_sent，因为仅 run_workspace 分支识别远端回执。违反[进度只记录事实](../../spec/backend/session-and-identity.md)的约束。远端入口前拒绝应记 failed、无副作用；已进入且可能写入应记 partial；结果不明保留 unknown。只有证据明确未下发才能记 not_sent。
+令离线桥对 `execute_js` 返回 `ok:false, reason:INVALID_PARAMS`。实际 Gateway 输出 rejected、remote_receipt=true，`services/agent/progress/guard.py:44–65` 却返回 not_sent，因为仅 run_workspace 分支识别远端回执。违反[进度只记录事实](../../../../spec/backend/session-and-identity.md)的约束。远端入口前拒绝应记 failed、无副作用；已进入且可能写入应记 partial；结果不明保留 unknown。只有证据明确未下发才能记 not_sent。
 
 ## Acceptance Criteria
 

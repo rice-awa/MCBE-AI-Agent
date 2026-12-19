@@ -1,7 +1,7 @@
 {"file":".trellis/spec/backend/session-and-identity.md","reason":"发布者、会话隔离、重连身份和执行 ID 与进度关联"}
-{"file":".trellis/spec/backend/runtime-architecture.md","reason":"玩家串行调度、取消和脚本生命周期的既有边界"}
 {"file":".trellis/spec/backend/error-handling.md","reason":"区分未下发、已执行失败及未知世界副作用"}
 {"file":".trellis/spec/backend/logging-and-observability.md","reason":"模型消费与私聊发送分开取证，关联审计并脱敏"}
-{"file":".trellis/spec/addon/bridge-protocol.md","reason":"沿用 MCBEWS/2 业务回执与 SDK 交付边界"}
 {"file":".trellis/spec/addon/state-testing-and-build.md","reason":"重载、安全解绑、离线测试及 Addon 构建"}
-{"file":".trellis/tasks/12-17-script-reliability-fixes/research.md","reason":"12-17 审查原文：复现基线、真实反例和过度防御判断"}
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"验证真实链路和异步屏障，保持离线模型与玩家隔离"}
+{"file":".trellis/spec/backend/configuration-and-secrets.md","reason":"核对主动开关与独立预算，不引入额外配置或泄漏密钥"}
+{"file":".trellis/tasks/archive/2026-12/12-17-script-reliability-fixes/research.md","reason":"12-17 审查原文：复现基线、真实反例和过度防御判断"}
