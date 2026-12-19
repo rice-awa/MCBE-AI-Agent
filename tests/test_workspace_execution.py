@@ -533,6 +533,7 @@ async def test_schedule_id_compatibility(tmp_path, binary, lifecycle, key, valid
 
 
 @pytest.mark.parametrize(("lifecycle", "receipt", "status", "state", "saved"), [
+    ("temporary", {"ok":False,"reason":"INVALID_PARAMS"}, "rejected", "failed", False),
     ("temporary", {"ok":False,"reason":"EXECUTION_TIMEOUT","phase":"running"}, "unknown", "unknown", False),
     ("persistent", {"ok":False,"reason":"GUARD_REJECTED","phase":"not_started"}, "rejected", "failed",False),
     ("persistent", {"ok":False,"reason":"ENTRY_FAILED","phase":"running","persisted":False}, "failed","partial",False),
@@ -571,6 +572,9 @@ async def test_guard_binding_and_wire_receipt(tmp_path, binary, lifecycle, recei
     run = ctx.deps.progress = await ProgressStore(tmp_path/"progress.db").bind(
         world_id="world", player_name="Alice", conversation_id="origin", is_admin=True, prompt="测试")
     async def invoke(name, args, ctx, tool):
+        from services.agent.tools.dynamic_js import execute_js
+        if name == "execute_js":
+            return await execute_js(ctx, **args)
         return await run_workspace(ctx, **args)
     guard = ProgressGuard(wrapped=cast(Any, SimpleNamespace(call_tool=invoke)))
     result = await guard.call_tool("run_workspace", {"lifecycle":lifecycle, **(
@@ -591,3 +595,26 @@ async def test_guard_binding_and_wire_receipt(tmp_path, binary, lifecycle, recei
         assert (record.execution, record.version, record.instance) == (op["execution_id"], 3, "i3")
     if status == "unknown":
         assert "重放" in result["message"] and "不会写入世界" not in result["message"]
+
+    if receipt and receipt.get("reason") == "INVALID_PARAMS":
+        direct = await guard.call_tool("execute_js", {"code": "return 42;"}, ctx, None)
+        assert len(calls) == 2 and direct["remote_receipt"] is True
+        assert direct["status"] == "rejected" and direct["reason"] == "INVALID_PARAMS"
+        assert run.task.operations[-1]["execution_id"] == calls[-1][1]["execution_id"]
+        denied = await guard.call_tool("execute_js", {"code": "while(true){}"}, ctx, None)
+        assert len(calls) == 2 and not denied.get("remote_receipt")
+        await run.finish(success=False)
+        restored = await ProgressStore(tmp_path/"progress.db").bind(
+            world_id="world", player_name="Alice", conversation_id="origin", is_admin=True, prompt="核实")
+        assert [item["state"] for item in restored.task.operations] == ["failed", "failed", "not_sent"]
+
+
+@pytest.mark.parametrize("name", ["subscribe_js", "unsubscribe_js", "put_js_deployment",
+                                  "delete_js_deployment", "disable_js_deployment"])
+def test_remote_receipt_shared_state(name):
+    from services.agent.progress.guard import _state
+    rejection = {"status": "rejected", "remote_receipt": True}
+    assert _state(rejection, name) == "failed"
+    assert _state({**rejection, "side_effects": "possible"}, name) == "partial"
+    assert _state({**rejection, "status": "unknown"}, name) == "unknown"
+    assert _state({"status": "rejected", "data": rejection}, name) == "not_sent"

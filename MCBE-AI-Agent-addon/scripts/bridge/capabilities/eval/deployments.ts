@@ -12,6 +12,7 @@ import {
   releaseWorkspaceInstance,
   resetWorkspaceDeploymentsForTests,
   startWorkspaceCandidate,
+  trackWorkspaceCandidate,
   workspaceInstanceFor,
   workspaceStats,
 } from "./workspaceDeployments";
@@ -71,7 +72,18 @@ type WorldStorage = {
 const DEPLOYMENT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const SAFE_ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
-const runtimeStatus = new Map<string, string>();
+type RestoreFailure = { instanceId: string; reason: string };
+const runtimeStatus = new Map<string, string | RestoreFailure>();
+
+function statusText(id: string) {
+  const status = runtimeStatus.get(id);
+  return typeof status === "object" ? `failed:${status.reason}` : status;
+}
+
+export function restoreFailureFor(id: unknown, instance: unknown) {
+  const status = typeof id === "string" && runtimeStatus.get(id);
+  return typeof status === "object" && status.instanceId === instance ? status.reason : undefined;
+}
 const enabling = new Map<string, { identity: string; token: symbol; result: Promise<Record<string, unknown>> }>();
 let recoveryHookRegistered = false;
 let lastRecoveryGeneration = -1;
@@ -328,7 +340,9 @@ export async function deployWorldScript(input: {
   execution_id?: string;
 }, context?: CapabilityContext): Promise<Record<string, unknown>> {
   const kind = input.kind ?? "event";
-  if (kind === "workspace") return deployWorkspaceScript(input, context);
+  if (kind === "workspace") {
+    return withAdmission(input.deployment_id, valid => deployWorkspaceScript(input, valid));
+  }
   return deployEventScript({ ...input, signal: input.signal ?? "" }, context);
 }
 
@@ -399,14 +413,24 @@ export async function deployWorkspaceDeployment(input: {
   return deployWorldScript({ ...input, kind: "workspace" }, context);
 }
 
+// Module imports can yield before the runner takes ownership of cancellation.
+async function withAdmission<T>(id: string, start: (valid: () => boolean) => Promise<T>): Promise<T> {
+  let valid = true;
+  const finish = trackWorkspaceCandidate(id, () => { valid = false; });
+  try {
+    return await start(() => valid);
+  } finally {
+    finish();
+  }
+}
+
 async function deployWorkspaceScript(input: {
   deployment_id: string;
   signal?: string;
   code: string;
   player?: string;
   execution_id?: string;
-}, context?: CapabilityContext): Promise<Record<string, unknown>> {
-  void context;
+}, valid: () => boolean): Promise<Record<string, unknown>> {
   const generation = currentGeneration();
   const epoch = currentHostEpoch();
   if (!DEPLOYMENT_ID.test(input.deployment_id) || typeof input.code !== "string" || !input.code.trim()) {
@@ -465,8 +489,9 @@ async function deployWorkspaceScript(input: {
     if (utf8ByteLength(serialize(deployments)) > WORLD_DEPLOYMENTS_MAX_BYTES) {
       return { ok: false as const, result: { ok: false, reason: "STORAGE_BUDGET_EXCEEDED" } };
     }
-    if (generation !== currentGeneration() || epoch !== currentHostEpoch()) {
-      return { ok: false as const, result: {ok: false, reason: "REQUEST_CLOSED"} };
+    if (!valid() || generation !== currentGeneration() || epoch !== currentHostEpoch()) {
+      return { ok: false as const, result: {ok: false, reason: "REQUEST_CLOSED",
+        phase: "not_started", persisted: false, side_effects: "none"} };
     }
     return {
       ok: true as const,
@@ -486,7 +511,7 @@ async function deployWorkspaceScript(input: {
   const candidate = started.instance;
 
   const committed = await withStorageLock(() => {
-    if (generation !== currentGeneration() || epoch !== currentHostEpoch()) {
+    if (!candidate.timerOwner.live() || generation !== currentGeneration() || epoch !== currentHostEpoch()) {
       return { ok: false as const, reason: "REQUEST_CLOSED", error: "request closed" };
     }
     const unavailable = storageUnavailable();
@@ -575,6 +600,13 @@ export async function setWorldDeploymentEnabled(
   deploymentId: string,
   enabled: boolean,
 ): Promise<Record<string, unknown>> {
+  if (enabled) return withAdmission(deploymentId, valid => changeEnabled(deploymentId, true, valid));
+  return changeEnabled(deploymentId, false, () => true);
+}
+
+async function changeEnabled(
+  deploymentId: string, enabled: boolean, valid: () => boolean,
+): Promise<Record<string, unknown>> {
   const generation = currentGeneration();
   const epoch = currentHostEpoch();
   const mc = await import("@minecraft/server" /* webpackIgnore: true */);
@@ -596,7 +628,7 @@ export async function setWorldDeploymentEnabled(
   if (!found.ok) return found.result;
 
   if (found.kind === "workspace") {
-    return setWorkspaceDeploymentEnabled(mc, world, deploymentId, enabled, generation, epoch);
+    return setWorkspaceDeploymentEnabled(mc, world, deploymentId, enabled, generation, epoch, valid);
   }
 
   return withStorageLock(() => {
@@ -643,6 +675,7 @@ async function setWorkspaceDeploymentEnabled(
   enabled: boolean,
   generation: number,
   epoch: number,
+  valid: () => boolean,
 ): Promise<Record<string, unknown>> {
   if (!enabled) {
     return withStorageLock(() => {
@@ -686,7 +719,7 @@ async function setWorkspaceDeploymentEnabled(
     workspaceMc = mc;
   }
   const pre = await withStorageLock(() => {
-    if (generation !== currentGeneration() || epoch !== currentHostEpoch()) {
+    if (!valid() || generation !== currentGeneration() || epoch !== currentHostEpoch()) {
       return { ok: false as const, result: { ok: false, reason: "REQUEST_CLOSED" } };
     }
     const unavailable = storageUnavailable();
@@ -861,7 +894,7 @@ function listRow(item: WorldDeployment): Record<string, unknown> {
     const stats = item.enabled && item.status === "ready"
       ? workspaceStats(item.deployment_id, item.version)
       : undefined;
-    const failure = runtimeStatus.get(item.deployment_id);
+    const failure = statusText(item.deployment_id);
     const row: Record<string, unknown> = {
       deployment_id: item.deployment_id,
       schema: item.schema,
@@ -884,7 +917,7 @@ function listRow(item: WorldDeployment): Record<string, unknown> {
   const stats = item.enabled && item.status === "ready"
     ? deploymentStats(ownerOf(item.deployment_id), item.deployment_id, item.version, item.signal)
     : undefined;
-  const failure = runtimeStatus.get(item.deployment_id);
+  const failure = statusText(item.deployment_id);
   const row: Record<string, unknown> = {
     deployment_id: item.deployment_id,
     schema: item.schema,
@@ -971,11 +1004,12 @@ async function restoreWorkspaceRecord(
     if (live?.generation === generation && live.version === item.version && live.timerOwner.live()) return;
     return {store, item};
   };
+  const recovery: { valid: boolean; finish?: () => void; instanceId?: string } = { valid: true };
   const launch = await withStorageLock(() => {
     const current = eligible();
     // Enter the runner in this synchronous segment, but never hold the lock while
     // waiting for the entry: disable/delete must be able to cancel the candidate.
-    return current && { result: startWorkspaceCandidate(workspaceMc, current.item, generation) };
+    return current && { result: startWorkspaceCandidate(workspaceMc, current.item, generation, undefined, recovery) };
   });
   if (!launch) return;
   const started = await launch.result;
@@ -983,7 +1017,7 @@ async function restoreWorkspaceRecord(
   try {
     await withStorageLock(() => {
       const current = eligible();
-      if (!current) return;
+      if (!current || !recovery.valid) return;
       const {store, item} = current;
       if (started.ok) {
         activated = activateWorkspaceInstance(started.instance);
@@ -994,13 +1028,15 @@ async function restoreWorkspaceRecord(
         };
         try {
           writeStore(world, store.deployments.map((row) => row === item ? failed : row), store.raw);
-          runtimeStatus.set(id, `failed:${started.reason}`);
+          runtimeStatus.set(id, recovery.instanceId
+            ? { instanceId: recovery.instanceId, reason: started.reason } : `failed:${started.reason}`);
         } catch {
           runtimeStatus.set(id, "failed:status persistence failed");
         }
       }
     });
   } finally {
+    recovery.finish?.();
     if (started.ok && !activated) releaseWorkspaceInstance(started.instance);
   }
 }

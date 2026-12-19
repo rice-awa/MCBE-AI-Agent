@@ -157,6 +157,9 @@ class _GatewayStub:
         self.scripts = registry
         self.diagnoses = 0
 
+    def disconnect(self, connection_id):
+        self.scripts.disconnect(connection_id)
+
     async def script_inbox(self, connection_id, world_id, player_name, request_id, budget,
                            *, conversation_id=""):
         return ScriptInbox(self.scripts, connection_id, player_name, request_id, budget,
@@ -244,6 +247,151 @@ async def test_diagnosis_runs_once_without_player_message(tmp_path: Path) -> Non
         # 诊断不写玩家 JSONL：历史仍只有原请求那一轮。
         entries = ConversationStore(app._settings.storage.conversations_dir).list("Alex")
         assert [entry["message_count"] for entry in entries] == [1]
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("action", ["stop", "respond", "switch", "disconnect"])
+async def test_natural_stop_releases_only_unconsumed(tmp_path, active, action):
+    from pydantic_ai.models.function import DeltaToolCall
+
+    after_response = action == "respond"
+    reg, cid = ScriptRegistry(), uuid4()
+    gateway = _GatewayStub(reg)
+    settings = _admin_settings(tmp_path, fault_feedback={"enabled": active})
+    entered = asyncio.Event()
+    seen = []
+
+    async def stream(messages, info):
+        seen.append("落点无效" in str(messages))
+        if after_response and len(seen) == 1:
+            yield {0: DeltaToolCall(name="get_player_snapshot", json_args="{}", tool_call_id="one")}
+            return
+        if not entered.is_set():
+            entered.set()
+            await asyncio.Event().wait()
+        yield "好"
+
+    app = AgentApplication(settings, _Snapshots(), dynamic_code=gateway,
+                           model_factory=lambda cfg: FunctionModel(stream_function=stream))
+    app.bind_fault_support(access=lambda *args: True, sink=lambda *args: _Collector())
+    try:
+        c = await app.ensure_session(cid, "Alex")
+        app._world_ids[cid] = "world"
+        reg.bind(cid, "world")
+        _confirmed(reg, cid, c)
+        reg.receive(cid, fault())
+        first = reg.pending(cid, "Alex")[0]
+        for n in range(3):
+            sink = _Collector()
+            app.submit(connection_id=cid, player_name="Alex", conversation_id=c, text="查询", sink=sink)
+            if not n:
+                app.notify_script_fault(cid, "Alex")
+                assert ((cid, "Alex") in app._fault_deferred) == active
+                await asyncio.wait_for(entered.wait(), 5)
+                if action in ("switch", "disconnect"):
+                    if action == "switch":
+                        await app.cancel_player(cid, "Alex")
+                    else:
+                        await app.cancel_connection(cid)
+                        cid = uuid4()
+                        reg.bind(cid, "world")
+                        app._world_ids[cid] = "world"
+                    assert not reg.claimable(cid, "Alex", "other")
+                    assert first.available() and reg.claimable(cid, "Alex", c) == [first]
+                    continue
+                assert app.request_stop(cid, "Alex")
+            terminal = await sink.wait_terminal()
+            assert type(terminal).__name__ == ("RunCompleted" if n else "RunFailed")
+            await _wait_until(lambda: not app._tasks.get((cid, "Alex")))
+            if not n:
+                assert first.available() == (not after_response)
+        assert seen[0] and seen[-2:] == [not after_response, False]
+        assert first.delivered and not gateway.diagnoses and not app._fault_tasks
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.parametrize("tool", ["list_js_deployments", "list_js_subscriptions"])
+@pytest.mark.parametrize("replay", ["revoked", "other_world"])
+async def test_list_history_private_once(tmp_path, monkeypatch, tool, replay):
+    import json
+    from pydantic_ai.models.function import DeltaToolCall
+    from services.agent.contracts import DynamicCodeBinding
+    from services.gateway.server import HostGatewayServer
+
+    cid, world = uuid4(), str(uuid4())
+    seen, compact = [], []
+    settings = _admin_settings(tmp_path)
+    binding, snapshot = DynamicCodeBinding(), SnapshotBinding()
+
+    async def stream(messages, info):
+        seen.append(str(messages))
+        if len(seen) == 1:
+            yield {0: DeltaToolCall(name=tool, json_args="{}", tool_call_id="pair")}
+        else:
+            yield "好"
+
+    app = AgentApplication(settings, snapshot, dynamic_code=binding,
+                           model_factory=lambda cfg: FunctionModel(stream_function=stream))
+    server = HostGatewayServer(settings, None, app, snapshot, WorldBinding(), binding)
+    server.sessions.create(cid)
+    server.sessions.player(cid, "Alex").authenticated = True
+    app._world_ids[cid] = world
+    reg = server._dynamic_code.scripts
+    reg.bind(cid, world)
+    original = app._maybe_compact_history
+
+    async def inspect(**kwargs):
+        compact.append(str(kwargs["history"]))
+        return await original(**kwargs)
+
+    async def bridge(cid, method, params):
+        return {"result": {"ok": True, "instances": [], "deployments": [{"hits": 17}],
+                           "entries": [{"owner": "player:Alex", "hits": 17}]}}
+
+    monkeypatch.setattr(server._v2, "request", bridge)
+    monkeypatch.setattr(app, "_maybe_compact_history", inspect)
+    try:
+        c = await app.ensure_session(cid, "Alex")
+        if tool == "list_js_deployments":
+            entry = reg.begin(cid, "Alex", "turn", "world", "project", "e1", conversation=c)
+            assert reg.confirm(entry, _world_fault("i1"), connection=cid)
+            event = _world_fault("i1")
+        else:
+            _confirmed(reg, cid, c)
+            event = fault()
+        event["error"]["message"] = "PRIVATE_MARKER"
+        assert reg.receive(cid, event)
+        reg.pending(cid, "Alex")[0].delivered = True
+        for n in range(2):
+            sink = _Collector()
+            app.submit(connection_id=cid, player_name="Alex", conversation_id=c, text="查询", sink=sink)
+            assert type(await sink.wait_terminal()).__name__ == "RunCompleted"
+            await _wait_until(lambda: not app._tasks.get((cid, "Alex")))
+            if n == 0:
+                assert "PRIVATE_MARKER" in seen[1] and "PRIVATE_MARKER" not in seen[0]
+                path = next((tmp_path / "conversations").rglob("*.jsonl"))
+                raw = path.read_text()
+                assert "PRIVATE_MARKER" not in raw
+                # Simulate a pre-fix turn on disk, including a nested private field.
+                def legacy(obj):
+                    if obj.get("part_kind") == "tool-return" and obj.get("tool_name") == tool:
+                        obj["content"]["data"]["errors"] = [{"message": "OLD_PRIVATE"}]
+                    return obj
+                old = "".join(json.dumps(json.loads(line, object_hook=legacy), ensure_ascii=False) + "\n" for line in raw.splitlines())
+                assert "OLD_PRIVATE" in old
+                path.write_text(old)
+                if replay == "revoked":
+                    settings.auth.admins.clear()
+                else:
+                    app._world_ids[cid] = str(uuid4())
+                    reg.bind(cid, app._world_ids[cid])
+                    assert not reg.records_for(cid, "Alex", c)
+        assert len(seen) == 3 and path.read_text().splitlines()[1] == old.splitlines()[1]
+        for history in (compact[-1], seen[-1]):
+            assert "PRIVATE" not in history and history.count("pair") >= 2 and "hits" in history
     finally:
         await app.shutdown()
 
@@ -693,7 +841,10 @@ def test_one_diagnosis_per_origin_across_publications_and_instances():
 
 
 @pytest.mark.parametrize(("lookup","expected_queries","expected_sends"), [
-    ("same",1,1), ("different",0,0), ("unavailable",0,0),
+    ("same",1,1), ("burst",2,1), ("different",0,0), ("unavailable",0,0),
+    *((phase + order, 1, 1) for phase in ("run", "timeout") for order in ("only", "first", "last")),
+    ("disabled", 1, 0), ("deleted", 1, 0), ("replaced", 1, 0), ("unverified", 1, 0),
+    ("boolean_version", 1, 0),
 ])
 async def test_reconnect_resume_is_first_action(tmp_path, monkeypatch, lookup, expected_queries, expected_sends):
     from types import SimpleNamespace
@@ -702,6 +853,23 @@ async def test_reconnect_resume_is_first_action(tmp_path, monkeypatch, lookup, e
     from services.agent.contracts import DynamicCodeBinding
     from services.gateway.server import HostGatewayServer
 
+    import json
+
+    sample = json.loads((Path(__file__).parent / "fixtures/restore-failures.json").read_text())[
+        int(lookup.startswith("timeout"))]
+    previous, failed = sample["instances"]
+    if lookup.endswith("only"):
+        sample["instances"] = [failed]
+    elif lookup.endswith("last"):
+        sample["instances"].reverse()
+    elif lookup in ("disabled", "deleted", "unverified"):
+        failed.pop("restore_failure")
+        if lookup == "unverified":
+            sample["instances"] = [failed]
+    elif lookup == "replaced":
+        failed["version"] += 1
+    elif lookup == "boolean_version":
+        failed["version"] = True
     old, new, world = uuid4(), uuid4(), str(uuid4())
     seen, methods = [], []
     async def stream(messages, info):
@@ -718,13 +886,22 @@ async def test_reconnect_resume_is_first_action(tmp_path, monkeypatch, lookup, e
     monkeypatch.setattr(server.server.manager, "get_connection", lambda cid: SimpleNamespace(id=cid))
     monkeypatch.setattr("services.gateway.delivery.build_outbound_delivery",
                         lambda *args, **kwargs: SimpleNamespace(send_tellraw=sent))
+    checking, release = asyncio.Event(), asyncio.Event()
+
     async def bridge(cid, method, params):
         assert cid == new
         methods.append(method)
         if method == "get_world_identity":
             return {"result":{"ok":lookup != "unavailable",
-                              "world_id":world if lookup == "same" else str(uuid4())}}
+                              "world_id":world if lookup != "different" else str(uuid4())}}
         assert method == "eval_registry" and params["execution_id"] == "e1"
+        if lookup == "burst":
+            if methods.count("eval_registry") == 1:
+                return {"result": {"ok": True, "instances": []}}
+            checking.set()
+            await release.wait()
+        elif lookup != "same":
+            return {"result": sample}
         return {"result":{"ok":True, "instances":[{"target":"world","deployment_id":"project",
             "version":1, "execution_id":"e1","instance_id":"restored","state":"registered"}],
             "errors":[_world_fault("restored")]}}
@@ -733,7 +910,7 @@ async def test_reconnect_resume_is_first_action(tmp_path, monkeypatch, lookup, e
         c = await app.ensure_session(old, "Alex")
         gw.scripts.bind(old, world)
         record = gw.scripts.begin(old,"Alex","turn","world","project","e1",conversation=c)
-        assert gw.scripts.confirm(record,_world_fault("original"),connection=old)
+        assert gw.scripts.confirm(record, {**previous, "state": "running"}, connection=old)
         await app.cancel_connection(old)
         assert gw.scripts.world(old) != world
         server.sessions.create(new)
@@ -745,12 +922,25 @@ async def test_reconnect_resume_is_first_action(tmp_path, monkeypatch, lookup, e
             context=CapabilityContext(connection_id=str(new)))
         assert resumed["ok"]
         await _wait_until(lambda: "get_world_identity" in methods and not app._fault_tasks)
+        if lookup == "burst":
+            assert gw.receive_runtime_error(new, _world_fault("restored"))
+            await asyncio.wait_for(checking.wait(), 5)
+            assert gw.receive_runtime_error(new, _world_fault(
+                "restored", seq=2, error={"name": "Error", "message": "second-marker"}))
+            release.set()
+            await _wait_until(lambda: not gw._instance_checks and not app._fault_tasks)
+            assert not gw._checking_events and "second-marker" in seen[0]
         assert methods.count("get_world_identity") == 1 and methods.count("eval_registry") == expected_queries
         assert sent.await_count == len(seen) == expected_sends
         if expected_sends:
             assert sent.await_args.args[0] == "阿历克斯，球" + "已停。🏓"*40 + "尾段"
-            assert sent.await_args.kwargs["target"] == "Alex" and "落点无效" in seen[0]
-            assert not gw.receive_runtime_error(new, _world_fault("original", seq=3))
+            assert sent.await_args.kwargs["target"] == "Alex"
+            assert ("落点无效" if lookup in ("same", "burst") else sample["errors"][0]["error"]["message"]) in seen[0]
+            if lookup not in ("same", "burst"):
+                current, = gw.scripts.records_for(new, "Alex", c)
+                assert (current.execution, current.version, current.instance) == ("e1", 1, failed["instance_id"])
+                assert not gw.receive_runtime_error(new, _world_fault(current.instance, seq=3))
+            assert not gw.receive_runtime_error(new, _world_fault(previous["instance_id"], seq=3))
         assert not app.active_conversation(new, "Bob")
     finally:
         await app.shutdown()

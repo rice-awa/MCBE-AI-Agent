@@ -118,6 +118,7 @@ class Publication:
     conversation: str = ''
     expires: float = field(default_factory=lambda: time.monotonic() + _RECENT_SECONDS)
     superseded: bool = False
+    restore_failed: bool = False
     #: 每个原发布请求最多一次额外模型请求。
     diagnosis_used: bool = False
     buffered: list[dict[str, Any]] = field(default_factory=list)
@@ -131,7 +132,21 @@ class Publication:
             return False
         if self.target == 'subscription' and self.key != data.get('key'):
             return False
-        return (self.version is None or self.version == data.get('version')) and _identifier(data.get('instance_id'))
+        version = data.get('version')
+        if version is not None and not _number(version):
+            return False
+        return (self.version is None or self.version == version) and _identifier(data.get('instance_id'))
+
+    def buffer(self, item: dict[str, Any], pending: list[dict[str, Any]]) -> bool:
+        for other in pending:
+            if (other["instance_id"], other["seq"]) == (item["instance_id"], item["seq"]):
+                other["occurrences"] = max(item["occurrences"], other["occurrences"])
+                return True
+        if len(pending) >= _MAX_ERRORS:
+            self.overflow = True
+            return False
+        pending.append(item)
+        return True
 
     def locate(self, line: int, column: int | None) -> dict[str, Any]:
         if not self.workspace:
@@ -273,13 +288,15 @@ class ScriptRegistry:
                 r.superseded = True
                 r.expires = time.monotonic() + _RECENT_SECONDS
 
-    def confirm(self, r: Publication, runtime: object, *, connection: UUID | None = None) -> bool:
+    def confirm(self, r: Publication, runtime: object, *, connection: UUID | None = None,
+                restore_failed: bool = False) -> bool:
         if r not in self._records or r.superseded or not isinstance(runtime, dict) or not r.matches(runtime):
             return False
         instance = runtime['instance_id']
+        terminal = runtime.get('state') in ('stopped', 'replaced', 'completed') and not restore_failed
         if r.instance:
             if r.instance == instance:
-                if runtime.get('state') in ('stopped', 'replaced', 'completed'):
+                if terminal:
                     r.superseded = True
                     r.expires = time.monotonic() + _RECENT_SECONDS
                 return True
@@ -289,7 +306,7 @@ class ScriptRegistry:
                            and old.instance == instance for old in self._records)):
                 return False
             # 在原位置换代，避免把恢复误当作晚于其他 pending 的新发布。
-            if runtime.get('state') in ('stopped', 'replaced', 'completed'):
+            if terminal:
                 return False
             r.superseded = True
             r.expires = time.monotonic() + _RECENT_SECONDS
@@ -302,7 +319,8 @@ class ScriptRegistry:
             r = newer
         r.instance = instance
         r.version = runtime.get('version')
-        if r.superseded or runtime.get('state') in ('stopped', 'replaced', 'completed'):
+        r.restore_failed = restore_failed
+        if r.superseded or terminal:
             r.superseded = True
         elif r.target != 'temporary':
             self.stop(r.world, r.player, r.target, r.key, except_record=r)
@@ -316,6 +334,29 @@ class ScriptRegistry:
         r.buffered.clear()
         if added and connection is not None and self.world(connection) == r.world:
             self._notify(connection, r)
+        return True
+
+    def confirm_restore_failure(self, connection: UUID, record: Publication,
+                                rows: list[dict[str, Any]], errors: list[Any]) -> bool:
+        # Only a directed registry snapshot can attest a stopped recovery instance.
+        phases = {"ENTRY_FAILED": "run", "ENTRY_TIMEOUT": "timeout"}
+        failed = [r for r in rows if r.get("state") == "stopped"
+                  and isinstance(r.get("restore_failure"), str) and r["restore_failure"] in phases]
+        if record.target != "world" or len(failed) != 1 or not record.version:
+            return False
+        row = failed[0]
+        if record.instance == row["instance_id"] and not record.restore_failed:
+            return False
+        items = [item for error in errors if isinstance(error, dict)
+                 and error.get("instance_id") == row["instance_id"]
+                 and error.get("phase") == phases[row["restore_failure"]]
+                 and error.get("faulted_task_stopped") is True and (item := record.parse(error))]
+        if not items or not self.confirm(record, row, connection=connection, restore_failed=True):
+            return False
+        current = next(r for r in self.records_for(connection, record.player, record.conversation)
+                       if r.execution == record.execution and r.instance == row["instance_id"])
+        for item in items:
+            self.accept_verified(connection, current, item)
         return True
 
     def unverified_instance(self, connection: UUID, data: Mapping[str, Any]) -> Publication | None:
@@ -336,12 +377,12 @@ class ScriptRegistry:
                 continue
             if r.instance and data.get('instance_id') != r.instance:
                 continue
+            if r.restore_failed:
+                return False
             if r.instance:
                 self.accept_verified(connection, r, item)
-            elif len(r.buffered) < _MAX_ERRORS:
-                r.buffered.append(item)
             else:
-                r.overflow = True
+                r.buffer(item, r.buffered)
             return True
         return False
 

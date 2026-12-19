@@ -35,6 +35,7 @@ export type WorkspaceInstance = {
   generation: number;
   timerOwner: TimerOwner;
   health: Health;
+  finishPending: () => void;
   system: SystemLike;
 };
 
@@ -46,8 +47,20 @@ export type WorkspaceStartResult =
 export const WORKSPACE_ENTRY_TIMEOUT_MS = 3000;
 
 const registry = new Map<string, WorkspaceInstance>();
-type PendingCandidate = { timerOwner: TimerOwner; clear: () => void };
-const pending = new Map<string, Set<PendingCandidate>>();
+const pending = new Map<string, Set<() => void>>();
+
+export function trackWorkspaceCandidate(id: string, cancel: () => void): () => void {
+  let bucket = pending.get(id);
+  if (!bucket) {
+    bucket = new Set();
+    pending.set(id, bucket);
+  }
+  bucket.add(cancel);
+  return () => {
+    const current = pending.get(id);
+    if (current?.delete(cancel) && !current.size) pending.delete(id);
+  };
+}
 
 function moduleOf(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
@@ -92,6 +105,7 @@ export async function startWorkspaceCandidate(
   record: WorkspaceDeploymentRecord,
   generation: number,
   timeoutMs = WORKSPACE_ENTRY_TIMEOUT_MS,
+  recovery?: { valid: boolean; finish?: () => void; instanceId?: string },
 ): Promise<WorkspaceStartResult> {
   const code = record.code;
   if (utf8ByteLength(code) > MAX_CODE_BYTES) {
@@ -169,27 +183,21 @@ export async function startWorkspaceCandidate(
     }
     watchdog = undefined;
   };
-  const pendingEntry: PendingCandidate = {
-    timerOwner,
-    clear: () => {
-      cancelTimerOwner(timerOwner, system);
-      clearWatchdog();
-    },
-  };
-  let bucket = pending.get(record.deployment_id);
-  if (!bucket) {
-    bucket = new Set();
-    pending.set(record.deployment_id, bucket);
-  }
-  bucket.add(pendingEntry);
+  const untrack = trackWorkspaceCandidate(record.deployment_id, () => {
+    if (recovery) recovery.valid = false;
+    cancelTimerOwner(timerOwner, system);
+    clearWatchdog();
+  });
   const done = () => {
     clearWatchdog();
-    const current = pending.get(record.deployment_id);
-    if (!current) return;
-    current.delete(pendingEntry);
-    if (current.size === 0) pending.delete(record.deployment_id);
+    untrack();
   };
 
+  if (recovery) {
+    recovery.finish = done;
+    recovery.instanceId = health.instance_id;
+  }
+  let accepted = false;
   try {
     const runPromise = runner(ctx, handlerModule, { player: undefined, dimension: undefined });
     const value = await Promise.race([
@@ -198,7 +206,7 @@ export async function startWorkspaceCandidate(
         throw new Error("workspace entry cancelled");
       }),
     ]);
-    done();
+    clearWatchdog();
     if (expired || Date.now() - startedAt >= timeoutMs) {
       if (!expired) health.failure({ phase: "timeout" }, new Error("workspace entry timeout"), system.currentTick);
       cancelTimerOwner(timerOwner, system);
@@ -215,9 +223,11 @@ export async function startWorkspaceCandidate(
       cancelTimerOwner(timerOwner, system);
       return { ok: false, entered: true, reason: "ENTRY_FAILED", message: errorText(failure) };
     }
+    accepted = true;
     return {
       ok: true,
       instance: {
+        finishPending: done,
         deploymentId: record.deployment_id,
         version: record.version,
         generation,
@@ -227,7 +237,7 @@ export async function startWorkspaceCandidate(
       },
     };
   } catch (error) {
-    done();
+    clearWatchdog();
     const timedOut = expired || Date.now() - startedAt >= timeoutMs;
     if (timedOut) {
       if (!expired) health.failure({ phase: "timeout" }, new Error("workspace entry timeout"), system.currentTick);
@@ -241,11 +251,15 @@ export async function startWorkspaceCandidate(
     health.failure({ phase: "run" }, error, system.currentTick);
     cancelTimerOwner(timerOwner, system);
     return { ok: false, entered: true, reason: "ENTRY_FAILED", message: errorText(error) };
+  } finally {
+    // Successful entries and recovery failures remain revocable until commit.
+    if (!accepted && !recovery) done();
   }
 }
 
 export function activateWorkspaceInstance(instance: WorkspaceInstance): boolean {
   if (!isCurrentGeneration(instance.generation) || instance.timerOwner.cancelled) return false;
+  instance.finishPending();
   const previous = registry.get(instance.deploymentId);
   if (previous && previous !== instance) releaseWorkspaceInstance(previous, "replaced");
   instance.timerOwner.scheduler.ready = true;
@@ -258,6 +272,7 @@ export function releaseWorkspaceInstance(
   instance: WorkspaceInstance,
   reason: "replaced" | "stopped" = "stopped",
 ): void {
+  instance.finishPending();
   if (registry.get(instance.deploymentId) === instance) registry.delete(instance.deploymentId);
   cancelTimerOwner(instance.timerOwner, instance.system, reason);
 }
@@ -290,8 +305,8 @@ export function cancelPendingWorkspaceCandidates(
   for (const id of ids) {
     const bucket = pending.get(id);
     if (!bucket) continue;
-    for (const entry of [...bucket]) entry.clear();
     pending.delete(id);
+    for (const cancel of bucket) cancel();
   }
 }
 

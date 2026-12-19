@@ -1,0 +1,72 @@
+"""列表即时读取和跨会话历史共用的公开字段。"""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from services.agent.script_feedback import Publication
+
+ENTRY_FIELDS = ("key", "signal", "owner", "owner_only", "hits", "successes", "failures",
+                "async_tasks", "version", "last_trigger_tick")
+SCHEDULE_FIELDS = ("deployment_id", "owner", "key", "kind", "status", "last_success_tick",
+                   "completed", "total", "generation")
+
+
+def public(row: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+    return {k: row[k] for k in fields if k in row and not isinstance(row[k], (dict, list))}
+
+
+def public_deployments(result: dict[str, Any], owned: tuple[Publication, ...] = ()) -> dict[str, Any]:
+    summary = public(result, ("schema", "storage_bytes", "size"))
+    fields = ("deployment_id", "schema", "kind", "version", "signal", "enabled", "status",
+              "updated_at", "runtime_status", "hits", "successes", "failures", "async_tasks",
+              "last_trigger_tick", "listeners", "active_tasks", "completed", "last_success_tick",
+              "task_failures", "event_failures")
+    rows = []
+    for raw in result.get("deployments", []):
+        if not isinstance(raw, dict):
+            continue
+        row = public(raw, fields)
+        for key in ("error", "last_error"):
+            # A raw error message does not become public merely by being uppercase.
+            if isinstance(value := raw.get(key), str) and value in {
+                "ENTRY_FAILED", "ENTRY_TIMEOUT", "REQUEST_CLOSED", "STORAGE_INVALID",
+                "STORAGE_WRITE_FAILED", "STORAGE_STATE_UNKNOWN", "GUARD_REJECTED", "INVALID_PARAMS",
+                "REGISTRATION_FAILED", "HANDLER_RETURNED_FALSE", "HANDLER_THROW", "HANDLER_REJECTED",
+            }:
+                row[key] = value
+        if isinstance(runtime := raw.get("runtime"), dict):
+            row["runtime"] = {k: runtime[k] for k in (
+                "target", "state", "listeners", "active_tasks", "completed",
+                "last_success_tick", "task_failures", "event_failures", "errors_truncated",
+            ) if k in runtime and not isinstance(runtime[k], (list, dict))}
+            for pub in owned:
+                # Shared Addon summaries omit private IDs. Join only a verified
+                # publication, never another revision that happens to share its name.
+                if (pub.target == runtime.get("target") == "world" and pub.key == raw.get("deployment_id")
+                        and type(raw.get("version")) is int and pub.version == raw["version"]
+                        and pub.instance and pub.instance == runtime.get("instance_id")):
+                    row["runtime"].update(execution_id=pub.execution, instance_id=pub.instance, version=pub.version)
+                    break
+        rows.append(row)
+    summary["deployments"] = rows
+    return summary
+
+
+def list_history(tool: str, content: object) -> dict[str, Any]:
+    if not isinstance(content, dict):
+        return {}
+    result = public(content, ("ok", "status", "value_type"))
+    data = content.get("data")
+    if not isinstance(data, dict):
+        return result
+    if tool == "list_js_deployments":
+        if isinstance(data.get("deployments"), list):
+            result["data"] = public_deployments(data)
+    else:
+        rows = public(data, ("size",))
+        for key, fields in (("entries", ENTRY_FIELDS), ("schedules", SCHEDULE_FIELDS)):
+            if isinstance(items := data.get(key), list):
+                rows[key] = [public(item, fields) for item in items if isinstance(item, dict)]
+        result["data"] = rows
+    return result

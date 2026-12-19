@@ -59,6 +59,7 @@ from config.logging import get_logger
 from config.settings import Settings
 from services.agent.budgets import RunBudget, maintain_lease
 from services.agent.context import estimate_tokens, token_budget
+from services.agent.dynamic_js.public import list_history
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
 from services.agent.reminders import (
     ScriptFaultPart,
@@ -84,9 +85,14 @@ _monotonic = time.monotonic
 _SCRUBBED_TODO_RESULT = "任务详情已省略。"
 
 
-def _scrub_todo_part(part: Any) -> Any:
-    """抹掉 ``todo`` 的入参与返回，同时保留 part 类型、工具名和调用 ID。"""
+_LIST_TOOLS = ("list_js_deployments", "list_js_subscriptions")
 
+
+def _scrub_history_part(part: Any) -> Any:
+    """隐藏计划与列表私有字段，同时保留 part 类型、工具名和调用 ID。"""
+
+    if isinstance(part, ToolReturnPart) and part.tool_name in _LIST_TOOLS:
+        return replace(part, content=list_history(part.tool_name, part.content))
     if getattr(part, "tool_name", None) != "todo":
         return part
     if isinstance(part, ToolCallPart):
@@ -103,11 +109,11 @@ def _history_messages(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
     """对话可跨世界恢复；保留调用配对，任务详情仅在当前作用域内读取。"""
     history = strip_reminder_parts(messages)
     for index, message in enumerate(history):
-        if not any(getattr(part, "tool_name", None) == "todo" for part in message.parts):
+        if not any(getattr(part, "tool_name", None) in ("todo", *_LIST_TOOLS) for part in message.parts):
             continue
         if isinstance(message, (ModelResponse, ModelRequest)):
             # 两个 message 类型的 ``parts`` 是不同联合；先显式收集再一次性替换。
-            scrubbed: list[Any] = [_scrub_todo_part(part) for part in message.parts]
+            scrubbed: list[Any] = [_scrub_history_part(part) for part in message.parts]
             history[index] = replace(cast(Any, message), parts=scrubbed)
     return history
 

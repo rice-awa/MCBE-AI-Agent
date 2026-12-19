@@ -4,7 +4,7 @@ import type { CapabilityHandler, RegisterCapabilityOptions } from "../../sdk";
 import { cleanupTurn, handleEvalCancel, handleEvalExecute } from "./execute";
 import { runtimeRegistry, schedules, stopDeployment } from "./timers";
 import { handleEvalPing } from "./probe";
-import { registerWorldDeploymentRecovery } from "./deployments";
+import { registerWorldDeploymentRecovery, restoreFailureFor } from "./deployments";
 import {
   deployWorldScript,
   listWorldDeployments,
@@ -42,7 +42,11 @@ export function registryResult(payload: Record<string, unknown>) {
     return result;
   }
   return {
-    ok: true, size, instances: fit(instances), errors: fit(errors), entries: fit(entries),
+    ok: true, size, instances: fit(instances.map(row => {
+      const reason = exact && row.target === "world" && row.state === "stopped"
+        && "deployment_id" in row && restoreFailureFor(row.deployment_id, row.instance_id);
+      return reason ? { ...row, restore_failure: reason } : row;
+    })), errors: fit(errors), entries: fit(entries),
     schedules: exact ? [] : fit(schedules(payload.player)), ...(truncated ? { truncated } : {}),
   };
 }
