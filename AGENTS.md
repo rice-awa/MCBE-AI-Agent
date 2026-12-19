@@ -89,6 +89,10 @@ pytest                                 # 运行离线测试
 - 不要提交或覆盖用户未明确要求处理的改动。
 - 小改动直达 `dev` 时，先执行 `git switch dev && git pull --ff-only origin dev`；较大功能或修复优先使用已被忽略的 `.worktrees/` 隔离开发。
 - 使用 worktree 时，分支仍按上文命名并从最新 `dev` 拉出；提交、合并或移除 worktree 前先检查 `git status --short` 和 `git worktree list`。
+- **新建 worktree 默认复用主工作树的依赖，不要重复安装。** 在新工作树中直接调用主工作树的
+  `.venv/bin/python -m pytest`；Addon、`services/agent/preflight` 和 `tools/audit/web` 按需将各自的
+  `node_modules` 软链接到主工作树的对应目录。不要覆盖已有目录或提交软链接。
+- 仅当依赖缺失或版本不兼容时，才在新工作树中独立安装受影响的依赖；安装前先断开对应软链接，禁止修改共享环境。
 - 推送 / 开 PR 前确认目标分支：主题分支指向 `dev`，发布 PR 指向 `master`。
 - 合并完成后检查对应远端分支是否仍存在，及时清理已合并分支。
 
