@@ -19,8 +19,7 @@ import shutil
 import tempfile
 import time
 from collections.abc import Iterable
-from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import replace
 from pathlib import Path
 
 from services.agent.export.models import (
@@ -28,6 +27,7 @@ from services.agent.export.models import (
     CompileDiagnostic,
     ExportErrorCode,
 )
+from services.agent.workspace_io import compiler_output, disk_io
 
 BUILD_DIR = "build"
 _SCHEDULER = (
@@ -45,17 +45,12 @@ def standalone_scheduler() -> str:
     )
 
 
-_SOURCE_SUFFIXES = frozenset({".ts", ".tsx", ".mts"})
+SCRIPT_SUFFIXES = frozenset({".ts", ".tsx", ".mts", ".js", ".mjs", ".jsx"})
+_SOURCE_SUFFIXES = SCRIPT_SUFFIXES | {".cjs", ".cts"}
 _SKIP_DIRS = frozenset({"build", "node_modules", ".git"})
 _LOG_LIMIT_BYTES = 8 * 1024
 _MAX_DIAGNOSTICS = 20
 
-_IMPORT_PATTERN = re.compile(
-    r"""(?m)^\s*(?:import|export)\s+
-        (?:[^'"]*?\bfrom\s+)?
-        ["']([^"']+)["']""",
-    re.VERBOSE,
-)
 _ERROR_MESSAGE_PATTERN = re.compile(r"\[ERROR\]\s*(.+)$")
 _LOCATION_PATTERN = re.compile(r"^\s*(\S+?):(\d+):(\d+):\s*$")
 _ANSI_PATTERN = re.compile(r"\x1b\[[0-9;]*m")
@@ -76,14 +71,6 @@ class CompileError(Exception):
         self.diagnostics = diagnostics
 
 
-@dataclass(frozen=True, slots=True)
-class ImportScan:
-    """工作区 import 扫描结果：实际用到的模块 + 不被允许的第三方依赖。"""
-
-    minecraft_modules: tuple[str, ...]
-    third_party: tuple[str, ...]
-
-
 def find_esbuild(path: str) -> str | None:
     """定位 esbuild；含路径分隔符时按文件校验，否则按 ``PATH`` 查找。"""
 
@@ -101,88 +88,47 @@ def find_esbuild(path: str) -> str | None:
     return shutil.which(value)
 
 
+def _workspace_files(root: Path) -> Iterable[Path]:
+    for directory, names, files in os.walk(root):
+        names[:] = [name for name in names if name not in _SKIP_DIRS]
+        for name in files:
+            yield Path(directory) / name
+
+
 def source_files(root: Path) -> list[Path]:
-    """工作区内参与编译的源文件（排除 build/ 与 node_modules/）。"""
-
-    files: list[Path] = []
-    for path in root.rglob("*"):
-        if not path.is_file() or path.suffix not in _SOURCE_SUFFIXES:
-            continue
-        relative = path.relative_to(root)
-        if any(part in _SKIP_DIRS for part in relative.parts[:-1]):
-            continue
-        files.append(path)
-    files.sort(key=lambda item: item.relative_to(root).as_posix())
-    return files
-
-
-def scan_workspace_imports(root: Path) -> ImportScan:
-    """扫描工作区内的静态 import。
-
-    相对路径视为工作区内部依赖；``@minecraft/*`` 允许并收集模块名；其余绝对
-    依赖统一归为第三方（本任务不支持导出带 npm 依赖的工作区）。
-    """
-
-    minecraft: list[str] = []
-    third_party: list[str] = []
-    for path in source_files(root):
-        try:
-            text = path.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        for match in _IMPORT_PATTERN.finditer(text):
-            specifier = match.group(1).strip()
-            if specifier == "@minecraft/agent":
-                specifier = "@minecraft/server"
-            if not specifier:
-                continue
-            if specifier.startswith(("./", "../")) or specifier in {".", ".."}:
-                continue
-            if specifier.startswith(("@minecraft/", "minecraft:")):
-                if specifier.startswith("@minecraft/"):
-                    module = specifier.split("/", 2)
-                    name = "/".join(module[:2])
-                else:
-                    name = specifier
-                if name not in minecraft:
-                    minecraft.append(name)
-                continue
-            if specifier not in third_party:
-                third_party.append(specifier)
-    return ImportScan(
-        minecraft_modules=tuple(minecraft),
-        third_party=tuple(third_party),
-    )
-
-
-def scan_imports(root: Path, files: Iterable[Path] | None = None) -> list[str]:
-    """返回工作区里不被允许的第三方 import（相对路径与 ``@minecraft/*`` 除外）。"""
-
-    if files is None:
-        return list(scan_workspace_imports(root).third_party)
-    module_roots = [
-        path.relative_to(root).as_posix()
-        for path in files
-        if path.suffix in _SOURCE_SUFFIXES
+    """源码工程保留脚本与 JSON；esbuild 的运行图不包含仅供类型检查的输入。"""
+    return [
+        path for path in _workspace_files(root)
+        if path.suffix in _SOURCE_SUFFIXES or path.suffix == ".json"
     ]
-    if not module_roots:
-        return []
-    third_party: list[str] = []
-    for relative in module_roots:
-        path = root / relative
-        try:
-            text = path.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        for match in _IMPORT_PATTERN.finditer(text):
-            specifier = match.group(1).strip()
-            if not specifier or specifier.startswith(
-                ("./", "../", "@minecraft/", "minecraft:")
-            ):
+
+
+def _dependencies(root: Path, metadata: Path, shim: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """只消费 esbuild 从入口解析出的图，不解析注释或已擦除的类型引用。"""
+    modules: set[str] = set()
+    paths = []
+    try:
+        inputs = json.loads(metadata.read_text(encoding="utf-8"))["inputs"]
+        for name, data in inputs.items():
+            path = (root / name).resolve()
+            if path == shim.resolve():
                 continue
-            if specifier not in third_party:
-                third_party.append(specifier)
-    return third_party
+            if (not path.is_relative_to(root.resolve())
+                    or path.suffix not in _SOURCE_SUFFIXES | {".json"}
+                    or any(p in _SKIP_DIRS for p in Path(name).parts[:-1])):
+                raise CompileError(ExportErrorCode.COMPILE_FAILED,
+                                   f"入口引用了工作区外或不支持的文件：{name}")
+            paths.append(path.relative_to(root.resolve()).as_posix())
+            for edge in data["imports"]:
+                if edge.get("external"):
+                    module = edge["path"]
+                    if not module.startswith("@minecraft/"):
+                        raise CompileError(ExportErrorCode.THIRD_PARTY_IMPORT,
+                                           f"{name} 引用了不支持的第三方依赖：{module}")
+                    modules.add(module)
+    except (ValueError, KeyError, TypeError, OSError, AttributeError) as exc:
+        raise CompileError(ExportErrorCode.COMPILE_FAILED, "无法读取 esbuild 输入清单。") from exc
+    return tuple(sorted(modules)), tuple(paths)
 
 
 def source_digest(
@@ -190,7 +136,7 @@ def source_digest(
 ) -> str:
     """源码集合的内容摘要，用作编译缓存键（相对路径 + 字节）。"""
 
-    selected = list(files) if files is not None else source_files(root)
+    selected = list(files) if files is not None else _workspace_files(root)
     digest = hashlib.sha256()
     if adapter:
         digest.update(adapter.encode("utf-8"))
@@ -200,12 +146,10 @@ def source_digest(
     ):
         digest.update(path.relative_to(root).as_posix().encode("utf-8"))
         digest.update(b"\0")
-        try:
-            digest.update(path.read_bytes())
-        except OSError:
-            continue
-        digest.update(b"\0")
-    return digest.hexdigest()[:16]
+        data = path.read_bytes()
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.hexdigest()
 
 
 def artifact_dir(root: Path, compile_hash: str) -> Path:
@@ -247,15 +191,20 @@ def _load_cached_by_source(
             not isinstance(meta, dict)
             or meta.get("source_hash") != digest
             or meta.get("entry") != entry
-            or meta.get("target") != "esm-es2022-neutral"
+            or meta.get("target") != "esm-es2022-neutral-graph-v1"
         ):
             continue
         compile_hash = meta.get("compile_hash")
-        if not isinstance(compile_hash, str):
+        if not isinstance(compile_hash, str) or compile_hash != meta_path.parent.name:
+            continue
+        modules, inputs = meta.get("modules"), meta.get("inputs")
+        if not isinstance(modules, list) or not isinstance(inputs, list):
+            continue
+        if not all(isinstance(i, str) for i in modules + inputs):
             continue
         artifact = cached_artifact(root, compile_hash)
         if artifact is not None:
-            return artifact
+            return replace(artifact, modules=tuple(modules), inputs=tuple(inputs))
     return None
 
 
@@ -271,10 +220,12 @@ def _write_cache(
     (target_dir / "main.js").write_bytes(artifact.js)
     meta = {
         "entry": entry,
-        "target": "esm-es2022-neutral",
+        "target": "esm-es2022-neutral-graph-v1",
         "compile_hash": artifact.compile_hash,
         "source_hash": source_hash,
         "bytes": artifact.byte_count,
+        "modules": artifact.modules,
+        "inputs": artifact.inputs,
         "created_at": _now(),
     }
     (target_dir / "meta.json").write_text(
@@ -355,7 +306,8 @@ def _command(
         "--format=esm",
         "--platform=neutral",
         "--target=es2022",
-        "--external:@minecraft/*",
+        "--packages=external",
+        f"--metafile={outfile.with_suffix('.json')}",
         f"--outfile={outfile}",
         "--log-level=warning",
         "--log-limit=20",
@@ -370,6 +322,7 @@ async def compile_workspace(
     esbuild_path: str,
     timeout_seconds: float,
     cache_root: Path | None = None,
+    compiler_version: str | None = None,
 ) -> CompileArtifact:
     """编译工作区入口并写入构建缓存；失败时抛 :class:`CompileError`。"""
 
@@ -379,13 +332,13 @@ async def compile_workspace(
             ExportErrorCode.ESBUILD_MISSING,
             f"host 未找到 esbuild（{esbuild_path}），无法编译 TypeScript。",
         )
-    files = source_files(root)
-    adapter = standalone_scheduler() if any(
-        b"@minecraft/agent" in path.read_bytes() for path in files
-    ) else ""
-    digest = source_digest(root, files, adapter=adapter)
+    adapter = standalone_scheduler() if _SCHEDULER.is_file() else ""
     artifact_root = cache_root or root
-    cached = _load_cached_by_source(artifact_root, digest, entry_rel)
+    binary = Path(esbuild).resolve()
+    stat = binary.stat()
+    identity = f"{binary}:{compiler_version}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
+    digest = await disk_io(lambda: source_digest(root, adapter=adapter + identity))
+    cached = await disk_io(lambda: _load_cached_by_source(artifact_root, digest, entry_rel))
     if cached is not None:
         return cached
 
@@ -393,8 +346,8 @@ async def compile_workspace(
         outfile = Path(tmp) / "main.js"
         try:
             command = _command(esbuild, entry_rel, outfile)
+            module = Path(tmp) / "agent.ts"
             if adapter:
-                module = Path(tmp) / "agent.ts"
                 module.write_text(adapter, encoding="utf-8")
                 command.append(f"--alias:@minecraft/agent={module}")
             process = await asyncio.create_subprocess_exec(
@@ -409,13 +362,8 @@ async def compile_workspace(
                 ExportErrorCode.IO_ERROR, f"无法启动 esbuild: {exc}"
             ) from exc
         try:
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(), timeout=timeout_seconds
-            )
+            stdout, stderr = await compiler_output(process, timeout_seconds)
         except TimeoutError as exc:
-            process.kill()
-            with suppress(Exception):
-                await process.wait()
             raise CompileError(
                 ExportErrorCode.COMPILE_TIMEOUT,
                 f"编译超过 {timeout_seconds:g} 秒，已终止 esbuild。",
@@ -430,6 +378,9 @@ async def compile_workspace(
                 diagnostics,
             )
         try:
+            modules, inputs = await disk_io(
+                lambda: _dependencies(root, outfile.with_suffix(".json"), module)
+            )
             js = outfile.read_bytes()
         except OSError as exc:
             raise CompileError(
@@ -441,7 +392,8 @@ async def compile_workspace(
         )
     compile_hash = hashlib.sha256(js).hexdigest()[:16]
     artifact = CompileArtifact(
-        js=js, compile_hash=compile_hash, byte_count=len(js)
+        js=js, compile_hash=compile_hash, byte_count=len(js), modules=modules, inputs=inputs,
+        new_directory=not artifact_dir(artifact_root, compile_hash).exists(),
     )
     try:
         _write_cache(artifact_root, artifact, entry=entry_rel, source_hash=digest)
@@ -455,14 +407,11 @@ async def compile_workspace(
 __all__ = [
     "BUILD_DIR",
     "CompileError",
-    "ImportScan",
     "artifact_dir",
     "cached_artifact",
     "compile_workspace",
     "find_esbuild",
     "parse_diagnostics",
-    "scan_imports",
-    "scan_workspace_imports",
     "source_digest",
     "source_files",
 ]

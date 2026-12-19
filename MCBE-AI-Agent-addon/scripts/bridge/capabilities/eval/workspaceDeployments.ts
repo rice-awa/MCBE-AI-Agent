@@ -4,6 +4,7 @@ import { checkCode } from "./guards";
 import { Health, wireText } from "./health";
 import { isCurrentGeneration, onWorldReload } from "./lifecycle";
 import { ownedModule } from "./native";
+import { watchEntry } from "./release";
 import {
   MAX_CODE_BYTES,
   buildContext,
@@ -155,34 +156,19 @@ export async function startWorkspaceCandidate(
 
   const startedAt = Date.now();
   let expired = false;
-  let watchdog: number | undefined;
-  const monitor = () => {
-    const remaining = timeoutMs - (Date.now() - startedAt);
-    if (remaining > 0) {
-      watchdog = system.runTimeout(monitor, Math.max(1, Math.ceil(remaining / 50)));
-      return;
-    }
-    if (expired) return;
-    expired = true;
-    health.failure({ phase: "timeout" }, new Error("workspace entry timeout"), system.currentTick);
-    cancelTimerOwner(timerOwner, system);
-  };
+  let clearWatchdog = (): void => {};
   if (system !== UNAVAILABLE_SYSTEM) {
     try {
-      monitor();
+      clearWatchdog = watchEntry(system, startedAt + timeoutMs, () => {
+        if (timerOwner.cancelled) return;
+        expired = true;
+        health.failure({ phase: "timeout" }, new Error("workspace entry timeout"), system.currentTick);
+        cancelTimerOwner(timerOwner, system);
+      });
     } catch {
       // Timers unavailable; run without a watchdog.
     }
   }
-  const clearWatchdog = () => {
-    if (watchdog === undefined) return;
-    try {
-      system.clearRun(watchdog);
-    } catch {
-      // Best effort; the callback becomes a no-op after expiry.
-    }
-    watchdog = undefined;
-  };
   const untrack = trackWorkspaceCandidate(record.deployment_id, () => {
     if (recovery) recovery.valid = false;
     cancelTimerOwner(timerOwner, system);

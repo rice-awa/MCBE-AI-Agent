@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -388,6 +390,14 @@ describe("world-level eval deployments", () => {
     };
     expect(stored.deployments[0]).toMatchObject({ status: "failed", error: "UNKNOWN_SIGNAL" });
     expect(__listenerCount("world.beforeEvents.doesNotExist")).toBe(0);
+  });
+
+  it("identifies the stopped execution in both wire receipts", async () => {
+    const expected = JSON.parse(readFileSync(join(__dirname, "../../../tests/fixtures/deployment-stop.json"), "utf8"));
+    const input = { deployment_id: "project", player: "Admin", execution_id: "old" };
+    expect(await deployWorldScript({ ...input, signal: "world.afterEvents.itemUse", code: "" })).toMatchObject({ ok: true });
+    expect(decodeResult(encodeResult(await setWorldDeploymentEnabled("project", false)))).toEqual(expected.disable);
+    expect(decodeResult(encodeResult(await removeWorldDeployment("project")))).toEqual(expected.delete);
   });
 
   it("registers the persistent deployment and temporary cleanup capability contracts", () => {

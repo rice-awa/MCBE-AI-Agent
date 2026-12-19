@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -26,19 +25,8 @@ async def maintain_lease(deps: AgentDeps) -> AsyncIterator[None]:
         yield
         return
 
-    async def renew() -> None:
-        while True:
-            await asyncio.sleep(lock.lease_seconds / 3)
-            token = deps.workspace_lease_token
-            if token is not None:
-                await lock.renew(deps.player_name, token, deps.request_id)
-
-    task = asyncio.create_task(renew())
-    try:
+    async with lock.maintain(deps.player_name, lambda: deps.workspace_lease_token, deps.request_id):
         yield
-    finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
 
 
 def _failure(part: ToolReturnPart | RetryPromptPart) -> str | None:

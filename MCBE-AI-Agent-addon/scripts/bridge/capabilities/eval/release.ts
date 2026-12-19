@@ -1,5 +1,27 @@
 import type { SystemLike } from "./scheduler";
 
+/** Entry timeout ends at publication, independently of the owner's lifetime. */
+export function watchEntry(system: SystemLike, deadline: number, expire: () => void): () => void {
+  let active = true;
+  let handle: number;
+  const monitor = () => {
+    if (!active) return;
+    const remaining = deadline - Date.now();
+    if (remaining > 0) {
+      handle = system.runTimeout(monitor, Math.max(1, Math.ceil(remaining / 50)));
+      return;
+    }
+    active = false;
+    expire();
+  };
+  monitor();
+  return () => {
+    if (!active) return;
+    active = false;
+    releaseEngine(monitor, () => system.clearRun(handle), { system });
+  };
+}
+
 /** Bounded retries for an engine unbind that failed (usually restricted execution). */
 export const MAX_RELEASE_ATTEMPTS = 8;
 

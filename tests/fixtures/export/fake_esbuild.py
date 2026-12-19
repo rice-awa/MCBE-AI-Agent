@@ -33,6 +33,15 @@ def main() -> int:
     for argument in sys.argv[2:]:
         if argument.startswith("--outfile="):
             outfile = Path(argument.split("=", 1)[1])
+        if argument.startswith("--metafile="):
+            imports = [
+                {"path": module, "external": True}
+                for module in ("@minecraft/server", "@minecraft/server-ui", "lodash")
+                if f'"{module}"' in entry.read_text()
+            ]
+            Path(argument.split("=", 1)[1]).write_text(
+                json.dumps({"inputs": {str(entry): {"imports": imports}}})
+            )
 
     if mode == "timeout":
         time.sleep(30)

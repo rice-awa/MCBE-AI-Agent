@@ -421,19 +421,19 @@ async def test_maintain_lease_renews_in_background_and_stops_after_exit() -> Non
         # 超过 1 个完整租约时长（0.12s）仍持有：说明至少发生了一次续期。
         await asyncio.sleep(0.3)
         assert calls >= 1
-        assert await lock.held_by("Alice", token)
+        assert await lock.held_by("Alice", token, "run-1")
 
     after_exit = calls
     await asyncio.sleep(0.25)
     assert calls == after_exit, "退出上下文后仍残留续租任务"
 
     # 停止续期后租约自然过期；旧 token 不能续租新一次 acquire 的租约。
-    assert not await lock.held_by("Alice", token)
+    assert not await lock.held_by("Alice", token, "run-1")
     second = await lock.acquire("Alice", request_id="run-2")
     assert second.acquired is True
     assert second.state.lease_token and second.state.lease_token != token
     assert await lock.renew("Alice", token, "run-1") is False
-    assert await lock.held_by("Alice", second.state.lease_token)
+    assert await lock.held_by("Alice", second.state.lease_token, "run-2")
 
 
 # ---------------------------------------------------------------------------

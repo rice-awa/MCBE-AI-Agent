@@ -1,6 +1,6 @@
 ---
 name: dynamic-js
-description: 管理员动态脚本：一次执行用 execute_js；回复后由玩家触发的绑定用 put_js_deployment；subscribe_js 仅本轮有效。
+description: 管理员动态脚本的执行、临时订阅、跨轮调度与世界部署，按本轮工具权限操作或查询。
 when_to_use: 管理员需要一段短小、当前世界即时执行的 JavaScript，或需要动态事件/周期行为，且相应动态 JS 工具本轮可用；普通世界查询优先用只读世界工具，多文件或需维护的 TypeScript 工程用工作区工具（若本轮提供）。
 ---
 
@@ -12,7 +12,7 @@ when_to_use: 管理员需要一段短小、当前世界即时执行的 JavaScrip
 ## 前置条件（缺一不可）
 
 1. 当前玩家是管理员（`dev_mode` 或 `auth.admins`）。
-2. `agent.dynamic_js.enabled=true`，工具列表里能看到 `execute_js` / `subscribe_js`。
+2. 工具列表里有本次操作对应的入口。只有查询工具时只查状态，不执行或修改脚本。
 3. 世界已加载且附加包支持 `script_eval`；否则工具返回 `UNAVAILABLE`，不要假装执行成功。
 
 任一条件不满足就停下来说明原因，不要改用命令或其它工具绕过审批边界。
@@ -122,7 +122,8 @@ ctx.every("pong-step", 1, () => {
 });
 ```
 
-首次验证先用 `list_js_deployments` 记下 ID/version 和计数，做一次目标动作后再查；`hits` 未变说明尚未观察到事件，`failures` 增加先读 `last_error`，成功计数仍须核实目标效果。Host 收到 `script.runtime_error` 后，下一次相关模型请求会带当前实例的错误反馈；先用 `eval_registry` 按原 `execution_id`/实例补查，再修复同一个部署 ID。过期实例的错误不应用于修复当前版本。
+首次验证世界部署时，用 `list_js_deployments` 记下 ID/version 和计数，做一次目标动作后再查；`hits` 未变说明尚未观察到事件，`failures` 增加先读 `last_error`，成功计数仍须核实目标效果。Host 收到 `script.runtime_error` 后，下一次相关模型请求会带当前实例的错误反馈。临时订阅和跨轮调度查 `list_js_subscriptions`，按原 key 或调度 ID 比对；过期实例的错误不应用于修复当前版本。
+查询工具不可用或列表截断且未找到目标时，说明无法核实，不能据此认定已停止或盲目重放。
 故障也可能在最后一次请求之后才到达：此时宿主会为发布者补一次**只读诊断**（不带工具、不写历史、每个发布请求最多一次，且仅限原对话与原发布者）。诊断里只说明位置、已停止的任务与建议，真实修复仍要等玩家授权后再动工具；不要声称已经改好了脚本，也不要要求玩家复述故障。
 
 ## 多玩家

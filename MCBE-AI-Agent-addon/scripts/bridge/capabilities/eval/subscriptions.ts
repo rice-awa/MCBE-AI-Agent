@@ -28,6 +28,7 @@ type Subscription = {
   owner: string;
   ownerOnly: boolean;
   hits: number;
+  filtered: number;
   successes: number;
   failures: number;
   lastError?: string;
@@ -87,6 +88,50 @@ function systemOf(mc: Record<string, unknown>): SystemLike {
 
 const SIGNAL_MEMBER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const SIGNAL_FORMS = "world.beforeEvents.*, world.afterEvents.* or system.afterEvents.*";
+
+type Actor = { typeId?: string; name?: string };
+
+/** Player-typed fields have a different contract from a general Entity. */
+function triggerPlayer(signal: string, event: unknown): string | undefined {
+  const e = event as {
+    player?: Actor; playerName?: string; source?: Actor; sourceEntity?: Actor;
+    damagingEntity?: Actor; damageSource?: { damagingEntity?: Actor };
+  };
+  const player = (entity?: Actor) => entity?.typeId === "minecraft:player" ? entity.name : undefined;
+  try {
+    switch (signal) {
+      case "system.afterEvents.scriptEventReceive":
+        return player(e.sourceEntity);
+      case "world.afterEvents.entityHitBlock":
+      case "world.afterEvents.entityHitEntity":
+        return player(e.damagingEntity);
+      case "world.beforeEvents.entityHurt":
+      case "world.afterEvents.entityHurt":
+      case "world.afterEvents.entityDie":
+        return player(e.damageSource?.damagingEntity);
+      case "world.afterEvents.playerJoin":
+      case "world.afterEvents.playerLeave":
+        return e.playerName;
+      case "world.afterEvents.projectileHitBlock":
+      case "world.afterEvents.projectileHitEntity":
+      case "world.afterEvents.buttonPush":
+      case "world.afterEvents.pressurePlatePush":
+      case "world.afterEvents.targetBlockHit":
+      case "world.afterEvents.blockExplode":
+      case "world.afterEvents.explosion":
+      case "world.beforeEvents.explosion":
+        return player(e.source);
+      default: {
+        const actor = /^world\.(before|after)Events\.item/.test(signal) ? e.source
+          : /^world\.(before|after)Events\.(player|leverAction)/.test(signal) ? e.player : undefined;
+        return actor?.typeId === undefined ? actor?.name : player(actor);
+      }
+    }
+  } catch {
+    // An entity may already be invalid when the callback reads it.
+    return undefined;
+  }
+}
 
 function resolveSignal(
   mc: Record<string, unknown>,
@@ -326,6 +371,7 @@ export function registerSubscription(
     owner,
     ownerOnly,
     hits: 0,
+    filtered: 0,
     successes: 0,
     failures: 0,
     asyncTasks: 0,
@@ -358,20 +404,10 @@ export function registerSubscription(
     inRestricted(restricted, () => {
       entry.hits += 1;
       entry.lastTriggerTick = typeof system.currentTick === "number" ? system.currentTick : undefined;
-      const eventPlayer = event as {
-        player?: { name?: unknown };
-        source?: { name?: unknown };
-        playerName?: unknown;
-        sourceName?: unknown;
-      } | null;
-      const triggerPlayer =
-        eventPlayer?.player?.name ??
-        eventPlayer?.source?.name ??
-        eventPlayer?.playerName ??
-        eventPlayer?.sourceName;
-      entry.lastTriggerPlayer = typeof triggerPlayer === "string" ? triggerPlayer : undefined;
-      if (entry.owner.startsWith("world-deployment:")) entry.lastTriggerPlayer = undefined;
+      const actor = world ? undefined : triggerPlayer(signal, event);
+      entry.lastTriggerPlayer = actor === publisher ? actor : undefined;
       if (entry.ownerOnly && entry.lastTriggerPlayer !== entry.owner.slice("player:".length)) {
+        entry.filtered++;
         notifyHit(entry);
         return;
       }
@@ -449,8 +485,9 @@ export function registerSubscription(
 export function handleEvalUnsubscribe(payload: Record<string, unknown>): Record<string, unknown> {
   const key = typeof payload.key === "string" ? payload.key.trim() : "";
   const owner = typeof payload.owner === "string" ? payload.owner : "";
-  const removed = removeEntry(registryKey(owner, key)) !== undefined;
-  return { ok: true, key, owner, removed };
+  const removed = removeEntry(registryKey(owner, key));
+  const execution = removed?.timerOwner.health.identity.execution_id;
+  return { ok: true, key, owner, removed: !!removed, ...(execution ? { stopped_execution_id: execution } : {}) };
 }
 
 // The world list is shared: never forward event identity or script-controlled error text.
@@ -470,12 +507,12 @@ export function deploymentStats(owner: string, key: string, version: number, sig
   };
 }
 
-export function handleEvalRegistry(player?: unknown, publicOnly = false) {
+export function handleEvalRegistry(player?: unknown) {
   const entries = [...registry.values()].filter(entry => player === undefined || entry.owner === `player:${player}`);
   return {
     ok: true,
     size: entries.length,
-    entries: entries.map(entry => publicOnly ? { key: entry.key, owner: entry.owner } : registryRow(entry)),
+    entries: entries.map(registryRow),
   };
 }
 
@@ -492,6 +529,7 @@ function registryRow(entry: Subscription): Record<string, unknown> {
     owner: entry.owner,
     owner_only: entry.ownerOnly,
     hits: entry.hits,
+    filtered: entry.filtered,
     successes: entry.successes,
     failures: entry.failures,
     async_tasks: entry.asyncTasks,

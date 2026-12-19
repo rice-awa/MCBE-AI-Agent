@@ -500,6 +500,31 @@ describe("eval_execute", () => {
     await expect(run).resolves.toMatchObject({ ok: false, reason: "CANCELLED" });
   });
 
+  it.each([undefined, "loop"])("frees the execution slot despite a failed watchdog clear: %s", async deployment_id => {
+    vi.useFakeTimers();
+    const schedule = vi.spyOn(system, "runTimeout");
+    vi.spyOn(system, "clearRun").mockImplementationOnce(() => { throw new Error("restricted"); });
+    const input = {player:"Alice", request_id:"slot", deployment_id, code:'ctx.every("tick", 40, () => system.currentTick++);'};
+    await expect(handleEvalExecute(input, makeContext())).resolves.toMatchObject({ok:true});
+    expect(activeExecutions.size).toBe(0);
+    const monitor = schedule.mock.calls[0][0];
+    const count = schedule.mock.calls.length;
+    monitor();
+    expect(schedule.mock.calls.length).toBe(count);
+    vi.advanceTimersByTime(3100);
+    monitor();
+    const ticks = system.currentTick;
+    vi.advanceTimersByTime(40);
+    expect(system.currentTick).toBe(ticks + 1);
+    await expect(handleEvalExecute({...input, request_id:"next"}, makeContext())).resolves.toMatchObject({ok:true});
+    monitor();
+    expect(activeExecutions.size).toBe(0);
+    if (deployment_id) {
+      vi.advanceTimersByTime(40);
+      expect(system.currentTick).toBe(ticks + 2);
+    }
+  });
+
   it("returns BUSY while another execution is active", async () => {
     let release!: (value: unknown) => void;
     const pending = new Promise((resolve) => {

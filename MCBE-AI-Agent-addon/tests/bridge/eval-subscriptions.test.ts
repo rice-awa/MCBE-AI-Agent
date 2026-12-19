@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   __emitAfterEvent,
   __emitBeforeEvent,
+  __emitScriptEvent,
   __flushRuns,
   __listenerCount,
   __resetMinecraftServerMock,
@@ -16,6 +17,7 @@ import {
   currentGeneration,
 } from "../../scripts/bridge/capabilities/eval/lifecycle";
 import { resetProbeForTests } from "../../scripts/bridge/capabilities/eval/probe";
+import { registryResult } from "../../scripts/bridge/capabilities/eval";
 import {
   handleEvalRegistry,
   handleEvalSubscribe,
@@ -259,7 +261,7 @@ describe("eval subscriptions", () => {
   it("records trigger identity and callback failures independently from event hits", async () => {
     const harness = makeHarness();
     await subscribe(harness, "stats", 'throw new Error("bad callback");');
-    __emitAfterEvent("itemUse", { player: { name: "rice" } });
+    __emitAfterEvent("itemUse", { source: { name: "rice" } });
 
     expect(handleEvalRegistry().entries).toMatchObject([
       {
@@ -271,6 +273,57 @@ describe("eval subscriptions", () => {
         last_trigger_player: "rice",
       },
     ]);
+  });
+
+  it.each(["scriptEventReceive", "entityHitEntity", "entityHurt"])("filters by the actor of %s", async name => {
+    const signal = name === "scriptEventReceive" ? "system.afterEvents." + name : "world.afterEvents." + name;
+    const mine = { name: "rice", typeId: "minecraft:player" };
+    const emit = (actor?: unknown) => {
+      if (name === "scriptEventReceive") __emitScriptEvent({ id: "test:a", message: "", sourceEntity: actor });
+      else if (name === "entityHitEntity") __emitAfterEvent(name, { damagingEntity: actor, hitEntity: mine });
+      else __emitAfterEvent(name, { damageSource: { damagingEntity: actor }, hurtEntity: mine });
+    };
+    await handleEvalSubscribe({ key:"actor", owner:"player:rice", signal,
+      code: 'if (world.getDynamicProperty("ran")) throw new Error("again"); world.setDynamicProperty("ran", "yes");'
+    }, makeHarness().context);
+    emit();
+    emit({name:"rice"});
+    emit({...mine, typeId:"minecraft:zombie"});
+    expect(world.getDynamicProperty("ran")).toBeUndefined();
+    emit(mine);
+    emit(mine);
+    emit({...mine, name:"alex"});
+    expect(world.getDynamicProperty("ran")).toBe("yes");
+    const result = registryResult({player:"rice"});
+    expect(result.entries).toMatchObject([{ hits:6, filtered:4, successes:1, failures:1 }]);
+    expect(encodeResult(result)).not.toContain("alex");
+  });
+
+  it("removes a long key outside the registry budget for its owner only", async () => {
+    const harness = makeHarness();
+    expect(registryResult({player:"rice"})).toMatchObject({size:0, schedule_size:0, entries:[], schedules:[]});
+    await expect(handleEvalExecute({
+      player: "rice", request_id: "schedule", deployment_id: "game",
+      code: Array.from({length: 8}, (_, i) => `ctx.every("loop${i}", 4000, () => {});`).join("\n"),
+    }, harness.context)).resolves.toMatchObject({ok:true});
+    const prefix = "界".repeat(124);
+    const key = prefix + "159";
+    for (let i = 0; i < 160; i++) {
+      await handleEvalSubscribe({ key: prefix + i, signal:"world.afterEvents.itemUse", code:"", owner:"player:rice",
+        max_subscriptions:256, execution_id:"run-" + i }, harness.context);
+    }
+    await subscribe(harness, key, "", "player:alex", 256);
+    const list = registryResult({player:"rice"});
+    expect(list).toMatchObject({owner:"player:rice", size:160, schedule_size:8, truncated:true});
+    expect(list.schedules.length).toBeLessThan(8);
+    expect(registryResult({})).toMatchObject({size:0, entries:[]});
+    expect(encodeResult(list)).not.toContain(key);
+    expect(Buffer.byteLength(encodeResult(list))).toBeLessThan(64 * 1024);
+    const params = { owner:"player:rice", key };
+    expect(handleEvalUnsubscribe(params)).toMatchObject({removed:true, stopped_execution_id:"run-159"});
+    expect(handleEvalUnsubscribe(params)).toMatchObject({removed:false});
+    expect(handleEvalRegistry("alex").entries).toMatchObject([{key}]);
+    resetTimersForTests();
   });
 
   it("runs player-owned subscriptions only for that owner", async () => {

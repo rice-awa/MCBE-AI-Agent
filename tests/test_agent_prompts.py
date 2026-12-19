@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import pytest
-from pydantic_ai.models.function import DeltaThinkingPart, FunctionModel
+from pydantic_ai.messages import ToolReturnPart
+from pydantic_ai.models.function import DeltaThinkingPart, DeltaToolCall, FunctionModel
 
 from config.settings import Settings
 from services.agent.application import AgentApplication
@@ -205,6 +207,107 @@ async def test_thinking_is_emitted_only_when_enabled(tmp_path: Path) -> None:
     )
     assert isinstance(disabled.events[-1], RunCompleted)
     assert disabled.events[-1].text == "答案。"
+
+
+# ---------------------------------------------------------------------------
+# Skill 目录、读取与撤权
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("enabled", "disabled", "skill", "bound"),
+    [
+        (["read_skill", "execute_js"], [], "dynamic-js", True),
+        (["read_skill", "run_workspace"], [], "script-workspace", True),
+        (["read_skill", "export_workspace"], [], "addon-export", True),
+        (["read_skill", "workspace_status"], [], "script-workspace", True),
+        (["workspace_status"], [], None, True),
+        (None, ["read_skill"], None, True),
+        (["read_skill", "run_workspace", "export_workspace"], [], None, False),
+    ],
+)
+async def test_skill_access_tracks_offered_tools_and_revocation(
+    tmp_path: Path, enabled: list[str] | None, disabled: list[str],
+    skill: str | None, bound: bool,
+) -> None:
+    class Snapshots(_Snapshots):
+        async def world_identity(self, connection_id: Any) -> str | None:
+            return world_id
+
+    world_id = str(uuid4()) if bound else None
+    settings = _settings(tmp_path)
+    settings.auth.admins = ["Alice"]
+    settings.agent.mcp.enabled = False
+    settings.agent.dynamic_js.enabled = True
+    settings.agent.workspace.enabled = True
+    settings.agent.workspace.root_dir = tmp_path / "ws"
+    settings.agent.workspace.export.enabled = True
+    settings.agent.enabled_tools = enabled
+    settings.agent.disabled_tools = disabled
+    offered: set[str] = set()
+    prompt = ""
+    history: list[dict[str, Any]] = []
+    result: dict[str, Any] = {}
+
+    async def stream(messages: Any, info: Any) -> Any:
+        nonlocal offered, prompt, history, result
+        if not offered:
+            offered = {tool.name for tool in info.function_tools}
+            parts = [part for message in messages for part in message.parts]
+            prompt = (info.instructions or "") + "".join(
+                part.content for part in parts if isinstance(getattr(part, "content", None), str)
+            )
+            history = [
+                part.content for part in parts
+                if isinstance(part, ToolReturnPart) and isinstance(part.content, dict)
+            ]
+            if "read_skill" in offered:
+                yield {0: DeltaToolCall(
+                    name="read_skill", json_args=json.dumps({"name": skill or "script-workspace"})
+                )}
+                return
+        else:
+            result = messages[-1].parts[-1].content
+        yield "完成"
+
+    app = AgentApplication(
+        settings, Snapshots(), model_factory=lambda _: FunctionModel(stream_function=stream)
+    )
+    connection_id = uuid4()
+    await app.start()
+    try:
+        for admin in (True, False):
+            settings.auth.admins = ["Alice"] if admin else []
+            offered.clear()
+            result = {}
+            collector = _Collector()
+            app.submit(
+                connection_id=connection_id, player_name="Alice", conversation_id=None,
+                text="查阅指南", sink=collector,
+            )
+            await asyncio.wait_for(collector.done.wait(), timeout=5)
+            assert isinstance(collector.events[-1], RunCompleted)
+            if admin and bound and enabled:
+                assert offered & {
+                    "execute_js", "run_workspace", "export_workspace", "workspace_status",
+                    "read_skill", "put_js_deployment", "list_js_deployments", "list_js_subscriptions",
+                } == set(enabled)
+            if not bound or not admin:
+                assert offered.isdisjoint({"run_workspace", "export_workspace", "workspace_status"})
+            if skill and admin:
+                assert result.get("status") == "loaded", result
+                assert result["name"] == skill and result["instructions"]
+                assert f"- {skill}：" in prompt
+            else:
+                assert "可用 Skill（" not in prompt
+                if "read_skill" in offered:
+                    assert result["reason"] == "UNKNOWN_SKILL" and result["available"] == []
+                else:
+                    assert "用 read_skill" not in prompt
+            if not admin and skill:
+                assert history[0]["instructions"] == "历史指南已省略。"
+    finally:
+        await app.shutdown()
 
 
 # ---------------------------------------------------------------------------

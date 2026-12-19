@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -699,6 +700,74 @@ def test_world_faults_from_wrong_version_or_schedule_instance_are_rejected() -> 
         target="schedule", deployment_id="ball", execution="e2", instance="s2", seq=1,
     )
     assert not registry.receive(connection, schedule_fault)
+
+@pytest.mark.parametrize(("action", "version"), [("disable", 2), ("delete", 1)])
+async def test_late_stop_only_notifies_new_publisher(tmp_path, monkeypatch, action, version):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from services.agent.contracts import DynamicCodeBinding
+    from services.gateway.server import HostGatewayServer
+
+    receipts = json.loads((ROOT / "tests/fixtures/deployment-stop.json").read_text())
+    entered, release = asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def stream(messages, info):
+        seen.append(str(messages))
+        yield "新脚本异常"
+
+    async def bridge(cid, method, params):
+        if method == f"eval_deployment_{action}":
+            entered.set()
+            await release.wait()
+            return {"result": receipts[action]}
+        return {"result": {"ok": True, "instances": []}}
+
+    settings = _admin_settings(tmp_path)
+    settings.auth.admins.append("Admin")
+    binding, snapshot = DynamicCodeBinding(), SnapshotBinding()
+    app = AgentApplication(settings, snapshot, dynamic_code=binding,
+                           model_factory=lambda config: FunctionModel(stream_function=stream))
+    server = HostGatewayServer(settings, None, app, snapshot, WorldBinding(), binding)
+    cid, world = uuid4(), str(uuid4())
+    server.sessions.create(cid)
+    for name in ("Admin", "Alex"):
+        server.sessions.player(cid, name).authenticated = True
+        app._active[cid, name] = f"conv-{name}"
+    app._world_ids[cid] = world
+    sent = AsyncMock(return_value=1)
+    monkeypatch.setattr(server.server.manager, "get_connection", lambda cid: SimpleNamespace(id=cid))
+    monkeypatch.setattr("services.gateway.delivery.build_outbound_delivery",
+                        lambda *args, **kwargs: SimpleNamespace(send_tellraw=sent))
+    monkeypatch.setattr(server._v2, "request", bridge)
+    gateway = server._dynamic_code
+    registry = gateway.scripts
+    registry.bind(cid, world)
+    old = registry.begin(cid, "Admin", "a", "world", "project", "old", conversation="conv-Admin")
+    assert registry.confirm(old, _world_fault("old-i", execution_id="old"))
+    stop = gateway.disable_deployment if action == "disable" else gateway.delete_deployment
+    task = asyncio.create_task(stop(cid, "Admin", deployment_id="project"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        new = registry.begin(cid, "Alex", "b", "world", "project", "e1", conversation="conv-Alex")
+        payload = _world_fault("new-i", version=version)
+        assert registry.confirm(new, payload)
+        release.set()
+        assert (await task).status is DynamicCodeStatus.EXECUTED
+        assert old.superseded and not new.superseded
+        assert not registry.receive(cid, _world_fault("old-i", execution_id="old"))
+        assert registry.receive(cid, payload)
+        registry.receive(cid, payload)
+        assert not registry.pending(cid, "Admin")
+        await _wait_until(lambda: sent.await_count)
+        assert len(seen) == 1 and "落点无效" in seen[0]
+        assert sent.await_count == 1 and sent.await_args.kwargs["target"] == "Alex"
+    finally:
+        release.set()
+        await task
+        await app.shutdown()
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("before_receipt", "send_mode"), [(True,"ok"), (False,"ok"),

@@ -3,8 +3,6 @@ import { utf8ByteLength } from "../../sdk";
 
 import { deploymentStats, registerSubscription, handleEvalUnsubscribe } from "./subscriptions";
 import { currentGeneration, currentHostEpoch, onWorldReload } from "./lifecycle";
-import { checkCode } from "./guards";
-import { MAX_CODE_BYTES } from "./runtime";
 import {
   activateWorkspaceInstance,
   cancelPendingWorkspaceCandidates,
@@ -211,6 +209,28 @@ function serialize(deployments: WorldDeployment[]): string {
   return JSON.stringify({ schema: WORLD_DEPLOYMENTS_SCHEMA, deployments } satisfies DeploymentStore);
 }
 
+// Reserve each row independently: even a legacy timestamp can grow on disable.
+function admissionFailure(deployments: WorldDeployment[]) {
+  const updated_at = Date.now();
+  const largest = deployments.map((item): WorldDeployment => {
+    if (!item.enabled) return item;
+    const disabled = { ...item, enabled: false, status: "disabled" as const, updated_at };
+    return JSON.stringify(disabled).length > JSON.stringify(item).length ? disabled : item;
+  });
+  if (utf8ByteLength(serialize(largest)) > WORLD_DEPLOYMENTS_MAX_BYTES) {
+    return { ok: false as const, reason: "STORAGE_BUDGET_EXCEEDED",
+      error: "deployment storage budget exceeded including space reserved for disabling deployments" };
+  }
+}
+
+function disableFailure(error: unknown) {
+  if (error instanceof StorageFailure && error.reason === "STORAGE_BUDGET_EXCEEDED") {
+    return { ok: false, reason: error.reason,
+      error: "Cannot save disabled state. Running tasks remain active; delete an unused deployment to free space and retry." };
+  }
+  return failureFrom(error);
+}
+
 /**
  * Write the new record, verify it by reading it back, and restore the previous
  * raw value when the write cannot be confirmed. An unconfirmed rollback marks
@@ -383,9 +403,8 @@ async function deployEventScript(input: {
       ...previousStore.deployments.filter((item) => item.deployment_id !== next.deployment_id),
       next,
     ];
-    if (utf8ByteLength(serialize(deployments)) > WORLD_DEPLOYMENTS_MAX_BYTES) {
-      return { ok: false, reason: "STORAGE_BUDGET_EXCEEDED" };
-    }
+    const rejected = admissionFailure(deployments);
+    if (rejected) return rejected;
     const result = install(mc, next, () => writeStore(world, deployments, previousStore.raw), context);
     if (!result.ok) {
       const reason = typeof result.reason === "string" ? result.reason : "";
@@ -436,17 +455,6 @@ async function deployWorkspaceScript(input: {
   if (!DEPLOYMENT_ID.test(input.deployment_id) || typeof input.code !== "string" || !input.code.trim()) {
     return { ok: false, reason: "INVALID_PARAMS" };
   }
-  if (utf8ByteLength(input.code) > MAX_CODE_BYTES) {
-    return {
-      ok: false,
-      reason: "CODE_TOO_LARGE",
-      error: { code: "CODE_TOO_LARGE", message: `code exceeds ${MAX_CODE_BYTES} bytes` },
-    };
-  }
-  const guard = checkCode(input.code);
-  if (!guard.ok) {
-    return { ok: false, reason: "GUARD_REJECTED", error: { code: "GUARD_REJECTED", message: guard.message } };
-  }
   let mc: Record<string, unknown>;
   try {
     mc = await loadWorkspaceModule();
@@ -486,9 +494,8 @@ async function deployWorkspaceScript(input: {
       ...loaded.deployments.filter((item) => item.deployment_id !== input.deployment_id),
       record,
     ];
-    if (utf8ByteLength(serialize(deployments)) > WORLD_DEPLOYMENTS_MAX_BYTES) {
-      return { ok: false as const, result: { ok: false, reason: "STORAGE_BUDGET_EXCEEDED" } };
-    }
+    const rejected = admissionFailure(deployments);
+    if (rejected) return { ok: false as const, result: rejected };
     if (!valid() || generation !== currentGeneration() || epoch !== currentHostEpoch()) {
       return { ok: false as const, result: {ok: false, reason: "REQUEST_CLOSED",
         phase: "not_started", persisted: false, side_effects: "none"} };
@@ -551,9 +558,8 @@ async function deployWorkspaceScript(input: {
       ...loaded.deployments.filter((item) => item.deployment_id !== input.deployment_id),
       record,
     ];
-    if (utf8ByteLength(serialize(deployments)) > WORLD_DEPLOYMENTS_MAX_BYTES) {
-      return { ok: false as const, reason: "STORAGE_BUDGET_EXCEEDED", error: "deployment storage budget exceeded" };
-    }
+    const rejected = admissionFailure(deployments);
+    if (rejected) return rejected;
     try {
       writeStore(world, deployments, loaded.raw);
     } catch (error) {
@@ -652,6 +658,8 @@ async function changeEnabled(
     };
     const deployments = store.deployments.map((row) => (row === item ? updated : row));
     if (enabled) {
+      const rejected = admissionFailure(deployments);
+      if (rejected) return rejected;
       const result = install(mc, updated, () => writeStore(world, deployments, store.raw));
       if (!result.ok) return result;
       runtimeStatus.set(deploymentId, "ready");
@@ -659,12 +667,13 @@ async function changeEnabled(
       try {
         writeStore(world, deployments, store.raw);
       } catch (error) {
-        return failureFrom(error);
+        return disableFailure(error);
       }
       handleEvalUnsubscribe({ key: deploymentId, owner: ownerOf(deploymentId) });
       runtimeStatus.set(deploymentId, "disabled");
     }
-    return { ok: true, kind: "event", deployment_id: deploymentId, enabled };
+    return { ok: true, kind: "event", deployment_id: deploymentId, enabled,
+      ...(!enabled && item.execution_id ? { stopped_execution_id: item.execution_id } : {}) };
   });
 }
 
@@ -701,14 +710,15 @@ async function setWorkspaceDeploymentEnabled(
       try {
         writeStore(world, deployments, store.raw);
       } catch (error) {
-        return failureFrom(error);
+        return disableFailure(error);
       }
       enabling.delete(deploymentId);
       cancelPendingWorkspaceCandidates(deploymentId, "stopped");
       const instance = workspaceInstanceFor(deploymentId);
       if (instance) releaseWorkspaceInstance(instance, "stopped");
       runtimeStatus.set(deploymentId, "disabled");
-      return { ok: true, kind: "workspace", deployment_id: deploymentId, enabled: false };
+      return { ok: true, kind: "workspace", deployment_id: deploymentId, enabled: false,
+        ...(item.execution_id ? { stopped_execution_id: item.execution_id } : {}) };
     });
   }
 
@@ -741,6 +751,9 @@ async function setWorkspaceDeploymentEnabled(
     const identity = JSON.stringify([generation, epoch, item.version, item.execution_id, item.enabled, item.status]);
     const previous = enabling.get(deploymentId);
     if (previous?.identity === identity) return { result: previous.result };
+    const rejected = admissionFailure(store.deployments.map(row => row === item
+      ? { ...item, enabled: true, status: "ready", updated_at: Date.now() } : row));
+    if (rejected) return { result: rejected };
     const token = Symbol();
     const result = finishWorkspaceEnable(world, deploymentId, generation, epoch, item, token,
       startWorkspaceCandidate(workspaceMc, item, generation));
@@ -792,6 +805,8 @@ async function finishWorkspaceEnable(
       updated_at: Date.now(),
     };
     const deployments = store.deployments.map((row) => (row === item ? updated : row));
+    const rejected = admissionFailure(deployments);
+    if (rejected) return rejected;
     try {
       writeStore(world, deployments, store.raw);
     } catch (error) {
@@ -860,7 +875,8 @@ export async function removeWorldDeployment(deploymentId: string): Promise<Recor
       handleEvalUnsubscribe({ key: deploymentId, owner: ownerOf(deploymentId) });
     }
     runtimeStatus.delete(deploymentId);
-    return { ok: true, kind: found.kind === "workspace" ? "workspace" : "event", deployment_id: deploymentId, removed: true };
+    return { ok: true, kind: found.kind === "workspace" ? "workspace" : "event", deployment_id: deploymentId,
+      removed: true, ...(found.execution_id ? { stopped_execution_id: found.execution_id } : {}) };
   });
 }
 

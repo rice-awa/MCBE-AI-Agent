@@ -2,7 +2,7 @@ import { utf8ByteLength } from "../../sdk";
 import type { CapabilityHandler, RegisterCapabilityOptions } from "../../sdk";
 
 import { cleanupTurn, handleEvalCancel, handleEvalExecute } from "./execute";
-import { runtimeRegistry, schedules, stopDeployment } from "./timers";
+import { runtimeRegistry, schedules, stopSchedule } from "./timers";
 import { handleEvalPing } from "./probe";
 import { registerWorldDeploymentRecovery, restoreFailureFor } from "./deployments";
 import {
@@ -25,7 +25,9 @@ type RegisterFn = (name: string, handler: CapabilityHandler, options?: RegisterC
 export function registryResult(payload: Record<string, unknown>) {
   const exact = typeof payload.execution_id === "string" && !!payload.execution_id;
   const { instances, errors } = runtimeRegistry(payload);
-  const { entries, size } = exact ? { entries: [], size: 0 } : handleEvalRegistry(payload.player, !payload.player);
+  const player = typeof payload.player === "string" ? payload.player : "";
+  const { entries, size } = exact || !player ? { entries: [], size: 0 } : handleEvalRegistry(player);
+  const tasks = exact ? [] : schedules(player);
   let budget = 60 * 1024;
   let truncated = false;
   function fit<T>(rows: T[]) {
@@ -47,7 +49,8 @@ export function registryResult(payload: Record<string, unknown>) {
         && "deployment_id" in row && restoreFailureFor(row.deployment_id, row.instance_id);
       return reason ? { ...row, restore_failure: reason } : row;
     })), errors: fit(errors), entries: fit(entries),
-    schedules: exact ? [] : fit(schedules(payload.player)), ...(truncated ? { truncated } : {}),
+    schedules: fit(tasks), ...(truncated ? { truncated } : {}),
+    ...(player && !exact ? { owner: "player:" + player, schedule_size: tasks.length } : {}),
   };
 }
 
@@ -140,8 +143,8 @@ export function registerEvalCapabilities(register: RegisterFn): void {
     register(`eval_deployment_${action}`, (_capability, payload) => {
       const id = String(payload.deployment_id ?? "").trim();
       if (payload.target === "schedule") {
-        const removed = stopDeployment(payload.player, id);
-        return { ok: true, target: "schedule", deployment_id: id, removed, enabled: false };
+        return { ok: true, target: "schedule", deployment_id: id, enabled: false,
+          ...stopSchedule(payload.player, id) };
       }
       if (payload.target !== undefined && payload.target !== "world") {
         return { ok: false, reason: "INVALID_PARAMS" };

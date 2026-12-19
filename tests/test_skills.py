@@ -175,6 +175,7 @@ async def test_catalog_text_lists_names_and_descriptions_only() -> None:
     catalog = await load_skill_catalog(build_skills())
 
     tools = {
+        "read_skill",
         "execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions"
     }
     text = skill_catalog_text(catalog, available_tools=tools, is_admin=True)
@@ -209,15 +210,24 @@ async def test_model_skills_returns_rendered_body() -> None:
 
     assert set(bodies) == {"addon-export", "dynamic-js", "script-workspace"}
     assert "ctx.repeat(n, fn)" in bodies["dynamic-js"]
+    assert "ctx.cmd(command)" in bodies["dynamic-js"]
+    assert "ctx.cmd" not in bodies["script-workspace"]
+    for name in ("dynamic-js", "script-workspace"):
+        body = bodies[name]
+        assert "eval_registry" not in body
+        assert "list_js_subscriptions" in body and "list_js_deployments" in body
+        assert "查询工具不可用或列表截断" in body and "无法核实" in body
 
 
 @pytest.mark.asyncio
 async def test_skill_selection_follows_admin_and_current_tool_set() -> None:
     catalog = await load_skill_catalog(build_skills())
     dynamic_tools = {
+        "read_skill",
         "execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions"
     }
     workspace_tools = {
+        "read_skill",
         "read_file", "read_many_files", "list_directory", "search", "write_file",
         "edit_file", "create_directory", "workspace_lock", "workspace_unlock",
         "workspace_status",

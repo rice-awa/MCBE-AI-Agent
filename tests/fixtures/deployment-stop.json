@@ -1,0 +1,4 @@
+{
+  "disable": {"ok": true, "kind": "event", "deployment_id": "project", "enabled": false, "stopped_execution_id": "old"},
+  "delete": {"ok": true, "kind": "event", "deployment_id": "project", "removed": true, "stopped_execution_id": "old"}
+}

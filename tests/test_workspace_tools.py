@@ -24,6 +24,7 @@ from services.agent.contracts import (
     PlayerSnapshotOutcome,
     SnapshotStatus,
 )
+from services.agent.export.service import WorkspaceExporter
 from services.agent.tools import AgentDeps
 from services.agent.tools.workspace import (
     workspace_lock as lock_tool,
@@ -273,6 +274,108 @@ async def test_write_without_lock_is_rejected_but_read_is_allowed(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["other", "expired", "replaced"])
+async def test_real_files_require_current_request_lease(tmp_path: Path, case: str) -> None:
+    driver = _ToolDriver([
+        ("workspace_lock", {}),
+        ("read_file", {"path": "base.txt"}),
+        ("write_file", {"path": "new.txt", "content": "added"}),
+        ("edit_file", {"path": "base.txt", "old_text": "before", "new_text": "after"}),
+        ("create_directory", {"path": "added"}),
+        ("workspace_status", {}),
+        ("workspace_unlock", {}),
+    ])
+    now = 0.0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[Any]:
+        nonlocal now
+        if driver.index == 1 and case != "other":
+            now += lock.lease_seconds
+            if case == "replaced":
+                assert (await lock.acquire("Alice", request_id="another")).acquired
+        async for event in driver.stream(messages, info):
+            yield event
+
+    app = AgentApplication(
+        _settings(tmp_path, admin=True), _Snapshots(),
+        model_factory=lambda config: FunctionModel(stream_function=stream, model_name=config.model),
+    )
+    await app.start()
+    try:
+        assert app._workspaces
+        binding = await app._workspaces.bind(WORLD_ID)
+        assert binding
+        lock = binding.runtime.lock
+        lock._clock = lambda: now
+        root = tmp_path / "ws" / WORLD_ID
+        (root / "base.txt").write_text("before")
+        if case == "other":
+            other = _deps(lock=lock)
+            other.deps.request_id = "another"
+            assert (await lock_tool(other))["ok"]
+        collector = _Collector()
+        app.submit(connection_id=uuid4(), player_name="Alice", conversation_id=None,
+                   text="开始", sink=collector)
+        await collector.wait_terminal()
+        acquire, read, write, edit, mkdir, status, unlock = driver.results
+        assert acquire.content["ok"] == (case != "other")
+        assert read.outcome == "success"
+        for result in (write, edit, mkdir):
+            assert result.outcome == "failed" and "workspace_lock" in str(result.content)
+        assert not (root / "new.txt").exists() and not (root / "added").exists()
+        assert (root / "base.txt").read_text() == "before"
+        assert status.content["mine"] is False
+        assert unlock.content["status"] == "not_held"
+        if case != "expired":
+            assert "Alice" in unlock.content["message"]
+            assert (await lock.status()).request_id == "another"
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_releases_automatic_export_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered = asyncio.Event()
+
+    async def blocked(self: WorkspaceExporter, **kwargs: Any) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(WorkspaceExporter, "_export_locked", blocked)
+    settings = _settings(tmp_path, admin=True)
+    settings.agent.workspace.export.enabled = True
+    settings.agent.workspace.export.output_dir = tmp_path / "exports"
+    settings.agent.dynamic_js.audit_file = tmp_path / "audit.jsonl"
+    driver = _ToolDriver([("export_workspace", {})])
+    app = AgentApplication(
+        settings, _Snapshots(),
+        model_factory=lambda config: FunctionModel(
+            stream_function=driver.stream, model_name=config.model
+        ),
+    )
+    await app.start()
+    try:
+        assert app._workspaces
+        binding = await app._workspaces.bind(WORLD_ID)
+        assert binding and binding.exporter
+        entry = binding.exporter.root / "src/main.ts"
+        entry.parent.mkdir(exist_ok=True)
+        entry.write_text("console.warn(1);")
+        connection = uuid4()
+        app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
+                   text="导出", sink=_Collector())
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        assert (await binding.runtime.lock.status()).holder == "Alice"
+        await app.cancel_connection(connection)
+        assert not (await binding.runtime.lock.status()).held
+        assert not list(binding.exporter.output_root.glob("*"))
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_lock_then_write_succeeds_and_unlock_releases(tmp_path: Path) -> None:
     app, driver = await _run(
         tmp_path,
@@ -431,8 +534,11 @@ async def test_guard_rejects_write_without_lock_and_allows_read() -> None:
         {"path": "x"},
     )
 
-    acquired = await lock.acquire("Alice")
+    acquired = await lock.acquire("Alice", request_id="a")
     ctx.deps.workspace_lease_token = acquired.state.lease_token
+    with pytest.raises(ToolFailed, match="workspace_lock"):
+        await guard.call_tool("write_file", {}, ctx, None)
+    ctx.deps.request_id = "a"
     assert await guard.call_tool("write_file", {}, ctx, None) == ("write_file", {})
 
 
@@ -523,7 +629,7 @@ async def test_world_workspace_isolation_and_reconnect(tmp_path: Path) -> None:
         assert (await right.runtime.lock.acquire("Alice")).acquired
         await app.cancel_connection(first)
         assert manager.current(a) is None
-        assert await right.runtime.lock.held_by("Alice")
+        assert (await right.runtime.lock.status()).holder == "Alice"
         await turn(reconnect)
         await turn(reconnect)
         assert queries.count(reconnect) == 1

@@ -54,6 +54,14 @@ async function until(check: () => boolean, attempts = 200): Promise<void> {
 const LOOP_CODE = 'ctx.every("loop", 40, () => { world.setDynamicProperty("ticks", String(Number(world.getDynamicProperty("ticks") ?? "0") + 1)); });';
 
 describe("workspace world deployments", () => {
+  it("attests the stored execution on workspace disable and delete", async () => {
+    const input = { deployment_id: "project", player: "Admin", execution_id: "old", code: LOOP_CODE };
+    expect(await deployWorkspaceDeployment(input)).toMatchObject({ ok: true });
+    for (const receipt of [await setWorldDeploymentEnabled("project", false), await removeWorldDeployment("project")]) {
+      expect(decodeResult(encodeResult(receipt))).toMatchObject({ ok: true, stopped_execution_id: "old" });
+    }
+  });
+
   beforeEach(() => {
     vi.useFakeTimers();
     values.clear();
@@ -151,11 +159,10 @@ describe("workspace world deployments", () => {
   });
 
   it("enforces the shared 24 KiB UTF-8 budget at the exact boundary", async () => {
-    const baseCode = "a".repeat(8000);
+    const baseCode = "/*" + "a".repeat(8000) + "*/";
     const base = {
       deployment_id: "base",
       schema: 1,
-      kind: "event",
       version: 1,
       signal: "world.afterEvents.itemUse",
       code: baseCode,
@@ -163,10 +170,12 @@ describe("workspace world deployments", () => {
       status: "ready",
       updated_at: 1,
     };
-    values.set(WORLD_DEPLOYMENTS_PROPERTY, JSON.stringify({ schema: 2, deployments: [base] }));
+    values.set(WORLD_DEPLOYMENTS_PROPERTY, JSON.stringify({ schema: 1, deployments: [base] }));
+    await restoreWorldDeployments();
+    expect(__listenerCount(base.signal)).toBe(1);
 
-    const prefix = "/*";
-    const suffix = "*/return;";
+    const prefix = "/*🌍";
+    const suffix = '*/world.setDynamicProperty("starts", Number(world.getDynamicProperty("starts") ?? 0) + 1);' + LOOP_CODE;
     const probe = {
       deployment_id: "fit",
       schema: 1,
@@ -177,9 +186,10 @@ describe("workspace world deployments", () => {
       status: "ready",
       updated_at: Date.now(),
     };
-    const overhead = Buffer.byteLength(JSON.stringify({ schema: 2, deployments: [base, probe] }), "utf8");
+    const disabled = [base, probe].map(item => ({...item, enabled: false, status: "disabled", updated_at: Date.now()}));
+    const overhead = Buffer.byteLength(JSON.stringify({ schema: 2, deployments: disabled }), "utf8");
     const remaining = WORLD_DEPLOYMENTS_MAX_BYTES - overhead;
-    const fixedBytes = Buffer.byteLength(prefix + suffix, "utf8");
+    const fixedBytes = Buffer.byteLength(JSON.stringify(prefix + suffix), "utf8") - 2;
     const multibyte = Math.floor((remaining - fixedBytes) / 3);
     const remainder = remaining - fixedBytes - multibyte * 3;
     const exactCode = prefix + "界".repeat(multibyte) + "a".repeat(remainder) + suffix;
@@ -188,17 +198,79 @@ describe("workspace world deployments", () => {
       JSON.stringify({ schema: 2, deployments: [base, { ...probe, code: exactCode }] }),
       "utf8",
     );
-    expect(exactBytes).toBe(WORLD_DEPLOYMENTS_MAX_BYTES);
+    expect(exactBytes).toBe(WORLD_DEPLOYMENTS_MAX_BYTES - 20);
 
     await expect(deployWorkspaceDeployment({ deployment_id: "fit", code: exactCode }))
       .resolves.toMatchObject({ ok: true, kind: "workspace", version: 1 });
     const stored = String(values.get(WORLD_DEPLOYMENTS_PROPERTY));
-    expect(Buffer.byteLength(stored, "utf8")).toBe(WORLD_DEPLOYMENTS_MAX_BYTES);
+    expect(Buffer.byteLength(stored, "utf8")).toBe(exactBytes);
 
     const oversizedCode = prefix + "界".repeat(multibyte) + "a".repeat(remainder + 1) + suffix;
     const over = await deployWorkspaceDeployment({ deployment_id: "fit", code: oversizedCode });
     expect(over).toMatchObject({ ok: false, reason: "STORAGE_BUDGET_EXCEEDED" });
     expect(String(values.get(WORLD_DEPLOYMENTS_PROPERTY))).toBe(stored);
+    expect(values.get("starts")).toBe(1);
+    expect(vi.getTimerCount()).toBe(1);
+    await expect(setWorldDeploymentEnabled("fit", false)).resolves.toMatchObject({ok: true});
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(setWorldDeploymentEnabled("base", false)).resolves.toMatchObject({ok: true});
+    expect(Buffer.byteLength(String(values.get(WORLD_DEPLOYMENTS_PROPERTY)))).toBe(WORLD_DEPLOYMENTS_MAX_BYTES);
+    resetDeploymentStateForTests();
+    await restoreWorldDeployments();
+    expect(__listenerCount(base.signal)).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(values.get("starts")).toBe(1);
+  });
+
+  it("keeps a full legacy store live until the user frees space", async () => {
+    const signal = "world.afterEvents.itemUse";
+    const base = { schema: 1, version: 1, signal, code: "", enabled: true, status: "ready", updated_at: Date.now() };
+    const rows = ["keep", "remove"].map(deployment_id => ({...base, deployment_id}));
+    const raw = () => JSON.stringify({schema: 1, deployments: rows});
+    rows[0].code = "/*" + "界".repeat(4000) + "*/";
+    rows[1].code = "/*" + "a".repeat(WORLD_DEPLOYMENTS_MAX_BYTES - Buffer.byteLength(raw()) - 4) + "*/";
+    values.set(WORLD_DEPLOYMENTS_PROPERTY, raw());
+    await restoreWorldDeployments();
+    expect(__listenerCount(signal)).toBe(2);
+    const result = await setWorldDeploymentEnabled("keep", false);
+    expect(result).toMatchObject({ok: false, reason: "STORAGE_BUDGET_EXCEEDED", error: expect.stringMatching(/running.*delete/i)});
+    expect(values.get(WORLD_DEPLOYMENTS_PROPERTY)).toBe(raw());
+    expect(__listenerCount(signal)).toBe(2);
+    await expect(removeWorldDeployment("remove")).resolves.toMatchObject({ok: true});
+    await expect(setWorldDeploymentEnabled("keep", false)).resolves.toMatchObject({ok: true});
+    expect(__listenerCount(signal)).toBe(0);
+  });
+
+  it("rejects guarded workspace code before either entry", async () => {
+    const code = 'world.setDynamicProperty("ran", true); return; while (true) {}';
+    await expect(deployWorkspaceDeployment({deployment_id: "bad", code})).resolves.toMatchObject({reason:"GUARD_REJECTED"});
+    values.set(WORLD_DEPLOYMENTS_PROPERTY, JSON.stringify({schema: 2, deployments: [{
+      schema: 1, deployment_id: "bad", version: 1, kind: "workspace", enabled: true, code, status: "ready", updated_at: 1,
+    }]}));
+    await restoreWorldDeployments();
+    expect(values.get("ran")).toBeUndefined();
+    expect(values.get(WORLD_DEPLOYMENTS_PROPERTY)).toContain("GUARD_REJECTED");
+  });
+
+  it("disarms failed watchdog unbinds for both publication and restore", async () => {
+    const schedule = vi.spyOn(system, "runTimeout");
+    const clear = vi.spyOn(system, "clearRun");
+    for (const restore of [false, true]) {
+      clear.mockImplementationOnce(() => { throw new Error("restricted"); });
+      schedule.mockClear();
+      if (restore) await restoreWorldDeployments();
+      else await expect(deployWorkspaceDeployment({deployment_id:"loop", code: LOOP_CODE})).resolves.toMatchObject({ok:true});
+      const monitor = schedule.mock.calls[0][0];
+      const count = schedule.mock.calls.length;
+      monitor();
+      expect(schedule.mock.calls.length).toBe(count);
+      vi.advanceTimersByTime(3100);
+      monitor();
+      const ticks = Number(values.get("ticks"));
+      vi.advanceTimersByTime(40);
+      expect(Number(values.get("ticks"))).toBe(ticks + 1);
+      resetSubscriptionsForTests();
+    }
   });
 
   it("reports unknown schema, corrupt data and oversized raw records without overwriting", async () => {

@@ -13,13 +13,12 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import os
 import shutil
 import tempfile
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -40,6 +39,7 @@ from services.agent.export.compiler import (
 from services.agent.script_preflight import check_workspace
 from services.agent.tools.deps import AgentDeps
 from services.agent.workspace_compiler import WorkspaceCompiler
+from services.agent.workspace_io import async_snapshot, compiler_output, disk_io
 from services.agent.workspace_lock import WORKSPACE_LOCK_TOOL_NAMES, WorkspaceLock
 from services.agent.workspace_maps import SourceMap, WorkspaceCode
 
@@ -195,7 +195,7 @@ class WorkspaceToolsetGuard(WrapperToolset[AgentDeps]):
         if name in WRITE_FILE_TOOL_NAMES:
             lock = getattr(ctx.deps, "workspace_lock", None) or self.lock
             if not await lock.held_by(
-                _player_name(ctx), ctx.deps.workspace_lease_token
+                _player_name(ctx), ctx.deps.workspace_lease_token, ctx.deps.request_id
             ):
                 raise ToolFailed(LOCK_REQUIRED_MESSAGE)
         return await super().call_tool(name, tool_args, ctx, tool)
@@ -254,6 +254,9 @@ class WorkspaceRuntime:
 
         return _snapshot_workspace(self.root)
 
+    def async_snapshot(self) -> AbstractAsyncContextManager[Path]:
+        return async_snapshot(self.snapshot())
+
     async def compile_execution_target(self) -> WorkspaceCompileResult:
         """从稳定快照编译工作区配置入口，生成可交给 eval 的 IIFE。"""
 
@@ -268,7 +271,7 @@ class WorkspaceRuntime:
             )
 
         try:
-            with self.snapshot() as snapshot_root:
+            async with self.async_snapshot() as snapshot_root:
                 entry_path = snapshot_root / entry
                 if not entry_path.is_file():
                     return WorkspaceCompileResult(
@@ -293,10 +296,13 @@ class WorkspaceRuntime:
                 # 只给 esbuild 已检查的可达文件，避免本地 tsconfig、package.json
                 # 或重名 JS 改写类型检查器解析出的依赖图。
                 build = snapshot_root.parent / "bundle"
-                for relative in sources:
-                    target = build / relative
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(snapshot_root / relative, target)
+                def copy_sources() -> None:
+                    for relative in sources:
+                        target = build / relative
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(snapshot_root / relative, target)
+
+                await disk_io(copy_sources)
                 snapshot_root = build
                 aliases: dict[str, Path] = {}
                 for module, exports in api_exports.items():
@@ -341,16 +347,8 @@ class WorkspaceRuntime:
                     stderr=asyncio.subprocess.PIPE,
                 )
                 try:
-                    stdout, stderr = await asyncio.wait_for(
-                        process.communicate(), self.compile_timeout_seconds
-                    )
-                except (TimeoutError, asyncio.CancelledError) as exc:
-                    with contextlib.suppress(ProcessLookupError):
-                        process.kill()
-                    with contextlib.suppress(Exception):
-                        await process.wait()
-                    if isinstance(exc, asyncio.CancelledError):
-                        raise
+                    stdout, stderr = await compiler_output(process, self.compile_timeout_seconds)
+                except TimeoutError:
                     return WorkspaceCompileResult(None, reason="COMPILE_TIMEOUT")
                 if process.returncode:
                     diagnostic = (stdout + b"\n" + stderr).decode(

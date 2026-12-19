@@ -59,7 +59,7 @@ async def workspace_lock(ctx: RunContext[AgentDeps]) -> dict[str, object]:
         request_id=ctx.deps.request_id,
     )
     if not result.acquired:
-        holder = result.state.holder or "其他玩家"
+        holder = result.state.holder
         return {
             "ok": False,
             "status": "busy",
@@ -70,6 +70,7 @@ async def workspace_lock(ctx: RunContext[AgentDeps]) -> dict[str, object]:
                 f"工作区写锁由 {holder} 持有，剩余 "
                 f"{_round_seconds(result.state.expires_in)} 秒。"
                 "不要等待，先做只读工作或说明情况。"
+                if holder else "本轮写锁已失效，请在下一轮重新申请。"
             ),
         }
     ctx.deps.workspace_lease_token = result.state.lease_token
@@ -105,14 +106,18 @@ async def workspace_unlock(ctx: RunContext[AgentDeps]) -> dict[str, object]:
         "ok": True,
         "status": "released" if released else "not_held",
         "holder": state.holder,
-        "message": "工作区写锁已释放。" if released else "当前没有人持有工作区写锁。",
+        "message": (
+            "工作区写锁已释放。" if released else
+            f"工作区写锁由 {state.holder} 持有，本轮无权释放。" if state.held else
+            "当前没有人持有工作区写锁。"
+        ),
     }
 
 
 async def workspace_status(ctx: RunContext[AgentDeps]) -> dict[str, object]:
     """开发前查看工作区入口、编译器准备情况和写锁状态（仅管理员）。
 
-    返回是否被持有、持有人、剩余租约，以及当前玩家是否就是持有人。
+    返回是否被持有、持有人、剩余租约，以及本轮是否持有有效写锁。
     """
 
     lock, error = _lock_of(ctx)
@@ -133,7 +138,9 @@ async def workspace_status(ctx: RunContext[AgentDeps]) -> dict[str, object]:
         "held": state.held,
         "holder": state.holder,
         "expires_in": _round_seconds(state.expires_in),
-        "mine": state.holder == ctx.deps.player_name,
+        "mine": state.matches(
+            ctx.deps.player_name, ctx.deps.workspace_lease_token, ctx.deps.request_id
+        ),
         "message": (
             f"工作区写锁由 {state.holder} 持有。"
             if state.held

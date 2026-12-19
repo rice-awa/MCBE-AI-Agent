@@ -91,6 +91,12 @@ class ProgressStore:
         return run
 
 
+@dataclass(frozen=True)
+class ScriptDispatch:
+    execution_id: str
+    workspace_code: str | None = field(default=None, repr=False)
+
+
 @dataclass
 class ProgressRun:
     store: ProgressStore
@@ -103,8 +109,15 @@ class ProgressRun:
     record_failed: bool = False
     dispatch_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # 单个写调用的宿主绑定信息，仅在 dispatch_lock 内使用，不由模型传参。
-    execution_id: str = ""
-    workspace_code: str | None = field(default=None, repr=False)
+    dispatch: ScriptDispatch | None = None
+
+    @property
+    def execution_id(self) -> str:
+        return self.dispatch.execution_id if self.dispatch else ""
+
+    @property
+    def workspace_code(self) -> str | None:
+        return self.dispatch.workspace_code if self.dispatch else None
 
     def claim(self) -> None:
         with self.store.transaction() as db:

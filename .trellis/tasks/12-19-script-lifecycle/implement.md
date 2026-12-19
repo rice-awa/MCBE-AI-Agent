@@ -6,9 +6,9 @@
 
 ## T02 · 满额存储仍能停用事件与工作区工程
 
-- [ ] 构造真实序列化大小的混合记录和旧格式事件，记录调用前后的原始属性、监听与任务数。
-- [ ] 实现容量准入及拒绝提示，再合并重复检查，验证入口未被重复执行。
-- [ ] 回放停用、删除、替换、恢复和存储异常，在动态 JS 指南注明有效预算。
+- [x] 构造真实序列化大小的混合记录和旧格式事件，记录调用前后的原始属性、监听与任务数。
+- [x] 实现容量准入及拒绝提示，再合并重复检查，验证入口未被重复执行。
+- [x] 回放停用、删除、替换、恢复和存储异常，在动态 JS 指南注明有效预算。
 
 ```bash
 (cd MCBE-AI-Agent-addon && pnpm exec vitest run tests/bridge/eval-deployments.test.ts tests/bridge/eval-workspace-deployments.test.ts tests/bridge/eval-guards.test.ts)
@@ -16,9 +16,9 @@
 
 ## T03 · 超时监视器失效与执行占用释放
 
-- [ ] 用可控时钟保留旧回调，注入解绑失败，分别观测入口计数、活跃记录和定时器。
-- [ ] 统一监视器结束语义，把全局状态复位放到不可跳过的收尾路径。
-- [ ] 回放不同退出顺序及同名替换，核对超时与取消互不冒充。
+- [x] 用可控时钟保留旧回调，注入解绑失败，分别观测入口计数、活跃记录和定时器。
+- [x] 统一监视器结束语义，把全局状态复位放到不可跳过的收尾路径。
+- [x] 回放不同退出顺序及同名替换，核对超时与取消互不冒充。
 
 ```bash
 (cd MCBE-AI-Agent-addon && pnpm exec vitest run tests/bridge/eval-execute.test.ts tests/bridge/eval-timers.test.ts tests/bridge/eval-lifecycle.test.ts tests/bridge/eval-workspace-deployments.test.ts)
@@ -26,9 +26,9 @@
 
 ## T04 · 按实例处理迟到停用和删除回执
 
-- [ ] 在 FakeBridge 用事件屏障重排先后顺序，以真实 Addon 回执样本对齐字段。
-- [ ] 实现停止目标关联，核查重连、同名重建和迟到查询；区分主动停用与发布替换。
-- [ ] 记录旧/新实例状态、模型输入和私聊次数，验证错误不会写入其他会话。
+- [x] 在 FakeBridge 用事件屏障重排先后顺序，以真实 Addon 回执样本对齐字段。
+- [x] 实现停止目标关联，核查重连、同名重建和迟到查询；区分主动停用与发布替换。
+- [x] 记录旧/新实例状态、模型输入和私聊次数，验证错误不会写入其他会话。
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_dynamic_js_gateway.py tests/test_script_feedback.py tests/test_script_replay.py

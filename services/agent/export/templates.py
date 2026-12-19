@@ -190,7 +190,9 @@ def _installed_version(path: Path) -> str | None:
     return _normalize_module_version(raw.get("version"))
 
 
-def workspace_module_versions(root: Path | str) -> dict[str, str]:
+def workspace_module_versions(
+    root: Path | str, *, installed_root: Path | None = None
+) -> dict[str, str]:
     """解析工作区声明的 ``@minecraft/*`` 版本，已安装版本优先。
 
     先读 ``root/package.json`` 的 ``dependencies``，再去掉 ``^`` / ``~`` / ``>=``
@@ -217,10 +219,10 @@ def workspace_module_versions(root: Path | str) -> dict[str, str]:
                 normalized = _normalize_module_version(value)
                 if normalized is not None:
                     versions[name] = normalized
-    for name in list(versions):
-        installed = _installed_version(
-            root_path / "node_modules" / name / "package.json"
-        )
+    modules = (installed_root or root_path) / "node_modules" / "@minecraft"
+    for package in modules.glob("*/package.json"):
+        name = f"@minecraft/{package.parent.name}"
+        installed = _installed_version(package)
         if installed is not None:
             versions[name] = installed
     return versions
