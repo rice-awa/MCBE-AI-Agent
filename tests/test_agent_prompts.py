@@ -245,6 +245,7 @@ async def test_skill_access_tracks_offered_tools_and_revocation(
     settings.agent.enabled_tools = enabled
     settings.agent.disabled_tools = disabled
     offered: set[str] = set()
+    descriptions: dict[str, str] = {}
     prompt = ""
     history: list[dict[str, Any]] = []
     result: dict[str, Any] = {}
@@ -252,7 +253,9 @@ async def test_skill_access_tracks_offered_tools_and_revocation(
     async def stream(messages: Any, info: Any) -> Any:
         nonlocal offered, prompt, history, result
         if not offered:
-            offered = {tool.name for tool in info.function_tools}
+            descriptions.clear()
+            descriptions.update({tool.name: tool.description or "" for tool in info.function_tools})
+            offered = set(descriptions)
             parts = [part for message in messages for part in message.parts]
             prompt = (info.instructions or "") + "".join(
                 part.content for part in parts if isinstance(getattr(part, "content", None), str)
@@ -287,6 +290,9 @@ async def test_skill_access_tracks_offered_tools_and_revocation(
             )
             await asyncio.wait_for(collector.done.wait(), timeout=5)
             assert isinstance(collector.events[-1], RunCompleted)
+            if admin and "read_skill" in disabled:
+                assert "read_skill" not in offered
+                assert "read_skill" not in descriptions["execute_js"]
             if admin and bound and enabled:
                 assert offered & {
                     "execute_js", "run_workspace", "export_workspace", "workspace_status",

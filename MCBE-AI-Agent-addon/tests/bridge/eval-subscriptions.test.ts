@@ -718,16 +718,33 @@ describe("eval subscriptions", () => {
       expect(handleEvalRegistry().entries).toMatchObject([{ hits: 1, successes: 1, failures: 0 }]);
     });
 
+    it.each([
+      { typeId: "minecraft:player", name: "rice", cancel: true },
+      { typeId: "minecraft:player", name: "alex", cancel: false },
+      { typeId: "minecraft:zombie", name: "rice", cancel: false },
+    ])("filters personal pickups by the picking entity ($typeId, $name)", async ({ typeId, name, cancel }) => {
+      await expect(subscribeBefore(makeHarness(), "pickup", "__ev.cancel = true;", "player:rice", {
+        signal: "world.beforeEvents.entityItemPickup",
+      })).resolves.toMatchObject({ ok: true });
+      const event = { entity: { typeId, name }, item: { typeId: "minecraft:item" }, cancel: false };
+      __emitBeforeEvent("entityItemPickup", event);
+      expect(event.cancel).toBe(cancel);
+      expect(handleEvalRegistry().entries).toMatchObject([
+        { hits: 1, filtered: cancel ? 0 : 1, successes: cancel ? 1 : 0, failures: 0 },
+      ]);
+    });
+
     it("delivers personal before subscriptions only for the matching player", async () => {
       const harness = makeHarness();
       await subscribeBefore(harness, "mine", "return { ok: true };", "player:rice");
 
       __emitBeforeEvent("playerBreakBlock", { player: { name: "alex" } });
       __emitBeforeEvent("playerBreakBlock", {});
-      expect(handleEvalRegistry().entries).toMatchObject([{ hits: 2, successes: 0, failures: 0 }]);
+      __emitBeforeEvent("playerBreakBlock", { entity: { typeId: "minecraft:player", name: "rice" } });
+      expect(handleEvalRegistry().entries).toMatchObject([{ hits: 3, filtered: 3, successes: 0, failures: 0 }]);
 
       __emitBeforeEvent("playerBreakBlock", { player: { name: "rice" } });
-      expect(handleEvalRegistry().entries).toMatchObject([{ hits: 3, successes: 1, failures: 0 }]);
+      expect(handleEvalRegistry().entries).toMatchObject([{ hits: 4, filtered: 3, successes: 1, failures: 0 }]);
     });
 
     it("does not filter world deployments by publisher", async () => {

@@ -8,11 +8,15 @@ import subprocess
 import threading
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
+from config.settings import Settings
 from services.agent.export.models import ExportErrorCode
+from services.agent.tools.run_workspace import run_workspace
+from services.agent.workspace import build_workspace
 from services.agent.workspace_compiler import VERSION
 
 pytestmark = pytest.mark.asyncio
@@ -76,12 +80,39 @@ async def test_local_inputs(make_exporter, workspace_root, binary, file):
         assert (project / "scripts/src/types.json").is_file()
         package = json.loads((project / "package.json").read_text())
         assert "@minecraft/server-ui" in package["devDependencies"]
-        toolchain = Path("MCBE-AI-Agent-addon/node_modules").resolve()
-        if not (toolchain / ".bin/just-scripts").is_file() or not shutil.which("npm"):
-            pytest.skip("缺少 dev 模板构建依赖 just-scripts 或 npm")
-        (project / "node_modules").symlink_to(toolchain, target_is_directory=True)
-        subprocess.run(["npm", "run", "build"], cwd=project, check=True, timeout=90)
-        assert "second" in (project / "dist/scripts/main.js").read_text()
+        assert "second" in build_dev(project)
+
+
+def build_dev(project: Path) -> str:
+    toolchain = Path("MCBE-AI-Agent-addon/node_modules").resolve()
+    if not (toolchain / ".bin/just-scripts").is_file() or not shutil.which("npm"):
+        pytest.skip("缺少 dev 模板构建依赖 just-scripts 或 npm")
+    (project / "node_modules").symlink_to(toolchain, target_is_directory=True)
+    subprocess.run(["npm", "run", "build"], cwd=project, check=True, timeout=90)
+    return (project / "dist/scripts/main.js").read_text()
+
+
+async def test_explicit_ts_import(make_exporter, workspace_root, binary):
+    src = workspace_root / "src"
+    (src / "helper.ts").write_text("export const x = 42;")
+    (src / "main.ts").write_text('import { x } from "./helper.ts"; console.log(x);')
+    runtime = build_workspace(Settings.model_validate({"agent": {"workspace": {
+        "enabled": True, "root_dir": str(workspace_root), "export": {"esbuild_path": binary},
+    }}}))
+    assert runtime is not None
+    runtime.ensure_root()
+    ctx = SimpleNamespace(deps=SimpleNamespace(
+        is_admin=True, workspace_runtime=runtime, workspace_lock=runtime.lock, progress=None,
+    ))
+    checked = await run_workspace(ctx, check_only=True)
+    assert checked["status"] == "checked", checked
+
+    service = make_exporter(esbuild_path=binary)
+    pack = payload(await export(service))
+    project = next(payload(await export(service, "dev")).iterdir())
+    workspace_root.rename(workspace_root.with_name("removed"))
+    assert "42" in next(pack.glob("behavior_packs/*/scripts/main.js")).read_text()
+    assert "42" in build_dev(project)
 
 
 async def test_resolution_changes(make_exporter, workspace_root, binary):

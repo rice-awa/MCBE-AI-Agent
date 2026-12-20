@@ -94,7 +94,7 @@ type Actor = { typeId?: string; name?: string };
 /** Player-typed fields have a different contract from a general Entity. */
 function triggerPlayer(signal: string, event: unknown): string | undefined {
   const e = event as {
-    player?: Actor; playerName?: string; source?: Actor; sourceEntity?: Actor;
+    player?: Actor; playerName?: string; entity?: Actor; source?: Actor; sourceEntity?: Actor;
     damagingEntity?: Actor; damageSource?: { damagingEntity?: Actor };
   };
   const player = (entity?: Actor) => entity?.typeId === "minecraft:player" ? entity.name : undefined;
@@ -102,6 +102,8 @@ function triggerPlayer(signal: string, event: unknown): string | undefined {
     switch (signal) {
       case "system.afterEvents.scriptEventReceive":
         return player(e.sourceEntity);
+      case "world.beforeEvents.entityItemPickup":
+        return player(e.entity);
       case "world.afterEvents.entityHitBlock":
       case "world.afterEvents.entityHitEntity":
         return player(e.damagingEntity);

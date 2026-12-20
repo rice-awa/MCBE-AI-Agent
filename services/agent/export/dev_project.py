@@ -174,7 +174,9 @@ def build_dev_project(
         raise _project_error("tsconfig.json 根节点必须是对象")
     _validate_tsconfig(tsconfig)
     tsconfig["include"] = [f"scripts/{entry_rel}", "scripts/**/*.d.ts"]
-    tsconfig["compilerOptions"].update(allowJs=True, resolveJsonModule=True, jsx="preserve")
+    tsconfig["compilerOptions"].update(
+        allowJs=True, resolveJsonModule=True, allowImportingTsExtensions=True, jsx="preserve"
+    )
     _write_json(project_root / "tsconfig.json", tsconfig)
     if any(b"@minecraft/agent" in path.read_bytes() for path in source_files):
         (project_root / "agent.ts").write_text(standalone_scheduler(), encoding="utf-8")

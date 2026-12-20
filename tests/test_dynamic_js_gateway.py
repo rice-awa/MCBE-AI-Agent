@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -27,6 +28,15 @@ from services.agent.contracts import (
     DynamicCodeStatus,
 )
 from services.agent.dynamic_js.guards import GuardRulesError
+from services.agent.progress import ProgressStore
+from services.agent.progress.guard import ProgressGuard
+from services.agent.tools.dynamic_js import (
+    disable_js_deployment,
+    execute_js,
+    list_js_subscriptions,
+    put_js_deployment,
+    unsubscribe_js,
+)
 from services.gateway import dynamic_code
 from services.gateway.business import HostBusiness
 from services.gateway.dynamic_code import V2DynamicCodeGateway
@@ -44,7 +54,7 @@ GUARDS_FILE = (
 class FakeBridge:
     def __init__(self) -> None:
         self.calls: list[tuple[Any, str, dict[str, Any]]] = []
-        self.handler = None
+        self.handler: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
 
     async def request(
         self, connection_id: Any, method: str, params: dict[str, Any]
@@ -616,6 +626,125 @@ async def test_unsupported_before_events_deployment_is_rejected_without_a_reques
     assert bridge.calls == []
 
 
+@pytest.mark.parametrize(("action", "reason", "status"), [
+    ("world", "STORAGE_BUDGET_EXCEEDED", "rejected"),
+    ("put", "STORAGE_BUDGET_EXCEEDED", "rejected"),
+    ("schedule", "STORAGE_BUDGET_EXCEEDED", "rejected"),
+    ("world", "STORAGE_WRITE_FAILED", "rejected"),
+    ("world", "STORAGE_STATE_UNKNOWN", "unknown"),
+])
+async def test_only_full_world_disable_explains_running_tasks(
+    tmp_path: Path, action: str, reason: str, status: str,
+) -> None:
+    receipts = json.loads((ROOT / "tests/fixtures/deployment-stop.json").read_text(encoding="utf-8"))
+    receipt = receipts["disable_full"] if reason == "STORAGE_BUDGET_EXCEEDED" else {
+        "ok": False, "reason": reason, "error": "private storage error",
+    }
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {"result": receipt}
+
+    bridge = FakeBridge()
+    bridge.handler = handler
+    gateway = _gateway(bridge, tmp_path)
+    cid = uuid4()
+    old = gateway.scripts.begin(cid, "Admin", "a", "world", "keep", "old")
+    ctx: Any = SimpleNamespace(deps=SimpleNamespace(
+        connection_id=cid, player_name="Admin", dynamic_js=gateway, request_id="req",
+    ))
+    if action == "put":
+        result = await put_js_deployment(ctx, "keep", "world.afterEvents.itemUse", "return;", "gameplay")
+    else:
+        result = await disable_js_deployment(ctx, "keep", "schedule" if action == "schedule" else "world")
+    assert result["ok"] is False and result["status"] == status
+    assert result["reason"] == reason and result["remote_receipt"] is True
+    assert len(bridge.calls) == 1 and old is not None and not old.superseded
+    assert receipt["error"] not in str(result)
+    if action == "world" and reason == "STORAGE_BUDGET_EXCEEDED":
+        assert result["message"] == (
+            "未能保存停用状态，原先运行的任务仍在运行。"
+            "请先确认并删除不再需要的部署，释放空间后再停用。"
+        )
+    else:
+        assert "仍在运行" not in str(result["message"])
+
+
+@pytest.mark.parametrize("key", ["计时", "计 时", "时" * 128])
+async def test_schedule_id_matches_registration_list_and_stop(tmp_path: Path, key: str) -> None:
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    cid = uuid4()
+    ctx: Any = SimpleNamespace(deps=SimpleNamespace(
+        connection_id=cid, player_name="Admin", dynamic_js=gateway, progress=None,
+        request_id="turn", conversation_id="chat",
+    ))
+    await gateway.script_inbox(cid, "world", "Admin", "turn", 1500, conversation_id="chat")
+    runtime = {"target": "schedule", "instance_id": "timer", "state": "running"}
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_execute":
+            runtime.update(deployment_id=params["deployment_id"].strip(),
+                           execution_id=params["execution_id"])
+            return {"result": {"ok": True, "runtime": runtime}}
+        if method == "eval_registry":
+            return {"result": {"ok": True, "schedules": [
+                {"owner": "player:Admin", "deployment_id": runtime["deployment_id"]},
+            ]}}
+        assert method == "eval_deployment_disable"
+        return {"result": {"ok": True, "removed": True, "target": params["target"],
+                           "deployment_id": params["deployment_id"],
+                           "stopped_execution_id": runtime["execution_id"]}}
+
+    bridge.handler = handler
+    result = await execute_js(ctx, "ctx.every('tick', 20, () => 1)", deployment_id=f" {key} ")
+    assert result["status"] == "executed", result
+    assert isinstance(result["data"], dict) and result["data"]["deployment_id"] == key
+    (publication,) = gateway.scripts.records_for(cid, "Admin", "chat")
+    assert (publication.key, publication.instance) == (key, "timer")
+    await gateway.cleanup("Admin", "turn")
+    listed = await list_js_subscriptions(ctx)
+    assert isinstance(listed["data"], dict)
+    (schedule,) = listed["data"]["schedules"]
+    assert schedule["deployment_id"] == key
+    stopped = await disable_js_deployment(ctx, key, target="schedule")
+    assert stopped["ok"] and isinstance(stopped["data"], dict)
+    assert stopped["data"]["removed"] and publication.superseded
+    assert [(method, params["player"], params.get("deployment_id"))
+            for _, method, params in bridge.calls] == [
+        ("eval_execute", "Admin", key), ("eval_registry", "Admin", None),
+        ("eval_deployment_disable", "Admin", key),
+    ]
+
+
+async def test_schedule_invalid_omitted_and_mismatched_ids(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    ctx: Any = SimpleNamespace(deps=SimpleNamespace(
+        connection_id=uuid4(), player_name="Admin", dynamic_js=gateway, progress=None,
+        request_id="turn",
+    ))
+    code = "ctx.every('tick', 20, () => 1)"
+    for key in (" \t ", "时" * 129):
+        result = await execute_js(ctx, code, deployment_id=key)
+        assert result["status"] == "rejected" and result["reason"] == "INVALID_DEPLOYMENT_ID"
+    assert not bridge.calls
+    assert (await execute_js(ctx, code))["status"] == "executed"
+    assert "deployment_id" not in bridge.calls[0][2]
+    await gateway.cleanup("Admin", "turn")
+    assert [method for _, method, _ in bridge.calls] == ["eval_execute", "eval_cleanup"]
+
+    async def mismatch(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {"result": {"ok": True, "runtime": {
+            "target": "schedule", "deployment_id": "计时", "instance_id": "other",
+            "execution_id": "wrong", "state": "running",
+        }}}
+
+    bridge.handler = mismatch
+    result = await execute_js(ctx, code, deployment_id=" 计时 ")
+    assert result["status"] == "unknown" and result["reason"] == "UNCORRELATED_RUNTIME"
+    assert len(bridge.calls) == 3
+
+
 @pytest.mark.asyncio
 async def test_unsubscribe_exact_owner_and_late_receipt(tmp_path: Path) -> None:
     bridge = FakeBridge()
@@ -626,7 +755,7 @@ async def test_unsubscribe_exact_owner_and_late_receipt(tmp_path: Path) -> None:
     old = gateway.scripts.begin(cid, "Admin", "a", "subscription", key, "old")
     other = gateway.scripts.begin(cid, "Other", "b", "subscription", key, "other")
     records = {"player:Admin": "old", "player:Other": "other"}
-    pending = []
+    pending: list[Any] = []
 
     async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "eval_registry":
@@ -636,17 +765,39 @@ async def test_unsubscribe_exact_owner_and_late_receipt(tmp_path: Path) -> None:
         removed = records.pop(params["owner"], None)
         if removed:
             pending.append(gateway.scripts.begin(cid, "Admin", "c", "subscription", key, "new"))
-        return {"result": {"ok": True, **params, "removed": bool(removed), "stopped_execution_id": removed}}
+        return {"result": {"ok": True, **params, "removed": bool(removed),
+                           **({"stopped_execution_id": removed} if removed else {})}}
+
+    async def invoke(name: str, args: dict[str, Any], ctx: Any, tool: Any) -> dict[str, object]:
+        return await unsubscribe_js(ctx, **args)
+
+    guard = ProgressGuard(wrapped=cast(Any, SimpleNamespace(call_tool=invoke)))
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+
+    async def cancel(player: str, state: str) -> dict[str, Any]:
+        run = await store.bind(world_id="world", player_name=player, conversation_id="a",
+                               is_admin=player == "Admin", prompt="取消订阅")
+        ctx: Any = SimpleNamespace(tool_call_id="test", deps=SimpleNamespace(
+            dynamic_js=gateway, connection_id=cid, player_name=player, progress=run,
+            request_id="req", tool_timings={}, notify_execution=None,
+        ))
+        result = await guard.call_tool("unsubscribe_js", {"key": key}, ctx, cast(Any, None))
+        assert isinstance(result, dict)
+        op = run.task.operations[-1]
+        assert op["state"] == state and op.get("reason") == result.get("reason")
+        return result
 
     bridge.handler = handler
-    denied = await gateway.unsubscribe(cid, "Other", key=key)
-    assert denied.status is DynamicCodeStatus.REJECTED and not bridge.calls
-    outcome = await gateway.unsubscribe(cid, "Admin", key=key)
-    assert outcome.status is DynamicCodeStatus.EXECUTED
-    assert outcome.data == {"key": key, "removed": True}
+    denied = await cancel("Other", "not_sent")
+    assert denied["status"] == "rejected" and denied["reason"] == "FORBIDDEN" and not bridge.calls
+    outcome = await cancel("Admin", "acknowledged")
+    assert outcome["status"] == "executed" and len(bridge.calls) == 1
+    assert outcome["data"] == {"key": key, "removed": True}
+    assert old is not None and other is not None
     assert old.superseded and not other.superseded and not pending[0].superseded
-    again = await gateway.unsubscribe(cid, "Admin", key=key)
-    assert again.status is DynamicCodeStatus.REJECTED and again.reason == "NOT_FOUND"
+    again = await cancel("Admin", "failed")
+    assert again["status"] == "rejected" and again["reason"] == "NOT_FOUND"
+    assert again["remote_receipt"] is True
     assert records == {"player:Other": "other"} and not pending[0].superseded
     assert [call[1] for call in bridge.calls] == ["eval_unsubscribe"] * 2
     assert _audit(tmp_path / "dynamic_js_audit.jsonl")[-1]["reason"] == "NOT_FOUND"
@@ -1623,7 +1774,7 @@ async def test_scoped_lists_keep_public_status_and_drop_foreign_faults(tmp_path,
     original = mode == "original"
     access = True
     from services.agent.contracts import DynamicCodeBinding
-    from services.agent.tools.dynamic_js import list_js_deployments, list_js_subscriptions
+    from services.agent.tools.dynamic_js import list_js_deployments
     bridge = FakeBridge()
     gateway = _gateway(bridge, tmp_path)
     gateway.set_fault_listener(lambda *args: None, access=lambda *args: access)

@@ -473,6 +473,7 @@ export const world = {
     playerSpawn: afterEventHub("playerSpawn"),
   },
   beforeEvents: {
+    entityItemPickup: eventHub(beforeEventSubscribers, "entityItemPickup"),
     itemUse: eventHub(beforeEventSubscribers, "itemUse"),
     playerBreakBlock: eventHub(beforeEventSubscribers, "playerBreakBlock"),
     playerInteractWithBlock: eventHub(beforeEventSubscribers, "playerInteractWithBlock"),

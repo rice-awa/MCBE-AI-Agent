@@ -314,9 +314,15 @@ async def test_natural_stop_releases_only_unconsumed(tmp_path, active, action):
         await app.shutdown()
 
 
-@pytest.mark.parametrize("tool", ["list_js_deployments", "list_js_subscriptions"])
+@pytest.mark.parametrize("tool,summary", [
+    ("list_js_deployments", None),
+    ("list_js_subscriptions", None),
+    ("list_js_subscriptions", {"size": 0, "schedule_size": 1, "truncated": True}),
+    ("list_js_subscriptions", {"size": 0, "schedule_size": 0}),
+    ("list_js_subscriptions", {"size": None, "truncated": True}),
+])
 @pytest.mark.parametrize("replay", ["revoked", "other_world"])
-async def test_list_history_private_once(tmp_path, monkeypatch, tool, replay):
+async def test_list_history_private_once(tmp_path, monkeypatch, tool, summary, replay):
     import json
 
     from pydantic_ai.models.function import DeltaToolCall
@@ -325,12 +331,14 @@ async def test_list_history_private_once(tmp_path, monkeypatch, tool, replay):
     from services.gateway.server import HostGatewayServer
 
     cid, world = uuid4(), str(uuid4())
-    seen, compact = [], []
+    seen, compact, pairs = [], [], []
     settings = _admin_settings(tmp_path)
     binding, snapshot = DynamicCodeBinding(), SnapshotBinding()
 
     async def stream(messages, info):
         seen.append(str(messages))
+        pairs.append([part for message in messages for part in message.parts
+                      if getattr(part, "tool_call_id", None) == "pair"])
         if len(seen) == 1:
             yield {0: DeltaToolCall(name=tool, json_args="{}", tool_call_id="pair")}
         else:
@@ -351,6 +359,9 @@ async def test_list_history_private_once(tmp_path, monkeypatch, tool, replay):
         return await original(**kwargs)
 
     async def bridge(cid, method, params):
+        if summary is not None:
+            return {"result": {"ok": True, "owner": "player:Alex", "entries": [],
+                               "schedules": [], **{k: v for k, v in summary.items() if v is not None}}}
         return {"result": {"ok": True, "instances": [], "deployments": [{"hits": 17}],
                            "entries": [{"owner": "player:Alex", "hits": 17}]}}
 
@@ -381,7 +392,10 @@ async def test_list_history_private_once(tmp_path, monkeypatch, tool, replay):
                 # Simulate a pre-fix turn on disk, including a nested private field.
                 def legacy(obj):
                     if obj.get("part_kind") == "tool-return" and obj.get("tool_name") == tool:
-                        obj["content"]["data"]["errors"] = [{"message": "OLD_PRIVATE"}]
+                        obj["content"]["data"].update(
+                            errors=[{"message": "OLD_PRIVATE"}], instance_id="PRIVATE_INSTANCE",
+                            execution_id="PRIVATE_EXECUTION",
+                        )
                     return obj
                 old = "".join(json.dumps(json.loads(line, object_hook=legacy), ensure_ascii=False) + "\n" for line in raw.splitlines())
                 assert "OLD_PRIVATE" in old
@@ -394,7 +408,14 @@ async def test_list_history_private_once(tmp_path, monkeypatch, tool, replay):
                     assert not reg.records_for(cid, "Alex", c)
         assert len(seen) == 3 and path.read_text().splitlines()[1] == old.splitlines()[1]
         for history in (compact[-1], seen[-1]):
-            assert "PRIVATE" not in history and history.count("pair") >= 2 and "hits" in history
+            assert "PRIVATE" not in history and history.count("pair") >= 2
+            if summary is None:
+                assert "hits" in history
+        call, returned = pairs[-1]
+        assert call.tool_name == returned.tool_name == tool
+        assert (call.part_kind, returned.part_kind) == ("tool-call", "tool-return")
+        if summary is not None:
+            assert returned.content["data"] == {"entries": [], "schedules": [], **summary}
     finally:
         await app.shutdown()
 

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -229,11 +231,13 @@ describe("workspace world deployments", () => {
     const raw = () => JSON.stringify({schema: 1, deployments: rows});
     rows[0].code = "/*" + "界".repeat(4000) + "*/";
     rows[1].code = "/*" + "a".repeat(WORLD_DEPLOYMENTS_MAX_BYTES - Buffer.byteLength(raw()) - 4) + "*/";
+    expect(Buffer.byteLength(raw())).toBe(24_576);
     values.set(WORLD_DEPLOYMENTS_PROPERTY, raw());
     await restoreWorldDeployments();
     expect(__listenerCount(signal)).toBe(2);
     const result = await setWorldDeploymentEnabled("keep", false);
-    expect(result).toMatchObject({ok: false, reason: "STORAGE_BUDGET_EXCEEDED", error: expect.stringMatching(/running.*delete/i)});
+    const receipts = JSON.parse(readFileSync(join(__dirname, "../../../tests/fixtures/deployment-stop.json"), "utf8"));
+    expect(decodeResult(encodeResult(result))).toEqual(receipts.disable_full);
     expect(values.get(WORLD_DEPLOYMENTS_PROPERTY)).toBe(raw());
     expect(__listenerCount(signal)).toBe(2);
     await expect(removeWorldDeployment("remove")).resolves.toMatchObject({ok: true});
