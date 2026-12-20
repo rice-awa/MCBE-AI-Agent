@@ -62,6 +62,23 @@ def test_info_command_lists_provider_instances(tmp_path, monkeypatch) -> None:
     assert "main" in result.output
     assert "openai-chat-completions" in result.output
     assert "test-model" in result.output
+    assert "思考=默认强度 (agent.thinking)" in result.output
+
+
+def test_info_reports_instance_thinking_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    data = _example(tmp_path)
+    data["providers"]["main"]["thinking"] = False
+    (tmp_path / "config.json").write_text(json.dumps(data), encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code == 0
+    assert "思考=关闭 (provider.thinking)" in result.output
 
 
 def test_tls_is_disabled_by_default_and_ignores_certificate_files() -> None:
@@ -447,10 +464,14 @@ def test_serve_fails_before_listening_on_unknown_tool_name(
     assert "run_commands" in result.output
 
 
-@pytest.mark.parametrize("value", ["", "foo", 3])
+@pytest.mark.parametrize("value", ["", "foo", "true", "off", 0, 1, 3])
 def test_invalid_thinking_value_fails(value: object) -> None:
     with pytest.raises(ValidationError, match="thinking"):
         Settings.model_validate({"agent": {"thinking": value}})
+    with pytest.raises(ValidationError, match="thinking"):
+        Settings.model_validate({"providers": {"main": {
+            "protocol": "openai-responses", "model": "gpt-5.6", "thinking": value,
+        }}})
 
 
 def test_blank_system_prompt_file_is_rejected() -> None:

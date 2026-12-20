@@ -131,6 +131,9 @@ python cli.py serve
 | Anthropic | `anthropic` | `ANTHROPIC_API_KEY` |
 | Google Gemini | `gemini` | `GOOGLE_API_KEY` |
 
+**调整思考强度**：在 `config.json` 的 `agent` 下设置 `"thinking": "high"`，所有实例共用。
+只想为某个模型关闭思考，就在对应实例下写 `"thinking": false`。运行 `python cli.py info` 查看各实例的设置和来源。[强度档位和思考显示](docs/configuration.md#调整思考强度)
+
 ## 进阶玩法
 
 ### 和朋友打一局乒乓球

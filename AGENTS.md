@@ -243,10 +243,10 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   「上一轮对话被中断/超时/失败…」。成功轮次清空错误标记、不注入。缓存键沿用
   `(connection_id, player_name)`，只同连接内有效；断线重连或切换对话会重置运行时、提醒
   丢失。提醒不写 JSONL、不计轮次；审计记录 `step.error_feedback`。
-- 思考强度由全局 `agent.thinking` 映射到 pydantic-ai `ModelSettings.thinking`；思考内容默认
-  不输出到游戏内。`agent.show_thinking=true` 时只追加灰色 tellraw，不发布 `host.events`
-  思考事件，也不改变 JSONL 中的思考消息。`agent.thinking_summary` 默认 `null`，只有显式
-  `true` 时才请求可读思考摘要；它不是界面显示开关。
+- `Settings.thinking_for(name)` 统一解析思考强度，映射到 Pydantic AI 的 `ModelSettings.thinking`。
+  实例 `thinking` 省略或为 `null` 时继承 `agent.thinking`，显式 `false` 请求关闭。
+  `agent.thinking_summary` 控制摘要请求，默认 `null` 交给框架处理；`agent.show_thinking`
+  默认关闭，开启时只追加灰色 tellraw，不发布 `host.events` 思考事件，也不改变 JSONL 中的思考消息。
 - 只有成功轮次追加 JSONL；失败、超时、取消不写历史，也不改变下一次成功轮次的上下文。
   失败时保留 `partial_text` 并写入审计（状态 `error`）。
 - 成功只来自 `AgentRunResultEvent`；超时、取消、usage limit、异常都转成明确的终止状态。
@@ -285,15 +285,15 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 
 `config.json` 中默认提供四个实例，可自行增删：
 
-- `main`：OpenAI 兼容 Chat Completions（默认指向 DeepSeek，示例带 `"vendor": "deepseek"`）
+- `main`：OpenAI 兼容 Chat Completions（默认指向 DeepSeek）
 - `openai-responses`：OpenAI Responses API
 - `anthropic`：Anthropic Messages
 - `gemini`：Google Generative Content
 
-`providers.<name>.vendor` 是显式模型语义开关，目前只接受 `deepseek`，且只能用于 OpenAI
-兼容协议；不要按实例名或 `base_url` 自动猜测。它不会改变 transport，而是选择 pydantic-ai
-内置的 `DeepSeekProvider`（自带思考字段与 `reasoning_content` 回传规则），不再手动传
-ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式配置一个实例。
+OpenAI 兼容协议按模型 ID 选择适配器，不按实例名或 `base_url` 猜测。标准 DeepSeek ID 用
+`DeepSeekProvider`，带 `组织/模型` 前缀的自定义网关模型用 `OpenAICompatibleProvider`，
+由 Pydantic AI 处理模型能力和思考回传。旧 `vendor` 仅支持 OpenAI 兼容协议的 `deepseek`，优先于自动选择。
+原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式配置一个实例。
 
 `providers.<name>.timeout` 默认 `null`，表示继承 `agent.request_timeout`；
 `Settings.request_timeout_for(name)` 是唯一解析点，`run_agent`、`cli.py info` 与
