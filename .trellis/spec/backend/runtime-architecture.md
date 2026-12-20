@@ -78,7 +78,7 @@ WebSocket 服务。
 ### 长程预算与轮内控制
 
 `services/agent/budgets.py` 的 `RunBudget` 是唯一在轮内同时能看到用量、剩余上下文和工具
-结果的 capability；`run_agent` 以 `capabilities=[budget]` 挂载它。四层预算互相独立：
+结果的 capability；`run_agent` 每轮挂载独立的预算对象。四层预算互相独立：
 
 | 层 | 配置 | 默认 | 落点 |
 |---|---|---|---|
@@ -87,9 +87,10 @@ WebSocket 服务。
 | 空闲 | `agent.idle_timeout` | 300 秒 | `asyncio.timeout(...)`，由 part 与工具事件重排 |
 | 用量 | `agent.request_limit` / `agent.tool_calls_limit` | 300 / 1000 | 每轮新建 `UsageLimits` |
 
-- 预算提醒只在 `before_model_request` 中追加一条 request-scoped 的
-  `<system_remind>…请优先验证并收尾。</system_remind>`：任一有限预算用到 80%，或同一工具
-  连续 5 次相同失败时触发。它只改本次模型看到的副本，不写历史、不写 JSONL。为什么：预算
+- `RunBudget.before_model_request` 更新失败计数，紧随其后的 `SystemReminders` 通过
+  `budget.reminder` 将预算警告与回合提醒合并为一个 request-scoped 的 `<system-reminder>` 块。
+  任一有限预算用到 80%，或同一工具连续 5 次相同失败时触发警告。提醒只对本次模型请求
+  可见，持久化前剔除，不写 JSONL。为什么：预算
   耗尽的收尾不能依赖"再请求一次模型"，但模型必须提前知道该收尾。违反：写进历史会在后续
   轮次重复注入；把收尾说明放到终态之后则玩家永远看不到。
 - 轮内压缩也在 `before_model_request` 中做，且要求本轮已经有至少一次请求

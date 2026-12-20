@@ -184,17 +184,6 @@ class RunOutcome:
 AGENT_NAME = "mcbe-ai-agent"
 
 
-def _deps_reminder(ctx: RunContext[AgentDeps]) -> str | None:
-    """把本轮组装好的 ``<system_remind>`` 文本交给 harness。
-
-    ``SystemReminders`` 对**每个** model request 都会调用一次动态提醒；本轮的提醒属于
-    这一轮的上下文，不是步骤级提示，所以只在第一次请求注入，之后由
-    :meth:`AgentDeps.take_reminder` 返回 ``None``。回调只读 deps，不做 I/O。
-    """
-
-    return ctx.deps.take_reminder()
-
-
 class ScriptFeedbackCapability(AbstractCapability[AgentDeps]):
     """只替换本次请求的尾消息；不 enqueue，不触发 redirect，也不写入历史。"""
 
@@ -244,8 +233,7 @@ def build_agent(
 
     工具集合完全由 ``ToolManager`` 给出；``toolsets`` 接入 MCP（启动探测后只传可用
     server），``capabilities`` 接入 Skills、工作区 ``FileSystem`` 等延迟加载能力。
-    本函数不维护工具清单。动态提醒读取 ``AgentDeps.reminder_text``，由宿主在每轮
-    组装时写入。
+    动态提醒依赖每轮独立的预算对象，由 ``run_agent`` 挂载。
     """
 
     return Agent(
@@ -257,7 +245,6 @@ def build_agent(
         toolsets=list(toolsets) if toolsets else None,
         retries=settings.agent.agent_retries,
         capabilities=[
-            SystemReminders(dynamic_reminders=[_deps_reminder]),
             SteeringCapability(),
             *(capabilities or ()),
         ],
@@ -504,11 +491,15 @@ async def run_agent(
             deps=deps,
             model=model,
             model_settings=request_settings,
-            capabilities=[budget, ScriptFeedbackCapability(token_budget(
-                context_window=provider.context_window,
-                output_reserve=settings.agent.output_reserve_for(provider.context_window),
-                instructions=instructions,
-            ))],
+            capabilities=[
+                budget,
+                SystemReminders(dynamic_reminders=[budget.reminder]),
+                ScriptFeedbackCapability(token_budget(
+                    context_window=provider.context_window,
+                    output_reserve=settings.agent.output_reserve_for(provider.context_window),
+                    instructions=instructions,
+                )),
+            ],
             # 让 Logfire 的 trace 与宿主 response_id / 会话一一对应，便于审计。
             run_id=response_id or None,
             conversation_id=conversation_id or None,
@@ -685,6 +676,9 @@ async def run_agent(
                         for part in parts
                         if isinstance(part, UserPromptPart) and isinstance(part.content, str)
                     ]
+                    # SystemReminders 也使用 enqueue；系统提醒不是玩家补充指令。
+                    if not prompts:
+                        continue
                     _audit_emit(
                         audit,
                         "step.steered",

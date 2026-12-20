@@ -11,7 +11,7 @@
    ``think`` 行（有 ``step.think_*`` 事件时用真实块时钟），``tool_call`` → ``tool`` 行，
    ``tool_call_response`` 并入对应 ``tool`` 行（按 ``tool_call.id``），assistant ``text``
    拼成**一条** ``answer`` 行；system ``text``（request-scoped 系统提示，如
-   ``<system_remind>``）→ ``remind`` 行，一条消息一行，不并进 ``user`` 行。
+   ``<system-reminder>``）→ ``remind`` 行，一条消息一行，不并进 ``user`` 行。
 3. ``chat`` span → ``model`` 行；``execute_tool`` span → ``tool`` 行；
    ``opentelemetry.instrumentation.httpx`` 子 span → ``sub`` 行。``sub`` 的父行按三级
    顺序判定：最近的 ``execute_tool`` / ``chat`` 祖先；MCP 请求匹配唯一的工具窗口；
@@ -784,7 +784,7 @@ def build_trajectory(
                 if role == "assistant":
                     answer_parts.append(text)
                 elif role == "system":
-                    # request-scoped 系统提示（``<system_remind>`` 走这条路）。``visible=False``
+                    # request-scoped 系统提示（``<system-reminder>`` 走这条路）。``visible=False``
                     # 表示是更早一次请求的残留，模型这次看不到，不画行。
                     if part.get("visible") is False:
                         continue

@@ -100,7 +100,7 @@ def token_budget(
 ) -> int:
     """本轮可用于历史消息的 token 预算。
 
-    ``reserve_text`` 是为最终 prompt 追加的文本（例如 ``<system_remind>``）预留的
+    ``reserve_text`` 是为最终 prompt 追加的文本（例如 ``<system-reminder>``）预留的
     额度；``reserve_tokens`` 是已经知道上限的结构化预留（脚本故障诊断）。
     两者都只参与预算计算，不改变裁剪算法。
     """

@@ -59,7 +59,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | `services/gateway/broadcast.py` | 广播策略持久化、`BroadcastSink` 包装器与管理员判定 |
 | `services/agent/` | Model registry、摘要式压缩 / 上下文裁剪、Agent 内核、AgentApplication |
 | `services/agent/compaction.py` | 摘要式上下文压缩：惰性触发、尾部轮次保留、摘要落盘与失败降级 |
-| `services/agent/reminders.py` | `<system_remind>` 注入通道：去重 / 优先级 / 预算、渲染与持久化前剔除 |
+| `services/agent/reminders.py` | `<system-reminder>` 注入通道：去重 / 优先级 / 预算、渲染与持久化前剔除 |
 | `services/agent/error_feedback.py` | 上一轮失败/取消/超时的终态缓存与 `volatile` 提醒渲染 |
 | `services/agent/steering.py` | 回合中途消息：`SteerInbox` 与注入当前 run 的 `SteeringCapability` |
 | `services/gateway/broadcast.py` | AI 消息广播：策略持久化与 `BroadcastSink` sink 包装 |
@@ -228,23 +228,26 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 - **未实机验证**：真实 MCBE 客户端下的压缩时长、`#stop` 打断与断线取消行为尚未实机验证；
   离线测试使用 `FunctionModel`，不请求真实付费 API。
 
-## 上下文注入（system_remind）
+## 上下文注入（system-reminder）
 
-每轮组装请求时，可以按需向模型追加一段短文本，包在 `<system_remind>` 里。入口唯一：
+每轮组装请求时，可以按需向模型追加一段短文本，包在 `<system-reminder>` 里。入口唯一：
 `services/agent/reminders.py` 的 `build_reminder_text(items, max_tokens=...)`。
 
 - **条目**：`Reminder(key, text, priority, durability)`。按 `key` 去重（priority 高者胜，
   同 priority 取后出现者）；按 priority 降序累加，超出 `agent.reminder_max_tokens`
   （默认 2048）时丢弃低优先级条目，但始终保留最高优先级的一条。
 - **注入位置**：`AgentApplication` 在最终裁剪前组装文本，写入 `AgentDeps.reminder_text`；
-  `build_agent` 挂 `SystemReminders(dynamic_reminders=[...])`，文本以 request-scoped part
+  `run_agent` 在 `RunBudget` 之后挂 `SystemReminders(dynamic_reminders=[budget.reminder])`，文本以 request-scoped part
   出现在本次 model request 尾部，不修改 instructions，也不进入下一轮请求。
 - **一轮一次**：harness 的动态提醒回调对**每个** model request 都会调用（一次工具调用就会
   产生第二次请求）。本轮提醒属于回合级上下文，`AgentDeps.take_reminder()` 在第一次调用时
   取走文本并置位，后续请求返回 `None`，因此同一轮里不会重复注入。
+- **请求级警告**：每次请求独立检查预算与工具连续失败次数。触发时通过
+  `with_budget_warning` 追加到同一个 `<system-reminder>` 块；没有回合提醒时只发警告。
+  警告不占回合条目配额。模型适配器可能另加 `<system>` 表达系统身份，原始请求保留该结构。
 - **volatile / durable**：`volatile` 只本轮可见；`durable` 以结构化条目
   （`key` / `text` / `priority`）写入 `turn` 行的可选 `reminders` 字段，下一轮重新组装。
-  渲染后的 `<system_remind>` 文本、`ReminderPart` / `GeneratedReminderPart` 都不进入
+  渲染后的 `<system-reminder>` 文本、`ReminderPart` / `GeneratedReminderPart` 都不进入
   JSONL 的 `messages`；`run_agent` 在返回 `RunOutcome.messages` 前调用
   `strip_reminder_parts()` 兜底。
 - **预算**：提醒文本通过紧急裁剪的 `reserve_text=...` 计入硬预算（压缩阈值口径不含
@@ -252,7 +255,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   依赖。
 - **审计**：每次组装记录 `step.reminder`（`keys` / `chars` / `injected` / `preview`）；
   审计关闭时 no-op。
-- **未实机验证**：`<system_remind>` 在四个真实 provider 协议上的渲染与接受度、真实 MCBE
+- **未实机验证**：`<system-reminder>` 在四个真实 provider 协议上的渲染与接受度、真实 MCBE
   客户端下的端到端注入与多轮压缩组合尚未实机验证；离线测试使用 `FunctionModel`。
 
 ## 上一轮错误反馈
@@ -268,7 +271,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   durability="volatile")` 并在取出时消费；随后再下一轮不再注入。成功轮次不注入。
 - **渲染**：`上一轮对话被中断(#stop/CANCELLED)，未完成。` /
   `上一轮对话因超时(TIMEOUT)中断。` / `上一轮对话失败(<code>)：<message>。`。文案由通道
-  统一包进 `<system_remind>`。
+  统一包进 `<system-reminder>`。
 - **不落盘**：提醒是 `volatile`，不写 `turn` 行、不进入 `messages`，也不计入
   `AI 对话 list` 的轮次；失败轮次仍不补写成成功历史。
 - **保留范围**：只在同连接的玩家运行时内有效。断线重连会重置运行时，提醒随之丢失；
@@ -277,7 +280,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   继续。
 - **审计**：由通道产生 `step.reminder`，另记 `step.error_feedback`
   （`kind` / `code` / `message` / `injected`）说明来源终态；审计关闭时 no-op。注入的
-  system 消息在轨迹里是独立的 `remind` 行（`<system_remind>`，`visible=False` 的历史残留
+  system 消息在轨迹里是独立的 `remind` 行（`<system-reminder>`，`visible=False` 的历史残留
   不画），不会被拼进 `user` 行。
 - **未实机验证**：真实客户端下 `#stop` / 断线后重连的错误提醒表现尚未实机验证，离线测试
   使用 `FunctionModel`。

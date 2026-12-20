@@ -277,7 +277,7 @@ async def test_stop_then_next_turn_injects_cancel_feedback_once(
         text="继续", sink=second,
     )
     assert isinstance(await second.wait_terminal(), RunCompleted)
-    assert "<system_remind>" in captured[-1]
+    assert "<system-reminder>" in captured[-1]
     assert "被中断" in captured[-1]
 
     # 第三轮：提醒只注入紧接的一轮，不重复。
@@ -287,7 +287,7 @@ async def test_stop_then_next_turn_injects_cancel_feedback_once(
         text="再说一次", sink=third,
     )
     assert isinstance(await third.wait_terminal(), RunCompleted)
-    assert "system_remind" not in captured[-1]
+    assert "system-reminder" not in captured[-1]
 
     # 审计：组装记录 step.reminder，来源终态记录 step.error_feedback。
     feedback = [payload for kind, payload in steps if kind == "step.error_feedback"]
@@ -297,7 +297,7 @@ async def test_stop_then_next_turn_injects_cancel_feedback_once(
     # 提醒不进入 JSONL：只有成功轮次，且不含提醒文本。
     rows = _turn_rows(_conversation_file(tmp_path))
     assert [row["user"] for row in rows] == ["继续", "再说一次"]
-    assert all("system_remind" not in json.dumps(row) for row in rows)
+    assert all("system-reminder" not in json.dumps(row) for row in rows)
     store = ConversationStore(tmp_path / "conversations")
     assert store.list("Alice")[0]["message_count"] == 2
     await app.shutdown()
@@ -324,7 +324,7 @@ async def test_successful_turn_injects_no_error_feedback(tmp_path: Path) -> None
             text=f"问题 {index}", sink=sink,
         )
         assert isinstance(await sink.wait_terminal(), RunCompleted)
-    assert all("system_remind" not in text for text in captured)
+    assert all("system-reminder" not in text for text in captured)
     await app.shutdown()
 
 

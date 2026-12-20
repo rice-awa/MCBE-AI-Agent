@@ -347,9 +347,9 @@ def test_think_rows_are_indexed_in_turn_order() -> None:
 
 
 def test_system_reminder_gets_its_own_row_not_user_text() -> None:
-    """``<system_remind>`` 是独立的 system 消息，不能拼进 USER 行。"""
+    """``<system-reminder>`` 是独立的 system 消息，不能拼进 USER 行。"""
 
-    reminder = "<system_remind>\n- 上一轮对话被中断(#stop/CANCELLED)，未完成。\n</system_remind>"
+    reminder = "<system-reminder>\n- 上一轮对话被中断(#stop/CANCELLED)，未完成。\n</system-reminder>"
     messages = [
         {"role": "user", "parts": [{"type": "text", "content": "什么情况？"}]},
         {"role": "system", "parts": [{"type": "text", "content": reminder}]},
