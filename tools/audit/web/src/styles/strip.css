@@ -122,11 +122,6 @@
   }
 }
 
-.strip-hint {
-  margin-left: auto;
-  white-space: nowrap;
-}
-
 /* ── 画布 ───────────────────────────────────────────────────────────── */
 
 .strip {
@@ -433,10 +428,6 @@
 /* ── 窄屏 ───────────────────────────────────────────────────────────── */
 
 @media (max-width: 860px) {
-  .strip-hint {
-    display: none;
-  }
-
   .strip-legend {
     gap: 7px;
   }

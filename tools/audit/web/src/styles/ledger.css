@@ -13,7 +13,7 @@
   --ledger-idx-w: 24px;
   --ledger-kind-w: 76px;
   --ledger-gap: 10px;
-  --ledger-metrics-w: 320px;
+  --ledger-metrics-w: max-content;
   --ledger-pad-r: 16px;
 
   container-type: inline-size;
@@ -55,12 +55,24 @@
 
 .audit-turn-head__id {
   flex: none;
-  font: 600 11px var(--mono);
+  font: 600 12px var(--mono);
   letter-spacing: 0.02em;
   color: var(--text);
 }
 
+.audit-turn-head__title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
 .audit-turn-head__meta {
+  margin-left: auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -69,23 +81,17 @@
   color: var(--text-3);
 }
 
-.audit-turn-head__sep {
-  margin: 0 6px;
-  color: var(--text-3);
-}
-
 .audit-turn-head__status {
   flex: none;
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  margin-left: auto;
-  font: 600 10px var(--mono);
+  font: 600 12px var(--sans);
   letter-spacing: 0.05em;
 }
 
 .audit-turn-head__status--ok {
-  color: var(--user);
+  color: var(--text-2);
 }
 
 .audit-turn-head__status--error {
@@ -347,15 +353,8 @@
 
 /* ── 窄列收窄 ───────────────────────────────────────────────────────── */
 /* 容器查询匹配的是容器的后代，所以覆盖写在 `.audit-ledger > *` 上 */
-@container (max-width: 860px) {
-  .audit-ledger > * {
-    --ledger-metrics-w: 200px;
-  }
-}
-
 @container (max-width: 620px) {
   .audit-ledger > * {
-    --ledger-metrics-w: 120px;
     --ledger-kind-w: 64px;
     --ledger-gap: 8px;
   }
@@ -365,11 +364,6 @@
   }
 
   .audit-row__idx {
-    display: none;
-  }
-
-  /* 只留最右边的耗时，TTFT / token 段让位给内容列 */
-  .audit-row__metrics > *:not(:last-child) {
     display: none;
   }
 

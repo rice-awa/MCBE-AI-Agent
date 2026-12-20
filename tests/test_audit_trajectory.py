@@ -753,6 +753,23 @@ def test_truncated_messages_fall_back_to_spans_only() -> None:
     assert _by_kind(steps, "tool")[0]["call_id"] == "call_1"
 
 
+def test_model_row_distinguishes_missing_reasoning_from_zero() -> None:
+    spans = [
+        _span(
+            f"chat-{index}",
+            name="chat test",
+            operation="chat",
+            start=index,
+            end=index + 1,
+            attributes={"gen_ai.usage.input_tokens": 1, **usage},
+        )
+        for index, usage in enumerate([{}, {"gen_ai.usage.details.reasoning_tokens": 0}])
+    ]
+    missing, zero = _by_kind(build_trajectory(_request(), spans, None), "model")
+    assert missing["tokens"]["reasoning"] is None
+    assert zero["tokens"]["reasoning"] == 0
+
+
 def test_model_row_carries_ttft_tokens_cost_finish_and_tool_names() -> None:
     spans = [
         _root({}),

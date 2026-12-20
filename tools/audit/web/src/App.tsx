@@ -9,6 +9,7 @@ import { ResizeHandle } from "./components/ResizeHandle";
 import { SessionHeader } from "./components/SessionHeader";
 import { SessionList } from "./components/SessionList";
 import { TimelineStrip } from "./components/strip/TimelineStrip";
+import { UsagePanel } from "./components/UsagePanel";
 import { TopBar } from "./components/TopBar";
 import { useHotkeys } from "./hooks/useHotkeys";
 import { NARROW_INSPECTOR, NARROW_SIDE, useMediaQuery } from "./hooks/useMediaQuery";
@@ -123,12 +124,13 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
     [selectFromKeyboard, state.selectedStepId, visibleStepIds],
   );
 
+  const usage = state.view === "usage" || state.view === "session-usage";
   useHotkeys({
     onNext: () => move(1),
     onPrev: () => move(-1),
     onEscape: () => actions.selectStep(null),
     onSearch: () => searchRef.current?.focus(),
-  });
+  }, !usage);
 
   const rangeIds = useMemo(
     () => (state.range ? new Set(state.range.stepIds) : null),
@@ -219,7 +221,26 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
         onOpenSide={() => setSideOpen(true)}
         searchRef={searchRef}
       />
-      <div className="audit-body">
+      {usage ? (
+        <UsagePanel
+          target={state.view === "session-usage" ? state.target : null}
+          turns={state.turns}
+          status={state.turnsStatus}
+          revision={state.usageRevision}
+          onGlobal={() => actions.setView("usage")}
+          onReturn={() => actions.setView("sessions")}
+          onOpen={(player, conversation, id) => {
+            actions.setQuery("");
+            actions.setRange(null);
+            if (id) {
+              pendingTurnRef.current = id;
+              actions.selectStep(null);
+              if (state.collapsed.has(id)) actions.toggleTurn(id);
+              actions.setView("sessions");
+            } else actions.selectSession(player, conversation);
+          }}
+        />
+      ) : <div className="audit-body">
         {narrowSide ? (
           <Drawer
             open={sideOpen}
@@ -275,6 +296,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
                     )
                   }
                   onRefresh={actions.refresh}
+                  onUsage={() => actions.setView("session-usage")}
                 />
                 {state.turns.length > 0 ? (
                   <TimelineStrip
@@ -314,7 +336,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
             )}
           </div>
         </main>
-      </div>
+      </div>}
 
       {/* 抽屉挂在 body 之外：fixed 定位不受 .audit-view 淡入时的 transform 影响。 */}
       {state.view === "sessions" ? (

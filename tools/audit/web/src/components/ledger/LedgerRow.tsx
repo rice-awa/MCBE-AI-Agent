@@ -1,5 +1,5 @@
 import { memo, type KeyboardEvent, type ReactNode } from "react";
-import { compactJson, fmtClock, fmtSeconds, fmtTokens, scriptDelivery } from "../../format";
+import { compactJson, fmtClock, scriptDelivery } from "../../format";
 import type { TrajectoryStep } from "../../types";
 import { Duration, KindTag, LiveDuration } from "../atoms";
 import { ThinkBlock } from "./ThinkBlock";
@@ -159,21 +159,6 @@ function rowContent(
   }
 }
 
-function withSeps(parts: ReactNode[]): ReactNode[] {
-  const out: ReactNode[] = [];
-  parts.forEach((part, index) => {
-    if (index > 0) {
-      out.push(
-        <span key={`sep-${index}`} className="audit-row__sep">
-          ·
-        </span>,
-      );
-    }
-    out.push(part);
-  });
-  return out;
-}
-
 function rowMetrics(step: TrajectoryStep, running: boolean): ReactNode {
   switch (step.kind) {
     case "user":
@@ -190,23 +175,7 @@ function rowMetrics(step: TrajectoryStep, running: boolean): ReactNode {
         />
       );
 
-    case "model": {
-      if (running) return <Duration ms={null} />;
-      const parts: ReactNode[] = [];
-      if (step.ttft != null) {
-        parts.push(<span key="ttft">TTFT {fmtSeconds(step.ttft)}</span>);
-      }
-      if (step.tokens) {
-        parts.push(
-          <span key="tok">
-            {fmtTokens(step.tokens.in)}→{fmtTokens(step.tokens.out)} tok
-          </span>,
-        );
-      }
-      parts.push(<Duration key="dur" ms={step.t1 == null ? null : (step.t1 - step.t0) * 1000} />);
-      return withSeps(parts);
-    }
-
+    case "model":
     case "tool":
     case "sub":
       return <Duration ms={running || step.t1 == null ? null : (step.t1 - step.t0) * 1000} />;

@@ -37,6 +37,7 @@ export function TopBar({
   onOpenSide,
   searchRef,
 }: TopBarProps) {
+  const usage = view === "usage" || view === "session-usage";
   const [draft, setDraft] = useState(query);
 
   useEffect(() => setDraft(query), [query]);
@@ -51,9 +52,9 @@ export function TopBar({
 
   return (
     <header className="audit-top">
-      <button type="button" className="audit-icon-btn audit-only-narrow" onClick={onOpenSide} aria-label="会话列表">
+      {!usage && <button type="button" className="audit-icon-btn audit-only-narrow" onClick={onOpenSide} aria-label="会话列表">
         <MenuOutlined />
-      </button>
+      </button>}
       <div className="audit-brand">
         <span className="audit-logo" aria-hidden="true" />
         <b>MCBE Agent Audit</b>
@@ -63,15 +64,18 @@ export function TopBar({
         {LIVE_TEXT[live]}
         {runningCount > 0 ? ` · ${runningCount} 个运行中` : ""}
       </span>
-      <div className="audit-seg" role="tablist" aria-label="视图" data-active={view}>
+      <div className="audit-seg" role="tablist" aria-label="视图" data-active={usage ? "usage" : view}>
         <button type="button" role="tab" aria-selected={view === "sessions"} className={view === "sessions" ? "on" : ""} onClick={() => onViewChange("sessions")}>
           会话
         </button>
         <button type="button" role="tab" aria-selected={view === "requests"} className={view === "requests" ? "on" : ""} onClick={() => onViewChange("requests")}>
           全部请求
         </button>
+        <button type="button" role="tab" aria-selected={usage} className={usage ? "on" : ""} onClick={() => onViewChange("usage")}>
+          用量统计
+        </button>
       </div>
-      <div className="audit-search">
+      {!usage && <div className="audit-search">
         <input
           ref={searchRef}
           value={draft}
@@ -80,7 +84,7 @@ export function TopBar({
           aria-label="搜索"
           autoComplete="off"
         />
-      </div>
+      </div>}
       <span className="audit-spacer" />
       <button
         type="button"

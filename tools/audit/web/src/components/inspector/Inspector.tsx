@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode } from "react";
-import { fmtClock, fmtSeconds, fmtTokens, prettyJson, scriptDelivery, TURN_STATUS_LABEL } from "../../format";
+import { fmtClock, fmtSeconds, prettyJson, scriptDelivery, TURN_STATUS_LABEL } from "../../format";
 import { CopyButton, Duration, JsonBlock, KindTag } from "../atoms";
 import { ResizeHandle } from "../ResizeHandle";
 import type {
@@ -185,10 +185,6 @@ function Overview({
             <Row label="模型">{text(step.model)}</Row>
             <Row label="Provider">{text(step.provider)}</Row>
             <Row label="TTFT">{fmtSeconds(step.ttft)}</Row>
-            <Row label="输入 token">{fmtTokens(step.tokens?.in)}</Row>
-            <Row label="输出 token">{fmtTokens(step.tokens?.out)}</Row>
-            <Row label="思考 token">{fmtTokens(step.tokens?.reasoning)}</Row>
-            <Row label="费用">{step.cost == null ? DASH : `$${step.cost.toFixed(5)}`}</Row>
             <Row label="finish">{text(step.finish)}</Row>
             <Row label="响应 ID">{text(step.response_id)}</Row>
             <Row label="开始">{fmtClock(step.t0, true)}</Row>
@@ -219,7 +215,6 @@ function Overview({
       case "answer":
         return (
           <dl className="audit-insp-kv">
-            <Row label="输出 token">{fmtTokens(step.tokens?.out)}</Row>
             <Row label="字符数">{step.text?.length ?? 0}</Row>
             <Row label="时间">{fmtClock(step.t0, true)}</Row>
             <Row label="轮次">{turnLabel}</Row>

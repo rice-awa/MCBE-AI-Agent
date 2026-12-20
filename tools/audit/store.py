@@ -21,6 +21,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from tools.audit.usage import CHAT_USAGE_INDEX, query_usage
+
 DEFAULT_DB_PATH = Path("data/audit.sqlite3")
 
 MAX_TEXT_CHARS = 200_000
@@ -265,7 +267,7 @@ class AuditStore:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
-            self._conn.executescript(_SCHEMA)
+            self._conn.executescript(_SCHEMA + CHAT_USAGE_INDEX)
             self._conn.commit()
 
     # -- 生命周期 ---------------------------------------------------------
@@ -764,6 +766,40 @@ class AuditStore:
             "input_tokens": int(row["input_tokens"]),
             "output_tokens": int(row["output_tokens"]),
         }
+
+    def usage(
+        self,
+        *,
+        start: float | None = None,
+        end: float | None = None,
+        bucket: str = "day",
+        offset_minutes: int = 0,
+        player: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """全库用量和筛选选项；跨进程写入不能让趋势与排名来自不同时刻。"""
+
+        if bucket not in ("hour", "day"):
+            raise ValueError("bucket must be hour or day")
+        if not -14 * 60 <= offset_minutes <= 14 * 60:
+            raise ValueError("invalid offset_minutes")
+        if start is not None and end is not None and start >= end:
+            raise ValueError("start must be before end")
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN")
+            result = query_usage(
+                self._conn,
+                start=start,
+                end=end,
+                bucket=bucket,
+                offset_minutes=offset_minutes,
+                player=player,
+                model=model,
+                default_conversation=DEFAULT_CONVERSATION_KEY,
+            )
+            facets = self.facets()
+            result["filters"] = {"players": facets["players"], "models": facets["models"]}
+            return result
 
     def facets(self) -> dict[str, Any]:
         with self._lock:

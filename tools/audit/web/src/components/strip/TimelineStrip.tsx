@@ -19,7 +19,7 @@ import {
 import { createPortal } from "react-dom";
 import { Duration, KindTag } from "../atoms";
 import { useFadeOnChange } from "../../hooks/useFadeOnChange";
-import { fmtClock, fmtSeconds, fmtTokens } from "../../format";
+import { fmtClock, fmtSeconds } from "../../format";
 import type { StripMode, TrajectoryStep, TrajectoryTurn } from "../../types";
 import "../../styles/strip.css";
 
@@ -316,14 +316,6 @@ function StepTip({ step }: { step: TrajectoryStep }) {
             <dd>{fmtSeconds(step.ttft)}</dd>
           </>
         ) : null}
-        {step.kind === "model" ? (
-          <>
-            <dt>token</dt>
-            <dd>
-              {fmtTokens(step.tokens?.in)} → {fmtTokens(step.tokens?.out)}
-            </dd>
-          </>
-        ) : null}
       </dl>
     </>
   );
@@ -575,7 +567,6 @@ export function TimelineStrip({
             </button>
           </span>
         ) : null}
-        <span className="strip-hint">拖选区间过滤账本 · 右键清除</span>
       </div>
 
       {turns.length ? (

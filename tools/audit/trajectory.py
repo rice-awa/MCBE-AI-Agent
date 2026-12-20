@@ -46,6 +46,8 @@ import json
 from typing import Any
 from urllib.parse import urlsplit
 
+from tools.audit.usage import COST_KEY, REASONING_KEY
+
 #: 排序用的 kind 优先级（``t0`` 相同时的次级键）。
 KIND_PRIORITY: dict[str, int] = {
     "user": 0,
@@ -380,16 +382,16 @@ def _finish_reason(attributes: dict[str, Any]) -> str | None:
     return None
 
 
-def _usage(attributes: dict[str, Any]) -> dict[str, int] | None:
+def chat_usage(attributes: dict[str, Any]) -> dict[str, int | None] | None:
     input_tokens = _int(attributes.get("gen_ai.usage.input_tokens"))
     output_tokens = _int(attributes.get("gen_ai.usage.output_tokens"))
-    if input_tokens is None and output_tokens is None:
+    reasoning = _int(attributes.get(REASONING_KEY))
+    if input_tokens is None and output_tokens is None and reasoning is None:
         return None
     return {
         "in": input_tokens or 0,
         "out": output_tokens or 0,
-        "reasoning": _int(attributes.get("gen_ai.usage.details.reasoning_tokens"), 0)
-        or 0,
+        "reasoning": reasoning,
     }
 
 
@@ -996,8 +998,8 @@ def build_trajectory(
                 provider=attributes.get("gen_ai.provider.name")
                 or attributes.get("gen_ai.system"),
                 ttft=_float(attributes.get("gen_ai.client.operation.time_to_first_chunk")),
-                tokens=_usage(attributes),
-                cost=_float(attributes.get("operation.cost")),
+                tokens=chat_usage(attributes),
+                cost=_float(attributes.get(COST_KEY)),
                 finish=_finish_reason(attributes),
                 response_id=attributes.get("gen_ai.response.id"),
                 tool_names=[name for name in names if name],

@@ -255,7 +255,6 @@ export function Ledger({
             <TurnHeader
               turn={view.turn}
               turnNo={view.turnNo}
-              stepCount={view.rows.length}
               collapsed={folded}
               onToggle={() => onToggleTurn(view.turn.request_id)}
             />

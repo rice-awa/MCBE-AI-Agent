@@ -1,7 +1,7 @@
 /**
- * 会话面板 harness：SessionHeader（含总计 chips）+ Ledger。
+ * 会话面板 harness：SessionHeader + Ledger。
  *
- * 只用于本地验证统计展示与窄屏截断；数据用 fixtures，不连后端。
+ * 只用于本地验证会话操作与窄屏截断；数据用 fixtures，不连后端。
  */
 import { useCallback, useState } from "react";
 import { Ledger } from "../src/components/ledger/Ledger";
@@ -49,6 +49,7 @@ function Harness() {
         onToggleAll={() =>
           setCollapsed(allCollapsed ? new Set() : new Set(turns.map((t) => t.request_id)))
         }
+        onUsage={() => undefined}
         onRefresh={() => undefined}
       />
       <div style={{ flex: 1, minHeight: 0, overflow: "auto", background: "var(--surface)" }}>

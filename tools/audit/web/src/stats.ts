@@ -15,7 +15,7 @@ export interface TurnStats {
   modelCalls: number;
   inputTokens: number;
   outputTokens: number;
-  reasoningTokens: number;
+  reasoningTokens: number | null;
   cost: number | null;
 }
 
@@ -31,7 +31,7 @@ export interface SessionStats extends TurnStats {
 export function turnStats(turn: TrajectoryTurn): TurnStats {
   let toolCalls = 0;
   let modelCalls = 0;
-  let reasoningTokens = 0;
+  let reasoningTokens: number | null = null;
   let cost = 0;
   let hasCost = false;
 
@@ -40,7 +40,7 @@ export function turnStats(turn: TrajectoryTurn): TurnStats {
       toolCalls += 1;
     } else if (step.kind === "model") {
       modelCalls += 1;
-      reasoningTokens += step.tokens?.reasoning ?? 0;
+      if (step.tokens?.reasoning != null) reasoningTokens = (reasoningTokens ?? 0) + step.tokens.reasoning;
       if (step.cost != null) {
         cost += step.cost;
         hasCost = true;
@@ -70,7 +70,7 @@ export function sessionStats(turns: TrajectoryTurn[]): SessionStats {
     modelCalls: 0,
     inputTokens: 0,
     outputTokens: 0,
-    reasoningTokens: 0,
+    reasoningTokens: null,
     cost: null,
     durationMs: 0,
   };
@@ -82,7 +82,7 @@ export function sessionStats(turns: TrajectoryTurn[]): SessionStats {
     stats.modelCalls += one.modelCalls;
     stats.inputTokens += one.inputTokens;
     stats.outputTokens += one.outputTokens;
-    stats.reasoningTokens += one.reasoningTokens;
+    if (one.reasoningTokens != null) stats.reasoningTokens = (stats.reasoningTokens ?? 0) + one.reasoningTokens;
     stats.durationMs += turn.duration_ms ?? 0;
     if (one.cost != null) stats.cost = (stats.cost ?? 0) + one.cost;
     if (turn.status === "ok") stats.okCount += 1;

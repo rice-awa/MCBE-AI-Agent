@@ -6,6 +6,7 @@
     GET  /api/meta                 数据库、facets、统计
     GET  /api/health
     GET  /api/stats
+    GET  /api/usage                按时间、玩家、模型筛选的 Token 趋势与排名
     GET  /api/sessions             按 (player, conversation) 聚合的会话列表
     GET  /api/sessions/{player}/{conversation}
                                    会话概要 + 轮次时间线
@@ -24,6 +25,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,9 +37,11 @@ from tools.audit.span_mapping import parse_json_value, span_delta
 from tools.audit.store import AuditStore
 from tools.audit.trajectory import (
     build_trajectory_response,
+    chat_usage,
     tool_channel,
     tool_status,
 )
+from tools.audit.usage import COST_KEY
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _INDEX_FILE = _STATIC_DIR / "index.html"
@@ -131,6 +135,7 @@ def _finish_reasons(attributes: dict[str, Any]) -> list[str] | None:
 
 def _chat_view(span: dict[str, Any]) -> dict[str, Any]:
     attributes = span.get("attributes") or {}
+    usage = chat_usage(attributes) or {}
     start = int(span.get("start_ns") or 0)
     end = int(span.get("end_ns") or start)
     ttft = _optional_float_value(
@@ -142,13 +147,11 @@ def _chat_view(span: dict[str, Any]) -> dict[str, Any]:
         or attributes.get("gen_ai.response.model"),
         "provider": attributes.get("gen_ai.provider.name")
         or attributes.get("gen_ai.system"),
-        "input_tokens": _optional_int(attributes.get("gen_ai.usage.input_tokens"), 0),
-        "output_tokens": _optional_int(attributes.get("gen_ai.usage.output_tokens"), 0),
-        "reasoning_tokens": _optional_int(
-            attributes.get("gen_ai.usage.details.reasoning_tokens"), 0
-        ),
+        "input_tokens": usage.get("in", 0),
+        "output_tokens": usage.get("out", 0),
+        "reasoning_tokens": usage.get("reasoning"),
         "ttft_ms": None if ttft is None else ttft * 1_000,
-        "cost": _optional_float_value(attributes.get("operation.cost")),
+        "cost": _optional_float_value(attributes.get(COST_KEY)),
         "finish_reasons": _finish_reasons(attributes),
         "response_id": attributes.get("gen_ai.response.id"),
         "duration_ms": max(0.0, (end - start) / 1_000_000),
@@ -379,6 +382,21 @@ def _handler_factory(store: AuditStore) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/stats":
                     self._json(store.stats())
                     return
+                if path == "/api/usage":
+                    try:
+                        usage = store.usage(
+                            start=_usage_time(query, "start"),
+                            end=_usage_time(query, "end"),
+                            bucket=_first(query, "bucket") or "day",
+                            offset_minutes=int(_first(query, "offset_minutes") or "0"),
+                            player=_first(query, "player"),
+                            model=_first(query, "model"),
+                        )
+                    except ValueError as exc:
+                        self._error(400, str(exc))
+                    else:
+                        self._json(usage)
+                    return
                 if path in ("/api/sessions", "/api/sessions/"):
                     self._json(
                         store.list_sessions(
@@ -526,6 +544,16 @@ def _first(query: dict[str, list[str]], key: str) -> str | None:
         return None
     value = values[0].strip()
     return value or None
+
+
+def _usage_time(query: dict[str, list[str]], key: str) -> float | None:
+    raw = _first(query, key)
+    if raw is None:
+        return None
+    timestamp = _optional_float(raw)
+    if timestamp is None or not math.isfinite(timestamp):
+        raise ValueError(f"invalid {key}")
+    return timestamp
 
 
 def _index_html() -> str:
