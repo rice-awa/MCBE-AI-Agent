@@ -55,9 +55,11 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    StrictBool,
     field_validator,
     model_validator,
 )
+from pydantic_ai.settings import ThinkingEffort
 
 PROTOCOLS = (
     "openai-chat-completions",
@@ -72,12 +74,9 @@ Protocol = Literal[
     "google-generate-content",
 ]
 
-ThinkingEffort = Literal["minimal", "low", "medium", "high", "xhigh", "max"]
-ThinkingLevel = bool | ThinkingEffort
+# 与 Pydantic AI 共享强度档位；配置只接受真正的 JSON 布尔值。
+ThinkingLevel = StrictBool | ThinkingEffort
 ProviderVendor = Literal["deepseek"]
-_THINKING_EFFORTS = frozenset(
-    {"minimal", "low", "medium", "high", "xhigh", "max"}
-)
 _OPENAI_PROTOCOLS = frozenset(
     {"openai-chat-completions", "openai-responses"}
 )
@@ -212,7 +211,13 @@ class ProviderConfig(BaseModel):
     base_url: str | None = None
     timeout: float | None = Field(default=None, gt=0)
     context_window: int = Field(default=128_000, gt=0)
+    thinking: ThinkingLevel | None = None
+    # 兼容旧配置和无法从模型 ID 识别的 DeepSeek 别名。
     vendor: ProviderVendor | None = None
+
+    @property
+    def is_openai_compatible(self) -> bool:
+        return self.protocol in _OPENAI_PROTOCOLS
 
     @field_validator("model")
     @classmethod
@@ -232,7 +237,7 @@ class ProviderConfig(BaseModel):
 
     @model_validator(mode="after")
     def _vendor_protocol(self) -> ProviderConfig:
-        if self.vendor is not None and self.protocol not in _OPENAI_PROTOCOLS:
+        if self.vendor is not None and not self.is_openai_compatible:
             raise ValueError(
                 "provider vendor is only supported for OpenAI-compatible protocols"
             )
@@ -758,9 +763,9 @@ class AgentConfig(BaseModel):
     system_prompt_file: Path = Path("prompts/system.md")
     thinking: ThinkingLevel = True
     # 交付层开关：决定是否把模型返回的思考内容发到游戏内，不参与模型请求。
-    show_thinking: bool = False
+    show_thinking: StrictBool = False
     # 模型请求开关：向 provider 请求思考摘要/原文；None 表示不写入该字段。
-    thinking_summary: bool | None = None
+    thinking_summary: StrictBool | None = None
     context_output_reserve_tokens: int = Field(default=16_384, ge=0)
     # 每轮注入的 <system-reminder> 文本预算（token，与裁剪同一估算口径）。
     reminder_max_tokens: int = Field(default=2048, ge=1)
@@ -833,31 +838,6 @@ class AgentConfig(BaseModel):
             raise ValueError("system_prompt_file must not be blank")
         return value
 
-    @field_validator("thinking", mode="before")
-    @classmethod
-    def _valid_thinking(cls, value: Any) -> Any:
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, str) and value in _THINKING_EFFORTS:
-            return value
-        raise ValueError(
-            "thinking must be a boolean or one of: "
-            "minimal, low, medium, high, xhigh, max"
-        )
-
-    @field_validator("show_thinking", mode="before")
-    @classmethod
-    def _strict_show_thinking(cls, value: Any) -> Any:
-        if not isinstance(value, bool):
-            raise ValueError("show_thinking must be a boolean")
-        return value
-
-    @field_validator("thinking_summary", mode="before")
-    @classmethod
-    def _strict_thinking_summary(cls, value: Any) -> Any:
-        if value is not None and not isinstance(value, bool):
-            raise ValueError("thinking_summary must be a boolean or null")
-        return value
 
 class FlowControlConfig(BaseModel):
     """出站分片配置（SDK 负责实际分片）。"""
@@ -1266,6 +1246,10 @@ class Settings(BaseModel):
 
     def request_timeout_for(self, name: str | None = None) -> float:
         return self.provider(name).timeout or self.agent.request_timeout
+
+    def thinking_for(self, name: str | None = None) -> ThinkingLevel:
+        override = self.provider(name).thinking
+        return self.agent.thinking if override is None else override
 
     def provider_label(self, name: str | None = None) -> tuple[str, str]:
         key = name or self.providers.default

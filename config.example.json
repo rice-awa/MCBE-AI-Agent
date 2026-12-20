@@ -23,7 +23,7 @@
       "api_key": "${DEEPSEEK_API_KEY}",
       "base_url": "https://api.deepseek.com",
       "context_window": 128000,
-      "vendor": "deepseek"
+      "thinking": null
     },
     "openai-responses": {
       "protocol": "openai-responses",
