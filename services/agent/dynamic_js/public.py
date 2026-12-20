@@ -64,7 +64,7 @@ def list_history(tool: str, content: object) -> dict[str, Any]:
         if isinstance(data.get("deployments"), list):
             result["data"] = public_deployments(data)
     else:
-        rows = public(data, ("size",))
+        rows = public(data, ("size", "schedule_size", "truncated"))
         for key, fields in (("entries", ENTRY_FIELDS), ("schedules", SCHEDULE_FIELDS)):
             if isinstance(items := data.get(key), list):
                 rows[key] = [public(item, fields) for item in items if isinstance(item, dict)]

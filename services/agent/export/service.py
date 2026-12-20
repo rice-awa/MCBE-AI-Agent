@@ -16,6 +16,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -284,8 +285,10 @@ class WorkspaceExporter:
             async with self._lock.maintain(
                 player_name, lambda: acquired_token, request_id
             ):
+                cleanup_warnings: list[str] = []
+                snapshot_root: Path | None = None
                 try:
-                    async with async_snapshot(self._snapshot()) as snapshot_root:
+                    async with async_snapshot(self._export_snapshot(cleanup_warnings)) as snapshot_root:
                         lease_valid = await self._lock.held_by(
                             player_name, acquired_token, request_id
                         )
@@ -316,9 +319,12 @@ class WorkspaceExporter:
                 except (RuntimeError, OSError):
                     outcome = ExportOutcome.failed(
                         ExportErrorCode.IO_ERROR,
-                        "工作区快照创建失败，导出未开始。请重读工作区后重试。",
+                        "工作区快照创建失败，导出未开始。请重读工作区后重试。"
+                        if snapshot_root is None else "读取工作区快照或导出时发生错误。",
                         mode=normalized,
                     )
+                if cleanup_warnings:
+                    outcome = replace(outcome, warnings=(*outcome.warnings, *cleanup_warnings))
         finally:
             if newly_acquired and acquired_token is not None:
                 await self._lock.release(
@@ -350,6 +356,20 @@ class WorkspaceExporter:
         if check_exists and not target.is_file():
             return None
         return relative.as_posix()
+
+    @contextmanager
+    def _export_snapshot(self, warnings: list[str]) -> Iterator[Path]:
+        """在线程内隔离退出错误，避免清理覆盖导出结果或取消。"""
+        closing = False
+        try:
+            with self._snapshot() as root:
+                yield root
+                closing = True
+        except (RuntimeError, OSError) as exc:
+            if not closing:
+                raise
+            logger.warning("export_snapshot_cleanup_failed", error=type(exc).__name__)
+            warnings.append("工作区快照清理失败，临时目录可能仍占用磁盘空间。")
 
     @contextmanager
     def _snapshot(self) -> Iterator[Path]:

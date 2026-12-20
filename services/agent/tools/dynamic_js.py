@@ -39,8 +39,8 @@ async def execute_js(
 
     回复后让玩家触发的事件用 put_js_deployment；多文件 TypeScript 工程用工作区工具，
     需要离线/重开世界仍运行时用 run_workspace(lifecycle="persistent")。
-    可用 ``read_skill`` 查阅 dynamic-js Skill。已有与当前版本匹配的可靠示例
-    可直接复用；只对不确定且会改变实现的 API 成员用 sapi-docs MCP 核对名称与签名。
+    已有与当前版本匹配的可靠示例可直接复用；只对不确定且会改变实现的 API 成员
+    用 sapi-docs MCP 核对名称与签名。
 
     Args:
         code: 函数体代码。可用 ``world`` / ``system`` / ``ItemStack`` 等
@@ -62,6 +62,11 @@ async def execute_js(
     normalized_mode = mode.strip().lower()
     if normalized_mode not in _MODES:
         return _not_executed("mode 只接受 function 或 expr。")
+
+    if deployment_id is not None:
+        deployment_id = deployment_id.strip()
+        if not deployment_id or len(deployment_id) > 128:
+            return _not_executed("deployment_id 必须是 1 到 128 个字符。", "INVALID_DEPLOYMENT_ID")
 
     outcome = await ctx.deps.dynamic_js.execute(
         ctx.deps.connection_id,

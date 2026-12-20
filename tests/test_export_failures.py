@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import shutil
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -18,6 +20,7 @@ from services.agent.export.service import (
     ExportConfigurationError,
     WorkspaceExporter,
 )
+from services.agent.tools.export import export_workspace
 from services.agent.workspace_lock import WorkspaceLock
 
 
@@ -333,4 +336,79 @@ async def test_busy_when_lock_is_held_by_another_player(
         await lock.release("Other")
 
     assert outcome.reason is ExportErrorCode.BUSY
+    _assert_no_partial_output(exporter)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_creation_failure(make_exporter) -> None:
+    @contextmanager
+    def snapshot():
+        raise OSError("cannot create snapshot")
+        yield
+
+    lock = WorkspaceLock(300)
+    exporter = make_exporter(snapshot=snapshot, lock=lock)
+    outcome = await _export(exporter)
+    assert outcome.reason is ExportErrorCode.IO_ERROR
+    assert "导出未开始" in outcome.message and not outcome.warnings
+    assert not (await lock.status()).held
+    _assert_no_partial_output(exporter)
+
+
+@pytest.fixture
+def broken_cleanup(workspace_root):
+    @contextmanager
+    def snapshot():
+        yield workspace_root
+        raise OSError("cannot clean up snapshot")
+
+    return snapshot
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["runtime", "dev"])
+async def test_snapshot_exit_preserves_export(make_exporter, broken_cleanup, mode) -> None:
+    lock = WorkspaceLock(300)
+    exporter = make_exporter(snapshot=broken_cleanup, lock=lock)
+    if mode == "dev":
+        exporter._compiler_path = lambda: None
+    ctx = SimpleNamespace(deps=SimpleNamespace(
+        export_service=exporter, is_admin=True, connection_id=uuid4(), player_name="Admin",
+        workspace_lease_token=None, request_id="export",
+    ))
+    result = await export_workspace(ctx, mode=mode)
+    assert result["ok"] and result["status"] == "exported"
+    assert "导出未开始" not in str(result) and "重试" not in str(result)
+    assert any("快照清理失败" in w for w in result["warnings"])
+    if mode == "dev":
+        assert any("未做编译校验" in w for w in result["warnings"])
+    directory = Path(result["export_dir"])
+    assert list(exporter.output_root.iterdir()) == [directory]
+    for kind in ("behavior_packs", "resource_packs"):
+        [manifest] = (directory / "payload").glob(f"**/{kind}/*/manifest.json")
+        assert json.loads(manifest.read_text())["header"]["uuid"]
+    assert not (await lock.status()).held
+
+
+@pytest.mark.asyncio
+async def test_snapshot_exit_preserves_failure(make_exporter, broken_cleanup, esbuild_mode) -> None:
+    esbuild_mode("fail")
+    exporter = make_exporter(snapshot=broken_cleanup)
+    outcome = await _export(exporter)
+    assert outcome.reason is ExportErrorCode.COMPILE_FAILED and outcome.diagnostics
+    assert any("快照清理失败" in w for w in outcome.warnings)
+    _assert_no_partial_output(exporter)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_exit_preserves_cancellation(make_exporter, broken_cleanup, monkeypatch):
+    async def cancel(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(export_service, "compile_workspace", cancel)
+    lock = WorkspaceLock(300)
+    exporter = make_exporter(snapshot=broken_cleanup, lock=lock)
+    with pytest.raises(asyncio.CancelledError):
+        await _export(exporter)
+    assert not (await lock.status()).held
     _assert_no_partial_output(exporter)

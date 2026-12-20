@@ -772,9 +772,20 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
         self, connection_id: UUID, player_name: str, *, deployment_id: str,
         target: DeploymentTarget = "world",
     ) -> DynamicCodeOutcome:
-        return await self._deployment_action(
+        outcome = await self._deployment_action(
             connection_id, player_name, deployment_id, "eval_deployment_disable", target
         )
+        if (
+            target == "world"
+            and outcome.status is DynamicCodeStatus.REJECTED
+            and outcome.reason == "STORAGE_BUDGET_EXCEEDED"
+        ):
+            return replace(
+                outcome,
+                message="未能保存停用状态，原先运行的任务仍在运行。"
+                "请先确认并删除不再需要的部署，释放空间后再停用。",
+            )
+        return outcome
 
     async def delete_deployment(
         self, connection_id: UUID, player_name: str, *, deployment_id: str,
@@ -904,6 +915,7 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
                 status=DynamicCodeStatus.REJECTED,
                 reason="NOT_FOUND",
                 message=f"没有属于你的订阅：{key}",
+                data={"remote_receipt": True},
             )
         stopped = result.get("stopped_execution_id")
         if (isinstance(stopped, str) and stopped and result.get("owner") == owner
