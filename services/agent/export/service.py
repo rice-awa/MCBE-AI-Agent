@@ -41,7 +41,7 @@ from services.agent.export.models import (
     ExportSourceMeta,
     ExportStatus,
 )
-from services.agent.export.runtime_pack import build_runtime_payload
+from services.agent.export.runtime_pack import archive_runtime_packs, build_runtime_payload
 from services.agent.export.templates import (
     DEFAULT_DEV_DESCRIPTION,
     DEFAULT_RUNTIME_DESCRIPTION,
@@ -454,6 +454,7 @@ class WorkspaceExporter:
             )
             payload = staging / "payload"
             payload.mkdir()
+            archive = None
 
             if mode is ExportMode.RUNTIME:
                 if artifact is None:  # pragma: no cover - 上面的分支已拒绝
@@ -461,7 +462,7 @@ class WorkspaceExporter:
                         ExportErrorCode.ESBUILD_MISSING,
                         "缺少编译产物。",
                     )
-                header_uuid = build_runtime_payload(
+                header_uuid = await disk_io(lambda: build_runtime_payload(
                     payload,
                     self._templates,
                     pack_name=pack_name,
@@ -472,7 +473,8 @@ class WorkspaceExporter:
                     display_name=pack_title,
                     description=pack_description,
                     versions=versions,
-                )
+                ))
+                archive = await disk_io(lambda: archive_runtime_packs(payload, pack_name))
             else:
                 inputs = await dev_inputs(
                     source_root, entry_rel, artifact, config.compile_timeout_seconds
@@ -604,6 +606,7 @@ class WorkspaceExporter:
             message=f"已导出到 {final}",
             mode=mode.value,
             export_dir=str(final),
+            mcaddon_path=str(final / payload.name / archive.name) if archive else None,
             export_id=export_id,
             file_count=file_count,
             bytes=byte_count,

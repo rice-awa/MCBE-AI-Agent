@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
+from zipfile import ZipFile
 
 import pytest
 
@@ -51,7 +53,7 @@ async def test_runtime_export_has_loadable_behavior_pack(
     assert meta["pack_name"].startswith("mcbe-ai-export-")
     assert meta["compile"]["status"] == "ok"
     assert meta["compile"]["hash"] == outcome.compile_hash
-    assert meta["file_count"] == outcome.file_count == 5
+    assert meta["file_count"] == outcome.file_count == 6
     assert meta["bytes"] == outcome.bytes
 
     pack_root = export_dir / "payload" / "behavior_packs" / meta["pack_name"]
@@ -167,8 +169,33 @@ async def test_pack_icon_can_be_omitted(make_exporter) -> None:
         / _meta(export_dir)["pack_name"]
     )
     assert not (resource_root / "pack_icon.png").exists()
-    # BP/RP 各一个 manifest，加上行为包的 main.js。
-    assert outcome.file_count == 3
+    assert outcome.file_count == 4
+
+
+@pytest.mark.parametrize("icons", [True, False])
+async def test_mcaddon_contains_exact_runtime_files(make_exporter, icons: bool) -> None:
+    outcome = await _export(make_exporter(include_pack_icon=icons), name="测试包")
+    directory = Path(outcome.export_dir)
+    payload = directory / "payload"
+    name = _meta(directory)["pack_name"]
+    archive = payload / f"{name}.mcaddon"
+    assert outcome.mcaddon_path == str(archive)
+    assert outcome.bytes == sum(p.stat().st_size for p in payload.rglob("*") if p.is_file())
+    with ZipFile(archive) as addon:
+        assert sorted(addon.namelist()) == [f"{name}_bp.mcpack", f"{name}_rp.mcpack"]
+        for suffix, folder in (("bp", "behavior_packs"), ("rp", "resource_packs")):
+            root = payload / folder / str(name)
+            with ZipFile(BytesIO(addon.read(f"{name}_{suffix}.mcpack"))) as pack:
+                assert {key: pack.read(key) for key in pack.namelist()} == {
+                    p.relative_to(root).as_posix(): p.read_bytes()
+                    for p in root.rglob("*") if p.is_file()
+                }
+
+
+async def test_dev_export_does_not_package_mcaddon(make_exporter) -> None:
+    outcome = await _export(make_exporter(), mode="dev")
+    assert outcome.ok and "mcaddon_path" not in outcome.as_tool_result()
+    assert not list(Path(outcome.export_dir).rglob("*.mcaddon"))
 
 
 @pytest.mark.asyncio

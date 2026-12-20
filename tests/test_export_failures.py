@@ -252,8 +252,9 @@ async def test_dest_exists_keeps_the_existing_directory(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["build_runtime_payload", "archive_runtime_packs"])
 async def test_disk_full_removes_staging(
-    make_exporter, monkeypatch: pytest.MonkeyPatch
+    make_exporter, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
     exporter = make_exporter()
 
@@ -261,7 +262,7 @@ async def test_disk_full_removes_staging(
         raise OSError(errno.ENOSPC, "no space left on device")
 
     monkeypatch.setattr(
-        export_service, "build_runtime_payload", _raise_enospc
+        export_service, operation, _raise_enospc
     )
 
     outcome = await _export(exporter)

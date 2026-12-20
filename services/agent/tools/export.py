@@ -35,8 +35,8 @@ async def export_workspace(
     （入口与相关 ``.ts``），再根据代码的真实功能生成 ``name`` 与 ``description``。
 
     Args:
-        mode: ``runtime``（默认）产出可直接放进 ``behavior_packs`` 与
-            ``resource_packs`` 的编译包（两个包互相依赖，一起生效）；工作区可用
+        mode: ``runtime``（默认）生成可直接导入的 ``.mcaddon``，同时保留解包后的
+            ``behavior_packs`` 与 ``resource_packs``（互相依赖，一起生效）；工作区可用
             ``@minecraft/server`` 与 ``@minecraft/server-ui`` 写 UI。``dev`` 产出
             可继续本地开发的 ts-starter 工程（含 package.json / tsconfig.json /
             双包骨架与源码）。``dev`` 在 host 未安装 esbuild 时仍会成功，但
@@ -49,6 +49,7 @@ async def export_workspace(
 
     结果包含 ``ok``、``status``、``reason``、``export_dir``、``file_count``、
     ``bytes``、``compile_hash`` 与 ``warnings``；编译失败时附带 ``diagnostics``。
+    ``runtime`` 成功时另返回 ``mcaddon_path``，优先将此文件路径提供给玩家。
     ``status`` 不是 ``exported`` 时不要声称导出成功。
     """
 

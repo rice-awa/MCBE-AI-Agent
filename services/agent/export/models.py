@@ -134,6 +134,7 @@ class ExportOutcome:
     compile_hash: str | None = None
     warnings: tuple[str, ...] = ()
     diagnostics: tuple[CompileDiagnostic, ...] = ()
+    mcaddon_path: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -152,6 +153,8 @@ class ExportOutcome:
             "compile_hash": self.compile_hash,
             "warnings": list(self.warnings),
         }
+        if self.mcaddon_path:
+            result["mcaddon_path"] = self.mcaddon_path
         if self.diagnostics:
             result["diagnostics"] = [
                 item.as_dict() for item in self.diagnostics

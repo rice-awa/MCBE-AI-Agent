@@ -1,7 +1,6 @@
-"""纯使用模式产物：可直接放进 ``behavior_packs`` 的独立 addon。
+"""纯使用模式产物：``payload/`` 下的行为包、资源包和可导入的 ``.mcaddon``。
 
-目录结构与开发模式一致：``payload/<pack_name>/behavior_packs/<pack_name>/``
-与 ``payload/<pack_name>/resource_packs/<pack_name>/``。行为包声明脚本模块依赖与
+行为包声明脚本模块依赖与
 资源包依赖，资源包反向声明行为包依赖，两个包互为依赖，导入后一起生效。
 manifest 由内置模板渲染，每次导出生成四个独立 v4 uuid（BP header / BP 模块 /
 RP header / RP 模块），``min_engine_version`` 来自模板目录的 ``compat.json``；
@@ -14,6 +13,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Mapping
 from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from services.agent.export.models import ExportErrorCode
 from services.agent.export.templates import (
@@ -320,6 +320,22 @@ def build_pack_pair(
     return behavior_uuid
 
 
+def archive_runtime_packs(payload_root: Path, pack_name: str) -> Path:
+    """直接将已生成的双包写入归档，两个 mcpack 内的 manifest 均位于根目录。"""
+    target = payload_root / f"{pack_name}.mcaddon"
+    with ZipFile(target, "x") as addon:
+        for directory, suffix in ((BEHAVIOR_DIR, "bp"), (RESOURCE_DIR, "rp")):
+            root = payload_root / directory / pack_name
+            with (
+                addon.open(f"{pack_name}_{suffix}.mcpack", "w") as stream,
+                ZipFile(stream, "w", compression=ZIP_DEFLATED) as pack,
+            ):
+                for path in sorted(root.rglob("*")):
+                    if path.is_file():
+                        pack.write(path, path.relative_to(root).as_posix())
+    return target
+
+
 def build_runtime_payload(
     payload_root: Path,
     templates: AddonTemplates,
@@ -382,6 +398,7 @@ __all__ = [
     "BEHAVIOR_DIR",
     "PACK_VERSION",
     "RESOURCE_DIR",
+    "archive_runtime_packs",
     "build_behavior_pack",
     "build_pack_pair",
     "build_resource_pack",

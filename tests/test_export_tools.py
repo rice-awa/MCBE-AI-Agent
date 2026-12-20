@@ -181,7 +181,8 @@ async def test_admin_export_returns_structured_tool_result(
     assert result["status"] == "exported"
     assert result["mode"] == "runtime"
     assert result["reason"] == ""
-    assert result["file_count"] == 5
+    assert result["file_count"] == 6
+    assert Path(str(result["mcaddon_path"])).is_file()
     assert result["bytes"] > 0
     assert result["compile_hash"]
     assert result["warnings"] == []
