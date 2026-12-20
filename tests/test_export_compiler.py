@@ -1,10 +1,4 @@
-"""编译缓存与导出复用缓存的断言。
-
-导出调用 ``services.agent.export.compiler.compile_workspace``，产物固定落在
-``<workspace>/build/<compile_hash>/main.js``；导出的 ``main.js`` 必须与它字节
-相同，第二次导出命中缓存、不再启动 esbuild。运行时 ``eval_execute`` 直接执行
-JS，不经过这份编译缓存。
-"""
+"""每次导出独立编译，产物标识与交付字节一致。"""
 
 from __future__ import annotations
 
@@ -17,7 +11,7 @@ from uuid import uuid4
 
 import pytest
 
-from services.agent.export.compiler import compile_workspace, scan_workspace_imports
+from services.agent.export.compiler import compile_workspace
 from services.agent.workspace_compiler import VERSION
 
 
@@ -44,11 +38,11 @@ async def test_export_bundles_scheduler_with_only_native_system(workspace_root: 
         'ctx.every("ball", 1, () => console.log("tick"));',
         encoding="utf-8",
     )
-    assert "@minecraft/agent" not in scan_workspace_imports(workspace_root).minecraft_modules
     artifact = await compile_workspace(
         workspace_root, "src/main.ts", esbuild_path=str(binary.resolve()), timeout_seconds=10
     )
     bundle = artifact.js.decode()
+    assert "@minecraft/agent" not in artifact.modules
     assert "@minecraft/agent" not in bundle and "__ctx" not in bundle
     simulation = bundle.replace(
         'import { system } from "@minecraft/server";',
@@ -62,7 +56,7 @@ async def test_export_bundles_scheduler_with_only_native_system(workspace_root: 
 
 
 @pytest.mark.asyncio
-async def test_compile_workspace_reuses_cached_artifact(
+async def test_compile_workspace_builds_each_time(
     workspace_root: Path, fake_esbuild: str, esbuild_log: Path
 ) -> None:
     first = await compile_workspace(
@@ -78,23 +72,20 @@ async def test_compile_workspace_reuses_cached_artifact(
         timeout_seconds=5,
     )
 
-    assert first.cached is False
-    assert second.cached is True
     assert second.js == first.js
     assert second.compile_hash == first.compile_hash
     assert len(first.compile_hash) == 16
     assert first.compile_hash == hashlib.sha256(first.js).hexdigest()[:16]
     calls = _calls(esbuild_log)
-    assert len(calls) == 1
+    assert len(calls) == 2
     # 入口以工作区相对路径传给 esbuild，产物里的路径注释不会泄露主机路径。
     assert calls[0]["argv"][0] == "src/main.ts"
 
-    cached = workspace_root / "build" / first.compile_hash / "main.js"
-    assert cached.read_bytes() == first.js
+    assert not (workspace_root / "build").exists()
 
 
 @pytest.mark.asyncio
-async def test_compile_cache_key_includes_entry(
+async def test_compile_uses_requested_entry(
     workspace_root: Path, fake_esbuild: str, esbuild_log: Path
 ) -> None:
     second_entry = workspace_root / "src" / "other.ts"
@@ -115,12 +106,12 @@ async def test_compile_cache_key_includes_entry(
 
     assert b"ENTRY_A" in first.js
     assert b"ENTRY_B" in second.js
-    assert first_again.cached is True
-    assert len(_calls(esbuild_log)) == 2
+    assert first_again.js == first.js
+    assert len(_calls(esbuild_log)) == 3
 
 
 @pytest.mark.asyncio
-async def test_runtime_export_ships_the_cached_compile_artifact(
+async def test_runtime_export_ships_compiled_bytes(
     workspace_root: Path,
     fake_esbuild: str,
     esbuild_log: Path,
@@ -144,8 +135,7 @@ async def test_runtime_export_ships_the_cached_compile_artifact(
 
     assert outcome.ok is True
     assert outcome.compile_hash == artifact.compile_hash
-    # 编译已在导出前完成，导出直接复用缓存。
-    assert len(_calls(esbuild_log)) == 1
+    assert len(_calls(esbuild_log)) == 2
 
     meta = json.loads(
         (Path(outcome.export_dir) / "export_meta.json").read_text(
@@ -161,9 +151,7 @@ async def test_runtime_export_ships_the_cached_compile_artifact(
         / "main.js"
     )
     assert exported.read_bytes() == artifact.js
-    assert (
-        workspace_root / "build" / artifact.compile_hash / "main.js"
-    ).read_bytes() == artifact.js
+    assert not (workspace_root / "build").exists()
 
     assert meta["compile"]["hash"] == artifact.compile_hash
 
@@ -190,7 +178,7 @@ async def test_runtime_and_dev_share_one_compile_hash(
 
     assert runtime.ok is True and dev.ok is True
     assert runtime.compile_hash == dev.compile_hash
-    assert len(_calls(esbuild_log)) == 1
+    assert len(_calls(esbuild_log)) == 2
 
     runtime_meta = json.loads(
         (Path(runtime.export_dir) / "export_meta.json").read_text(

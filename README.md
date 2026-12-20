@@ -46,7 +46,8 @@ https://github.com/user-attachments/assets/894f823c-8a2e-43f8-8e96-95831ae956b0
 - **体验开发版功能**：下载 [dev 源码](https://github.com/rice-awa/MCBE-AI-Agent/archive/refs/heads/dev.zip)，解压后[构建对应的 Addon](docs/build-addon.md)。不要混用旧版安装包。
 
 打开 `.mcaddon` 导入游戏。在世界设置中启用**行为包、资源包和测试版 API（Beta APIs）**。
-在游戏设置中启用 WebSocket，关闭“需要加密的 WebSocket”。默认连接是明文的，请只在可信网络中使用。
+默认使用明文 WS，请只在可信网络中使用。按下文快速开始时，在游戏中启用 WebSocket，
+关闭“需要加密的 WebSocket”。需要 TLS 时，见[启用 WSS](docs/configuration.md#启用游戏连接-wss)。
 
 ### 2. 安装并初始化
 
@@ -129,6 +130,9 @@ python cli.py serve
 | OpenAI Responses | `openai-responses` | `OPENAI_API_KEY` |
 | Anthropic | `anthropic` | `ANTHROPIC_API_KEY` |
 | Google Gemini | `gemini` | `GOOGLE_API_KEY` |
+
+**调整思考强度**：在 `config.json` 的 `agent` 下设置 `"thinking": "high"`，所有实例共用。
+只想为某个模型关闭思考，就在对应实例下写 `"thinking": false`。运行 `python cli.py info` 查看各实例的设置和来源。[强度档位和思考显示](docs/configuration.md#调整思考强度)
 
 ## 进阶玩法
 

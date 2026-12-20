@@ -217,7 +217,7 @@ class DynamicCodeOutcome:
             result["frames"] = list(self.frames)
         if self.data is not None:
             result["data"] = self.data
-            for key in ("typecheck_status", "diagnostics", "type_profile", "truncated"):
+            for key in ("typecheck_status", "diagnostics", "type_profile", "truncated", "remote_receipt", "execution_id"):
                 if key in self.data:
                     result[key] = self.data[key]
         return result
@@ -231,7 +231,20 @@ class DynamicCodeGateway(Protocol):
 
     async def script_inbox(
         self, connection_id: UUID, world_id: str | None, player_name: str, request_id: str,
-        budget: int,
+        budget: int, *, conversation_id: str = "",
+    ) -> ScriptInbox | None: ...
+
+    async def reconcile_faults(self, connection_id: UUID, world_id: str | None, player_name: str,
+                               conversation_id: str) -> None: ...
+
+    def disconnect(self, connection_id: UUID) -> None: ...
+
+    def fault_diagnosis_due(self, connection_id: UUID, player_name: str, conversation_id: str) -> bool:
+        ...
+
+    async def start_fault_diagnosis(
+        self, connection_id: UUID, world_id: str | None, player_name: str,
+        conversation_id: str, request_id: str, budget: int,
     ) -> ScriptInbox | None: ...
 
     async def execute(
@@ -266,13 +279,25 @@ class DynamicCodeGateway(Protocol):
         player_name: str,
         *,
         deployment_id: str,
-        signal: str,
+        signal: str = "",
         code: str,
         request_id: str = "",
+        kind: str = "event",
+    ) -> DynamicCodeOutcome: ...
+
+    async def put_workspace_deployment(
+        self,
+        connection_id: UUID,
+        player_name: str,
+        *,
+        deployment_id: str,
+        code: str,
+        request_id: str = "",
+        execution_id: str = "",
     ) -> DynamicCodeOutcome: ...
 
     async def list_deployments(
-        self, connection_id: UUID, player_name: str
+        self, connection_id: UUID, player_name: str, *, conversation_id: str = ""
     ) -> DynamicCodeOutcome: ...
 
     async def disable_deployment(
@@ -294,7 +319,7 @@ class DynamicCodeGateway(Protocol):
     ) -> DynamicCodeOutcome: ...
 
     async def list_subscriptions(
-        self, connection_id: UUID, player_name: str
+        self, connection_id: UUID, player_name: str, *, conversation_id: str = ""
     ) -> DynamicCodeOutcome: ...
 
 
@@ -306,11 +331,37 @@ class DynamicCodeBinding:
 
     async def script_inbox(
         self, connection_id: UUID, world_id: str | None, player_name: str, request_id: str,
-        budget: int,
+        budget: int, *, conversation_id: str = "",
     ) -> ScriptInbox | None:
         if self._gateway is None:
             return None
-        return await self._gateway.script_inbox(connection_id, world_id, player_name, request_id, budget)
+        return await self._gateway.script_inbox(
+            connection_id, world_id, player_name, request_id, budget,
+            conversation_id=conversation_id,
+        )
+
+    async def reconcile_faults(self, connection_id: UUID, world_id: str | None, player_name: str,
+                               conversation_id: str) -> None:
+        if self._gateway is not None:
+            await self._gateway.reconcile_faults(connection_id, world_id, player_name, conversation_id)
+
+    def disconnect(self, connection_id: UUID) -> None:
+        if self._gateway is not None:
+            self._gateway.disconnect(connection_id)
+
+    def fault_diagnosis_due(self, connection_id: UUID, player_name: str, conversation_id: str) -> bool:
+        return (self._gateway is not None
+                and self._gateway.fault_diagnosis_due(connection_id, player_name, conversation_id))
+
+    async def start_fault_diagnosis(
+        self, connection_id: UUID, world_id: str | None, player_name: str,
+        conversation_id: str, request_id: str, budget: int,
+    ) -> ScriptInbox | None:
+        if self._gateway is None:
+            return None
+        return await self._gateway.start_fault_diagnosis(
+            connection_id, world_id, player_name, conversation_id, request_id, budget
+        )
 
     def bind(self, gateway: DynamicCodeGateway) -> None:
         self._gateway = gateway
@@ -378,9 +429,10 @@ class DynamicCodeBinding:
         player_name: str,
         *,
         deployment_id: str,
-        signal: str,
+        signal: str = "",
         code: str,
         request_id: str = "",
+        kind: str = "event",
     ) -> DynamicCodeOutcome:
         gateway = self._gateway
         if gateway is None:
@@ -392,15 +444,34 @@ class DynamicCodeBinding:
             signal=signal,
             code=code,
             request_id=request_id,
+            kind=kind,
         )
 
-    async def list_deployments(
-        self, connection_id: UUID, player_name: str
+    async def put_workspace_deployment(
+        self,
+        connection_id: UUID,
+        player_name: str,
+        *,
+        deployment_id: str,
+        code: str,
+        request_id: str = "",
+        execution_id: str = "",
     ) -> DynamicCodeOutcome:
         gateway = self._gateway
         if gateway is None:
             return self._unavailable()
-        return await gateway.list_deployments(connection_id, player_name)
+        return await gateway.put_workspace_deployment(
+            connection_id, player_name, deployment_id=deployment_id, code=code,
+            request_id=request_id, execution_id=execution_id,
+        )
+
+    async def list_deployments(
+        self, connection_id: UUID, player_name: str, *, conversation_id: str = ""
+    ) -> DynamicCodeOutcome:
+        gateway = self._gateway
+        if gateway is None:
+            return self._unavailable()
+        return await gateway.list_deployments(connection_id, player_name, conversation_id=conversation_id)
 
     async def disable_deployment(
         self, connection_id: UUID, player_name: str, *, deployment_id: str,
@@ -437,12 +508,12 @@ class DynamicCodeBinding:
         return await gateway.unsubscribe(connection_id, player_name, key=key)
 
     async def list_subscriptions(
-        self, connection_id: UUID, player_name: str
+        self, connection_id: UUID, player_name: str, *, conversation_id: str = ""
     ) -> DynamicCodeOutcome:
         gateway = self._gateway
         if gateway is None:
             return self._unavailable()
-        return await gateway.list_subscriptions(connection_id, player_name)
+        return await gateway.list_subscriptions(connection_id, player_name, conversation_id=conversation_id)
 
 
 class WorldBinding:

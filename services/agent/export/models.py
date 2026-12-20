@@ -72,13 +72,15 @@ class CompileArtifact:
     """一次成功的编译产物。
 
     ``js`` 只在导出过程内使用，不进入工具结果；``compile_hash`` 是产物字节的
-    sha256 前 16 位，产物文件落在 ``<workspace>/build/<compile_hash>/main.js``。
+    SHA-256 十六进制摘要前 16 位。
     """
 
     js: bytes
     compile_hash: str
     byte_count: int
-    cached: bool = False
+    modules: tuple[str, ...] = ()
+    inputs: tuple[str, ...] = ()
+    edges: tuple[tuple[str, str, str], ...] = ()
 
 
 class ExportCompileMeta(BaseModel):
@@ -132,6 +134,7 @@ class ExportOutcome:
     compile_hash: str | None = None
     warnings: tuple[str, ...] = ()
     diagnostics: tuple[CompileDiagnostic, ...] = ()
+    mcaddon_path: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -150,6 +153,8 @@ class ExportOutcome:
             "compile_hash": self.compile_hash,
             "warnings": list(self.warnings),
         }
+        if self.mcaddon_path:
+            result["mcaddon_path"] = self.mcaddon_path
         if self.diagnostics:
             result["diagnostics"] = [
                 item.as_dict() for item in self.diagnostics

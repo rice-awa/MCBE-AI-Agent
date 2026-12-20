@@ -20,8 +20,50 @@ export type Progress = {
 
 export const MAX_TIMERS_PER_OWNER = 16;
 export const MAX_TIMERS_GLOBAL = 64;
+const MAX_RELEASE_ATTEMPTS = 8;
 const active = new Set<Schedule>();
 type Schedule = { progress: Progress; clear: () => void };
+
+/**
+ * Clear an engine timer handle, retrying on a writable schedule when the
+ * engine rejects the call (for example inside restricted execution).
+ */
+function clearEngineHandle(
+  system: SystemLike,
+  clear: () => void,
+  onFailure: (error: unknown, attempts: number) => void,
+): void {
+  const schedule = (callback: () => void): boolean => {
+    const run = (system as { run?: (callback: () => void) => number }).run;
+    try {
+      if (typeof run === "function") {
+        run.call(system, callback);
+        return true;
+      }
+      if (typeof system.runTimeout === "function") {
+        system.runTimeout(callback, 1);
+        return true;
+      }
+    } catch {
+      // Fall through to the explicit failure below.
+    }
+    return false;
+  };
+  let attempts = 0;
+  const attempt = (): void => {
+    try {
+      clear();
+    } catch (error) {
+      attempts += 1;
+      if (attempts >= MAX_RELEASE_ATTEMPTS) {
+        onFailure(error, attempts);
+        return;
+      }
+      if (!schedule(attempt)) onFailure(error, attempts);
+    }
+  };
+  attempt();
+}
 
 export function clearAll(): void {
   for (const task of active) task.clear();
@@ -31,6 +73,7 @@ type Observer = {
   checkCapacity(): void;
   success(progress: Progress): void;
   failure(progress: Progress, error: unknown): void;
+  releaseFailure?(progress: Progress, error: unknown, attempts: number): void;
 };
 
 export function activeSchedules(): number {
@@ -99,11 +142,14 @@ export class Scheduler {
       if (!active.delete(task)) return;
       this.tasks.delete(key);
       progress.status = status;
-      try {
-        if (kind === "batch") system.clearJob?.(handle);
-        else if (!fired) system.clearRun(handle);
-      } catch {
-        // The engine may already have released a one-shot handle.
+      if (kind === "batch") {
+        clearEngineHandle(system, () => system.clearJob?.(handle), (error, attempts) => {
+          this.observer?.releaseFailure?.(progress, error, attempts);
+        });
+      } else if (!fired) {
+        clearEngineHandle(system, () => system.clearRun(handle), (error, attempts) => {
+          this.observer?.releaseFailure?.(progress, error, attempts);
+        });
       }
     };
     const task: Schedule = { progress, clear: () => finish("stopped") };

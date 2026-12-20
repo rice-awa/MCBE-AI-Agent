@@ -122,11 +122,6 @@
   }
 }
 
-.strip-hint {
-  margin-left: auto;
-  white-space: nowrap;
-}
-
 /* ── 画布 ───────────────────────────────────────────────────────────── */
 
 .strip {
@@ -174,6 +169,7 @@
   background: var(--surface-2);
   overflow: hidden;
   user-select: none;
+  touch-action: pan-y;
   /* 投影切换：画布整体交叉淡入（条的几何不动画，否则读时间轴会读错）。 */
   opacity: 1;
   transition: opacity var(--dur-fast) var(--ease-out);
@@ -184,11 +180,15 @@
   transition: none;
 }
 
-/* hover 指示线与 tooltip 由 JS 的 mousemove 驱动，只有精细指针会触发；
+/* hover 指示线与 tooltip 由 JS 的 pointermove 驱动，只有精细指针会触发；
    这里只对指针样式做门控。 */
 @media (hover: hover) and (pointer: fine) {
   .strip-canvas {
     cursor: crosshair;
+  }
+
+  .strip-mark {
+    cursor: pointer;
   }
 }
 
@@ -305,6 +305,13 @@
 
 .strip-mark--open.strip-mark--sub {
   opacity: 0.7;
+}
+
+/* 使用轮廓，保留工具/失败本色，不改变条宽或覆盖同一时间段的子调用。 */
+.strip-mark.is-selected {
+  opacity: 1;
+  outline: 2px solid var(--brand);
+  outline-offset: 1px;
 }
 
 /* ── 轮次分隔 / 空闲等待带 / 选区 / hover 线 ────────────────────────── */
@@ -433,10 +440,6 @@
 /* ── 窄屏 ───────────────────────────────────────────────────────────── */
 
 @media (max-width: 860px) {
-  .strip-hint {
-    display: none;
-  }
-
   .strip-legend {
     gap: 7px;
   }

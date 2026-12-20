@@ -1,6 +1,6 @@
 ---
 name: dynamic-js
-description: 管理员动态脚本：一次执行用 execute_js；回复后由玩家触发的绑定用 put_js_deployment；subscribe_js 仅本轮有效。
+description: 管理员动态脚本的执行、临时订阅、跨轮调度与世界部署，按本轮工具权限操作或查询。
 when_to_use: 管理员需要一段短小、当前世界即时执行的 JavaScript，或需要动态事件/周期行为，且相应动态 JS 工具本轮可用；普通世界查询优先用只读世界工具，多文件或需维护的 TypeScript 工程用工作区工具（若本轮提供）。
 ---
 
@@ -12,7 +12,7 @@ when_to_use: 管理员需要一段短小、当前世界即时执行的 JavaScrip
 ## 前置条件（缺一不可）
 
 1. 当前玩家是管理员（`dev_mode` 或 `auth.admins`）。
-2. `agent.dynamic_js.enabled=true`，工具列表里能看到 `execute_js` / `subscribe_js`。
+2. 工具列表里有本次操作对应的入口。只有查询工具时只查状态，不执行或修改脚本。
 3. 世界已加载且附加包支持 `script_eval`；否则工具返回 `UNAVAILABLE`，不要假装执行成功。
 
 任一条件不满足就停下来说明原因，不要改用命令或其它工具绕过审批边界。
@@ -74,8 +74,14 @@ when_to_use: 管理员需要一段短小、当前世界即时执行的 JavaScrip
 
 需要回复后继续运行、跨轮保留的玩法，用 `put_js_deployment` 持久化事件部署；持续轮询用
 `execute_js` 传固定 `deployment_id`（如 `pong-main`）。同玩家同 ID 成功注册后整体替换
-旧版，不会叠加第二个循环；不要与持久事件部署重名。同一玩法的修复、重开和重启都沿用原
-ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。
+旧版；只有注册回执才是替换证据。入口完成却没有受管资源不能算已登记；不要与持久事件部署重名。同一玩法的修复、重开和重启都沿用原
+ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。这类跨轮 schedule 只在
+Host 与当前世界会话期间有效，不随世界重载恢复，也不能对玩家说成“重开世界也能运行”。
+
+完整多文件 TypeScript 工程要离线持久化时，用 `run_workspace(lifecycle="persistent", deployment_id="…")`
+（见 `script-workspace` Skill）；它保存到世界，加载就绪后无需 Host 即可恢复，列表里 `kind="workspace"`。
+事件部署与工作区工程在世界存储中共享 ID 空间，同名会拒绝。`list_js_deployments` 区分
+`kind="event"` 与 `kind="workspace"`，记录版本、运行实例、监听数、活动任务和最近成功刻。
 
 周期用 `ctx.every(key, ticks, step)`；一次延迟用 `ctx.after(ticks, step)`；施工用
 `ctx.batch("court", blocks, (block, index) => place(block))`。单项工作要短，每刻可能处理多项。
@@ -83,18 +89,22 @@ ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。
 `scheduled` 只代表排程，检查 `last_success_tick`、`completed`、`total`、`error` 和实际效果。注册成功、事件命中、过滤通过、首拍成功是不同阶段；只有可区分的游戏状态变化才证明玩法生效。
 订阅事件中只在目标玩家与物品都匹配后启动循环；同一部署内用固定循环 key，开局前 `ctx.stop(key)` 再 `ctx.every(key, ...)` 可重开且不叠加。局末只停循环，保留事件订阅以便下一局。外部停止玩家调度用
 `disable_js_deployment(deployment_id="pong-main", target="schedule")`。
-停用或删除时省略 `target` 表示世界持久事件部署；找不到调度时不要切换目标重试。
+停用或删除时省略 `target` 表示世界持久部署（事件或工作区工程）；找不到调度时不要切换目标重试。
 
 ### 测试与诊断
 
 玩家说“没用”时，先看上次用了什么工具。`subscribe_js` 的 `active=true` 只在当时有效，
 下轮列表为空符合预期，不能推断玩家退过世界。需要长期绑定时改用持久事件部署。
+`list_js_subscriptions` 的 `data.size` 和 `data.schedule_size` 分别是本人订阅和调度总数；
+`data.truncated=true` 时即使返回空行也不能认定目标不存在。`filtered` 是未派给本人回调的次数。
+重复解绑收到 `remote_receipt=true` 和 `NOT_FOUND`，表示附加包未找到本人的订阅，不是本地拒绝。
 
 已有持久绑定就用 `list_js_deployments` 查原 ID。比较同一版本、同一次加载内玩家操作前后的记录：
 
 - `hits` 没增加：没观察到该事件，先核对触发动作和事件语义。缺少计数表示未知，不能当成零。
 - `failures` 增加：看 `last_error`，修正原部署。其他事件能触发，不能证明这个事件也会触发。
 - `successes` 增加：回调可能因玩家或物品不匹配而提前返回。再核对目标玩家和可区分的世界变化。
+- `kind="workspace"` 的行来自工作区持久工程；看 `runtime_status`、`runtime.instance_id`、`listeners`、`active_tasks` 和 `last_success_tick`，与事件部署的 `hits`/`failures` 分开解读。恢复出的新实例沿用原版本与执行关联，旧版本实例的故障不应用于当前版本。
 
 诊断用途 `purpose="diagnostic"` 禁止持久化，不要改标为正式功能重试。诊断优先只读；确需定时验证时用受管调度，不传 `deployment_id`，
 设置有限次数和自停条件。需要玩家操作时，只保留正式绑定，给出一个动作和预期效果。
@@ -115,7 +125,9 @@ ctx.every("pong-step", 1, () => {
 });
 ```
 
-首次验证先用 `list_js_deployments` 记下 ID/version 和计数，做一次目标动作后再查；`hits` 未变说明尚未观察到事件，`failures` 增加先读 `last_error`，成功计数仍须核实目标效果。Host 收到 `script.runtime_error` 后，下一次相关模型请求会带当前实例的错误反馈；先用 `eval_registry` 按原 `execution_id`/实例补查，再修复同一个部署 ID。过期实例的错误不应用于修复当前版本。
+首次验证世界部署时，用 `list_js_deployments` 记下 ID/version 和计数，做一次目标动作后再查；`hits` 未变说明尚未观察到事件，`failures` 增加先读 `last_error`，成功计数仍须核实目标效果。Host 收到 `script.runtime_error` 后，下一次相关模型请求会带当前实例的错误反馈。临时订阅和跨轮调度查 `list_js_subscriptions`，按原 key 或调度 ID 比对；过期实例的错误不应用于修复当前版本。
+查询工具不可用或列表截断且未找到目标时，说明无法核实，不能据此认定已停止或盲目重放。
+故障也可能在最后一次请求之后才到达：此时宿主会为发布者补一次**只读诊断**（不带工具、不写历史、每个发布请求最多一次，且仅限原对话与原发布者）。诊断里只说明位置、已停止的任务与建议，真实修复仍要等玩家授权后再动工具；不要声称已经改好了脚本，也不要要求玩家复述故障。
 
 ## 多玩家
 
@@ -128,7 +140,17 @@ ctx.every("pong-step", 1, () => {
 
 ## 订阅 hard rules
 
-- `signal` 只接受 `world.afterEvents.*` 与 `system.afterEvents.*`；`beforeEvents` 不支持。
+- `signal` 接受 `world.beforeEvents.*`、`world.afterEvents.*` 与 `system.afterEvents.*`；
+  `system.beforeEvents.*` 不支持（返回 `BEFORE_EVENTS_UNSUPPORTED`），不存在的事件名返回
+  `UNKNOWN_SIGNAL`。`beforeEvents` 能真正拦截事件；`afterEvents` 只能观察已发生的结果。
+- `beforeEvents` 回调在**受限执行阶段**运行：
+  - 取消必须在回调返回前（首次 `await` 之前）同步设置 `__ev.cancel = true`；异步让出后再设置无效。
+  - 直接调用改世界 API（如 `setBlock`、`spawnEntity`、`setDynamicProperty`、`sendMessage`）会抛错。
+    先复制出需要的数据，再放进 `system.run(() => { ... })`，在下一可写阶段执行；不要指望
+    `beforeEvents` 里的同步写入成功。
+  - 退回订阅（`unsubscribe` / 停用部署 / 替换部署）若发生在受限阶段，引擎解绑会延后到可写阶段；
+    不要依赖立即解绑后引擎不再派发。
+- `afterEvents` 回调在可写阶段运行，可以直接改世界；它无法取消已经发生的事件。
 - `key` 幂等：同 key 再次订阅会替换旧订阅；上限 32 个，超出淘汰最老。
 - 回调里事件对象是 `__ev`；注入与 `execute_js` 相同，但没有 `player` / `dimension` 快捷变量。
 - 回调/受管任务异常会记录为脚本运行时错误并关联当前执行与实例；由工具反馈给 Agent，修复原部署后再验证。不要用 `catch` 吞错或在 `catch` 中启动裸 `system.runInterval` 回退。
@@ -304,7 +326,59 @@ return { started: true };
 不要在回调里无条件 `system.runInterval`：桥接事件重复触发时会叠加出多套无法按 key
 回收的循环。物品事件用 `__ev.source` 与 `__ev.itemStack` 过滤（见示例 7）。
 
-### 10. 回执未知后的只读核对
+### 11. beforeEvents：拦截玩家破坏指定方块
+
+“玩家破坏钻石块时取消，并给目标玩家发一条提示”：用 `put_js_deployment` 持久化，
+signal：`world.beforeEvents.playerBreakBlock`。取消必须同步设置；世界写入和消息发送
+放进 `system.run`，在可写阶段执行。`OWNER_NAME` 替换为实际玩家名。
+
+```js
+const player = __ev.player;
+const block = __ev.block;
+if (!player || player.name !== "OWNER_NAME") {
+  return;
+}
+if (!block || block.typeId !== "minecraft:diamond_block") {
+  return;
+}
+__ev.cancel = true;
+const name = player.name;
+const pos = { x: block.x, y: block.y, z: block.z };
+system.run(() => {
+  world.setDynamicProperty("last_blocked", JSON.stringify({ name, pos }));
+});
+```
+
+`beforeEvents.itemUse` 同样可取消，但必须先核对 `__ev.player` 与 `__ev.itemStack`；
+不要把它当成 `afterEvents.itemUse` 的同步替代，也不要在回调里等待 Host 决策。
+
+### 10. beforeEvents：拦截玩家破坏指定方块
+
+“玩家破坏钻石块时取消，并记录现场”：用 `put_js_deployment` 持久化，
+signal：`world.beforeEvents.playerBreakBlock`。取消必须同步设置；改世界放进
+`system.run`，在可写阶段执行。`OWNER_NAME` 替换为实际玩家名。
+
+```js
+const breaker = __ev.player;
+const block = __ev.block;
+if (!breaker || breaker.name !== "OWNER_NAME") {
+  return;
+}
+if (!block || block.typeId !== "minecraft:diamond_block") {
+  return;
+}
+__ev.cancel = true;
+const name = breaker.name;
+const pos = { x: block.x, y: block.y, z: block.z };
+system.run(() => {
+  world.setDynamicProperty("last_blocked", JSON.stringify({ name, pos }));
+});
+```
+
+`beforeEvents.itemUse` 同样可取消，但必须先核对 `__ev.player` 与 `__ev.itemStack`；
+不要把它当成 `afterEvents.itemUse` 的同步替代，也不要在回调里等待 Host 决策。
+
+### 11. 回执未知后的只读核对
 
 回执超时或查询失败时，先用原 `deployment_id` / key 核对，不要再部署一次。下面只读，
 仅在已知目标方块操作前的状态和预期变化时，用它核对现场效果。

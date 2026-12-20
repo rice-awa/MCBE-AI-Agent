@@ -1,6 +1,8 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { stepSearchText } from "../../format";
 import type { SessionSummary, TrajectoryStep, TrajectoryTurn } from "../../types";
+import { toolSummary } from "../../summary";
+import { expandPath, groupSteps, visibleRows, type Row } from "./groups";
 import { LedgerRow } from "./LedgerRow";
 import { TurnHeader } from "./TurnHeader";
 import "../../styles/ledger.css";
@@ -9,6 +11,8 @@ export interface LedgerProps {
   turns: TrajectoryTurn[];
   session: SessionSummary;
   selectedStepId: string | null;
+  /** 每次定位都是一个新对象，即使重复点击同一条。 */
+  revealStep?: { id: string } | null;
   onSelectStep: (stepId: string) => void;
   /** 受控折叠，key 是 turn.request_id */
   collapsedTurnIds: ReadonlySet<string>;
@@ -33,12 +37,15 @@ function sessionKeyOf(session: SessionSummary): string {
   return `${session.player}\u0000${session.conversation}`;
 }
 
+/** needle 已去首尾空白并转为小写。原始内容和行内生成的摘要都可检索。 */
+export function matchesSearch(step: TrajectoryStep, needle: string): boolean {
+  return !needle || stepSearchText(step).includes(needle) ||
+    (step.kind === "tool" && toolSummary(step).toLowerCase().includes(needle));
+}
+
 interface TurnView {
   turn: TrajectoryTurn;
-  /** 顶层行：sub 子行已经摘出去，挂在父行下面。 */
-  rows: TrajectoryStep[];
-  /** 父行 `step.id` → 挂在它下面的 sub 行（保持时间顺序）。过滤时为空。 */
-  childrenByParent: Map<string, TrajectoryStep[]>;
+  rows: Row[];
   turnNo: number;
 }
 
@@ -46,8 +53,7 @@ interface TurnView {
  * 账本：轮次头 + 行。
  *
  * - **不建滚动容器**：滚动容器与跟随尾部由 App 拥有，轮次头 `position: sticky` 相对它。
- * - `sub` 行按 `parent_span_id` 嵌套到 `tool` / `model` 父行下（默认折叠）；解析不到父行的
- *   sub（如 MCP 握手汇总行）照常平铺。
+ * - 以模型请求分组思考与工具，工具下可再挂子调用。无确定关系的步骤保持平铺。
  * - 过滤（`visibleStepIds` 非 null 或 `query` 非空）时隐藏不匹配的行与空轮次，并**忽略折叠**；
  *   此时命中的行（含 sub）平铺显示，不因为嵌套被藏起来。
  * - 新行进入动效由内部记账：首次挂载 / 换会话不动画，之后新出现的 step id 才动画。
@@ -56,6 +62,7 @@ export function Ledger({
   turns,
   session,
   selectedStepId,
+  revealStep = null,
   onSelectStep,
   collapsedTurnIds,
   onToggleTurn,
@@ -66,7 +73,8 @@ export function Ledger({
   className,
 }: LedgerProps) {
   const [expandedThinkIds, setExpandedThinkIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [expandedChildIds, setExpandedChildIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => new Set());
+  const [lastReveal, setLastReveal] = useState(revealStep);
   const [freshIds, setFreshIds] = useState<ReadonlySet<string>>(() => new Set());
   /** 已见过的 step id；null = 还没建立基线（首次挂载）。 */
   const seenRef = useRef<Set<string> | null>(null);
@@ -131,58 +139,39 @@ export function Ledger({
   }, []);
 
   // ── 过滤 / 分组 / 嵌套 ──────────────────────────────────────────────────
-  const turnViews = useMemo<TurnView[]>(() => {
+  const grouped = useMemo<TurnView[]>(() => {
     const out: TurnView[] = [];
     turns.forEach((turn, index) => {
-      const childrenByParent = new Map<string, TrajectoryStep[]>();
-      let rows: TrajectoryStep[];
-      if (filtering) {
-        // 过滤时平铺：命中的 sub 与父行各自成行，命中行不因为嵌套被藏起来。
-        rows = turn.steps.filter(
-          (step) =>
-            (visibleStepIds === null || visibleStepIds.has(step.id)) &&
-            (needle === "" || stepSearchText(step).includes(needle)),
-        );
-      } else {
-        // 非过滤：sub 行按 parent_span_id 挂到本轮 tool / model 行下，从顶层行里摘掉。
-        const stepIdBySpan = new Map<string, string>();
-        for (const step of turn.steps) {
-          if ((step.kind === "tool" || step.kind === "model") && step.span_id) {
-            stepIdBySpan.set(step.span_id, step.id);
-          }
-        }
-        const childIds = new Set<string>();
-        for (const step of turn.steps) {
-          if (step.kind !== "sub" || !step.parent_span_id) continue;
-          const parentStepId = stepIdBySpan.get(step.parent_span_id);
-          if (parentStepId === undefined) continue;
-          const siblings = childrenByParent.get(parentStepId);
-          if (siblings) siblings.push(step);
-          else childrenByParent.set(parentStepId, [step]);
-          childIds.add(step.id);
-        }
-        rows = childIds.size === 0 ? turn.steps : turn.steps.filter((step) => !childIds.has(step.id));
-      }
-      if (filtering && rows.length === 0) return;
-      out.push({ turn, rows, childrenByParent, turnNo: turn.steps[0]?.turn ?? index + 1 });
+      const steps = filtering ? turn.steps.filter(step =>
+        (visibleStepIds === null || visibleStepIds.has(step.id)) && matchesSearch(step, needle),
+      ) : turn.steps;
+      if (filtering && !steps.length) return;
+      const rows = filtering
+        ? steps.map(step => ({ step, depth: 0, children: [] }))
+        : groupSteps(steps);
+      out.push({ turn, rows, turnNo: turn.steps[0]?.turn ?? index + 1 });
     });
     return out;
   }, [turns, filtering, visibleStepIds, needle]);
 
-  /** 实际渲染出来的行（折叠的轮次、折叠的子行都不计入，↑↓ 不该跳进看不见的行）。 */
-  const visibleIds = useMemo(() => {
-    const out: string[] = [];
-    for (const view of turnViews) {
-      if (!filtering && collapsedTurnIds.has(view.turn.request_id)) continue;
-      for (const step of view.rows) {
-        out.push(step.id);
-        if (!expandedChildIds.has(step.id)) continue;
-        const children = view.childrenByParent.get(step.id);
-        if (children) for (const child of children) out.push(child.id);
-      }
+  // 在提交 DOM 前展开祖先，使 App 测量定位时目标已经可见。用户之后仍能手动折叠。
+  if (revealStep !== lastReveal) {
+    setLastReveal(revealStep);
+    if (revealStep && collapsedGroups.size) {
+      const next = new Set(collapsedGroups);
+      // 搜索时行是平铺的，仍需展开原始层级，否则清除搜索后选中行又会消失。
+      const target = grouped.find(view => view.turn.steps.some(step => step.id === revealStep.id));
+      if (target) expandPath(filtering ? groupSteps(target.turn.steps) : target.rows, revealStep.id, next);
+      if (next.size !== collapsedGroups.size) setCollapsedGroups(next);
     }
-    return out;
-  }, [turnViews, filtering, collapsedTurnIds, expandedChildIds]);
+  }
+
+  const turnViews = useMemo(() => grouped.map(view => {
+    const folded = !filtering && collapsedTurnIds.has(view.turn.request_id);
+    return { ...view, folded, rows: folded ? [] : visibleRows(view.rows, collapsedGroups) };
+  }), [grouped, filtering, collapsedTurnIds, collapsedGroups]);
+  const visibleIds = useMemo(() => turnViews.flatMap(view =>
+    view.rows.map(row => row.step.id)), [turnViews]);
 
   const visibleKey = visibleIds.join("\u0000");
   const callbackRef = useRef(onVisibleStepsChange);
@@ -208,7 +197,7 @@ export function Ledger({
   }, []);
 
   const toggleChildren = useCallback((stepId: string) => {
-    setExpandedChildIds((prev) => {
+    setCollapsedGroups((prev) => {
       const next = new Set(prev);
       if (next.has(stepId)) next.delete(stepId);
       else next.add(stepId);
@@ -245,7 +234,7 @@ export function Ledger({
       ) : null}
 
       {turnViews.map((view) => {
-        const folded = !filtering && collapsedTurnIds.has(view.turn.request_id);
+        const { folded } = view;
         return (
           <section
             key={view.turn.request_id}
@@ -255,47 +244,27 @@ export function Ledger({
             <TurnHeader
               turn={view.turn}
               turnNo={view.turnNo}
-              stepCount={view.rows.length}
               collapsed={folded}
               onToggle={() => onToggleTurn(view.turn.request_id)}
             />
-            {/* 折叠用手风琴：内容始终挂载，靠 grid-template-rows 0fr → 1fr 过渡。
-                收起时加 inert，0 高度的行既不可点也不进 tab 顺序。 */}
-            <div className="audit-turn__wrap">
-              <div className="audit-turn__body" inert={folded}>
-                {view.rows.map((step) => {
-                  const children = view.childrenByParent.get(step.id);
-                  const childrenOpen = children !== undefined && expandedChildIds.has(step.id);
-                  return (
-                    <Fragment key={step.id}>
-                      <LedgerRow
-                        step={step}
-                        selected={step.id === selectedStepId}
-                        fresh={freshIds.has(step.id)}
-                        thinkOpen={expandedThinkIds.has(step.id)}
-                        onActivate={activate}
-                        childCount={children?.length}
-                        childrenOpen={childrenOpen}
-                        onToggleChildren={children ? () => toggleChildren(step.id) : undefined}
-                      />
-                      {childrenOpen
-                        ? children.map((child) => (
-                            <LedgerRow
-                              key={child.id}
-                              step={child}
-                              selected={child.id === selectedStepId}
-                              fresh={freshIds.has(child.id)}
-                              thinkOpen={false}
-                              onActivate={activate}
-                              nested
-                            />
-                          ))
-                        : null}
-                    </Fragment>
-                  );
-                })}
+            {!folded && (
+              <div className="audit-turn__body">
+                {view.rows.map(({ step, children, depth }) => (
+                  <LedgerRow
+                    key={step.id}
+                    step={step}
+                    selected={step.id === selectedStepId}
+                    fresh={freshIds.has(step.id)}
+                    thinkOpen={expandedThinkIds.has(step.id)}
+                    onActivate={activate}
+                    childCount={children.length}
+                    childrenOpen={!collapsedGroups.has(step.id)}
+                    onToggleChildren={toggleChildren}
+                    depth={depth}
+                  />
+                ))}
               </div>
-            </div>
+            )}
           </section>
         );
       })}

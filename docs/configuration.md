@@ -5,6 +5,8 @@
 `python cli.py init` 只创建缺失的文件。普通设置写在 `config.json`，密码和密钥写进 `.env`。
 修改后运行 `python cli.py info` 检查实例、工具和压缩设置，然后重启服务。不要提交这两个本地文件。
 
+配置中的 `${VAR}` 优先读取项目 `.env`。只有变量未定义或留空时，才读取同名系统环境变量。
+
 ## 换一个模型
 
 只想换用已有实例？在 `.env` 填好密钥，把 `providers.default` 设为对应的实例名（例如 `gemini`）。
@@ -20,7 +22,7 @@
       "api_key": "${DEEPSEEK_API_KEY}",
       "base_url": "https://api.deepseek.com",
       "context_window": 128000,
-      "vendor": "deepseek"
+      "thinking": null
     }
   }
 }
@@ -30,32 +32,45 @@
 `⚠️ 以下 provider 实例缺少 API Key`，其余实例照常工作，服务仍会启动）；其他位置的
 `${VAR}`（`auth.jwt_secret`、`auth.default_password` 等）仍然直接导致启动失败并显示
 JSON 路径和变量名。
-`vendor` 是显式的模型语义开关，目前只支持 `deepseek`，且只能用于 OpenAI 兼容协议；
-它让 pydantic-ai 选择内置 `DeepSeekProvider`（自带思考字段与 `reasoning_content`
-回传规则），而不是手动传 ModelProfile。是否实际产生思考仍取决于模型 ID（例如
-`deepseek-v4-flash` / V4 系列）。`deepseek-chat` 不支持思考，项目不再接受；配置该模型
-会在启动校验阶段直接报错。
+
+使用其他 OpenAI 兼容端点时，修改 `base_url`、`model` 和密钥引用即可。标准 DeepSeek 模型 ID
+（如 `deepseek-v4-flash`）无需填写 `vendor`。旧配置的 `"vendor": "deepseek"` 仍可用，
+换到其他服务商时请删除。项目不接受 `deepseek-chat`，配置后会在启动时提示更换模型。
+用 `python cli.py test-provider main` 测试实例，这会发出一次真实请求。
 
 系统提示词不在 provider 配置中，而由 `agent.system_prompt_file` 指定（默认
 `prompts/system.md`），启动时读取一次。修改提示词后需要重启服务。
 
-使用其他 OpenAI 兼容端点时，修改 `base_url`、`model` 和密钥引用，并移除 DeepSeek 专用的 `vendor`。
-用 `python cli.py test-provider main` 测试实例，这会发出一次真实请求。
+## 调整思考强度
+
+四种协议都用 `thinking`。默认值 `true` 请求按模型默认强度思考，`false` 请求关闭。
+也可以指定 `"minimal"`、`"low"`、`"medium"`、`"high"`、`"xhigh"` 或 `"max"`。
+Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭取决于模型。
+
+例如，把 `agent.thinking` 设为 `"high"`，再把 `providers.main.thinking` 设为 `false`，
+就只有 `main` 请求关闭思考，其他未单独配置的实例都用 `"high"`。
+将实例的 `thinking` 改回 `null` 或删除该字段即可恢复继承。用 `python cli.py info` 查看各实例的设置和来源。
+
+想让模型返回可读摘要，设置 `agent.thinking_summary`；想在游戏里看到模型返回的思考内容，
+打开 `agent.show_thinking`。显示开关不改变模型请求。
 
 ## 配置字段
 
 | 配置路径 | 说明 | 示例配置值 |
 |--------|------|--------|
 | `server.host` / `server.port` | 监听地址 / 端口 | `0.0.0.0` / `8080` |
+| `server.tls.enabled` | 在同一个游戏连接端口启用 WSS；关闭时继续使用 WS | `false` |
+| `server.tls.cert_file` / `server.tls.key_file` | PEM 证书链 / 私钥路径；仅启用 TLS 时必填并读取 | `null` / `null` |
 | `auth.*` | JWT 密钥、过期时间、默认密码 | 见 `config.example.json` |
 | `providers.default` | 默认 provider 实例名 | `main` |
 | `providers.<name>.protocol` | 四协议之一 | 必填 |
 | `providers.<name>.model` / `.api_key` / `.base_url` / `.timeout` / `.context_window` | 实例参数；`timeout` 省略（`null`）时继承 `agent.request_timeout` | 见示例 |
-| `providers.<name>.vendor` | 指定服务商的模型行为 | `main` 为 `deepseek`，其他实例省略 |
+| `providers.<name>.thinking` | 同 `agent.thinking`，省略或设为 `null` 时继承全局值 | `null` |
+| `providers.<name>.vendor` | 兼容旧配置，仅限 OpenAI 兼容协议的 `deepseek` | 省略 |
 | `agent.system_prompt_file` | 系统提示词单文件路径，启动时读取一次 | `prompts/system.md` |
 | `agent.thinking` | 统一思考强度：`true` / `false` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | `true` |
 | `agent.show_thinking` | 仅在游戏内以灰色流式输出思考内容，不参与模型请求 | `false` |
-| `agent.thinking_summary` | 显式 `true` 时请求可读思考摘要；`null` 交给 provider 默认 | `null` |
+| `agent.thinking_summary` | `true` 请求可读摘要，`false` 请求关闭摘要，`null` 交给框架默认处理 | `null` |
 | `agent.compaction.enabled` | 摘要式上下文压缩开关；关闭时历史原样送入模型 | `true` |
 | `agent.compaction.trigger_tokens` | 绝对 token 触发阈值；与 `trigger_ratio` 互斥 | `null` |
 | `agent.compaction.trigger_ratio` | 触发阈值占模型窗口的比例；与 `trigger_tokens` 互斥，未配置时取 `0.75` | `0.75` |
@@ -69,7 +84,7 @@ JSON 路径和变量名。
 | `agent.context_output_reserve_tokens` | 为输出预留的 token；实际取 `min(该值, context_window // 4)` | `16384` |
 | `agent.request_limit` / `agent.tool_calls_limit` | 每轮模型请求 / 工具调用上限，分别计数 | `300` / `1000` |
 | `agent.run_timeout` / `request_timeout` / `idle_timeout` | 整轮 / 单次请求 / 空闲超时（秒）；整轮可显式 `null` 关闭 | `3600` / `300` / `300` |
-| `agent.reminder_max_tokens` | 每轮 `<system_remind>` 注入文本的 token 预算 | `1500` |
+| `agent.reminder_max_tokens` | 每轮 `<system-reminder>` 注入文本的 token 预算。已有配置中的显式值（如 `400`）优先于默认值 | `2048` |
 | `agent.agent_retries` | Agent 重试次数 | `5` |
 | `agent.max_pending_per_player` | 每玩家排队上限 | `4` |
 | `agent.wiki_base_url` / `agent.wiki_timeout_seconds` | Wiki 服务地址与请求超时 | `https://mcwiki.rice-awa.top` / `10` |
@@ -83,6 +98,9 @@ JSON 路径和变量名。
 | `agent.dynamic_js.max_code_bytes` / `timeout_ms` / `max_subscriptions` | 代码字节上限、Host 请求截止与订阅上限 | `16384` / `3000` / `32` |
 | `agent.dynamic_js.guards_file` / `audit_file` | 双端共享准入规则与审计路径；网关构造时无条件校验 | 见示例 |
 | `agent.dynamic_js.notify_risk` / `allow_commands` | 首次执行风险提示 / 是否授予 `ctx.cmd` | `true` / `true` |
+| `agent.dynamic_js.fault_feedback.enabled` | 脚本故障的主动诊断：末次请求后或轮次结束后补一次受限诊断；关闭后仅在同轮自然请求中注入 | `true` |
+| `agent.dynamic_js.fault_feedback.reserve_tokens` | 故障诊断独立预留的 token（按实际渲染含标签计算，不从提醒预算扣） | `512` |
+| `agent.dynamic_js.fault_feedback.cooldown_seconds` | 同一玩家故障唤醒的冷却期，期间到达的故障合并处理 | `30` |
 | `flow_control.*` | 出站长文本分片与刷新节奏 | 见示例 |
 | `websocket.*` | ping / 队列 / 大小限制 | 见示例 |
 | `minecraft.command_tree` | 层级命令树：稳定节点 ID + `aliases` / `type` / `children` | 见示例 |
@@ -97,7 +115,36 @@ JSON 路径和变量名。
 
 `dev_mode` 会跳过登录并将所有玩家视为管理员，仅限隔离的本地调试。
 工作区与导出设置见示例中的 `agent.workspace`，与动态 JS 分开启用。
+`run_workspace` 的默认行为仍是临时执行（省略生命周期且无 ID）或跨轮 schedule（带 `deployment_id`）；
+只有显式 `lifecycle="persistent"` 且提供合法 `deployment_id` 才保存为世界部署。持久化沿用
+`put_js_deployment` 的工具开关，禁用该工具时持久路径也会拒绝；`check_only=true` 不写世界、不分配版本。
+世界部署记录保存在同一动态属性中（事件与工作区联合记录，共用 24 KiB 预算）。
 旧配置请参阅[升级指南](dev/migration-from-pre-refactor.md)。
+
+## 启用游戏连接 WSS
+
+默认还是明文 WS，现有 `/wsserver <IP>:8080` 不用改。要让 Host 直接提供 WSS，将
+以下字段合并到现有的 `config.json`：
+
+```json
+{
+  "server": {
+    "tls": {
+      "enabled": true,
+      "cert_file": "/path/to/fullchain.pem",
+      "key_file": "/path/to/privkey.pem"
+    }
+  }
+}
+```
+
+相对路径以启动 Host 的工作目录为准。使用游戏设备信任、与连接主机名匹配的证书及未加口令的
+私钥；限制私钥文件的读取权限。重启 `python cli.py serve` 后，在目标游戏里验证
+`/wsserver wss://你的域名:8080` 能进入 `READY_V2`。证书或私钥无法加载时会报错退出。
+启用后该端口只接受 WSS，不提供明文回退；更换证书后需要重启。
+
+WSS 加密传输，不认证连接方，也不实现游戏的 `enableencryption` 机制。请只向可信客户端
+开放监听端口，公开网络优先使用 VPN 或来源访问控制。
 
 ## 密钥
 

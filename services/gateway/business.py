@@ -132,6 +132,62 @@ class HostBusiness:
     def bind_script_gateway(self, gateway: Any) -> None:
         self._script_gateway = gateway
 
+    def build_private_sink(
+        self, connection_id: UUID, player_name: str, conversation_id: str
+    ) -> EventSink:
+        """私聊交付（不含广播包装）：故障诊断只发给发布者本人。"""
+
+        if not player_name.strip() or player_name.strip().startswith("@"):
+            raise ValueError("private player target required")
+        state = (
+            self._manager.get_connection(connection_id)
+            if self._manager is not None
+            else None
+        )
+        # 诊断没有玩家发起的轮次，不向 DDUI 事件流补发新的 ``response_id``，
+        # 只走私聊 tellraw；玩家正在看的界面状态保持原样。
+        return TextDelivery(
+            player_name=player_name,
+            conversation_id=conversation_id,
+            tellraw=make_tellraw_sender(
+                state, self._flow, target=player_name, log_raw=False, require_submission=True
+            ),
+            agent_color=self._settings.minecraft.agent_color,
+            error_color=self._settings.minecraft.error_color,
+        )
+
+    def script_fault_provider(
+        self, connection_id: UUID, player_name: str
+    ) -> str | None:
+        """诊断沿用该玩家当前选择的 provider 实例；未选择时为默认实例。"""
+
+        runtime = self._sessions.get(connection_id)
+        player = runtime.players.get(player_name) if runtime is not None else None
+        return player.current_provider if player is not None else None
+
+    def script_fault_access(
+        self, connection_id: UUID, player_name: str, conversation_id: str
+    ) -> bool:
+        """主动诊断的归属复核：连接在册、玩家已认证、仍是管理员、原会话未切换。"""
+
+        runtime = self._sessions.get(connection_id)
+        if runtime is None:
+            return False
+        player = runtime.players.get(player_name)
+        if player is None:
+            return False
+        if not ensure_authenticated(
+            settings=self._settings,
+            jwt_handler=self._jwt,
+            runtime=player,
+            player_name=player_name,
+        ):
+            return False
+        if not is_admin(self._settings, player_name):
+            return False
+        active = self._agent_app.active_conversation(connection_id, player_name)
+        return bool(conversation_id) and active == conversation_id
+
     def register(self) -> None:
         """Register capabilities and the ``host.events`` stream."""
         self._registry.register("host.chat.submit", self._handle_chat_submit)

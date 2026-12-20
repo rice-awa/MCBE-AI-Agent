@@ -10,8 +10,8 @@
 2. 本轮 messages 展开成 part 序列：user ``text`` → ``user`` 行，``thinking`` →
    ``think`` 行（有 ``step.think_*`` 事件时用真实块时钟），``tool_call`` → ``tool`` 行，
    ``tool_call_response`` 并入对应 ``tool`` 行（按 ``tool_call.id``），assistant ``text``
-   拼成**一条** ``answer`` 行；system ``text``（request-scoped 系统提示，如
-   ``<system_remind>``）→ ``remind`` 行，一条消息一行，不并进 ``user`` 行。
+   每次模型响应拼成一条 ``answer`` 行；system ``text``（request-scoped 系统提示，如
+   ``<system-reminder>``）→ ``remind`` 行，一条消息一行，不并进 ``user`` 行。
 3. ``chat`` span → ``model`` 行；``execute_tool`` span → ``tool`` 行；
    ``opentelemetry.instrumentation.httpx`` 子 span → ``sub`` 行。``sub`` 的父行按三级
    顺序判定：最近的 ``execute_tool`` / ``chat`` 祖先；MCP 请求匹配唯一的工具窗口；
@@ -29,7 +29,7 @@
 
 步骤 id 方案（前端按 id 合并 SSE 增量，必须稳定可预测）::
 
-    ${request_id}:user:0 · ${request_id}:user:${enqueue_id} · ${request_id}:answer:0 · ${request_id}:think:${index}
+    ${request_id}:user:0 · ${request_id}:user:${enqueue_id} · ${request_id}:answer:${index} · ${request_id}:think:${index}
     ${request_id}:remind:${index}
     ${request_id}:tool:${call_id} · ${request_id}:sub:${span_id}
     ${request_id}:sub:setup:${host}
@@ -45,6 +45,8 @@ from __future__ import annotations
 import json
 from typing import Any
 from urllib.parse import urlsplit
+
+from tools.audit.usage import COST_KEY, REASONING_KEY
 
 #: 排序用的 kind 优先级（``t0`` 相同时的次级键）。
 KIND_PRIORITY: dict[str, int] = {
@@ -380,16 +382,16 @@ def _finish_reason(attributes: dict[str, Any]) -> str | None:
     return None
 
 
-def _usage(attributes: dict[str, Any]) -> dict[str, int] | None:
+def chat_usage(attributes: dict[str, Any]) -> dict[str, int | None] | None:
     input_tokens = _int(attributes.get("gen_ai.usage.input_tokens"))
     output_tokens = _int(attributes.get("gen_ai.usage.output_tokens"))
-    if input_tokens is None and output_tokens is None:
+    reasoning = _int(attributes.get(REASONING_KEY))
+    if input_tokens is None and output_tokens is None and reasoning is None:
         return None
     return {
         "in": input_tokens or 0,
         "out": output_tokens or 0,
-        "reasoning": _int(attributes.get("gen_ai.usage.details.reasoning_tokens"), 0)
-        or 0,
+        "reasoning": reasoning,
     }
 
 
@@ -727,7 +729,7 @@ def build_trajectory(
 
     steps: list[dict[str, Any]] = []
     tool_steps: dict[str, dict[str, Any]] = {}
-    answer_parts: list[str] = []
+    answer_parts: dict[int, list[str]] = {}
     user_parts: list[str] = []
     think_index = 0
     remind_index = 0
@@ -779,10 +781,10 @@ def build_trajectory(
                 text = _part_text(part)
                 if not text:
                     continue
-                if role == "assistant":
-                    answer_parts.append(text)
+                if round_index is not None:
+                    answer_parts.setdefault(round_index, []).append(text)
                 elif role == "system":
-                    # request-scoped 系统提示（``<system_remind>`` 走这条路）。``visible=False``
+                    # request-scoped 系统提示（``<system-reminder>`` 走这条路）。``visible=False``
                     # 表示是更早一次请求的残留，模型这次看不到，不画行。
                     if part.get("visible") is False:
                         continue
@@ -979,10 +981,25 @@ def build_trajectory(
         steps.append(_tool_step("", {}, span))
 
     # ── model 行：chat span ──────────────────────────────────────────────
+    # 运行中根 span 尚未写入 all_messages，刷新时从已完成的模型调用恢复正文和工具名。
+    live_outputs = not assistant_messages and request_status == "running"
     for position, span in enumerate(chat_spans):
         attributes = _attributes(span)
         t0, t1 = _span_time(span)
-        names = round_tool_names.get(position, []) if aligned else []
+        if live_outputs:
+            outputs = parse_messages(attributes.get("gen_ai.output.messages"))
+            for message in outputs or []:
+                if not isinstance(message, dict) or message.get("role") != "assistant":
+                    continue
+                parts = message.get("parts")
+                if not isinstance(parts, list):
+                    continue
+                for part in parts:
+                    if text := _part_text(part):
+                        answer_parts.setdefault(position, []).append(text)
+                    elif isinstance(part, dict) and part.get("type") == "tool_call":
+                        round_tool_names.setdefault(position, []).append(str(part.get("name") or ""))
+        names = round_tool_names.get(position, []) if aligned or live_outputs else []
         steps.append(
             _step(
                 request_id=request_id,
@@ -996,8 +1013,8 @@ def build_trajectory(
                 provider=attributes.get("gen_ai.provider.name")
                 or attributes.get("gen_ai.system"),
                 ttft=_float(attributes.get("gen_ai.client.operation.time_to_first_chunk")),
-                tokens=_usage(attributes),
-                cost=_float(attributes.get("operation.cost")),
+                tokens=chat_usage(attributes),
+                cost=_float(attributes.get(COST_KEY)),
                 finish=_finish_reason(attributes),
                 response_id=attributes.get("gen_ai.response.id"),
                 tool_names=[name for name in names if name],
@@ -1143,30 +1160,37 @@ def build_trajectory(
             )
         )
 
-    answer_text = "".join(answer_parts)
-    if not answer_text:
+    # 同一响应的多个 text part 合并；不同响应按正文出现顺序编号，与 SSE 一致。
+    answers = [
+        (
+            "".join(chunks),
+            chat_spans[i] if live_outputs else _round_span(i),
+            i in round_tool_names,
+        )
+        for i, chunks in answer_parts.items()
+    ]
+    if not answers:
         output_text = request.get("output_text")
-        answer_text = output_text if isinstance(output_text, str) else ""
-    if answer_text:
-        last_span = chat_spans[-1] if chat_spans else None
-        if last_span is not None:
-            _, span_end = _span_time(last_span)
-            t0 = span_end if span_end is not None else _span_time(last_span)[0]
-            t1 = t0
-            status = _span_status(last_span)
-            if status == "running":
-                t1 = None
+        if isinstance(output_text, str) and output_text:
+            answers.append((output_text, chat_spans[-1] if chat_spans else None, False))
+    for answer_index, (text, span, has_tool) in enumerate(answers):
+        if span is not None:
+            start, end = _span_time(span)
+            t0 = end if end is not None else start
+            t1 = end
+            status = _span_status(span)
         else:
             t0, t1, status = _fallback_time()
         steps.append(
             _step(
                 request_id=request_id,
                 kind="answer",
-                key="0",
+                key=str(answer_index),
                 t0=t0,
                 t1=t1,
                 status=status,
-                text=answer_text,
+                text=text,
+                parent_span_id=span.get("span_id") if span and has_tool else None,
             )
         )
 

@@ -1,7 +1,12 @@
 {
   "server": {
     "host": "0.0.0.0",
-    "port": 8080
+    "port": 8080,
+    "tls": {
+      "enabled": false,
+      "cert_file": null,
+      "key_file": null
+    }
   },
   "auth": {
     "jwt_secret": "${SECRET_KEY}",
@@ -18,7 +23,7 @@
       "api_key": "${DEEPSEEK_API_KEY}",
       "base_url": "https://api.deepseek.com",
       "context_window": 128000,
-      "vendor": "deepseek"
+      "thinking": null
     },
     "openai-responses": {
       "protocol": "openai-responses",
@@ -48,7 +53,7 @@
     "thinking_summary": null,
     "show_thinking": false,
     "context_output_reserve_tokens": 16384,
-    "reminder_max_tokens": 1500,
+    "reminder_max_tokens": 2048,
     "compaction": {
       "enabled": true,
       "notify_in_game": true,
@@ -93,7 +98,12 @@
       "guards_file": "MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/guards.rules.json",
       "audit_file": "data/dynamic_js_audit.jsonl",
       "notify_risk": true,
-      "allow_commands": true
+      "allow_commands": true,
+      "fault_feedback": {
+        "enabled": true,
+        "reserve_tokens": 512,
+        "cooldown_seconds": 30
+      }
     },
     "workspace": {
       "enabled": false,

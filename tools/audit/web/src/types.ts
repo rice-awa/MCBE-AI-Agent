@@ -24,7 +24,7 @@ export type ToolChannel = "server" | "addon" | "http" | "mcp";
 export interface TokenUsage {
   in: number;
   out: number;
-  reasoning: number;
+  reasoning: number | null;
 }
 
 interface ToolFeedback {
@@ -228,7 +228,7 @@ export type AuditEventType =
 
 /**
  * `step.text` 的 payload：思考 / 正文增量，后端按 ~150ms 合并。
- * `index` 与 step id 的 index 一致：text 恒为 0；thinking 是本轮内 think part 的 0 基序号。
+ * `index` 与 step id 的 index 一致：text 按含正文的模型响应从 0 编号；thinking 是本轮内 think part 的 0 基序号。
  */
 export interface StepTextDelta {
   request_id: string;
@@ -286,7 +286,7 @@ export type StripMode = "equal" | "duration" | "actual";
 
 /**
  * 步骤 id 方案（前端按 id 合并 SSE 增量，后端必须一致）：
- * `${request_id}:user:0` · `${request_id}:answer:0` · `${request_id}:think:${index}` ·
+ * `${request_id}:user:0` · `${request_id}:answer:${index}` · `${request_id}:think:${index}` ·
  * `${request_id}:tool:${call_id}` · `${request_id}:sub:${span_id}` ·
  * `${request_id}:sub:setup:${host}` ·
  * `${request_id}:model:${span_id}` · `${request_id}:error:0` · `${request_id}:compact:${index}` · `${request_id}:script:${seq}`

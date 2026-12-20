@@ -78,7 +78,7 @@ WebSocket 服务。
 ### 长程预算与轮内控制
 
 `services/agent/budgets.py` 的 `RunBudget` 是唯一在轮内同时能看到用量、剩余上下文和工具
-结果的 capability；`run_agent` 以 `capabilities=[budget]` 挂载它。四层预算互相独立：
+结果的 capability；`run_agent` 每轮挂载独立的预算对象。四层预算互相独立：
 
 | 层 | 配置 | 默认 | 落点 |
 |---|---|---|---|
@@ -87,9 +87,10 @@ WebSocket 服务。
 | 空闲 | `agent.idle_timeout` | 300 秒 | `asyncio.timeout(...)`，由 part 与工具事件重排 |
 | 用量 | `agent.request_limit` / `agent.tool_calls_limit` | 300 / 1000 | 每轮新建 `UsageLimits` |
 
-- 预算提醒只在 `before_model_request` 中追加一条 request-scoped 的
-  `<system_remind>…请优先验证并收尾。</system_remind>`：任一有限预算用到 80%，或同一工具
-  连续 5 次相同失败时触发。它只改本次模型看到的副本，不写历史、不写 JSONL。为什么：预算
+- `RunBudget.before_model_request` 更新失败计数，紧随其后的 `SystemReminders` 通过
+  `budget.reminder` 将预算警告与回合提醒合并为一个 request-scoped 的 `<system-reminder>` 块。
+  任一有限预算用到 80%，或同一工具连续 5 次相同失败时触发警告。提醒只对本次模型请求
+  可见，持久化前剔除，不写 JSONL。为什么：预算
   耗尽的收尾不能依赖"再请求一次模型"，但模型必须提前知道该收尾。违反：写进历史会在后续
   轮次重复注入；把收尾说明放到终态之后则玩家永远看不到。
 - 轮内压缩也在 `before_model_request` 中做，且要求本轮已经有至少一次请求
@@ -150,16 +151,36 @@ WebSocket 服务。
 
 - `services/agent/export/service.py` 依次执行开关、管理员、mode、entry 与写锁门禁；非管理员
   在触碰文件系统前返回 `NOT_ADMIN`，锁被其他玩家持有时立即 `BUSY`。
-- 编译由 `compiler.py` 调用 esbuild（不经 shell），产物落到
-  `<workspace>/build/<compile_hash>/main.js`；同一源码集合再次导出直接复用缓存。找不到
+- 编译由 `compiler.py` 调用 esbuild（不经 shell），仅本次使用编译结果与入口依赖图。找不到
   esbuild 时 `runtime` 返回 `ESBUILD_MISSING` 且不产出目录，`dev` 照常导出源码并写
   `compile.status="unavailable"`。
 - `runtime_pack.py` / `dev_project.py` 在 `<output_dir>/<server_id>/<world_id>/.tmp-*` 内组装 payload，
   校验 manifest 与体积后一次 `rename` 成最终目录；失败删除临时目录，调用方看不到半成品。
-- 产物 `payload/<pack_name>/scripts/main.js` 与编译缓存字节相同；manifest 的 header 与 module
-  uuid 每次新生成 v4，`min_engine_version` 与依赖版本来自模板 `compat.json`。
+- `runtime` 将本次产物写入 `payload/behavior_packs/<pack_name>/scripts/main.js`；manifest
+  的 header 与 module UUID 每次新生成 v4。引擎基线来自 `compat.json`，模块版本依次取
+  工作区安装值、声明值和模板默认值。
 - 审计由 `audit.py` 写入 `agent.dynamic_js.audit_file`（`kind: "export"`），失败只记 warning，
   不改变导出结果。
+
+### 入口选择与独立构建
+
+同一源码版本的 `run_workspace`、`export_workspace(mode="runtime")` 和 `dev` 重建须选中
+相同的业务模块。比较键是「引用文件 + 模块说明符」，不是全局文件名。运行仍产出受限
+IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
+
+| 输入 | 选择与验证 |
+|---|---|
+| `helper.js` 与 `helper.ts` 共存 | `./helper.js` 选 JS，`./helper` 优先 TS，显式 `./helper.ts` 仍选 TS。不能让 TS 的默认扩展名替换遮住实际 JS |
+| 只有 `helper.ts` | 保留 `.js` → `.ts` 替换。再删除 TS 则报告相对路径和引用，不得改用旧产物 |
+| 仅用于类型检查的依赖 | 从入口补齐声明引用、类型和数据；类型专用 UI 属于开发依赖，不是行为包运行模块 |
+| 无本地类型解析器 | 源码救援必须提示未裁剪范围和未验证限制；不得把全树复制作为正常成功路径 |
+
+同一路径既导入值又导入类型时，只用运行边比对 esbuild 的 metafile，不能让类型边覆盖
+运行边。仅检查输入清单也不够：`package.json` 的 `sideEffects: false` 可能使已列入输入的
+初始化模块不执行。三个目标均启用 esbuild 的 `ignoreAnnotations`，测试须实际观察初始化副作用。
+
+回归见 `tests/test_export_inputs.py`。在真实编译器上执行三份产物比较标记，移动原世界目录后
+再独立构建。无关的错误声明不得参与；不可仅比文件集合、编译哈希或成功状态。
 
 ## 动态 JS 链路
 
@@ -170,6 +191,28 @@ WebSocket 服务。
 `eval_unsubscribe` / `eval_registry`。拒绝路径不产生请求；超时返回 `UNKNOWN`，连接/协商
 失败返回 `UNAVAILABLE`。Addon 的 `ctx.cmd` 走反向方法 `host.command.request`，在
 `HostBusiness` 内复用认证、管理员判定、denylist 与 `WorldGateway`。
+
+### 传输、终态与发布关联
+
+`DynamicCodeTransport.request` 负责一次 RPC、截止时间、原始回执和取消观察。Gateway
+通过 `dynamic_receipts.interpret` 解释 SDK 异常和 Addon 信封，核实发布关联后再写审计。
+`ScriptRegistry` 负责将回执归到具体发布并处理定向补查、换版和停用。
+同名旧停用回执只按原世界、目标和 `stopped_execution_id` 核销，不能按部署名清掉新版。
+未决操作先查证，不能用新的成功回执替它确认。验证见 `test_dynamic_js_gateway.py`、
+`test_script_feedback.py` 和 `test_script_replay.py`。
+
+### 工作区准入与脚本回执
+
+- `WorkspaceCode.checked(code, rules)` 仅在编译器对同一字符串、同一份未变预检报告和等值
+  不可变规则完成准入时成立。只检查字符串子类或 `typecheck_status` 会把伪造的结果当作证明。
+  规则变化必须重跑 Guards；缺失预检证明重走普通检查。开关、当前玩家权限、目标、大小及
+  Addon 独立准入始终生效。本地拒绝不得派发或登记临时清理。见 `tests/test_workspace_admission.py`。
+- `RunBudget.before_model_request` 在判断失败后只替换模型请求副本。无告警的
+  `run_workspace(check_only=true)` 只需 `status=checked`、`code_bytes` 和未执行说明；
+  保留有效警告和诊断截断。禁止从原工具结果删除进度、审计或历史消费者需要的字段。
+  `NOT_FOUND` 的远端回执不等同于未发出，`partial` 与 `unknown` 均需核对实际效果；
+  `persistent=true` 只证明已保存。列表截断时保留本人总数及过滤计数。
+  用 `tests/test_script_model_view.py` 同时核对 FunctionModel 请求、步骤审计、进度和 JSONL 配对。
 
 ### 游戏刻调度
 

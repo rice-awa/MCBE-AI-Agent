@@ -1,0 +1,32 @@
+{
+  "id": "script-workspace-repair",
+  "name": "script-workspace-repair",
+  "title": "动态 JS 与工作区：修复执行、停用与导出并精简重复防御",
+  "description": "落实 12-19 审查：按反例修复六类 P1、恢复订阅和交付语义、精简同端检查，衔接旧任务双人实机验收。",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "rice-awa",
+  "assignee": "rice-awa",
+  "createdAt": "2026-12-19",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "dev",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-19-workspace-export",
+    "12-19-script-lifecycle",
+    "12-19-script-subscriptions",
+    "12-19-script-boundaries",
+    "12-19-script-world-acceptance"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

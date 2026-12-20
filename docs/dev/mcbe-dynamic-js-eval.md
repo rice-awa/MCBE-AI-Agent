@@ -428,8 +428,11 @@ result（执行失败，走能力信封而不是协议 error）：
 `key` 幂等：同一 owner 下同 key 再订阅先解绑旧的。registry 内部键为
 `${owner}\u0000${key}`，`eval_unsubscribe` 必须带 `owner`，因此 B 不能取消 A 的 key。
 上限由 `max_subscriptions` 控制（默认 32，Host 随订阅传入），超出淘汰最老并在结果里带
-`evicted`。只解析 `world.afterEvents.*` 与 `system.afterEvents.*`；`beforeEvents` 一律
-`INVALID_PARAMS` + `reason:"BEFORE_EVENTS_UNSUPPORTED"`。
+`evicted`。只解析 `world.beforeEvents.*`、`world.afterEvents.*` 与 `system.afterEvents.*`；
+`system.beforeEvents.*` 仍为 `BEFORE_EVENTS_UNSUPPORTED`，其他未知/不存在事件为
+`UNKNOWN_SIGNAL`。`beforeEvents` 回调在受限执行阶段运行：取消必须在返回前同步设置
+`__ev.cancel = true`，改世界需经 `system.run` 延后；命中通知与健康上报在受限阶段自动延后
+到可写阶段。
 
 ### 5.6 `eval_cancel`
 
@@ -477,8 +480,8 @@ Bedrock 环境没有 `TextEncoder`，不要用它量体积。
 | OOM | — | `HANDLER_FAILED` | `OOM` |
 | 已有执行在跑 | — | `CAPABILITY_FAILED` | `BUSY` |
 | 被 cancel | — | `CANCELLED` | — |
-| 订阅信号不存在 | — | `INVALID_PARAMS` | `UNKNOWN_SIGNAL` |
-| 订阅用了 beforeEvents | — | `INVALID_PARAMS` | `BEFORE_EVENTS_UNSUPPORTED` |
+| 订阅信号不存在/路径非法 | — | `INVALID_PARAMS` | `UNKNOWN_SIGNAL` |
+| 订阅用了 `system.beforeEvents.*` | — | `INVALID_PARAMS` | `BEFORE_EVENTS_UNSUPPORTED` |
 
 ---
 
@@ -533,7 +536,8 @@ export function configureProduct(): void {
 - 拒绝：`import` / `export` / `eval(` / `Function(` / `while` / `do {` / `for (;;)` / `globalThis` / `process` / `require`
 - 对象键例外：关键字前一 token 是 `{` 或 `,` 且后一 token 是 `:` 时允许（`{ do: 1 }`）；
   `function f() { while (true) {} }` 仍拒
-- 拒绝：`beforeEvents` 订阅；只允许 `world.afterEvents.*` / `system.afterEvents.*`
+- 允许 `world.beforeEvents.*`、`world.afterEvents.*`、`system.afterEvents.*`；
+  拒绝 `system.beforeEvents.*`（`BEFORE_EVENTS_UNSUPPORTED`）与未知路径
 - 允许：`for (const x of ...)` / `ctx.repeat` / `ctx.after`
 - 拒绝裸 `runCommand`；命令只能走 `ctx.cmd`（由 Host 检查 denylist）
 - 规则表放在一个共享 JSON，Host 读同一份，避免两端漂移
@@ -969,7 +973,8 @@ subscribe("diamond_hold", "world.afterEvents.itemUse", `
 | `for (const x of ...)` | 允许 |
 | 含 `globalThis` / `process` / `require` | 拒 |
 | 标识符转义（`eval`） | 拒：字面量之外的 `\` 一律拒绝，避免拼出被禁标识符 |
-| 声明了 `beforeEvents` 订阅 | 拒（restricted execution） |
+| 声明了 `system.beforeEvents` 订阅 | 拒（不支持动态注册系统启动前事件） |
+| `world.beforeEvents.*` 回调里同步改世界 | 引擎抛错；需先复制数据再放进 `system.run` 延后 |
 | 字符串 / 模板字面量 / 注释 / 正则里的关键词 | 忽略；模板 `${...}` 表达式递归检查（两端口径一致，含 `除法 / 正则` 场景） |
 
 ### 10.4 grants 分级
@@ -1044,7 +1049,7 @@ script-watchdog-memory-limit=250         # 脚本总内存上限 MB
 - [x] 执行器 handler 内部 `try/catch`，永远返回 `{ok,...}` 信封，不让异常冒到 registry 的 catch（那会丢细节）
 - [x] 动态 import 带 `/* webpackIgnore: true */`
 - [x] tick 版 `setTimeout` / `clearTimeout` / `setInterval`，不忙等
-- [x] 订阅 key 幂等 + 回调 try/catch + 上限 32 + 只 `afterEvents`
+- [x] 订阅 key 幂等 + 回调 try/catch + 上限 32 + `world.beforeEvents.*` / `afterEvents` / `system.afterEvents` 解析
 - [x] 结果裁剪（value 2 KiB / logs 20 条 / frames 8 / stack 1024 B）
 - [x] `context.cancellation.onCancel` 接进 `ctx.repeat`
 - [x] guards 双端同规则，规则表共用 `guards.rules.json`
@@ -1076,7 +1081,7 @@ script-watchdog-memory-limit=250         # 脚本总内存上限 MB
 - [ ] eval 里裸 `await`（要用 async IIFE）
 - [ ] `scriptevent` 整行 461 B，忘了含命令名
 - [ ] `ItemStartUse` 对钻石不触发
-- [ ] `beforeEvents` 改世界抛错
+- [x] `beforeEvents` 改世界抛错（离线 mock 验证；受限阶段写操作抛错，`system.run` 延后成功）
 - [ ] `/reload` 后订阅全失效
 - [ ] watchdog 的 `InternalError` catch 不到；客户端世界还无法调参，死循环可能卡死托管客户端
 - [ ] 环境没有 `Intl`、`structuredClone`、`fetch`、`WebAssembly`

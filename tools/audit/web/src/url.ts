@@ -4,7 +4,7 @@
  */
 import type { StripMode } from "./types";
 
-export type View = "sessions" | "requests";
+export type View = "sessions" | "requests" | "usage" | "session-usage";
 
 export interface UrlState {
   view: View;
@@ -17,9 +17,10 @@ export interface UrlState {
 
 export function readUrl(): UrlState {
   const p = new URLSearchParams(window.location.search);
+  const view = p.get("view");
   const mode = p.get("mode");
   return {
-    view: p.get("view") === "requests" ? "requests" : "sessions",
+    view: view === "requests" || view === "usage" || (view === "session-usage" && p.get("p")) ? view : "sessions",
     player: p.get("p") || null,
     conversation: p.get("c") || null,
     stepId: p.get("step"),

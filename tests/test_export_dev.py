@@ -94,7 +94,7 @@ async def test_dev_export_contains_buildable_project(
     )
     assert tsconfig["compilerOptions"]["target"] == "ES2022"
     assert tsconfig["compilerOptions"]["strict"] is True
-    assert tsconfig["include"] == ["scripts/**/*.ts"]
+    assert tsconfig["include"] == ["scripts/src/main.ts"]
 
     pack_name = meta["pack_name"]
     build_config = (project / "just.config.ts").read_text(
@@ -103,7 +103,7 @@ async def test_dev_export_contains_buildable_project(
     assert 'external: ["@minecraft/server", "@minecraft/server-ui"]' in build_config
     assert 'getOrThrowFromProcess("PROJECT_NAME")' in build_config
     assert '"./scripts/src/main.ts"' in build_config
-    assert 'task("typescript", tscTask())' in build_config
+    assert 'require("./resolution.cjs")' in build_config
     assert 'task("mcaddon", series("clean-local", "build", "createMcaddonFile"))' in build_config
     assert (project / "README.md").is_file()
     assert (project / ".vscode" / "launch.json").is_file()

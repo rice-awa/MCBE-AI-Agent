@@ -133,8 +133,13 @@ export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
 - 管理员动态 JS 能力（默认关闭）：`eval_ping` / `eval_execute` / `eval_subscribe` /
   `eval_unsubscribe` / `eval_registry` / `eval_cancel`。全部返回能力信封 `{ok, ...}`；
   协议层 `error` 只用于传输、校验或派发失败；
-- 世界能力：`run_world_command`、`get_look_block`、`find_entities`；`get_inventory_snapshot`
-  来自 SDK 默认注册，产品代码不覆盖；
+- 世界能力：`run_world_command`、`get_look_block`、`find_entities`、`get_world_identity`；
+  `get_inventory_snapshot` 来自 SDK 默认注册，产品代码不覆盖。
+- `get_world_identity` 读取存档动态属性 `mcbe_agent:world_id`：已有合法 UUIDv4 只读复用
+  （`source: "existing"`）；缺失时初始化并在同一同步调用内回读严格相等才返回成功
+  （`source: "created"`）。世界未就绪、读写异常、非法值或回读不一致返回
+  `WORLD_ID_UNAVAILABLE` 并带 `stage`（`not_ready` / `read_failed` / `invalid_value` /
+  `write_failed` / `readback_mismatch`），不覆盖原值、不返回新 ID。
 
 `host.command.request` 是 Addon → Host 的反向方法：`ctx.cmd` 把玩家名与命令发给 Host，
 由 `services/gateway/business.py` 校验连接归属、认证、管理员与 `command_denylist` 后调用
@@ -164,6 +169,8 @@ export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
   `DEADLINE_SECONDS`）负责：到期先发一次定向 `eval_cancel`，再返回 `UNKNOWN/TIMEOUT`。
   `V2Bridge.timeout_seconds` 必须比它多出一次取消往返（`CANCEL_MARGIN_SECONDS`），
   SDK 超时只做兜底，不能先于网关触发。
+  同一次请求的 SDK 超时若与首个取消重叠，先等待该取消回执。只有明确未命中时才用
+  SDK 线 ID 和原执行 ID 补发取消；命中后不再取消，永不重放执行。
 - 同一 `V2Bridge` 上的快照/世界查询/命令调用另带 5s 自有截止
   （`services/gateway/agent_gateway.py` 的 `_bounded_request`），不要因为它们共享
   桥接超时而让失败等待变长。
@@ -173,6 +180,11 @@ export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
   存储记录原样展开再用 `code: undefined` 隐藏字段。
 - 订阅 handler 通过 per-subscription `system` 视图获得 `runInterval` / `runTimeout` /
   `runJob` 跟踪；取消后的调度调用返回 0 且不再注册，避免迟到回调重新派生循环。
+- 个人订阅的 `beforeEvents.entityItemPickup`、`afterEvents.entityItemPickup` 和
+  `afterEvents.entityItemDrop` 都用 `event.entity` 核对玩家类型与本人姓名。不能借用
+  `source` 或仅凭同名实体派发。来源缺失或读取抛错时只记过滤，before 取消仍须同步。
+  世界部署不套用此过滤。回归：每种 after 信号依次传本人、他人、非玩家和缺失来源，
+  `hits/filtered/successes/failures` 必须为 `4/3/1/0`，副作用仅一次。
 
 ## 真实 MCBE smoke
 

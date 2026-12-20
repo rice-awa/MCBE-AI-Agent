@@ -1,0 +1,5 @@
+{"file":"docs/dev/review/dynamic-js-f292dd6-review.md","reason":"f292dd6 的七个反例、优先级与不扩展的范围"}
+{"file":".trellis/spec/backend/error-handling.md","reason":"S1、R2、S2：保留发布结果，区分本地拒绝、远端失败与未知"}
+{"file":".trellis/spec/backend/session-and-identity.md","reason":"R3–R5：按玩家和会话隔离事件、调度及历史诊断"}
+{"file":".trellis/spec/addon/bridge-protocol.md","reason":"R2、R3、S2：保持现有事件来源与桥回执约定"}
+{"file":".trellis/spec/addon/state-testing-and-build.md","reason":"R1–R3：核对 Addon 构建、事件回调和存储边界的验证方式"}

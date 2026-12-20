@@ -26,6 +26,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.google import GoogleModel
@@ -62,14 +63,14 @@ async def test_lease_renewal_never_reacquires_or_extends_a_new_generation() -> N
     now = 8
     assert await lock.renew("Alice", first, "a")
     now = 12
-    assert await lock.held_by("Alice", first)
+    assert await lock.held_by("Alice", first, "a")
     now = 20
     assert not await lock.renew("Alice", first, "a")
     second = (await lock.acquire("Alice", request_id="b")).state.lease_token
     assert second and second != first
     assert not await lock.renew("Alice", first, "a")
     assert not await lock.release("Alice", lease_token=first, request_id="a")
-    assert await lock.held_by("Alice", second)
+    assert await lock.held_by("Alice", second, "b")
 
 
 # ---------------------------------------------------------------------------
@@ -748,11 +749,75 @@ def test_provider_cache_key_covers_endpoint_timeout_and_credentials() -> None:
     assert "sk-other-secret" not in str(key_for(api_key="sk-other-secret"))
 
 
+@pytest.mark.parametrize(
+    ("instance", "model_id"),
+    [
+        ("chat", "deepseek-v4-flash"),
+        ("chat", "deepseek-ai/DeepSeek-V4-Pro"),
+        ("chat", "gpt-5.6"),
+        ("responses", "deepseek-v4-pro"),
+        ("responses", "gpt-5.6"),
+        ("anthropic", "claude-sonnet-5"),
+        ("google", "gemini-3.8-flash"),
+    ],
+)
+async def test_unified_thinking_reaches_adapter_without_vendor(
+    instance: str, model_id: str
+) -> None:
+    config = {**_PROVIDER_DATA[instance], "model": model_id}
+    settings = Settings.model_validate({
+        "providers": {"main": config},
+        "agent": {"thinking": "high"},
+    })
+    async with ModelRegistry(settings) as registry:
+        model = registry.get_model()
+        assert model.model_name == model_id
+        _, params = model.prepare_request(registry.model_settings(), ModelRequestParameters())
+        assert params.thinking == "high"
+        if "/" in model_id:
+            assert model.system == "compatible/main"
+        if model_id.startswith("deepseek-v4-"):
+            assert model.system == "deepseek"
+            assert isinstance(model, (OpenAIChatModel, OpenAIResponsesModel))
+            assert model.profile["openai_chat_send_back_thinking_parts"] == "field"
+            assert str(model.client.base_url).rstrip("/") == config["base_url"]
+
+
+async def test_deepseek_keyless_gateway_does_not_inherit_vendor_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "unrelated-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-key")
+    config = {**_PROVIDER_DATA["chat"], "api_key": None, "model": "deepseek-flash"}
+    async with ModelRegistry(_protocol_settings({"main": config})) as registry:
+        model = registry.get_model()
+        assert isinstance(model, OpenAIChatModel)
+        assert model.client.api_key != "unrelated-key"
+        assert model.profile["openai_chat_thinking_field"] == "reasoning_content"
+
+
+def test_thinking_override_is_scoped_to_selected_instance() -> None:
+    settings = Settings.model_validate({
+        "agent": {"thinking": "low", "thinking_summary": False},
+        "providers": {
+            "main": {**_PROVIDER_DATA["chat"], "thinking": None},
+            "fast": {**_PROVIDER_DATA["google"], "thinking": False},
+            "deep": {**_PROVIDER_DATA["responses"], "thinking": "max"},
+        },
+    })
+    registry = ModelRegistry(settings)
+    assert registry.model_settings("fast")["thinking"] is False
+    assert registry.model_settings("deep")["thinking"] == "max"
+    assert registry.model_settings("deep")["thinking_summary"] is False
+    assert registry.model_settings()["thinking"] == "low"
+
+
 @pytest.mark.asyncio
-async def test_deepseek_vendor_uses_deepseek_provider() -> None:
+@pytest.mark.parametrize("model_id", ["deepseek-flash", "private-alias"])
+async def test_legacy_deepseek_vendor_still_selects_provider(model_id: str) -> None:
     base = {
         "protocol": "openai-chat-completions",
-        "model": "deepseek-flash",
+        "model": model_id,
         "api_key": "test-key",
         "vendor": "deepseek",
     }
@@ -762,7 +827,9 @@ async def test_deepseek_vendor_uses_deepseek_provider() -> None:
     model = registry.get_model("main")
 
     assert isinstance(model, OpenAIChatModel)
-    assert model.profile["supports_thinking"] is True
+    assert model.system == "deepseek"
+    if model_id == "deepseek-flash":
+        assert model.profile["supports_thinking"] is True
     assert model.profile["openai_chat_thinking_field"] == "reasoning_content"
 
     without_vendor = ModelRegistry(
@@ -861,7 +928,7 @@ async def test_failed_stream_is_not_written_and_next_turn_uses_last_success(
 
     # 失败轮次不进入下一次 prompt 的历史，也不写 JSONL；只额外注入一条 volatile 错误提醒。
     history_texts = [
-        text for text in seen[-1] if "system_remind" not in text
+        text for text in seen[-1] if "system-reminder" not in text
     ]
     assert history_texts == ["A1", "A2"]
     assert any("上一轮对话失败(LLM_ERROR)" in text for text in seen[-1])

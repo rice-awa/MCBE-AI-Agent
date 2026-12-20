@@ -1,6 +1,7 @@
 const ts = require('./node_modules/typescript');
 const { program, values } = require('./compiler.cjs');
 const { inspect } = require('./rules.cjs');
+const { snapshotFiles, InputLimit } = require('./snapshot.cjs');
 
 const executeBindings = [...new Set([...values.get('@minecraft/server'), ...values.get('@minecraft/server-ui')])]
   .filter(n => /^[A-Za-z_$][\w$]*$/.test(n) && !['default', 'player', 'dimension', 'ctx'].includes(n));
@@ -24,17 +25,36 @@ function wrap({ signal, code, mode, grants }) {
   const tail = signal ? '}' : expr ? ');}' : '})();}';
   return { text: [...header, body, tail].join('\n'), offset: header.length };
 }
+const SIGNAL_FORMS = 'world.beforeEvents.*、world.afterEvents.* 与 system.afterEvents.*';
+function signalIssue(signal) {
+  if (!/^(world|system)\.(beforeEvents|afterEvents)\.[a-zA-Z_$][\w$]*$/.test(signal)) {
+    return { reason: 'UNKNOWN_SIGNAL', message: `请核对信号名；支持 ${SIGNAL_FORMS}。` };
+  }
+  if (signal.startsWith('system.beforeEvents.')) {
+    return { reason: 'BEFORE_EVENTS_UNSUPPORTED', message: '不支持 system.beforeEvents 订阅；请使用 world.beforeEvents.* 或 afterEvents。' };
+  }
+  return null;
+}
 function check(request) {
   const { signal } = request;
   const workspace = request.kind === 'workspace';
-  if (signal != null && !/^(world|system)\.afterEvents\.[a-zA-Z_$][\w$]*$/.test(signal)) {
-    return { reason: 'UNKNOWN_SIGNAL', diagnostics: [{ file: 'handler.js', line: 1, column: 1, code: 'UNKNOWN_SIGNAL', message: '请核对 afterEvents 事件名。' }] };
+  if (signal != null) {
+    const issue = signalIssue(signal);
+    if (issue) {
+      return { reason: issue.reason, diagnostics: [{ file: 'handler.js', line: 1, column: 1, code: issue.reason, message: issue.message }] };
+    }
   }
   const root = '/src/';
   const entry = root + (workspace ? request.entry : signal ? 'handler.js' : 'execute.js');
   const wrapped = workspace ? null : wrap(request);
-  const files = workspace ? new Map(Object.entries(request.files).map(([k,v]) => [root + k, v])) : new Map([[entry, wrapped.text]]);
-  const p = program(files, entry, workspace);
+  const files = !workspace ? new Map([[entry, wrapped.text]])
+    : request.snapshot ? snapshotFiles(request.snapshot, request.suffixes, request.limit)
+    : new Map(Object.entries(request.files).map(([k,v]) => [root + k, v]));
+  const edges = [];
+  const record = (from, name, to, typeOnly) => {
+    if (to && !typeOnly) edges.push([from.slice(root.length), name, to.slice(root.length)]);
+  };
+  const p = program(files, entry, workspace, false, workspace ? record : undefined);
   if (!p.getSourceFile(entry)) throw Error('Missing entry');
   const checker = p.getTypeChecker();
   const imports = {}, sources = [], diagnostics = [];
@@ -48,7 +68,7 @@ function check(request) {
       if (!signal || loc.line !== 3) throw Error('Invalid synthetic binding');
       line = column = 1;
       code = 'UNKNOWN_SIGNAL';
-      message = '请核对 afterEvents 事件名及目标版本。';
+      message = '请核对事件信号名及目标版本。';
     } else if (wrapped) {
       const lines = request.code.split(/\r\n?|\n|\u2028|\u2029/);
       if (line > lines.length) { line = lines.length; column = lines.at(-1).length + 1; }
@@ -92,12 +112,18 @@ function check(request) {
     if (bounded.length === 20 || Buffer.byteLength(JSON.stringify([...bounded,d])) > 12000) break;
     bounded.push(d);
   }
-  return { reason, diagnostics: bounded, truncated: unique.size > bounded.length, imports, sources };
+  return { reason, diagnostics: bounded, truncated: unique.size > bounded.length, imports, sources, edges };
 }
 if (!process.argv.includes('--verify')) {
   require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
     const request = JSON.parse(line);
-    const result = check(request);
+    let result;
+    try {
+      result = check(request);
+    } catch (error) {
+      if (!(error instanceof InputLimit)) throw error;
+      result = { reason: 'TYPECHECK_INPUT_LIMIT', message: '检查输入超过 8 MiB。', diagnostics: [] };
+    }
     process.stdout.write(JSON.stringify({ id: request.id, type_profile: require('./package.json').dependencies, ...result }) + '\n');
   });
 }

@@ -22,6 +22,7 @@ from services.agent.tools import (
     delete_js_deployment,
     disable_js_deployment,
     execute_js,
+    list_js_deployments,
     list_js_subscriptions,
     put_js_deployment,
     subscribe_js,
@@ -92,11 +93,15 @@ class FakeDynamicCode:
     async def cleanup(self, player_name: str, request_id: str) -> DynamicCodeOutcome:
         return self.outcome
 
-    async def put_deployment(self, connection_id: UUID, player_name: str, *, deployment_id: str, signal: str, code: str) -> DynamicCodeOutcome:
-        self.calls.append(("put", {"deployment_id": deployment_id, "code": code}))
+    async def put_deployment(self, connection_id: UUID, player_name: str, *, deployment_id: str, signal: str = "", code: str, kind: str = "event") -> DynamicCodeOutcome:
+        self.calls.append(("put", {"deployment_id": deployment_id, "code": code, "kind": kind}))
         return self.outcome
 
-    async def list_deployments(self, connection_id: UUID, player_name: str) -> DynamicCodeOutcome:
+    async def put_workspace_deployment(self, connection_id: UUID, player_name: str, *, deployment_id: str, code: str, request_id: str = "", execution_id: str = "") -> DynamicCodeOutcome:
+        self.calls.append(("put_workspace", {"deployment_id": deployment_id, "code": code}))
+        return self.outcome
+
+    async def list_deployments(self, connection_id: UUID, player_name: str, *, conversation_id: str = "") -> DynamicCodeOutcome:
         return self.outcome
 
     async def disable_deployment(
@@ -129,7 +134,7 @@ class FakeDynamicCode:
         return self.outcome
 
     async def list_subscriptions(
-        self, connection_id: UUID, player_name: str
+        self, connection_id: UUID, player_name: str, *, conversation_id: str = ""
     ) -> DynamicCodeOutcome:
         self.calls.append(
             (
@@ -180,7 +185,7 @@ async def test_only_explicit_gameplay_can_persist_event_recording() -> None:
     rejected = await put_js_deployment(*args, purpose="diagnostic")
     assert rejected["reason"] == "TEMPORARY_ONLY" and not gateway.calls
     assert (await put_js_deployment(*args, purpose="gameplay"))["ok"]
-    assert gateway.calls == [("put", {"deployment_id": "probe-spawn", "code": code})]
+    assert gateway.calls == [("put", {"deployment_id": "probe-spawn", "code": code, "kind": "event"})]
 
 
 def test_tool_names_match_functions() -> None:
@@ -378,3 +383,33 @@ def test_tool_manager_offers_dynamic_tools_when_enabled(tmp_path: Path) -> None:
     assert "subscribe_js" in enabled
     assert "unsubscribe_js" in enabled
     assert "list_js_subscriptions" in enabled
+
+
+@pytest.mark.asyncio
+async def test_binding_forwards_workspace_deployment_and_fails_closed() -> None:
+    binding = DynamicCodeBinding()
+    unbound = await binding.put_workspace_deployment(
+        uuid4(), "Alex", deployment_id="project", code="ctx.every('loop', 40, () => {});"
+    )
+    assert unbound.status is DynamicCodeStatus.UNAVAILABLE
+
+    gateway = FakeDynamicCode(DynamicCodeOutcome(
+        status=DynamicCodeStatus.EXECUTED,
+        data={"kind": "workspace", "version": 1, "persistent": True, "restore_on_reload": True},
+    ))
+    binding.bind(gateway)
+    result = await binding.put_workspace_deployment(
+        uuid4(), "Alex", deployment_id="project", code="ctx.every('loop', 40, () => {});"
+    )
+    assert result.status is DynamicCodeStatus.EXECUTED
+    assert gateway.calls == [(
+        "put_workspace",
+        {"deployment_id": "project", "code": "ctx.every('loop', 40, () => {});"},
+    )]
+
+
+def test_deployment_docs_distinguish_event_and_workspace_kinds() -> None:
+    assert "kind" in (list_js_deployments.__doc__ or "")
+    assert "world" in (disable_js_deployment.__doc__ or "")
+    assert "工作区" in (disable_js_deployment.__doc__ or "")
+    assert "工作区" in (delete_js_deployment.__doc__ or "")

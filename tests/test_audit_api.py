@@ -109,6 +109,50 @@ def _get_json(url: str):
         return response.status, json.loads(response.read().decode("utf-8"))
 
 
+def test_usage_filter_time_zone_and_validation(audit_server) -> None:
+    store, base = audit_server
+    for rid, player, model, started in [
+        ("second", "Steve", "test-model", 1800.0),
+        ("boundary", "Steve", "test-model", 5400.0),
+        ("player", "Alex", "test-model", 900.0),
+        ("model", "Steve", "other", 900.0),
+    ]:
+        store.upsert_request(
+            rid,
+            {
+                "started_at": started,
+                "player": player,
+                "model": model,
+                "input_tokens": 30,
+                "output_tokens": 10,
+            },
+        )
+
+    status, usage = _get_json(
+        f"{base}/api/usage?bucket=hour&offset_minutes=330&start=100&end=5400"
+        "&player=Steve&model=test-model"
+    )
+    assert status == 200
+    assert usage["input_tokens"] == 130
+    assert usage["output_tokens"] == 19
+    assert usage["reasoning_tokens"] is None and usage["cost"] is None
+    assert usage["series"] == [
+        {"time": -1800, "input_tokens": 100, "output_tokens": 9},
+        {"time": 1800, "input_tokens": 30, "output_tokens": 10},
+    ]
+    assert usage["filters"] == {"players": ["Alex", "Steve"], "models": ["other", "test-model"]}
+    assert usage["models"] == [{"name": "test-model", "input_tokens": 130, "output_tokens": 19}]
+    assert usage["players"] == [{"name": "Steve", "input_tokens": 130, "output_tokens": 19}]
+    assert [row["conversation"] for row in usage["sessions"]] == ["conv-1", "(default)"]
+
+    _, empty = _get_json(f"{base}/api/usage?start=5401")
+    assert empty["series"] == [] and empty["input_tokens"] == 0
+    for invalid in ("bucket=week", "start=3&end=2", "end=NaN", "start=x", "offset_minutes=900"):
+        with pytest.raises(HTTPError) as exc:
+            _get_json(f"{base}/api/usage?{invalid}")
+        assert exc.value.code == 400
+
+
 def test_tool_view_uses_structured_failure_over_span_status() -> None:
     base = {
         "span_id": "span-tool",

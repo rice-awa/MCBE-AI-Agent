@@ -77,18 +77,43 @@
 | 跨轮游戏调度 | `execute_js` 指定 `deployment_id`，用 `list_js_subscriptions` 查看 `schedules` | 回复后继续运行，不随世界重新加载而恢复。用 `disable_js_deployment` 指定 `target="schedule"` 停止自己的调度 |
 | 本轮临时监听 | `subscribe_js`、`list_js_subscriptions`、`unsubscribe_js` | 本轮结束自动清理。要在回复后触发，即使只针对自己，也用世界规则 |
 | 世界规则 | `put_js_deployment`、`list_js_deployments`、`disable_js_deployment`、`delete_js_deployment` | 用稳定 ID 保存事件代码，在世界加载时尝试恢复；停用保留记录，删除移除记录 |
+| 工作区持久工程 | `run_workspace(lifecycle="persistent", deployment_id="…")`、`list_js_deployments`、`disable_js_deployment`、`delete_js_deployment` | 显式保存通过预检的完整工作区编译产物；世界加载就绪后无需 Host、工作区磁盘或玩家即可恢复顶层周期任务与事件监听。默认省略生命周期仍只是临时执行或跨轮 schedule，不保存部署记录，但脚本仍可能改动世界 |
 
-部署列表的计数只覆盖当前这次监听。替换或重载后计数重新开始，缺失不代表零。回调即使只过滤掉其他玩家也可能计为成功。
-重新进入世界后检查状态并重新测试。保存规则不等于保存分数，跨重启续玩需要另行设计进度存储。
+世界部署列表用 `kind` 区分 `event`（事件部署）与 `workspace`（工作区工程），记录版本、运行实例、监听数、活动任务和最近成功刻。替换或重载后计数重新开始，缺失不代表零。回调即使只过滤掉其他玩家也可能计为成功。
+重新进入世界后检查状态并重新测试。保存规则不等于保存分数，跨重启续玩需要另行设计进度存储。工作区工程使用 `@minecraft/agent` 调度，没有动态 JS 的命令通道。
+
+个人订阅只响应本人的拾取和丢弃。其他玩家、非玩家实体或来源不明的事件只增加 `filtered`，不会运行个人回调。世界部署若只针对某位玩家，需要在脚本中自行过滤。
+
+`size` 和 `schedule_size` 分别是本人订阅和调度的总数。看到 `truncated=true` 时，即使返回的列表为空，也不能据此判断任务已停止或重新发布。知道订阅的 key 就能直接取消，不必先列出全部订阅。
+
+跨轮调度的 `deployment_id` 会去掉首尾空白。要创建本轮临时任务，请省略这个参数；只传空白会被拒绝。
 
 关闭服务端功能前，先让 AI 停用或删除已有的世界部署并确认结果。单独关闭服务端开关不会清除世界中保存的代码，也不会撤销已经发生的变化。
+
+## 把工作区交给别人
+
+让 AI 用 `export_workspace` 导出：玩游戏选 `runtime`，继续开发选 `dev` 工程。只需开启工作区和导出。导出会自动申请并续期写锁；如果本轮已经持锁，导出后仍可继续编辑。同名玩家的另一连接不能借用这把锁。
+
+`runtime` 导出后，打开 `mcaddon_path` 指向的 `payload/<包名>.mcaddon` 即可导入双包。手动部署时使用同目录下的 `behavior_packs/` 和 `resource_packs/` 即可。文件数、总字节数和 `max_export_bytes` 限额都包含归档和解包文件。
+
+每次导出都从当前入口重新构建。运行后如果改过文件，导出的是改动后的版本。旧 `build/` 目录不会被读取或清理。
+
+- 同目录有 `helper.js` 和 `helper.ts` 时，`import { x } from "./helper.js"` 使用 JS，省略扩展名则优先 TS。删除 JS 后，原来的 `./helper.js` 引用也能找到 TS。需要指定 TS 时可直接写 `./helper.ts`。
+- 只负责初始化的模块请写成 `import "./init"`。三个目标都忽略包里的 `sideEffects` 和源码的纯函数标注，避免导出时漏掉初始化。
+- `runtime` 按实际引用打包本地 JS 和 JSON，不支持第三方包。导出支持 JSON 不会放宽 `run_workspace` 的准入限制。
+- `dev` 是当前入口的工程，包含所需的运行文件、数据和类型声明，不是整个世界的备份。缺少 esbuild 时只能导出未经编译验证的源码。若警告提示无法裁剪依赖，分享前先检查是否包含其他工程文件。在独立目录按随包 README 安装依赖并构建。
+
+如果导出成功但提示快照清理失败，直接使用返回路径下的产物即可，无需重新导出。
 
 ## 技术细节与排错
 
 [Agent](../services/agent/tools/dynamic_js.py) → [Gateway](../services/gateway/dynamic_code.py) → [Addon](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/)
 
-- 宿主检查开关、管理员和代码规则，经 MCBEWS/2 发送到 Addon。一次执行可以读取当前玩家和维度；订阅使用事件对象 `__ev`，只接受 `world.afterEvents.*` 或 `system.afterEvents.*`。个人订阅按触发玩家过滤，世界部署需要自行限定影响范围。
-- 默认单段代码上限 16 KiB，订阅上限 32，宿主等待 3 秒。世界部署记录保存在世界动态属性中，共用 24 KiB 预算。详见[配置参考](configuration.md)和[部署实现](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts)。
+- 宿主检查开关、管理员和代码规则，经 MCBEWS/2 发送到 Addon。一次执行可以读取当前玩家和维度；订阅使用事件对象 `__ev`，接受 `world.beforeEvents.*`、`world.afterEvents.*` 或 `system.afterEvents.*`（不支持 `system.beforeEvents.*`）。`beforeEvents` 可同步设置 `__ev.cancel = true` 取消事件，改世界需经 `system.run` 延后到可写阶段。个人订阅按触发玩家过滤，世界部署需要自行限定影响范围。
+- 默认单段代码上限 16 KiB，订阅上限 32，宿主等待 3 秒。事件和工作区部署共用一个世界动态属性，按序列化后的 UTF-8 计算，上限 24 KiB（24,576 字节）。发布时为每条启用记录预留停用空间：时间戳等长时，从 `ready` 改为 `disabled` 并关闭启用标记共增加 4 字节；旧时间戳变长还要另计。替换时先写入并读回校验，再释放旧实例。
+- **旧存档报空间不足时，停用失败的部署仍在运行。** 先确认哪些部署不再需要，删除它们释放空间，再重试停用。系统不会自动删除部署，也不会覆盖损坏或版本未知的记录。详见[配置参考](configuration.md)和[部署实现](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts)。
+- `run_workspace` 回执分开返回 `persistent`（本次保存已确认）、`restore_on_reload`（是否安排恢复）、版本、运行实例、监听数、活动任务和最近成功刻。未知状态返回 `"unknown"`，先用 `list_js_deployments` 核对原部署 ID、版本与发布执行 ID，不要盲目重放。恢复出的实例发生异常时沿用原发布账本、版本与执行关联进入故障诊断。
 - 工具不可用时，用 `python cli.py info` 检查工具列表，再核对功能开关、版本、Beta API 和玩家名。自定义工具白名单须包含所需工具，但不能替代功能开关。
 - 超时可能发生在写入之后，先检查世界和 `data/dynamic_js_audit.jsonl`，再决定是否重试。
+- **脚本报错会主动找你。** 同轮后续请求仍会先拿到故障；如果异常发生在最后一次模型请求之后、或回复已经结束时，服务会为发布者补一次诊断（不要求你再发消息），说明位置、已停止的任务和排查方向。诊断不调用工具，不修改世界，也不写入对话历史；关闭 `agent.dynamic_js.fault_feedback.enabled` 可只保留同轮注入。故障只回原对话和发布者本人：新连接不会自动选旧对话。同一 Host 进程内，显式恢复原对话后，会先核实世界身份再补查；切换对话或撤权后不投递。模型消费和私聊提交分别记录，提交并不表示客户端已读。
 - [动态脚本编写约束](../skills/dynamic-js/SKILL.md) · [技术设计与早期验证记录](dev/mcbe-dynamic-js-eval.md)

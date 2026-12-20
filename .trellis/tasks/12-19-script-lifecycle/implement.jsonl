@@ -1,0 +1,6 @@
+{"file":".trellis/spec/addon/state-testing-and-build.md","reason":"T02、T03：核对 state-testing-and-build 约束"}
+{"file":"docs/dev/review/dynamic-js-workspace-review-20261219.md","reason":"T02、T03、T04：核对审查反例与兼容边界"}
+{"file":".trellis/spec/backend/session-and-identity.md","reason":"T04：核对 session-and-identity 约束"}
+{"file":".trellis/spec/addon/bridge-protocol.md","reason":"T04：核对 bridge-protocol 约束"}
+{"file":".trellis/tasks/archive/2026-12/12-17-script-reliability-fixes/evidence.md","reason":"T04：核对 evidence 约束"}
+{"file":".trellis/tasks/archive/2026-12/12-18-script-reliability-followup/evidence.md","reason":"T04：核对 evidence 约束"}

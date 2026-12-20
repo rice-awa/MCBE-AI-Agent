@@ -1,6 +1,16 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { __emitAfterEvent, system, world } from "@minecraft/server";
+import {
+  __emitAfterEvent,
+  __emitBeforeEvent,
+  __flushRuns,
+  __listenerCount,
+  __resetMinecraftServerMock,
+  system,
+  world,
+} from "@minecraft/server";
 import {
   deployWorldScript,
   listWorldDeployments,
@@ -42,6 +52,7 @@ describe("world-level eval deployments", () => {
     resetProbeForTests();
     resetSubscriptionsForTests();
     resetDeploymentStateForTests();
+    __resetMinecraftServerMock();
   });
 
   afterEach(() => {
@@ -137,7 +148,7 @@ describe("world-level eval deployments", () => {
     const result = await listWorldDeployments();
     expect(result).not.toHaveProperty("storage_bytes");
     expect(() => encodeResult(result)).not.toThrow();
-    expect(decodeResult(encodeResult(result))).toMatchObject({ ok: true, schema: 1, deployments: [] });
+    expect(decodeResult(encodeResult(result))).toMatchObject({ ok: true, schema: 2, deployments: [] });
   });
 
   it("projects public fields through the real codec and never exposes stored code", async () => {
@@ -240,6 +251,153 @@ describe("world-level eval deployments", () => {
     });
     expect(wire).not.toContain("SOURCE_MARKER");
     expect(wire).not.toContain('"code"');
+  });
+
+  it("restores and activates a world beforeEvents deployment idempotently", async () => {
+    await expect(
+      deployWorldScript({
+        deployment_id: "break-guard",
+        signal: "world.beforeEvents.playerBreakBlock",
+        code: 'if (__ev.player && __ev.player.name === "rice") __ev.cancel = true;',
+        player: "alice",
+      })
+    ).resolves.toMatchObject({ ok: true, version: 1, status: "ready" });
+    expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(1);
+    const event = { player: { name: "rice" }, cancel: false };
+    __emitBeforeEvent("playerBreakBlock", event);
+    expect(event.cancel).toBe(true);
+    expect(handleEvalRegistry().entries).toMatchObject([
+      { owner: "world-deployment:break-guard", owner_only: false, hits: 1, successes: 1 },
+    ]);
+
+    resetSubscriptionsForTests();
+    await restoreWorldDeployments();
+    await restoreWorldDeployments();
+    expect(handleEvalRegistry().size).toBe(1);
+    expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(1);
+  });
+
+  it("keeps the previous beforeEvents deployment when a new version fails to persist", async () => {
+    await deployWorldScript({
+      deployment_id: "guard",
+      signal: "world.beforeEvents.playerBreakBlock",
+      code: 'if (__ev.player && __ev.player.name === "rice") __ev.cancel = true;',
+    });
+    const stored = String(values.get(WORLD_DEPLOYMENTS_PROPERTY));
+    const originalSet = worldRecord.setDynamicProperty as (key: string, value: unknown) => void;
+    worldRecord.setDynamicProperty = () => {
+      throw new Error("storage write failed");
+    };
+    const result = await deployWorldScript({
+      deployment_id: "guard",
+      signal: "world.beforeEvents.playerBreakBlock",
+      code: 'if (__ev.player && __ev.player.name === "alex") __ev.cancel = true;',
+    });
+    worldRecord.setDynamicProperty = originalSet;
+    expect(result).toMatchObject({ ok: false, reason: "STORAGE_WRITE_FAILED" });
+    expect(values.get(WORLD_DEPLOYMENTS_PROPERTY)).toBe(stored);
+    expect(handleEvalRegistry().size).toBe(1);
+    expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(1);
+
+    const event = { player: { name: "rice" }, cancel: false };
+    __emitBeforeEvent("playerBreakBlock", event);
+    expect(event.cancel).toBe(true);
+    const alexEvent = { player: { name: "alex" }, cancel: false };
+    __emitBeforeEvent("playerBreakBlock", alexEvent);
+    expect(alexEvent.cancel).toBe(false);
+  });
+
+  it("releases beforeEvents listeners when disabled, deleted or replaced", async () => {
+    await deployWorldScript({
+      deployment_id: "guard",
+      signal: "world.beforeEvents.playerBreakBlock",
+      code: "return;",
+    });
+    expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(1);
+
+    await deployWorldScript({
+      deployment_id: "guard",
+      signal: "world.beforeEvents.playerBreakBlock",
+      code: "return;",
+    });
+    expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(1);
+
+    await setWorldDeploymentEnabled("guard", false);
+    expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(0);
+    __emitBeforeEvent("playerBreakBlock", { player: { name: "rice" } });
+    expect(handleEvalRegistry().size).toBe(0);
+
+    await setWorldDeploymentEnabled("guard", true);
+    expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(1);
+    await removeWorldDeployment("guard");
+    expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(0);
+    __flushRuns();
+    expect(handleEvalRegistry().size).toBe(0);
+  });
+
+  it("retries a beforeEvents deployment unbind after a restricted phase failure", async () => {
+    const hub = world.beforeEvents.playerBreakBlock as unknown as {
+      subscribe: (callback: (event: unknown) => void) => { unsubscribe: () => void };
+    };
+    const originalSubscribe = hub.subscribe.bind(hub);
+    let attempts = 0;
+    vi.spyOn(hub, "subscribe").mockImplementation((callback) => {
+      const token = originalSubscribe(callback);
+      return {
+        unsubscribe: () => {
+          attempts += 1;
+          if (attempts === 1) throw new Error("restricted unbind");
+          token.unsubscribe();
+        },
+      };
+    });
+    await deployWorldScript({
+      deployment_id: "guard",
+      signal: "world.beforeEvents.playerBreakBlock",
+      code: "return;",
+    });
+    await setWorldDeploymentEnabled("guard", false);
+    expect(attempts).toBeGreaterThanOrEqual(1);
+    expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(0);
+    __flushRuns();
+    expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(0);
+    expect(handleEvalRegistry().size).toBe(0);
+  });
+
+  it("records a failed restore for an unavailable beforeEvents signal", async () => {
+    resetSubscriptionsForTests();
+    values.set(
+      WORLD_DEPLOYMENTS_PROPERTY,
+      JSON.stringify({
+        schema: 1,
+        deployments: [
+          {
+            deployment_id: "missing",
+            schema: 1,
+            version: 1,
+            signal: "world.beforeEvents.doesNotExist",
+            code: "",
+            enabled: true,
+            status: "ready",
+            updated_at: 1,
+          },
+        ],
+      })
+    );
+    await restoreWorldDeployments();
+    const stored = JSON.parse(String(values.get(WORLD_DEPLOYMENTS_PROPERTY))) as {
+      deployments: Array<{ status: string; error?: string }>;
+    };
+    expect(stored.deployments[0]).toMatchObject({ status: "failed", error: "UNKNOWN_SIGNAL" });
+    expect(__listenerCount("world.beforeEvents.doesNotExist")).toBe(0);
+  });
+
+  it("identifies the stopped execution in both wire receipts", async () => {
+    const expected = JSON.parse(readFileSync(join(__dirname, "../../../tests/fixtures/deployment-stop.json"), "utf8"));
+    const input = { deployment_id: "project", player: "Admin", execution_id: "old" };
+    expect(await deployWorldScript({ ...input, signal: "world.afterEvents.itemUse", code: "" })).toMatchObject({ ok: true });
+    expect(decodeResult(encodeResult(await setWorldDeploymentEnabled("project", false)))).toEqual(expected.disable);
+    expect(decodeResult(encodeResult(await removeWorldDeployment("project")))).toEqual(expected.delete);
   });
 
   it("registers the persistent deployment and temporary cleanup capability contracts", () => {

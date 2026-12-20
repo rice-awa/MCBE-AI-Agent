@@ -45,6 +45,7 @@ from services.auth.jwt_handler import JWTHandler
 from services.gateway.broadcast import BroadcastPolicy
 from services.gateway.dynamic_code import DynamicJsConfigurationError
 from services.gateway.server import HostGatewayServer
+from services.gateway.settings_map import TLSConfigurationError
 
 logger = get_logger(__name__)
 
@@ -435,6 +436,9 @@ def serve(
         if settings.agent.dynamic_js.enabled:
             _script_checker(ToolManager.from_settings(settings.agent), auto_install=True)
         asyncio.run(_run(settings))
+    except TLSConfigurationError as exc:
+        click.echo(f"❌ TLS 配置错误: {exc}", err=True)
+        raise SystemExit(1) from exc
     except PromptConfigurationError as exc:
         click.echo(f"❌ 提示词加载失败: {exc}", err=True)
         raise SystemExit(1) from exc
@@ -475,6 +479,7 @@ def info() -> None:
     _echo_weak_jwt_secret(settings)
     click.echo(f"版本: {__version__}")
     click.echo(f"服务器地址: {settings.host}:{settings.port}")
+    click.echo(f"WebSocket 传输: {'WSS (TLS)' if settings.server.tls.enabled else 'WS (明文)'}")
     click.echo(f"默认 provider: {settings.default_provider}")
     agent = settings.agent
     run_limit = f"{agent.run_timeout:g}s" if agent.run_timeout is not None else "不限"
@@ -488,6 +493,8 @@ def info() -> None:
     missing_keys = settings.providers.missing_api_keys()
     for name in settings.providers.names():
         provider = settings.providers.get(name)
+        thinking = settings.thinking_for(name)
+        effort = ("默认强度" if thinking else "关闭") if isinstance(thinking, bool) else thinking
         key_state = (
             f" / 缺少 API Key（{missing_keys[name] or '配置为空'}）"
             if name in missing_keys
@@ -498,6 +505,7 @@ def info() -> None:
             f" / base_url={provider.base_url or '<default>'}{key_state}"
             f" / 单次请求={settings.request_timeout_for(name):g}s"
             f" ({'provider.timeout' if provider.timeout is not None else 'agent.request_timeout'})"
+            f" / 思考={effort} ({'provider.thinking' if provider.thinking is not None else 'agent.thinking'})"
             f" / 输出预留={agent.output_reserve_for(provider.context_window)} tokens"
         )
     if missing_keys:
@@ -565,6 +573,15 @@ def info() -> None:
     click.echo(
         "  命令通道: "
         + ("允许（经 host.command.request denylist）" if dynamic_js.allow_commands else "关闭")
+    )
+    feedback = dynamic_js.fault_feedback
+    click.echo(
+        "  故障主动诊断: "
+        + (
+            f"开启（预留 {feedback.reserve_tokens} tokens / 冷却 {feedback.cooldown_seconds:g} 秒）"
+            if feedback.enabled
+            else "关闭（仅自然请求注入）"
+        )
     )
     click.echo(
         "  动态 JS 工具: "

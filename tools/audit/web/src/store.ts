@@ -63,6 +63,7 @@ export interface AuditState {
   live: LiveStatus;
   /** 全库运行中的请求数（`/api/stats`）。不是当前页会话之和——搜索/分页会让它少算。 */
   runningTotal: number;
+  usageRevision: number;
   /** 服务端当前时间（epoch 秒）。运行中步骤的右端由它算，不用浏览器时钟。 */
   serverTime: number | null;
   error: string | null;
@@ -450,6 +451,7 @@ function createInitial(): AuditState {
     requestsStatus: "idle",
     live: "connecting",
     runningTotal: 0,
+    usageRevision: 0,
     serverTime: null,
     error: null,
   };
@@ -535,9 +537,7 @@ function reducer(state: AuditState, action: Action): AuditState {
     case "turns/error":
       return { ...state, turnsStatus: "error", turnsError: action.message };
     case "stats":
-      return action.running === state.runningTotal
-        ? state
-        : { ...state, runningTotal: action.running };
+      return { ...state, runningTotal: action.running, usageRevision: state.usageRevision + 1 };
     case "serverTime": {
       const serverTime = laterServerTime(state.serverTime, action.serverTime);
       return serverTime === state.serverTime ? state : { ...state, serverTime };
@@ -720,7 +720,7 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
       const requestId = frame.request?.id ?? frame.step?.request_id ?? frame.delta?.request_id;
       const terminal = frame.event === "request.finished" || frame.event === "request.failed";
       const started = frame.event === "request.started";
-      if (started || terminal) scheduleListRefresh();
+      if (started || terminal || (before.view === "usage" && frame.span?.operation === "chat")) scheduleListRefresh();
       if (!requestId || !before.target) return;
 
       const origin = frame.step?.origin_request_id;

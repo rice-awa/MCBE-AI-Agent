@@ -7,6 +7,7 @@
 /* 高度取视口而不是 100%：antd 的 ConfigProvider / App 会在 #root 与这里之间插包裹层，
    百分比高度链会断，账本就失去内部滚动（页面整条撑高）。 */
 .audit-app {
+  --inspect-width: min(var(--drawer-w), 36vw);
   height: 100vh;
   height: 100dvh;
   display: flex;
@@ -14,7 +15,7 @@
   overflow: hidden;
 }
 
-/* 只有两列：详情不再是常驻列，而是浮在右侧的抽屉（inspector.css）。
+/* 宽屏选中步骤时为详情留出空间，避免遮挡时间轴。
    `--side-w` / `--drawer-w` 由 App 写在 .audit-app 上（可拖动 + 持久化）。 */
 .audit-body {
   flex: 1;
@@ -22,6 +23,11 @@
   display: grid;
   grid-template-columns: var(--side-w) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
+}
+
+.audit-body--inspecting {
+  margin-right: var(--inspect-width);
+  grid-template-columns: min(var(--side-w), 22vw) minmax(0, 1fr);
 }
 
 .audit-side {
@@ -152,7 +158,7 @@
   flex: none;
 }
 
-/* 选中指示块：两个按钮等宽，所以 translateX(100%) 正好落到第二个按钮上。
+/* 选中指示块：三个按钮等宽，所以 translateX(100%) 正好落到第二个按钮上。
    屏幕内移动用 --ease-in-out / --dur-base。 */
 .audit-seg::before {
   content: "";
@@ -160,7 +166,7 @@
   top: 2px;
   bottom: 2px;
   left: 2px;
-  width: calc(50% - 2px);
+  width: calc((100% - 4px) / 3);
   border-radius: 5px;
   background: var(--surface);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
@@ -171,10 +177,14 @@
   transform: translateX(100%);
 }
 
+.audit-seg[data-active="usage"]::before {
+  transform: translateX(200%);
+}
+
 .audit-seg button {
   position: relative;
   flex: 1 1 0;
-  min-width: 56px;
+  min-width: 68px;
   padding: 3px 10px;
   border-radius: 5px;
   font-size: 12px;
@@ -287,23 +297,6 @@
   overflow: hidden;
 }
 
-.audit-card__meta {
-  margin-top: 6px;
-  color: var(--text-3);
-  font: 11px var(--mono);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.audit-card__meta .bad {
-  color: var(--error);
-}
-
-.audit-card__meta .run {
-  color: var(--brand);
-}
-
 .audit-load-more {
   display: block;
   width: 100%;
@@ -314,16 +307,21 @@
 
 /* ── 会话头 ───────────────────────────────────────────────────────────── */
 .audit-sess-head {
-  padding: 12px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 10px 16px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  flex-wrap: wrap;
 }
 
 .audit-sess-head__main {
+  display: flex;
+  flex: 1 1 240px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
   min-width: 0;
 }
 
@@ -331,63 +329,57 @@
   margin: 0;
   font-size: 15px;
   font-weight: 650;
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .audit-sess-head__conv {
+  margin-left: 8px;
   font: 12px var(--mono);
-  color: var(--text-3);
-  font-weight: 400;
+  color: var(--text-2);
 }
 
 .audit-chips {
   display: flex;
-  gap: 6px;
+  gap: 4px 12px;
   flex-wrap: wrap;
-  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-2);
 }
 
 .audit-chip {
-  padding: 1px 8px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border);
-  color: var(--text-2);
-  font-size: 11px;
   white-space: nowrap;
 }
 
 .audit-chip.bad {
   color: var(--error);
-  border-color: var(--error-soft);
-  background: var(--error-soft);
+  font-weight: 600;
 }
 
 .audit-chip.run {
   color: var(--brand);
-  border-color: var(--brand-soft);
-  background: var(--brand-soft);
-}
-
-/* 第二行：会话总计。与状态 chips 留一点呼吸，标签 chip 用结构色而不是语义色。 */
-.audit-chips--stats {
-  margin-top: 4px;
-}
-
-.audit-chip--lead {
-  color: var(--text);
-  border-color: var(--border-strong);
-  background: var(--surface-2);
-  font-weight: 600;
 }
 
 .audit-head-actions {
-  margin-left: auto;
   display: flex;
-  align-items: center;
-  gap: 8px;
   flex-wrap: wrap;
+  gap: 6px;
+}
+
+@media (max-width: 520px) {
+  .audit-top { gap: 4px; padding: 0 6px; }
+  .audit-seg button { min-width: 54px; padding-inline: 3px; }
+  .audit-live { font-size: 0; gap: 0; padding: 5px; }
+  .audit-top .audit-spacer { display: block; flex: 0 0 0; }
+  .audit-top:has([data-active="usage"]) .audit-spacer { flex: 1; }
+
+  .audit-sess-head {
+    padding: 8px 10px;
+  }
+  .audit-head-actions .audit-btn {
+    padding: 0 7px;
+  }
 }
 
 .audit-btn {
@@ -455,7 +447,7 @@
 
 .audit-table {
   width: 100%;
-  /* 固定布局：长文本省略号收尾，不靠横向滚动才看得到「时间 / 耗时 / Tokens」。
+  /* 固定布局：长文本省略号收尾，不靠横向滚动才看得到「时间 / 耗时」。
      窄屏保留最小宽度，改为横向滚动。 */
   min-width: 760px;
   table-layout: fixed;
@@ -475,12 +467,12 @@
   width: 128px;
 }
 
-.audit-table th:nth-child(6) {
-  width: 84px;
+.audit-table th:nth-child(4) {
+  width: 134px;
 }
 
 .audit-table th:nth-child(7) {
-  width: 72px;
+  width: 84px;
 }
 
 .audit-table th:nth-child(8) {
@@ -679,8 +671,26 @@ html.audit-resizing .audit-resize::after {
     min-width: 0;
   }
 
-  .audit-head-actions {
-    margin-left: 0;
+  .audit-spacer {
+    display: none;
+  }
+}
+
+@media (max-width: 520px) {
+  .audit-brand {
+    display: none;
+  }
+
+  .audit-search:focus-within {
+    position: absolute;
+    inset: 8px 50px auto 48px;
+    z-index: var(--z-sticky);
+    background: var(--surface);
+  }
+
+  .audit-live {
+    max-width: 64px;
+    overflow: hidden;
   }
 }
 

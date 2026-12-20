@@ -327,6 +327,7 @@ async def test_build_agent_offers_read_skill_and_catalog_only(tmp_path: Path) ->
     captured: dict[str, Any] = {}
     catalog = await load_skill_catalog(build_skills())
     available_tools = {
+        "read_skill",
         "execute_js",
         "subscribe_js",
         "unsubscribe_js",

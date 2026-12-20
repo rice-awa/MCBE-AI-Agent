@@ -1,0 +1,118 @@
+[
+  {
+    "ok": true,
+    "size": 0,
+    "instances": [
+      {
+        "target": "world",
+        "deployment_id": "project",
+        "version": 1,
+        "execution_id": "e1",
+        "instance_id": "imxsov934-1",
+        "state": "stopped",
+        "listeners": 0,
+        "active_tasks": 0,
+        "completed": 0,
+        "last_success_tick": null,
+        "task_failures": 0,
+        "event_failures": 0,
+        "errors_truncated": false
+      },
+      {
+        "target": "world",
+        "deployment_id": "project",
+        "version": 1,
+        "execution_id": "e1",
+        "instance_id": "imxsov934-2",
+        "state": "stopped",
+        "listeners": 0,
+        "active_tasks": 0,
+        "completed": 0,
+        "last_success_tick": null,
+        "task_failures": 1,
+        "event_failures": 0,
+        "errors_truncated": false,
+        "restore_failure": "ENTRY_FAILED"
+      }
+    ],
+    "errors": [
+      {
+        "target": "world",
+        "deployment_id": "project",
+        "version": 1,
+        "execution_id": "e1",
+        "instance_id": "imxsov934-2",
+        "phase": "run",
+        "seq": 1,
+        "tick": 0,
+        "error": {
+          "name": "Error",
+          "message": "restore-marker",
+          "frames": []
+        },
+        "occurrences": 1,
+        "faulted_task_stopped": true
+      }
+    ],
+    "entries": [],
+    "schedules": []
+  },
+  {
+    "ok": true,
+    "size": 0,
+    "instances": [
+      {
+        "target": "world",
+        "deployment_id": "project",
+        "version": 1,
+        "execution_id": "e1",
+        "instance_id": "imxsov95k-3",
+        "state": "stopped",
+        "listeners": 0,
+        "active_tasks": 0,
+        "completed": 0,
+        "last_success_tick": null,
+        "task_failures": 0,
+        "event_failures": 0,
+        "errors_truncated": false
+      },
+      {
+        "target": "world",
+        "deployment_id": "project",
+        "version": 1,
+        "execution_id": "e1",
+        "instance_id": "imxsov95k-4",
+        "state": "stopped",
+        "listeners": 0,
+        "active_tasks": 0,
+        "completed": 0,
+        "last_success_tick": null,
+        "task_failures": 1,
+        "event_failures": 0,
+        "errors_truncated": false,
+        "restore_failure": "ENTRY_TIMEOUT"
+      }
+    ],
+    "errors": [
+      {
+        "target": "world",
+        "deployment_id": "project",
+        "version": 1,
+        "execution_id": "e1",
+        "instance_id": "imxsov95k-4",
+        "phase": "timeout",
+        "seq": 1,
+        "tick": 0,
+        "error": {
+          "name": "Error",
+          "message": "workspace entry timeout",
+          "frames": []
+        },
+        "occurrences": 1,
+        "faulted_task_stopped": true
+      }
+    ],
+    "entries": [],
+    "schedules": []
+  }
+]

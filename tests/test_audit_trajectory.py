@@ -309,8 +309,35 @@ def test_missing_new_message_index_treats_all_messages_as_current_turn() -> None
     user_texts = [step["text"] for step in _by_kind(response["steps"], "user")]
     # 历史 user 文本也进入本轮（无法区分），界面据此提示。
     assert user_texts == ["历史问题\n我在哪"]
-    answer = _by_kind(response["steps"], "answer")[0]
-    assert answer["text"] == "历史回答你在主世界。"
+    answers = _by_kind(response["steps"], "answer")
+    assert [s["text"] for s in answers] == ["历史回答", "你在主世界。"]
+
+
+def test_intermediate_answer_precedes_tool_and_matches_live_snapshot() -> None:
+    messages = _messages()[2:]
+    messages[1]["parts"].insert(1, {"type": "text", "content": "先查坐标。"})
+    first = _span(
+        "m1", name="chat", operation="chat", start=0, end=0.9,
+        attributes={"gen_ai.output.messages": [messages[1]]},
+    )
+    tool = _span(
+        "t1", name="snapshot", operation="execute_tool", start=1, end=2,
+        attributes={"gen_ai.tool.call.id": "call_1"},
+    )
+    last = _span("m2", name="chat", operation="chat", start=2.1, end=3)
+    steps = build_trajectory(_request(), [first, tool, last], messages)
+    before, after = _by_kind(steps, "answer")
+    assert before["id"] == "req-1:answer:0"
+    assert before["text"] == "先查坐标。"
+    assert before["parent_span_id"] == "m1"
+    assert before["n"] < _by_kind(steps, "tool")[0]["n"] < after["n"]
+    assert after["id"] == "req-1:answer:1"
+    assert after["text"] == "你在主世界。"
+    live = build_trajectory(_request(status="running", output_text=None), [first], None)
+    assert _by_kind(live, "model")[0]["tool_names"] == ["get_player_snapshot"]
+    [partial] = _by_kind(live, "answer")
+    assert partial["id"] == before["id"]
+    assert partial["text"] == before["text"]
 
 
 def test_answer_row_is_single_and_concatenates_text_parts() -> None:
@@ -347,9 +374,9 @@ def test_think_rows_are_indexed_in_turn_order() -> None:
 
 
 def test_system_reminder_gets_its_own_row_not_user_text() -> None:
-    """``<system_remind>`` 是独立的 system 消息，不能拼进 USER 行。"""
+    """``<system-reminder>`` 是独立的 system 消息，不能拼进 USER 行。"""
 
-    reminder = "<system_remind>\n- 上一轮对话被中断(#stop/CANCELLED)，未完成。\n</system_remind>"
+    reminder = "<system-reminder>\n- 上一轮对话被中断(#stop/CANCELLED)，未完成。\n</system-reminder>"
     messages = [
         {"role": "user", "parts": [{"type": "text", "content": "什么情况？"}]},
         {"role": "system", "parts": [{"type": "text", "content": reminder}]},
@@ -751,6 +778,23 @@ def test_truncated_messages_fall_back_to_spans_only() -> None:
     assert _by_kind(steps, "user")[0]["text"] == "我在哪"
     assert _by_kind(steps, "answer")[0]["text"] == "你在主世界。"
     assert _by_kind(steps, "tool")[0]["call_id"] == "call_1"
+
+
+def test_model_row_distinguishes_missing_reasoning_from_zero() -> None:
+    spans = [
+        _span(
+            f"chat-{index}",
+            name="chat test",
+            operation="chat",
+            start=index,
+            end=index + 1,
+            attributes={"gen_ai.usage.input_tokens": 1, **usage},
+        )
+        for index, usage in enumerate([{}, {"gen_ai.usage.details.reasoning_tokens": 0}])
+    ]
+    missing, zero = _by_kind(build_trajectory(_request(), spans, None), "model")
+    assert missing["tokens"]["reasoning"] is None
+    assert zero["tokens"]["reasoning"] == 0
 
 
 def test_model_row_carries_ttft_tokens_cost_finish_and_tool_names() -> None:

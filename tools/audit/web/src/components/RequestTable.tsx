@@ -1,4 +1,4 @@
-import { fmtClock, fmtDuration, fmtTokens } from "../format";
+import { fmtClock, fmtDuration } from "../format";
 import type { LoadStatus } from "../store";
 import type { RequestRecord } from "../types";
 import { StatusDot } from "./atoms";
@@ -19,7 +19,6 @@ export function RequestTable({ requests, total, status, onOpen }: RequestTablePr
           <h2>全部请求</h2>
           <div className="audit-chips">
             <span className="audit-chip mono">{total} 条</span>
-            <span className="audit-chip">按开始时间倒序 · 点击进入该会话的轨迹</span>
           </div>
         </div>
       </div>
@@ -32,11 +31,11 @@ export function RequestTable({ requests, total, status, onOpen }: RequestTablePr
               <th>状态</th>
               <th>玩家</th>
               <th>会话</th>
+              <th>模型</th>
               <th>输入</th>
               <th>输出</th>
               <th>时间</th>
               <th className="num">耗时</th>
-              <th className="num">Tokens</th>
             </tr>
           </thead>
           <tbody>
@@ -50,11 +49,11 @@ export function RequestTable({ requests, total, status, onOpen }: RequestTablePr
                 </td>
                 <td>{row.player ?? "—"}</td>
                 <td className="mono">{row.conversation ?? "—"}</td>
+                <td title={row.model ?? undefined}>{row.model ?? "—"}</td>
                 <td className="clip">{row.input_preview ?? "—"}</td>
                 <td className="clip dim">{row.output_text ?? "—"}</td>
                 <td className="mono">{fmtClock(row.started_at)}</td>
                 <td className="num">{fmtDuration(row.duration_ms)}</td>
-                <td className="num">{fmtTokens(row.input_tokens + row.output_tokens)}</td>
               </tr>
             ))}
           </tbody>

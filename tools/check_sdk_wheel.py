@@ -13,6 +13,7 @@ import argparse
 import importlib.metadata
 import importlib.util
 import re
+import ssl
 import sys
 import zipfile
 from pathlib import Path
@@ -156,6 +157,13 @@ def _assert_protocol_contract(sdk: Any) -> None:
         _fail("McbeServer entry point is missing")
     if not hasattr(sdk, "McbeOutboundDelivery"):
         _fail("McbeOutboundDelivery is missing")
+    transport = sdk.WebsocketTransportConfig
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    if (
+        transport().ssl_context is not None
+        or transport(ssl_context=tls).ssl_context is not tls
+    ):
+        _fail("WebsocketTransportConfig does not provide opt-in TLS")
 
 
 def main() -> int:

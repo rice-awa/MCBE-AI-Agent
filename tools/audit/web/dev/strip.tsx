@@ -1,7 +1,7 @@
 /**
  * harness 入口：时间概览条（TimelineStrip）。
  *
- * 覆盖：三种投影切换 / hover tooltip / 拖选 / 右键清除 / 追加 120s 超时轮
+ * 覆盖：三种投影切换 / hover tooltip / 单击定位 / 拖选 / 右键清除 / 追加 120s 超时轮
  * （验证轮内空闲压缩与斜纹带）/ 让第二轮进入运行中（验证不画假进度）。
  * 假数据用 dev/fixtures.ts 的 cloneTurns()，不够用的在本地补。
  */
@@ -127,6 +127,7 @@ function renumber(turns: TrajectoryTurn[]): TrajectoryTurn[] {
 function Harness() {
   const [turns, setTurns] = useState<TrajectoryTurn[]>(() => cloneTurns());
   const [mode, setMode] = useState<StripMode>("equal");
+  const [selected, setSelected] = useState<string | null>(null);
   const [range, setRange] = useState<StripRange | null>(null);
   const [withTimeout, setWithTimeout] = useState(false);
   const [secondRunning, setSecondRunning] = useState(true);
@@ -172,6 +173,11 @@ function Harness() {
           onModeChange={(m) => {
             setMode(m);
             push(`mode → ${m}`);
+          }}
+          selectedStepId={selected}
+          onSelectStep={(id) => {
+            setSelected(id);
+            push(`select → ${id}`);
           }}
           range={range}
           onRangeChange={(r) => {

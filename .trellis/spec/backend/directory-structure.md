@@ -44,7 +44,7 @@ README 的结构说明不能替代这个目录清单；新增模块时以文件�
     `get_player_snapshot` 虽然走 `AgentDeps.snapshots`（`SnapshotGateway`），仍与其它只读
     世界工具同放 `world.py`；
   - `export/`：工作区导出（纯 Python 库，不导入 SDK/DTO、不发网络请求）——
-    `models.py`（结果与错误码）、`compiler.py`（esbuild 编译与 `build/<hash>/` 缓存）、
+    `models.py`（结果与错误码）、`compiler.py`（本次快照的 esbuild 编译与依赖图）、
     `templates.py`（`config/templates/addon/` 加载与占位符渲染）、`runtime_pack.py` /
     `dev_project.py`（两种产物组装）、`service.py`（门禁、写锁、临时目录与原子改名）、
     `audit.py`（`kind: "export"` 审计）；

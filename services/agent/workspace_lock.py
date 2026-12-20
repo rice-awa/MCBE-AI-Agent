@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -38,6 +39,14 @@ class LockState:
     @property
     def held(self) -> bool:
         return self.holder is not None
+
+    def matches(self, player: str, token: str | None, request_id: str | None) -> bool:
+        return (
+            bool(token)
+            and self.holder == player
+            and self.lease_token == token
+            and self.request_id == request_id
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,7 +118,7 @@ class WorkspaceLock:
         async with self._mutex:
             now = self._clock()
             self._expire(now)
-            if self._holder is None:
+            if self._holder is None and lease_token is None:
                 self._holder = player
                 self._expires_at = now + self._lease_seconds
                 self._generation += 1
@@ -118,11 +127,7 @@ class WorkspaceLock:
                 return LockAcquireResult(
                     acquired=True, renewed=False, state=self._state(now)
                 )
-            if (
-                self._holder == player
-                and lease_token == self._lease_token
-                and request_id == self._request_id
-            ):
+            if self._state(now).matches(player, lease_token, request_id):
                 self._expires_at = now + self._lease_seconds
                 return LockAcquireResult(
                     acquired=True, renewed=True, state=self._state(now)
@@ -131,14 +136,12 @@ class WorkspaceLock:
                 acquired=False, renewed=False, state=self._state(now)
             )
 
-    async def renew(self, player: str, lease_token: str, request_id: str) -> bool:
+    async def renew(self, player: str, lease_token: str, request_id: str | None) -> bool:
         """只延长仍在生效的同一租约。超时或已释放时绝不重新获取。"""
         async with self._mutex:
             now = self._clock()
             self._expire(now)
-            if (player, lease_token, request_id) != (
-                self._holder, self._lease_token, self._request_id
-            ):
+            if not self._state(now).matches(player, lease_token, request_id):
                 return False
             self._expires_at = now + self._lease_seconds
             return True
@@ -155,14 +158,7 @@ class WorkspaceLock:
         async with self._mutex:
             now = self._clock()
             self._expire(now)
-            if self._holder is None:
-                return False
-            if (
-                self._holder != player
-                or lease_token is None
-                or lease_token != self._lease_token
-                or request_id != self._request_id
-            ):
+            if not self._state(now).matches(player, lease_token, request_id):
                 return False
             self._holder = None
             self._expires_at = None
@@ -170,16 +166,32 @@ class WorkspaceLock:
             self._request_id = None
             return True
 
-    async def held_by(self, player: str, lease_token: str | None = None) -> bool:
-        """玩家与运行期租约凭据都匹配时返回真。"""
+    async def held_by(
+        self, player: str, lease_token: str | None = None, request_id: str | None = None
+    ) -> bool:
+        """校验当前请求的写权限；仅查询持有人请用 status。"""
 
-        async with self._mutex:
-            now = self._clock()
-            self._expire(now)
-            return (
-                self._holder == player
-                and (lease_token is None or lease_token == self._lease_token)
-            )
+        return (await self.status()).matches(player, lease_token, request_id)
+
+    @asynccontextmanager
+    async def maintain(
+        self, player: str, token: Callable[[], str | None], request_id: str | None
+    ) -> AsyncIterator[None]:
+        """轮次可在中途获取锁；导出始终只续期开始时取得的凭据。"""
+
+        async def refresh() -> None:
+            while True:
+                await asyncio.sleep(self.lease_seconds / 3)
+                current = token()
+                if current:
+                    await self.renew(player, current, request_id)
+
+        task = asyncio.create_task(refresh())
+        try:
+            yield
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def release_player(self, player: str) -> bool:
         """Host 清理指定玩家的租约，用于断线、取消和异常收尾。"""

@@ -1,9 +1,8 @@
 """开发模式产物：可继续本地开发的 ts-starter 工程。
 
-不拉取任何在线模板：``package.json``、``tsconfig.json``、``esbuild.config.mjs``
-与双包骨架全部来自仓库内的 ``config/templates/addon/dev/``。工作区源文件按入口
-所在目录的相对路径拷进 ``scripts/``，入口文件固定改名为 ``scripts/main.ts``，
-相对 import 因此在导出工程里仍然成立。
+不拉取任何在线模板：``package.json``、``tsconfig.json``、``just.config.ts``
+与双包骨架全部来自仓库内的 ``config/templates/addon/dev/``。入口及依赖按工作区
+相对路径拷进 ``scripts/``，保留相对 import。
 
 ``behavior_packs/<pack_name>/`` 与 ``resource_packs/<pack_name>/`` 的 manifest
 互相声明依赖，导入后两包一起生效；两者都使用与纯使用模式相同的 PACK_VERSION。
@@ -27,6 +26,7 @@ from services.agent.export.templates import (
     AddonTemplates,
     ExportTemplateError,
 )
+from services.agent.preflight.prepare import ROOT
 
 SCRIPT_ENTRY = "scripts/main.ts"
 _REQUIRED_DEV_DEPENDENCIES = (
@@ -112,6 +112,7 @@ def build_dev_project(
     entry_rel: str,
     source_files: Sequence[Path],
     modules: Iterable[str] = (),
+    source_modules: Sequence[str] = (),
     include_pack_icon: bool = True,
     display_name: str | None = None,
     description: str | None = None,
@@ -148,28 +149,35 @@ def build_dev_project(
     }
     package = templates.rendered_json("dev/package.json.tmpl", package_values)
     _validate_package_json(package)
+    ui = "@minecraft/server-ui"
+    if ui not in dependencies and ui in source_modules:
+        for item in templates.dependencies((ui,), versions):
+            if item["module_name"] == ui:
+                dev_dependencies = package["devDependencies"]
+                assert isinstance(dev_dependencies, dict)
+                dev_dependencies[ui] = item["version"]
     _write_json(project_root / "package.json", package)
     (project_root / ".env").write_text(
         templates.render("dev/.env.tmpl", package_values), encoding="utf-8"
     )
-    (project_root / "tsconfig.json").write_text(
-        templates.text("dev/tsconfig.json"), encoding="utf-8"
-    )
     try:
-        tsconfig = json.loads(
-            (project_root / "tsconfig.json").read_text(encoding="utf-8")
-        )
+        tsconfig = json.loads(templates.text("dev/tsconfig.json"))
     except ValueError as exc:
         raise _project_error(f"tsconfig.json 不是合法 JSON: {exc}") from exc
     if not isinstance(tsconfig, dict):
         raise _project_error("tsconfig.json 根节点必须是对象")
     _validate_tsconfig(tsconfig)
-    if any(b"@minecraft/agent" in path.read_bytes() for path in source_files):
+    tsconfig["include"] = [f"scripts/{entry_rel}"]
+    tsconfig["compilerOptions"].update(
+        allowJs=True, resolveJsonModule=True, allowImportingTsExtensions=True, jsx="preserve"
+    )
+    if "@minecraft/agent" in source_modules:
         (project_root / "agent.ts").write_text(standalone_scheduler(), encoding="utf-8")
         tsconfig["compilerOptions"].setdefault("paths", {})["@minecraft/agent"] = [
             "./agent.ts"
         ]
-        _write_json(project_root / "tsconfig.json", tsconfig)
+    _write_json(project_root / "tsconfig.json", tsconfig)
+    (project_root / "resolution.cjs").write_bytes((ROOT / "resolution.cjs").read_bytes())
     (project_root / "just.config.ts").write_text(
         templates.render(
             "dev/just.config.ts",

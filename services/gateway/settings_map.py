@@ -7,6 +7,7 @@ frozen value objects; it never imports V1 profiles or addon bridge types.
 
 from __future__ import annotations
 
+import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -22,11 +23,30 @@ from mcbe_ws_sdk import (
 )
 
 from config.logging import get_logger
-from config.settings import SUPPORTED_COMMAND_TYPES, CommandNode, Settings
+from config.settings import SUPPORTED_COMMAND_TYPES, CommandNode, ServerTLSConfig, Settings
 
 logger = get_logger(__name__)
 
 _DELAY_KINDS = frozenset({"tellraw", "scriptevent"})
+
+
+class TLSConfigurationError(ValueError):
+    """The configured certificate and private key could not be loaded."""
+
+
+def _server_tls_context(tls: ServerTLSConfig) -> ssl.SSLContext | None:
+    if not tls.enabled:
+        return None
+    assert tls.cert_file is not None and tls.key_file is not None
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        # An explicit empty password prevents OpenSSL from prompting during startup.
+        context.load_cert_chain(tls.cert_file, tls.key_file, password=b"")
+    except (OSError, ValueError) as exc:
+        raise TLSConfigurationError(
+            f"无法加载 server.tls.cert_file / server.tls.key_file：{exc}"
+        ) from exc
+    return context
 
 
 def _chunk_delays(settings: Settings) -> dict[str, float]:
@@ -56,6 +76,7 @@ def build_gateway_settings(settings: Settings) -> GatewaySettings:
         close_timeout=float(settings.websocket.close_timeout),
         max_size=settings.websocket.max_size,
         max_queue=settings.websocket.max_queue,
+        ssl_context=_server_tls_context(settings.server.tls),
     )
     return GatewaySettings(
         flow=flow,

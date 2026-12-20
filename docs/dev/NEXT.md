@@ -13,7 +13,7 @@
 
 ## 待验证
 
-- **`<system_remind>` 注入通道**：离线测试使用 `FunctionModel`；`<system_remind>` 在四个
+- **`<system-reminder>` 注入通道**：离线测试使用 `FunctionModel`；`<system-reminder>` 在四个
   真实 provider 协议上的渲染与接受度、真实 MCBE 客户端下的端到端注入与多轮压缩组合
   **未实机验证**。任务记录见 `.trellis/tasks/12-06-system-remind-channel/`。
 - **上一轮错误反馈**：真实客户端下 `#stop` 取消后下一轮的错误提醒、以及断线重连后提醒

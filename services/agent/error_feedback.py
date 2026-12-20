@@ -2,7 +2,7 @@
 
 失败、超时与取消的轮次不写 JSONL，模型在下一轮上下文里看不到这些反馈。宿主把每轮的
 终态记成 :class:`LastOutcome`，下一轮组装时转成一条 :class:`Reminder`，交给
-``services/agent/reminders.py`` 的注入通道渲染成 ``<system_remind>``。
+``services/agent/reminders.py`` 的注入通道渲染成 ``<system-reminder>``。
 
 条目固定为 ``durability="volatile"``：只对紧接的下一轮可见，不写 ``turn`` 行，也不进入
 模型历史。本模块是纯函数，不做 I/O，也不抛异常。

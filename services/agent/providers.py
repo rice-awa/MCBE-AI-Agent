@@ -1,15 +1,7 @@
-"""显式四协议 Model registry。
+"""按实例缓存四种协议的模型，统一通过 Pydantic AI 请求思考。
 
-实例名只是身份，不参与端点或协议推断。第三方服务通过 ``base_url`` 与显式
-``protocol`` 接入。所有 Model 都由本模块构造，缓存键包含实例、协议、模型、
-有效 base_url、timeout、vendor 与凭据摘要；只由本模块关闭自己创建的 HTTP 客户端。
-
-``vendor`` 是显式的模型语义开关：OpenAI 兼容协议下设置 ``vendor="deepseek"``
-时用 ``DeepSeekProvider`` 构造，由 provider 提供 DeepSeek 的思考字段与回传规则；
-不再按实例名或 ``base_url`` 猜测。
-
-Pydantic AI 2.77 的 ``GoogleProvider`` 只支持 Gemini API（``vertexai`` 参数已不存在），
-需要 Vertex 时应在 Provider 层另行显式接入，而不是在这里按实例名猜测。
+协议决定 Model，模型 ID 决定 OpenAI 兼容服务的适配器。实例名只用于标识，
+不参与模型识别。Registry 只关闭自己创建的 HTTP 客户端。
 """
 
 from __future__ import annotations
@@ -18,22 +10,21 @@ import asyncio
 import contextlib
 import hashlib
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import httpx2
 from pydantic_ai import ModelSettings
 from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.google import GoogleModel
-from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings, OpenAIResponsesModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.providers.google import GoogleProvider
 from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 
 from config.settings import ProviderConfig, Settings
-
-_OPENAI_PROTOCOLS = frozenset({"openai-chat-completions", "openai-responses"})
 
 
 def _credential_fingerprint(api_key: str | None) -> str:
@@ -43,21 +34,28 @@ def _credential_fingerprint(api_key: str | None) -> str:
 
 
 def _openai_provider(
-    config: ProviderConfig, client: httpx2.AsyncClient
-) -> OpenAIProvider | DeepSeekProvider:
-    """OpenAI 兼容 provider；``vendor="deepseek"`` 时改用 DeepSeek 语义。"""
-
-    if config.vendor == "deepseek":
-        return DeepSeekProvider(
+    name: str, config: ProviderConfig, client: httpx2.AsyncClient
+) -> OpenAIProvider | DeepSeekProvider | OpenAICompatibleProvider:
+    # 兼容适配器只从「组织/模型」识别家族。裸 DeepSeek ID 交给原生适配器判断。
+    deepseek = config.vendor == "deepseek" or (
+        config.model.startswith("deepseek-")
+        and "/" not in config.model
+        and (DeepSeekProvider.model_profile(config.model) or {}).get("supports_thinking", False)
+    )
+    if config.base_url and config.vendor is None and (
+        "/" in config.model or (deepseek and not config.api_key)
+    ):
+        # 自定义网关只用本实例的密钥，不因模型名隐式读取厂商环境变量。
+        gateway = OpenAICompatibleProvider(
+            f"compatible/{name}",
             api_key=config.api_key,
             base_url=config.base_url,
             http_client=client,
         )
-    return OpenAIProvider(
-        api_key=config.api_key,
-        base_url=config.base_url,
-        http_client=client,
-    )
+        return DeepSeekProvider(openai_client=gateway.client) if deepseek else gateway
+
+    provider = DeepSeekProvider if deepseek else OpenAIProvider
+    return provider(api_key=config.api_key, base_url=config.base_url, http_client=client)
 
 
 @dataclass
@@ -111,7 +109,7 @@ class ModelRegistry:
         config = self.provider_config(name)
         client = httpx2.AsyncClient(timeout=self._settings.request_timeout_for(name))
         try:
-            model = self._build_model(config, client)
+            model = self._build_model(name, config, client)
         except Exception:
             # 构造失败时只回收本次创建的客户端。
             with contextlib.suppress(RuntimeError):
@@ -122,17 +120,12 @@ class ModelRegistry:
         return model
 
     @staticmethod
-    def _build_model(config: ProviderConfig, client: httpx2.AsyncClient) -> Model:
-        if config.protocol == "openai-chat-completions":
-            return OpenAIChatModel(
-                config.model,
-                provider=_openai_provider(config, client),
-            )
-        if config.protocol == "openai-responses":
-            return OpenAIResponsesModel(
-                config.model,
-                provider=_openai_provider(config, client),
-            )
+    def _build_model(name: str, config: ProviderConfig, client: httpx2.AsyncClient) -> Model:
+        if config.is_openai_compatible:
+            provider = _openai_provider(name, config, client)
+            if config.protocol == "openai-responses":
+                return OpenAIResponsesModel(config.model, provider=provider)
+            return OpenAIChatModel(config.model, provider=provider)
         if config.protocol == "anthropic-messages":
             anthropic_provider = AnthropicProvider(
                 api_key=config.api_key,
@@ -155,19 +148,17 @@ class ModelRegistry:
         """每轮的 ModelSettings；不含服务端 conversation / previous_response_id。"""
 
         config = self.provider_config(provider_name)
-        settings: dict[str, Any] = {
-            "request_timeout": self._settings.request_timeout_for(provider_name),
-            # 统一抽象：布尔值交给 provider 默认强度，字符串指定强度。
-            "thinking": self._settings.agent.thinking,
-        }
-        # ``thinking_summary`` 是模型请求开关，与交付层的 ``show_thinking`` 无关；
-        # 只有显式配置时才写入，避免覆盖 provider 默认值。
-        if self._settings.agent.thinking_summary is not None:
-            settings["thinking_summary"] = self._settings.agent.thinking_summary
-        if config.protocol in _OPENAI_PROTOCOLS:
-            # 不依赖 OpenAI 服务端存储的响应链，历史始终由本地完整传回。
-            settings["openai_store"] = False
-        return cast(ModelSettings, settings)
+        # Chat 和 Responses 都只用本地历史，不依赖服务端存储。
+        settings: ModelSettings = (
+            OpenAIChatModelSettings(openai_store=False)
+            if config.is_openai_compatible else ModelSettings()
+        )
+        settings["request_timeout"] = self._settings.request_timeout_for(provider_name)
+        settings["thinking"] = self._settings.thinking_for(provider_name)
+        summary = self._settings.agent.thinking_summary
+        if summary is not None:
+            settings["thinking_summary"] = summary
+        return settings
 
     # -- 生命周期 ---------------------------------------------------------
     async def shutdown(self) -> None:

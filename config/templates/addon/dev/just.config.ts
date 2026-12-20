@@ -1,8 +1,8 @@
-import { argv, parallel, series, task, tscTask } from "just-scripts";
+import { argv, parallel, series, task } from "just-scripts";
 import {
   BundleTaskParameters,
   CopyTaskParameters,
-  bundleTask,
+  postProcessOutputFiles,
   cleanTask,
   cleanCollateralTask,
   copyTask,
@@ -16,6 +16,7 @@ import {
   ZipTaskParameters,
 } from "@minecraft/core-build-tasks";
 import path from "path";
+import fs from "fs";
 
 setupEnvironment(path.resolve(__dirname, ".env"));
 const projectName = getOrThrowFromProcess("PROJECT_NAME");
@@ -43,8 +44,39 @@ const archiveOptions: ZipTaskParameters = {
 };
 
 task("lint", coreLint(["scripts/**/*.ts"], argv().fix));
-task("typescript", tscTask());
-task("bundle", bundleTask(bundleOptions));
+task("typescript", async () => {
+  const ts = require("typescript");
+  const { attachResolver } = require("./resolution.cjs");
+  const config = ts.parseJsonConfigFileContent(require("./tsconfig.json"), ts.sys, __dirname);
+  const host = ts.createCompilerHost(config.options);
+  attachResolver(ts, host, config.options, __dirname.replaceAll("\\", "/") + "/scripts/");
+  const program = ts.createProgram(config.fileNames, config.options, host);
+  const errors = [...config.errors, ...ts.getPreEmitDiagnostics(program)];
+  if (errors.length) throw new Error(ts.formatDiagnostics(errors, host));
+});
+task("bundle", async () => {
+  // bundleTask 不透传 ignoreAnnotations；保留官方的 Source Map 处理。
+  const esbuild = require(require.resolve("esbuild", {
+    paths: [__dirname, require.resolve("@minecraft/core-build-tasks")],
+  }));
+  const { entryPoint, outputSourcemapPath, ...options } = bundleOptions;
+  const result = esbuild.buildSync({
+    ...options,
+    entryPoints: [entryPoint],
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+    ignoreAnnotations: true,
+    write: false,
+  });
+  const output = postProcessOutputFiles(bundleOptions, result);
+  if (!output) throw new Error("未生成脚本。");
+  for (const [file, content] of Object.entries(output.generatedFiles)) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+  }
+});
 task("build", series("typescript", "bundle"));
 task("clean-local", cleanTask(DEFAULT_CLEAN_DIRECTORIES));
 task("clean-collateral", cleanCollateralTask(STANDARD_CLEAN_PATHS));

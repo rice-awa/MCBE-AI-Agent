@@ -1,6 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { __emitAfterEvent, __resetMinecraftServerMock, system } from "@minecraft/server";
+import {
+  __emitAfterEvent,
+  __emitBeforeEvent,
+  __emitScriptEvent,
+  __flushRuns,
+  __listenerCount,
+  __resetMinecraftServerMock,
+  system,
+  world,
+} from "@minecraft/server";
 
 import {
   markWorldReady,
@@ -8,6 +17,7 @@ import {
   currentGeneration,
 } from "../../scripts/bridge/capabilities/eval/lifecycle";
 import { resetProbeForTests } from "../../scripts/bridge/capabilities/eval/probe";
+import { registryResult } from "../../scripts/bridge/capabilities/eval";
 import {
   handleEvalRegistry,
   handleEvalSubscribe,
@@ -17,6 +27,8 @@ import {
   resetSubscriptionsForTests,
 } from "../../scripts/bridge/capabilities/eval/subscriptions";
 import { resetTimersForTests } from "../../scripts/bridge/capabilities/eval/timers";
+import { pendingReleasesForTests } from "../../scripts/bridge/capabilities/eval/release";
+import { handleEvalExecute, resetExecuteStateForTests, cleanupTurn } from "../../scripts/bridge/capabilities/eval/execute";
 import type { CapabilityContext } from "../../scripts/bridge/sdk";
 import { bind, resetHostClientForTests } from "../../scripts/bridge/hostClient";
 import { encode } from "../../../mcbe-ws-sdk/addon/scripts/bridge/v2/codec";
@@ -62,6 +74,7 @@ describe("eval subscriptions", () => {
     resetProbeForTests();
     resetSubscriptionsForTests();
     resetTimersForTests();
+    resetExecuteStateForTests();
     resetHostClientForTests();
     __resetMinecraftServerMock();
     markWorldReady();
@@ -140,17 +153,37 @@ describe("eval subscriptions", () => {
     expect(remaining[0]).toMatchObject({ key: "shared", owner: "player:rice", hits: 2 });
   });
 
-  it("rejects unknown and before-event signals", async () => {
+  it("accepts world.beforeEvents signals and rejects unsupported paths", async () => {
     const harness = makeHarness();
     await expect(
-      handleEvalSubscribe({ key: "k", signal: "world.afterEvents.nope", code: "" }, harness.context)
-    ).resolves.toMatchObject({ ok: false, reason: "UNKNOWN_SIGNAL" });
+      handleEvalSubscribe({ key: "k", signal: "world.beforeEvents.playerBreakBlock", code: "" }, harness.context)
+    ).resolves.toMatchObject({ ok: true, signal: "world.beforeEvents.playerBreakBlock", active: true });
+    expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(1);
+
     await expect(
-      handleEvalSubscribe({ key: "k", signal: "world.beforeEvents.itemUse", code: "" }, harness.context)
-    ).resolves.toMatchObject({ ok: false, reason: "BEFORE_EVENTS_UNSUPPORTED" });
-    await expect(
-      handleEvalSubscribe({ key: "k", signal: "somewhere.afterEvents.x", code: "" }, harness.context)
-    ).resolves.toMatchObject({ ok: false, reason: "UNKNOWN_SIGNAL" });
+      handleEvalSubscribe({ key: "system-before", signal: "system.beforeEvents.startup", code: "" }, harness.context)
+    ).resolves.toMatchObject({
+      ok: false,
+      reason: "BEFORE_EVENTS_UNSUPPORTED",
+      error: { message: expect.stringContaining("world.beforeEvents") },
+    });
+    for (const signal of [
+      "world.afterEvents.nope",
+      "world.beforeEvents.nope",
+      "somewhere.afterEvents.x",
+      "world.events.itemUse",
+      "world.beforeEvents",
+      "world.beforeEvents.item-use",
+    ]) {
+      await expect(
+        handleEvalSubscribe({ key: "bad", signal, code: "" }, harness.context)
+      ).resolves.toMatchObject({
+        ok: false,
+        reason: "UNKNOWN_SIGNAL",
+        error: { message: expect.stringContaining("world.beforeEvents") },
+      });
+    }
+    expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(1);
   });
 
   it("rejects new registrations without evicting the oldest at capacity", async () => {
@@ -228,7 +261,7 @@ describe("eval subscriptions", () => {
   it("records trigger identity and callback failures independently from event hits", async () => {
     const harness = makeHarness();
     await subscribe(harness, "stats", 'throw new Error("bad callback");');
-    __emitAfterEvent("itemUse", { player: { name: "rice" } });
+    __emitAfterEvent("itemUse", { source: { name: "rice" } });
 
     expect(handleEvalRegistry().entries).toMatchObject([
       {
@@ -240,6 +273,81 @@ describe("eval subscriptions", () => {
         last_trigger_player: "rice",
       },
     ]);
+  });
+
+  it.each(["scriptEventReceive", "entityHitEntity", "entityHurt"])("filters by the actor of %s", async name => {
+    const signal = name === "scriptEventReceive" ? "system.afterEvents." + name : "world.afterEvents." + name;
+    const mine = { name: "rice", typeId: "minecraft:player" };
+    const emit = (actor?: unknown) => {
+      if (name === "scriptEventReceive") __emitScriptEvent({ id: "test:a", message: "", sourceEntity: actor });
+      else if (name === "entityHitEntity") __emitAfterEvent(name, { damagingEntity: actor, hitEntity: mine });
+      else __emitAfterEvent(name, { damageSource: { damagingEntity: actor }, hurtEntity: mine });
+    };
+    await handleEvalSubscribe({ key:"actor", owner:"player:rice", signal,
+      code: 'if (world.getDynamicProperty("ran")) throw new Error("again"); world.setDynamicProperty("ran", "yes");'
+    }, makeHarness().context);
+    emit();
+    emit({name:"rice"});
+    emit({...mine, typeId:"minecraft:zombie"});
+    expect(world.getDynamicProperty("ran")).toBeUndefined();
+    emit(mine);
+    emit(mine);
+    emit({...mine, name:"alex"});
+    expect(world.getDynamicProperty("ran")).toBe("yes");
+    const result = registryResult({player:"rice"});
+    expect(result.entries).toMatchObject([{ hits:6, filtered:4, successes:1, failures:1 }]);
+    expect(encodeResult(result)).not.toContain("alex");
+  });
+
+  it.each(["entityItemPickup", "entityItemDrop"])("dispatches personal %s only for the acting player", async (name) => {
+    const signal = "world.afterEvents." + name;
+    await expect(handleEvalSubscribe({
+      key: "personal", owner: "player:rice", signal,
+      code: 'world.setDynamicProperty("runs", (world.getDynamicProperty("runs") ?? "") + "x");',
+    }, makeHarness().context)).resolves.toMatchObject({ ok: true });
+
+    const mine = { typeId: "minecraft:player", name: "rice" };
+    __emitAfterEvent(name, { entity: { ...mine, name: "alex" }, items: [] });
+    __emitAfterEvent(name, { entity: { ...mine, typeId: "minecraft:zombie" }, items: [] });
+    __emitAfterEvent(name, { items: [], source: mine });
+    expect(world.getDynamicProperty("runs")).toBeUndefined();
+    __emitAfterEvent(name, { entity: mine, items: [] });
+    const result = registryResult({ player: "rice" });
+    expect(result.entries).toMatchObject([{ hits: 4, filtered: 3, successes: 1, failures: 0 }]);
+    expect(encodeResult(result)).not.toContain("alex");
+    expect(world.getDynamicProperty("runs")).toBe("x");
+
+    const invalid = { typeId: "minecraft:player", get name() { throw new Error("invalid entity"); } };
+    __emitAfterEvent(name, { entity: invalid, items: [] });
+    expect(handleEvalRegistry().entries).toMatchObject([{ hits: 5, filtered: 4, successes: 1, failures: 0 }]);
+    expect(world.getDynamicProperty("runs")).toBe("x");
+  });
+
+  it("removes a long key outside the registry budget for its owner only", async () => {
+    const harness = makeHarness();
+    expect(registryResult({player:"rice"})).toMatchObject({size:0, schedule_size:0, entries:[], schedules:[]});
+    await expect(handleEvalExecute({
+      player: "rice", request_id: "schedule", deployment_id: "game",
+      code: Array.from({length: 8}, (_, i) => `ctx.every("loop${i}", 4000, () => {});`).join("\n"),
+    }, harness.context)).resolves.toMatchObject({ok:true});
+    const prefix = "界".repeat(124);
+    const key = prefix + "159";
+    for (let i = 0; i < 160; i++) {
+      await handleEvalSubscribe({ key: prefix + i, signal:"world.afterEvents.itemUse", code:"", owner:"player:rice",
+        max_subscriptions:256, execution_id:"run-" + i }, harness.context);
+    }
+    await subscribe(harness, key, "", "player:alex", 256);
+    const list = registryResult({player:"rice"});
+    expect(list).toMatchObject({owner:"player:rice", size:160, schedule_size:8, truncated:true});
+    expect(list.schedules.length).toBeLessThan(8);
+    expect(registryResult({})).toMatchObject({size:0, entries:[]});
+    expect(encodeResult(list)).not.toContain(key);
+    expect(Buffer.byteLength(encodeResult(list))).toBeLessThan(64 * 1024);
+    const params = { owner:"player:rice", key };
+    expect(handleEvalUnsubscribe(params)).toMatchObject({removed:true, stopped_execution_id:"run-159"});
+    expect(handleEvalUnsubscribe(params)).toMatchObject({removed:false});
+    expect(handleEvalRegistry("alex").entries).toMatchObject([{key}]);
+    resetTimersForTests();
   });
 
   it("runs player-owned subscriptions only for that owner", async () => {
@@ -272,22 +380,24 @@ describe("eval subscriptions", () => {
     ]);
   });
 
-  it("does not player-filter world-scoped deployments", async () => {
+  it.each(["itemUse", "entityItemPickup", "entityItemDrop"])("does not player-filter world-scoped %s", async (name) => {
     const harness = makeHarness();
     await handleEvalSubscribe(
       {
         key: "world-handler",
-        signal: "world.afterEvents.itemUse",
+        signal: "world.afterEvents." + name,
         code: "return { ok: true };",
         owner: "world-deployment:daily",
+        player: "rice",
       },
       harness.context
     );
 
-    __emitAfterEvent("itemUse", { source: { name: "alex" } });
+    const alex = { typeId: "minecraft:player", name: "alex" };
+    __emitAfterEvent(name, name === "itemUse" ? { source: alex } : { entity: alex, items: [] });
 
     expect(handleEvalRegistry().entries).toMatchObject([
-      { owner: "world-deployment:daily", owner_only: false, hits: 1, successes: 1 },
+      { owner: "world-deployment:daily", owner_only: false, hits: 1, filtered: 0, successes: 1 },
     ]);
   });
 
@@ -590,6 +700,341 @@ describe("eval subscriptions", () => {
     // the view must swallow it instead of letting user code write the world.
     expect(() => queued[0]()).not.toThrow();
     expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  describe("beforeEvents", () => {
+    function subscribeBefore(
+      harness: Harness,
+      key: string,
+      code: string,
+      owner = "player:rice",
+      extra: Record<string, unknown> = {}
+    ) {
+      return handleEvalSubscribe(
+        {
+          key,
+          signal: "world.beforeEvents.playerBreakBlock",
+          code,
+          owner,
+          ...extra,
+        },
+        harness.context
+      );
+    }
+
+    it("passes the raw event to the handler so cancel happens before returning", async () => {
+      const harness = makeHarness();
+      await expect(
+        subscribeBefore(
+          harness,
+          "guard",
+          'if (__ev.player.name === "rice" && __ev.block.typeId === "minecraft:diamond_block") __ev.cancel = true;',
+          "player:rice",
+          { owner_only: false }
+        )
+      ).resolves.toMatchObject({ ok: true });
+
+      const event = {
+        player: { name: "rice" },
+        block: { typeId: "minecraft:diamond_block" },
+        cancel: false,
+      };
+      __emitBeforeEvent("playerBreakBlock", event);
+      expect(event.cancel).toBe(true);
+      expect(handleEvalRegistry().entries).toMatchObject([{ hits: 1, successes: 1, failures: 0 }]);
+    });
+
+    it.each([
+      { typeId: "minecraft:player", name: "rice", cancel: true },
+      { typeId: "minecraft:player", name: "alex", cancel: false },
+      { typeId: "minecraft:zombie", name: "rice", cancel: false },
+    ])("filters personal pickups by the picking entity ($typeId, $name)", async ({ typeId, name, cancel }) => {
+      await expect(subscribeBefore(makeHarness(), "pickup", "__ev.cancel = true;", "player:rice", {
+        signal: "world.beforeEvents.entityItemPickup",
+      })).resolves.toMatchObject({ ok: true });
+      const event = { entity: { typeId, name }, item: { typeId: "minecraft:item" }, cancel: false };
+      __emitBeforeEvent("entityItemPickup", event);
+      expect(event.cancel).toBe(cancel);
+      expect(handleEvalRegistry().entries).toMatchObject([
+        { hits: 1, filtered: cancel ? 0 : 1, successes: cancel ? 1 : 0, failures: 0 },
+      ]);
+    });
+
+    it("delivers personal before subscriptions only for the matching player", async () => {
+      const harness = makeHarness();
+      await subscribeBefore(harness, "mine", "return { ok: true };", "player:rice");
+
+      __emitBeforeEvent("playerBreakBlock", { player: { name: "alex" } });
+      __emitBeforeEvent("playerBreakBlock", {});
+      __emitBeforeEvent("playerBreakBlock", { entity: { typeId: "minecraft:player", name: "rice" } });
+      expect(handleEvalRegistry().entries).toMatchObject([{ hits: 3, filtered: 3, successes: 0, failures: 0 }]);
+
+      __emitBeforeEvent("playerBreakBlock", { player: { name: "rice" } });
+      expect(handleEvalRegistry().entries).toMatchObject([{ hits: 4, filtered: 3, successes: 1, failures: 0 }]);
+    });
+
+    it("does not filter world deployments by publisher", async () => {
+      const harness = makeHarness();
+      await handleEvalSubscribe(
+        {
+          key: "world-guard",
+          signal: "world.beforeEvents.playerBreakBlock",
+          code: 'if (__ev.player && __ev.player.name === "alex") __ev.cancel = true;',
+          owner: "world-deployment:world-guard",
+          player: "rice",
+        },
+        harness.context
+      );
+
+      const event = { player: { name: "alex" }, cancel: false };
+      __emitBeforeEvent("playerBreakBlock", event);
+      expect(event.cancel).toBe(true);
+      expect(handleEvalRegistry().entries).toMatchObject([
+        { owner: "world-deployment:world-guard", owner_only: false, hits: 1, successes: 1 },
+      ]);
+    });
+
+    it("defers hit notifications and health reports out of restricted execution", async () => {
+      const harness = makeHarness();
+      bind(harness.context.client!);
+      await subscribeBefore(
+        harness,
+        "notify",
+        'throw new Error("restricted boom");',
+        "player:rice",
+        { execution_id: "exec-before", owner_only: false }
+      );
+
+      __emitBeforeEvent("playerBreakBlock", { player: { name: "rice" } });
+      expect(harness.notify).not.toHaveBeenCalled();
+
+      __flushRuns();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(harness.notify).toHaveBeenCalledWith("eval_event", expect.objectContaining({ key: "notify" }));
+      expect(harness.notify).toHaveBeenCalledWith(
+        "host.script.runtime_error",
+        expect.objectContaining({
+          phase: "event",
+          signal: "world.beforeEvents.playerBreakBlock",
+          error: expect.objectContaining({ message: "restricted boom" }),
+        })
+      );
+    });
+
+    it("allows deferred world writes while direct writes fail in restricted execution", async () => {
+      const harness = makeHarness();
+      await subscribeBefore(
+        harness,
+        "deferred",
+        [
+          'if (__ev.player.name !== "rice") return;',
+          'system.run(() => { world.setDynamicProperty("before:key", __ev.player.name); });',
+        ].join("\n"),
+        "player:rice",
+        { owner_only: false }
+      );
+      await subscribeBefore(
+        harness,
+        "direct",
+        'world.setDynamicProperty("before:direct", "bad");',
+        "player:rice",
+        { owner_only: false }
+      );
+
+      __emitBeforeEvent("playerBreakBlock", { player: { name: "rice" } });
+      expect(world.getDynamicProperty("before:key")).toBeUndefined();
+      const entries = handleEvalRegistry().entries as Array<Record<string, unknown>>;
+      expect(entries.find((entry) => entry.key === "deferred")).toMatchObject({ successes: 1, failures: 0 });
+      expect(entries.find((entry) => entry.key === "direct")).toMatchObject({ failures: 1 });
+
+      __flushRuns();
+      expect(world.getDynamicProperty("before:key")).toBe("rice");
+      expect(world.getDynamicProperty("before:direct")).toBeUndefined();
+    });
+
+    it("keeps failure and success statistics for sync, rejected and business failures", async () => {
+      const harness = makeHarness();
+      await subscribeBefore(
+        harness,
+        "stats",
+        [
+          'if (__ev.kind === "sync") throw new Error("sync boom");',
+          'if (__ev.kind === "reject") return Promise.reject(new Error("async boom"));',
+          'if (__ev.kind === "business") return { ok: false, reason: "denied" };',
+          "return { ok: true };",
+        ].join("\n"),
+        "player:rice",
+        { owner_only: false }
+      );
+
+      __emitBeforeEvent("playerBreakBlock", { kind: "sync" });
+      __emitBeforeEvent("playerBreakBlock", { kind: "reject" });
+      __emitBeforeEvent("playerBreakBlock", { kind: "business" });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(handleEvalRegistry().entries).toMatchObject([
+        { hits: 3, successes: 0, failures: 3, last_error: "async boom" },
+      ]);
+      __emitBeforeEvent("playerBreakBlock", { kind: "ok" });
+      expect(handleEvalRegistry().entries).toMatchObject([{ hits: 4, successes: 1, failures: 3 }]);
+    });
+
+    it("defers a native listener unbind from a before callback to a writable phase", async () => {
+      const harness = makeHarness();
+      const executed = await handleEvalExecute(
+        {
+          player: "alex",
+          request_id: "native-unbind",
+          code: [
+            "const { world: w } = __mc;",
+            "const listener = (event) => {",
+            '  if (event.player && event.player.name === "rice") w.beforeEvents.playerBreakBlock.unsubscribe(listener);',
+            "};",
+            "w.beforeEvents.playerBreakBlock.subscribe(listener);",
+          ].join("\n"),
+        },
+        harness.context
+      );
+      expect(executed).toMatchObject({ ok: true });
+
+      expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(1);
+      __emitBeforeEvent("playerBreakBlock", { player: { name: "rice" } });
+      // Calling the script's unbind in restricted execution fails; the bridge
+      // must not leave the engine listener attached after cleanup completes.
+      expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(1);
+      __flushRuns();
+      expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(0);
+      expect(pendingReleasesForTests()).toBe(0);
+      __emitBeforeEvent("playerBreakBlock", { player: { name: "rice" } });
+      cleanupTurn("player:alex", "native-unbind");
+    });
+
+    it("retries a root subscription unbind triggered from its own before callback", async () => {
+      const harness = makeHarness();
+      await subscribeBefore(harness, "root-unbind", "", "player:rice");
+      const hub = world.beforeEvents.playerBreakBlock as unknown as {
+        subscribe: (callback: (event: unknown) => void) => { unsubscribe: () => void };
+      };
+      const originalSubscribe = hub.subscribe.bind(hub);
+      // An unbind that fails on its first attempt must be retried on a
+      // writable schedule without depending on the cancelled owner.
+      let attempts = 0;
+      vi.spyOn(hub, "subscribe").mockImplementation((callback) => {
+        const token = originalSubscribe(callback);
+        return {
+          unsubscribe: () => {
+            attempts += 1;
+            if (attempts === 1) throw new Error("restricted root unbind");
+            token.unsubscribe();
+          },
+        };
+      });
+      await subscribeBefore(harness, "root-retry", "", "player:rice");
+      expect(handleEvalUnsubscribe({ key: "root-retry", owner: "player:rice" })).toMatchObject({ removed: true });
+      expect(handleEvalRegistry().size).toBe(1);
+      expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(2);
+      __flushRuns();
+      expect(attempts).toBe(2);
+      expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(1);
+      expect(pendingReleasesForTests()).toBe(0);
+    });
+
+    it("retries a failing engine unbind without the cancelled owner or user quota", async () => {
+      const harness = makeHarness();
+      await subscribeBefore(harness, "stuck", "", "player:rice");
+      const hub = world.beforeEvents.playerBreakBlock as unknown as {
+        subscribe: (callback: (event: unknown) => void) => { unsubscribe: () => void };
+      };
+      const originalSubscribe = hub.subscribe.bind(hub);
+      let attempts = 0;
+      vi.spyOn(hub, "subscribe").mockImplementation((callback) => {
+        const token = originalSubscribe(callback);
+        return {
+          unsubscribe: () => {
+            attempts += 1;
+            if (attempts === 1) throw new Error("restricted unbind");
+            token.unsubscribe();
+          },
+        };
+      });
+
+      await subscribeBefore(harness, "retry", "", "player:rice");
+      expect(handleEvalUnsubscribe({ key: "retry", owner: "player:rice" })).toMatchObject({ removed: true });
+      expect(attempts).toBe(1);
+      expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(2);
+      __flushRuns();
+      expect(attempts).toBe(2);
+      expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(1);
+      expect(pendingReleasesForTests()).toBe(0);
+    });
+
+    it("reports a bounded cleanup failure without leaking player text or code", async () => {
+      const harness = makeHarness();
+      bind(harness.context.client!);
+      await subscribeBefore(
+        harness,
+        "fails",
+        'if (__ev.player.name === "rice") return { ok: true }; // SOURCE_MARKER',
+        "player:rice",
+        { execution_id: "exec-cleanup", owner_only: false }
+      );
+      const hub = world.beforeEvents.playerBreakBlock as unknown as {
+        subscribe: (callback: (event: unknown) => void) => { unsubscribe: () => void };
+      };
+      const originalSubscribe = hub.subscribe.bind(hub);
+      vi.spyOn(hub, "subscribe").mockImplementation((callback) => {
+        originalSubscribe(callback);
+        return {
+          unsubscribe: () => {
+            throw new Error("unbind permanently failed");
+          },
+        };
+      });
+      // Re-register with the spy in place.
+      await subscribeBefore(harness, "fails", "", "player:rice", { execution_id: "exec-cleanup", owner_only: false });
+      expect(handleEvalUnsubscribe({ key: "fails", owner: "player:rice" })).toMatchObject({ removed: true });
+      for (let index = 0; index < 12; index += 1) __flushRuns();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(pendingReleasesForTests()).toBe(0);
+      expect(harness.notify).toHaveBeenCalledWith(
+        "host.script.runtime_error",
+        expect.objectContaining({
+          phase: "event",
+          stage: "cleanup",
+          attempts: 8,
+          error: expect.objectContaining({ message: expect.stringContaining("unbind permanently failed") }),
+        })
+      );
+      expect(JSON.stringify(harness.notify.mock.calls)).not.toContain("SOURCE_MARKER");
+    });
+
+    it("removes only the old instance when replacing a subscription", async () => {
+      const harness = makeHarness();
+      await subscribeBefore(harness, "race", "", "player:rice");
+      const hub = world.beforeEvents.playerBreakBlock as unknown as {
+        subscribe: (callback: (event: unknown) => void) => { unsubscribe: () => void };
+      };
+      const originalSubscribe = hub.subscribe.bind(hub);
+      let oldUnbindCalls = 0;
+      vi.spyOn(hub, "subscribe").mockImplementation((callback) => {
+        const token = originalSubscribe(callback);
+        return {
+          unsubscribe: () => {
+            oldUnbindCalls += 1;
+            token.unsubscribe();
+          },
+        };
+      });
+      await subscribeBefore(harness, "race", "", "player:rice");
+      await subscribeBefore(harness, "race", "", "player:rice");
+      expect(oldUnbindCalls).toBe(1);
+      expect(handleEvalRegistry().size).toBe(1);
+      expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(1);
+      __emitBeforeEvent("playerBreakBlock", { player: { name: "rice" } });
+      expect(handleEvalRegistry().entries).toMatchObject([{ key: "race", hits: 1, successes: 1 }]);
+    });
   });
 
   it("delegates currentTick and afterEvents to the engine object", async () => {

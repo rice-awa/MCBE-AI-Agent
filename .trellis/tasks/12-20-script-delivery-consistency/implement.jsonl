@@ -1,0 +1,8 @@
+{"file": "docs/dev/review/dynamic-js-33b147e-review.md", "reason": "33b147e 复审原文：三项实测反例、事件字段及三批建议"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "S1、R2、S2：保留发布结果，区分本地拒绝、远端失败与未知"}
+{"file": ".trellis/spec/backend/session-and-identity.md", "reason": "R3–R5：按玩家和会话隔离事件、调度及历史诊断"}
+{"file": ".trellis/spec/addon/bridge-protocol.md", "reason": "R2、R3、S2：保持现有事件来源与桥回执约定"}
+{"file": ".trellis/spec/addon/state-testing-and-build.md", "reason": "R1–R3：核对 Addon 构建、事件回调和存储边界的验证方式"}
+{"file": ".trellis/tasks/12-20-script-delivery-consistency/design.md", "reason": "输入选择、缓存退役与回执语义"}
+{"file": ".trellis/tasks/12-20-script-delivery-consistency/evidence.md", "reason": "三目标对照和现场取证要求"}
+{"file": ".trellis/tasks/12-19-workspace-export/evidence.md", "reason": "性能样本与旧契约"}

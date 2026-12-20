@@ -437,11 +437,17 @@ async def test_session_31_temporary_binding_recovers_before_reply(tmp_path: Path
     settings.auth.admins = ["Admin"]
     bridge: Any = FakeBridge()
     bridge.handler = respond
+    gateway = _gateway(bridge, tmp_path)
+    connection = uuid4()
     app = AgentApplication(settings, V2SnapshotGateway(bridge), model_factory=_model_factory(stream),
-                           dynamic_code=_gateway(bridge, tmp_path))
+                           dynamic_code=gateway)
+    # A standalone app has no HostBusiness. Supply the same live scope the
+    # authenticated Admin would have in this one-connection replay.
+    gateway.set_fault_listener(app.notify_script_fault, access=lambda cid, player, conversation:
+        cid == connection and player == "Admin" and app.active_conversation(cid, player) == conversation)
     sink = Collector()
     try:
-        app.submit(connection_id=uuid4(), player_name="Admin", conversation_id=None,
+        app.submit(connection_id=connection, player_name="Admin", conversation_id=None,
                    text="绑定钻石召唤苦力怕，我收到回复后测试", sink=sink)
         await sink.wait_terminal(1)
         terminal = sink.terminals()[0]

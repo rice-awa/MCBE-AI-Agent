@@ -12,7 +12,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 
-from services.agent.progress.store import ProgressRun, summary
+from services.agent.progress.store import ProgressRun, ScriptDispatch, summary
 from services.agent.tool_feedback import ToolTiming
 from services.agent.tools.deps import AgentDeps
 from services.agent.tools.run_workspace import artifact_version, prepare_workspace
@@ -49,6 +49,8 @@ def _state(result: dict[str, Any], name: str) -> str:
         return "partial"
     if result.get("ok") is True:
         return "acknowledged"
+    if name in _WORLD and name != "run_command" and result.get("remote_receipt") is True:
+        return "partial" if result.get("side_effects") == "possible" else "failed"
     if name == "run_command":
         if status == "unavailable":
             return "not_sent"
@@ -140,8 +142,7 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
             try:
                 return await self._dispatch(run, name, tool_args, ctx, tool, timing)
             finally:
-                run.workspace_code = None
-                run.execution_id = ""
+                run.dispatch = None
 
     async def _dispatch(
         self, run: ProgressRun, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDeps],
@@ -150,6 +151,7 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
     ) -> Any:
         intent = _intent(name, tool_args)
         intent["turn_id"] = ctx.deps.request_id
+        code = None
         if name == "run_workspace":
             prepared = await prepare_workspace(ctx)
             if timing:
@@ -157,10 +159,11 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
             if isinstance(prepared, dict):
                 await run.try_record(_receipt(intent, prepared), "preflight")
                 return prepared
-            run.workspace_code = prepared
-            intent["compile_hash"] = artifact_version(prepared)
+            code = prepared
+            intent["compile_hash"] = artifact_version(code)
         if name in ("execute_js", "run_workspace"):
-            run.execution_id = intent["execution_id"] = intent["id"]
+            intent["execution_id"] = intent["id"]
+            run.dispatch = ScriptDispatch(intent["id"], code)
         await run.try_record(intent, "intent")
         if timing:
             timing.mark("intent")

@@ -2,22 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import shutil
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from services.agent.export import service as export_service
-from services.agent.export.compiler import compile_workspace
 from services.agent.export.models import ExportErrorCode
 from services.agent.export.service import (
     ExportConfigurationError,
     WorkspaceExporter,
 )
+from services.agent.tools.export import export_workspace
 from services.agent.workspace_lock import WorkspaceLock
 
 
@@ -109,7 +111,7 @@ async def test_export_renews_and_preserves_callers_workspace_lease(
     )
 
     assert outcome.ok is True
-    assert await lock.held_by("Admin", lease_token) is True
+    assert await lock.held_by("Admin", lease_token, request_id)
     assert (await lock.status()).request_id == request_id
 
 
@@ -191,46 +193,14 @@ async def test_export_compiles_and_copies_from_workspace_snapshot(
 
 
 @pytest.mark.asyncio
-async def test_size_limit_removes_staged_payload(make_exporter) -> None:
+async def test_size_limit_removes_staged_payload(make_exporter, workspace_root: Path) -> None:
     exporter = make_exporter(max_export_bytes=1)
 
     outcome = await _export(exporter)
 
     assert outcome.reason is ExportErrorCode.SIZE_EXCEEDED
     _assert_no_partial_output(exporter)
-
-
-@pytest.mark.asyncio
-async def test_size_limit_removes_fresh_compile_cache(
-    make_exporter, workspace_root: Path
-) -> None:
-    exporter = make_exporter(max_export_bytes=1)
-
-    outcome = await _export(exporter)
-
-    assert outcome.reason is ExportErrorCode.SIZE_EXCEEDED
-    build = workspace_root / "build"
-    assert not build.exists() or list(build.iterdir()) == []
-
-
-@pytest.mark.asyncio
-async def test_size_limit_keeps_existing_compile_cache(
-    make_exporter, workspace_root: Path, fake_esbuild: str
-) -> None:
-    artifact = await compile_workspace(
-        workspace_root,
-        "src/main.ts",
-        esbuild_path=fake_esbuild,
-        timeout_seconds=5,
-    )
-    exporter = make_exporter(max_export_bytes=1)
-
-    outcome = await _export(exporter)
-
-    assert outcome.reason is ExportErrorCode.SIZE_EXCEEDED
-    assert (
-        workspace_root / "build" / artifact.compile_hash / "main.js"
-    ).is_file()
+    assert not (workspace_root / "build").exists()
 
 
 def test_incomplete_templates_fail_before_serving(
@@ -282,8 +252,9 @@ async def test_dest_exists_keeps_the_existing_directory(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["build_runtime_payload", "archive_runtime_packs"])
 async def test_disk_full_removes_staging(
-    make_exporter, monkeypatch: pytest.MonkeyPatch
+    make_exporter, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
     exporter = make_exporter()
 
@@ -291,7 +262,7 @@ async def test_disk_full_removes_staging(
         raise OSError(errno.ENOSPC, "no space left on device")
 
     monkeypatch.setattr(
-        export_service, "build_runtime_payload", _raise_enospc
+        export_service, operation, _raise_enospc
     )
 
     outcome = await _export(exporter)
@@ -333,4 +304,79 @@ async def test_busy_when_lock_is_held_by_another_player(
         await lock.release("Other")
 
     assert outcome.reason is ExportErrorCode.BUSY
+    _assert_no_partial_output(exporter)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_creation_failure(make_exporter) -> None:
+    @contextmanager
+    def snapshot():
+        raise OSError("cannot create snapshot")
+        yield
+
+    lock = WorkspaceLock(300)
+    exporter = make_exporter(snapshot=snapshot, lock=lock)
+    outcome = await _export(exporter)
+    assert outcome.reason is ExportErrorCode.IO_ERROR
+    assert "导出未开始" in outcome.message and not outcome.warnings
+    assert not (await lock.status()).held
+    _assert_no_partial_output(exporter)
+
+
+@pytest.fixture
+def broken_cleanup(workspace_root):
+    @contextmanager
+    def snapshot():
+        yield workspace_root
+        raise OSError("cannot clean up snapshot")
+
+    return snapshot
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["runtime", "dev"])
+async def test_snapshot_exit_preserves_export(make_exporter, broken_cleanup, mode) -> None:
+    lock = WorkspaceLock(300)
+    exporter = make_exporter(snapshot=broken_cleanup, lock=lock)
+    if mode == "dev":
+        exporter._compiler_path = lambda: None
+    ctx = SimpleNamespace(deps=SimpleNamespace(
+        export_service=exporter, is_admin=True, connection_id=uuid4(), player_name="Admin",
+        workspace_lease_token=None, request_id="export",
+    ))
+    result = await export_workspace(ctx, mode=mode)
+    assert result["ok"] and result["status"] == "exported"
+    assert "导出未开始" not in str(result) and "重试" not in str(result)
+    assert any("快照清理失败" in w for w in result["warnings"])
+    if mode == "dev":
+        assert any("未做编译校验" in w for w in result["warnings"])
+    directory = Path(result["export_dir"])
+    assert list(exporter.output_root.iterdir()) == [directory]
+    for kind in ("behavior_packs", "resource_packs"):
+        [manifest] = (directory / "payload").glob(f"**/{kind}/*/manifest.json")
+        assert json.loads(manifest.read_text())["header"]["uuid"]
+    assert not (await lock.status()).held
+
+
+@pytest.mark.asyncio
+async def test_snapshot_exit_preserves_failure(make_exporter, broken_cleanup, esbuild_mode) -> None:
+    esbuild_mode("fail")
+    exporter = make_exporter(snapshot=broken_cleanup)
+    outcome = await _export(exporter)
+    assert outcome.reason is ExportErrorCode.COMPILE_FAILED and outcome.diagnostics
+    assert any("快照清理失败" in w for w in outcome.warnings)
+    _assert_no_partial_output(exporter)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_exit_preserves_cancellation(make_exporter, broken_cleanup, monkeypatch):
+    async def cancel(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(export_service, "compile_workspace", cancel)
+    lock = WorkspaceLock(300)
+    exporter = make_exporter(snapshot=broken_cleanup, lock=lock)
+    with pytest.raises(asyncio.CancelledError):
+        await _export(exporter)
+    assert not (await lock.status()).held
     _assert_no_partial_output(exporter)

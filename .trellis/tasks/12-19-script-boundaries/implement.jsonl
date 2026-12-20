@@ -1,0 +1,5 @@
+{"file":".trellis/spec/backend/runtime-architecture.md","reason":"T11 §4 架构调整、原文第六节：核对runtime-architecture 约束"}
+{"file":".trellis/spec/backend/logging-and-observability.md","reason":"T11 §4 架构调整、原文第六节：核对logging-and-observability 约束"}
+{"file":"docs/dev/review/dynamic-js-workspace-review-20261219.md","reason":"T11 §4 架构调整、原文第六节：原始反例、验收条件和兼容边界"}
+{"file":".trellis/tasks/archive/2026-12/12-17-script-reliability-fixes/evidence.md","reason":"保留既有离线结论，区分实机缺口与已覆盖场景"}
+{"file":".trellis/tasks/archive/2026-12/12-18-script-reliability-followup/evidence.md","reason":"保留既有离线结论，区分实机缺口与已覆盖场景"}

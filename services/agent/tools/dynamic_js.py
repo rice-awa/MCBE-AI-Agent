@@ -37,9 +37,10 @@ async def execute_js(
 ) -> dict[str, object]:
     """执行一段短小的 @minecraft/server JavaScript（仅管理员，一次性调用）。
 
-    回复后让玩家触发的事件用 put_js_deployment；多文件 TypeScript 工程用工作区工具。
-    可用 ``read_skill`` 查阅 dynamic-js Skill。已有与当前版本匹配的可靠示例
-    可直接复用；只对不确定且会改变实现的 API 成员用 sapi-docs MCP 核对名称与签名。
+    回复后让玩家触发的事件用 put_js_deployment；多文件 TypeScript 工程用工作区工具，
+    需要离线/重开世界仍运行时用 run_workspace(lifecycle="persistent")。
+    已有与当前版本匹配的可靠示例可直接复用；只对不确定且会改变实现的 API 成员
+    用 sapi-docs MCP 核对名称与签名。
 
     Args:
         code: 函数体代码。可用 ``world`` / ``system`` / ``ItemStack`` 等
@@ -61,6 +62,11 @@ async def execute_js(
     normalized_mode = mode.strip().lower()
     if normalized_mode not in _MODES:
         return _not_executed("mode 只接受 function 或 expr。")
+
+    if deployment_id is not None:
+        deployment_id = deployment_id.strip()
+        if not deployment_id or len(deployment_id) > 128:
+            return _not_executed("deployment_id 必须是 1 到 128 个字符。", "INVALID_DEPLOYMENT_ID")
 
     outcome = await ctx.deps.dynamic_js.execute(
         ctx.deps.connection_id,
@@ -87,12 +93,14 @@ async def subscribe_js(
 
     Args:
         key: 幂等键；同一个 key 再次订阅会替换旧订阅。
-        signal: ``world.afterEvents.*`` 或 ``system.afterEvents.*``；不支持
-            ``beforeEvents``。
+        signal: ``world.beforeEvents.*``、``world.afterEvents.*`` 或
+            ``system.afterEvents.*``；不支持 ``system.beforeEvents.*``。
         code: 事件处理函数体。可用 ``world`` / ``system`` 等
             ``@minecraft/server`` 导出、``ctx`` 与事件对象 ``__ev``；不注入
             ``player`` / ``dimension``，玩家信息从 ``__ev`` 里取。
             临时监听只向回调传递能识别为当前玩家的事件；回调仍应自行过滤目标触发玩家和物品。
+            ``beforeEvents`` 回调在受限执行阶段运行：取消必须在返回前同步设置
+            ``__ev.cancel = true``；改世界先复制必要数据，再放进 ``system.run`` 延后。
             周期性工作用受管 ``ctx.every``，分批工作用 ``ctx.batch``，不要重复创建裸循环。
             回调异常只会被记录，不会中断事件派发。
 
@@ -150,10 +158,12 @@ async def list_js_subscriptions(
     返回 ``size`` 与 ``entries``（``key`` / ``signal`` / ``owner`` / ``hits``）；
     ``hits`` 表示事件派发次数，不代表回调成功或业务效果已发生。不会返回订阅代码，
     也不包含其他玩家的订阅。schedules 给出游戏调度的进度和最近成功 tick。
+    size、schedule_size 分别是本人订阅和调度总数。truncated=true 时只返回部分记录，
+    缺项不能证明已停止，不要据此重复发布。
     """
 
     outcome = await ctx.deps.dynamic_js.list_subscriptions(
-        ctx.deps.connection_id, ctx.deps.player_name
+        ctx.deps.connection_id, ctx.deps.player_name, conversation_id=ctx.deps.conversation_id
     )
     return _result(outcome)
 
@@ -169,9 +179,12 @@ async def put_js_deployment(
 
     Args:
         deployment_id: 调用方提供的稳定部署 ID，同 ID 更新原部署。
-        signal: ``world.afterEvents.*`` 或 ``system.afterEvents.*``。
+        signal: ``world.beforeEvents.*``、``world.afterEvents.*`` 或
+            ``system.afterEvents.*``；不支持 ``system.beforeEvents.*``。
         code: 世界就绪时恢复监听，事件到来才执行函数体。持久部署不会自动过滤玩家；
             itemUse 取 __ev.source 和 __ev.itemStack，方块交互取 __ev.player。
+            ``beforeEvents`` 回调可同步设置 ``__ev.cancel = true``，改世界需经
+            ``system.run`` 延后到可写阶段。
         purpose: 玩家要求长期保留的功能用 gameplay。诊断用 diagnostic，会拒绝持久化；
             不要把诊断改标为 gameplay 重试。
     """
@@ -201,13 +214,15 @@ async def put_js_deployment(
 async def list_js_deployments(ctx: RunContext[AgentDeps]) -> dict[str, object]:
     """核对世界持久部署的版本、恢复状态和当前监听的运行记录（仅管理员）。
 
-    对比同一版本操作前后的 hits、successes、failures 和 last_error。缺失的计数表示未知。
+    记录用 kind 区分事件部署（event）和工作区持久工程（workspace）。对比同一版本操作前后的
+    hits、successes、failures、last_error，以及工作区的运行实例、listeners、active_tasks 和
+    last_success_tick。缺失的计数表示未知。
     hits 统计事件派发，回调提前返回也可能计入 successes；目标效果需单独验证。
     """
 
     return _result(
         await ctx.deps.dynamic_js.list_deployments(
-            ctx.deps.connection_id, ctx.deps.player_name
+            ctx.deps.connection_id, ctx.deps.player_name, conversation_id=ctx.deps.conversation_id
         )
     )
 
@@ -215,7 +230,7 @@ async def list_js_deployments(ctx: RunContext[AgentDeps]) -> dict[str, object]:
 async def disable_js_deployment(
     ctx: RunContext[AgentDeps], deployment_id: str, target: DeploymentTarget = "world"
 ) -> dict[str, object]:
-    """停用世界持久部署（world）；停止本人游戏调度必须指定 target=schedule。"""
+    """停用世界持久部署（world，含事件与工作区工程）；停止本人游戏调度必须指定 target=schedule。"""
 
     normalized_id = deployment_id.strip()
     if not normalized_id:
@@ -231,7 +246,7 @@ async def disable_js_deployment(
 async def delete_js_deployment(
     ctx: RunContext[AgentDeps], deployment_id: str, target: DeploymentTarget = "world"
 ) -> dict[str, object]:
-    """删除世界持久部署（world）；移除本人游戏调度必须指定 target=schedule。"""
+    """删除世界持久部署（world，含事件与工作区工程）；移除本人游戏调度必须指定 target=schedule。"""
 
     normalized_id = deployment_id.strip()
     if not normalized_id:

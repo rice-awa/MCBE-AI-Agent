@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from cli import cli
 from config.settings import Settings, get_settings, load_settings
+from services.gateway.settings_map import build_gateway_settings
 
 
 def _example(tmp_path: Path) -> dict:
@@ -61,6 +62,99 @@ def test_info_command_lists_provider_instances(tmp_path, monkeypatch) -> None:
     assert "main" in result.output
     assert "openai-chat-completions" in result.output
     assert "test-model" in result.output
+    assert "思考=默认强度 (agent.thinking)" in result.output
+
+
+def test_info_reports_instance_thinking_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    data = _example(tmp_path)
+    data["providers"]["main"]["thinking"] = False
+    (tmp_path / "config.json").write_text(json.dumps(data), encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code == 0
+    assert "思考=关闭 (provider.thinking)" in result.output
+
+
+def test_tls_is_disabled_by_default_and_ignores_certificate_files() -> None:
+    assert not Settings().server.tls.enabled
+    assert build_gateway_settings(Settings()).websocket.ssl_context is None
+
+    settings = Settings.model_validate({
+        "server": {"tls": {"enabled": False, "cert_file": "/missing.pem", "key_file": "/missing.key"}},
+    })
+    assert build_gateway_settings(settings).websocket.ssl_context is None
+
+
+@pytest.mark.parametrize(
+    "paths, missing",
+    [
+        ({}, "cert_file"),
+        ({"cert_file": "server.pem"}, "key_file"),
+        ({"cert_file": "   ", "key_file": "server.key"}, "cert_file"),
+    ],
+)
+def test_enabled_tls_requires_both_paths(paths: dict[str, str], missing: str) -> None:
+    with pytest.raises(ValidationError, match=rf"server\.tls[\s\S]+{missing}"):
+        Settings.model_validate({"server": {"tls": {"enabled": True, **paths}}})
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_info_reports_game_websocket_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    data = _example(tmp_path)
+    assert data["server"]["tls"]["enabled"] is False
+    if enabled:
+        data["server"]["tls"] = {
+            "enabled": True, "cert_file": "server.pem", "key_file": "server.key",
+        }
+        (tmp_path / "config.json").write_text(json.dumps(data), encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code == 0
+    assert ("WSS (TLS)" if enabled else "WS (明文)") in result.output
+
+
+@pytest.mark.parametrize("malformed", [False, True], ids=["missing", "invalid-pem"])
+def test_serve_rejects_bad_tls_before_starting_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, malformed: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    monkeypatch.setattr("cli.setup_logging", lambda **kwargs: None)
+    monkeypatch.setattr("config.observability.setup_logfire", lambda settings: None)
+
+    async def unexpected_listen(*args: object) -> None:
+        pytest.fail("invalid TLS configuration reached the WebSocket listener")
+
+    monkeypatch.setattr("services.gateway.server.McbeServer.run_lifetime", unexpected_listen)
+    data = _example(tmp_path)
+    data["server"]["tls"] = {
+        "enabled": True, "cert_file": "server.pem", "key_file": "server.key",
+    }
+    data["agent"]["system_prompt_file"] = str(
+        Path(__file__).resolve().parents[1] / "prompts/system.md"
+    )
+    (tmp_path / "config.json").write_text(json.dumps(data), encoding="utf-8")
+    if malformed:
+        (tmp_path / "server.pem").write_text("not a certificate", encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["serve"])
+
+    assert result.exit_code == 1
+    assert "TLS 配置错误" in result.output
+    assert "server.tls.cert_file / server.tls.key_file" in result.output
 
 
 def test_info_command_shows_mid_turn_mode(
@@ -229,6 +323,13 @@ def test_agent_prompt_and_thinking_defaults() -> None:
     assert settings.agent.show_thinking is False
 
 
+def test_reminder_budget_default_and_override(tmp_path: Path) -> None:
+    assert Settings().agent.reminder_max_tokens == 2048
+    assert _example(tmp_path)["agent"]["reminder_max_tokens"] == 2048
+    settings = Settings.model_validate({"agent": {"reminder_max_tokens": 400}})
+    assert settings.agent.reminder_max_tokens == 400
+
+
 def test_mid_turn_defaults_to_steer() -> None:
     settings = Settings()
 
@@ -363,10 +464,14 @@ def test_serve_fails_before_listening_on_unknown_tool_name(
     assert "run_commands" in result.output
 
 
-@pytest.mark.parametrize("value", ["", "foo", 3])
+@pytest.mark.parametrize("value", ["", "foo", "true", "off", 0, 1, 3])
 def test_invalid_thinking_value_fails(value: object) -> None:
     with pytest.raises(ValidationError, match="thinking"):
         Settings.model_validate({"agent": {"thinking": value}})
+    with pytest.raises(ValidationError, match="thinking"):
+        Settings.model_validate({"providers": {"main": {
+            "protocol": "openai-responses", "model": "gpt-5.6", "thinking": value,
+        }}})
 
 
 def test_blank_system_prompt_file_is_rejected() -> None:
@@ -499,11 +604,17 @@ def test_empty_dotenv_provider_key_only_warns(tmp_path, monkeypatch) -> None:
     assert settings.providers.missing_api_keys() == {"main": "TEST_PROVIDER_KEY"}
 
 
-def test_known_provider_key_resolves_normally(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("local_key", "expected"),
+    [(None, "sk-test"), ("", "sk-test"), ("local-key", "local-key")],
+)
+def test_provider_key_prefers_nonempty_dotenv(tmp_path, monkeypatch, local_key, expected) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("SECRET_KEY", "test-secret")
     monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
     monkeypatch.setenv("TEST_PROVIDER_KEY", "sk-test")
+    if local_key is not None:
+        (tmp_path / ".env").write_text(f"TEST_PROVIDER_KEY={local_key}\n", encoding="utf-8")
     get_settings.cache_clear()
     data = _example(tmp_path)
     data["providers"]["main"]["api_key"] = "${TEST_PROVIDER_KEY}"
@@ -513,7 +624,7 @@ def test_known_provider_key_resolves_normally(tmp_path, monkeypatch) -> None:
 
     settings = load_settings()
 
-    assert settings.provider("main").api_key == "sk-test"
+    assert settings.provider("main").api_key == expected
     assert settings.providers.missing_api_keys() == {}
 
 

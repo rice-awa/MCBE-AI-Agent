@@ -1,0 +1,5 @@
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"验证真实模型输入、控制时序和离线回归"}
+{"file":".trellis/spec/backend/session-and-identity.md","reason":"权限、历史隔离、进度事实和原发布归属"}
+{"file":".trellis/spec/backend/logging-and-observability.md","reason":"分开判断模型消费、私聊提交和客户端显示"}
+{"file":".trellis/spec/backend/error-handling.md","reason":"核查取消路径和回执不确定性"}
+{"file":".trellis/spec/addon/state-testing-and-build.md","reason":"核验重载、资源释放、测试和构建结果"}

@@ -55,9 +55,11 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    StrictBool,
     field_validator,
     model_validator,
 )
+from pydantic_ai.settings import ThinkingEffort
 
 PROTOCOLS = (
     "openai-chat-completions",
@@ -72,12 +74,9 @@ Protocol = Literal[
     "google-generate-content",
 ]
 
-ThinkingEffort = Literal["minimal", "low", "medium", "high", "xhigh", "max"]
-ThinkingLevel = bool | ThinkingEffort
+# 与 Pydantic AI 共享强度档位；配置只接受真正的 JSON 布尔值。
+ThinkingLevel = StrictBool | ThinkingEffort
 ProviderVendor = Literal["deepseek"]
-_THINKING_EFFORTS = frozenset(
-    {"minimal", "low", "medium", "high", "xhigh", "max"}
-)
 _OPENAI_PROTOCOLS = frozenset(
     {"openai-chat-completions", "openai-responses"}
 )
@@ -120,16 +119,12 @@ def _load_dotenv(path: Path = DOTENV_FILE) -> dict[str, str]:
     return values
 
 
-def _secret_environment() -> dict[str, str]:
-    values = _load_dotenv()
-    values.update(os.environ)
-    return values
-
-
 def secret_environment() -> dict[str, str]:
-    """``.env`` 与进程环境的合并视图（进程环境优先）。"""
+    """优先使用本地 .env 的非空值，缺失或留空时使用进程环境变量。"""
 
-    return _secret_environment()
+    values = dict(os.environ)
+    values.update({key: value for key, value in _load_dotenv().items() if value.strip()})
+    return values
 
 
 def _resolve_env_refs(value: Any, env: dict[str, str], path: str = "") -> Any:
@@ -216,7 +211,13 @@ class ProviderConfig(BaseModel):
     base_url: str | None = None
     timeout: float | None = Field(default=None, gt=0)
     context_window: int = Field(default=128_000, gt=0)
+    thinking: ThinkingLevel | None = None
+    # 兼容旧配置和无法从模型 ID 识别的 DeepSeek 别名。
     vendor: ProviderVendor | None = None
+
+    @property
+    def is_openai_compatible(self) -> bool:
+        return self.protocol in _OPENAI_PROTOCOLS
 
     @field_validator("model")
     @classmethod
@@ -236,7 +237,7 @@ class ProviderConfig(BaseModel):
 
     @model_validator(mode="after")
     def _vendor_protocol(self) -> ProviderConfig:
-        if self.vendor is not None and self.protocol not in _OPENAI_PROTOCOLS:
+        if self.vendor is not None and not self.is_openai_compatible:
             raise ValueError(
                 "provider vendor is only supported for OpenAI-compatible protocols"
             )
@@ -407,6 +408,28 @@ class MidTurnConfig(BaseModel):
         return value
 
 
+class FaultFeedbackConfig(BaseModel):
+    """脚本故障的主动诊断：每次发布最多一次额外模型请求。
+
+    ``enabled=false`` 只关闭主动诊断；同轮自然请求里的故障注入仍然生效。
+    ``reserve_tokens`` 是为故障诊断单独预留的 token（按实际渲染含标签计算），
+    不从普通提醒预算里扣；``cooldown_seconds`` 合并同一玩家连续到达的故障。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    reserve_tokens: int = Field(default=512, ge=64, le=512)
+    cooldown_seconds: float = Field(default=30.0, ge=0)
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _strict_bool(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("must be a boolean")
+        return value
+
+
 class DynamicJsConfig(BaseModel):
     """管理员动态 JS 执行器（``script_eval``）的开关与上限。
 
@@ -427,6 +450,7 @@ class DynamicJsConfig(BaseModel):
     audit_file: Path = Path("data/dynamic_js_audit.jsonl")
     notify_risk: bool = True
     allow_commands: bool = True
+    fault_feedback: FaultFeedbackConfig = Field(default_factory=FaultFeedbackConfig)
 
     @field_validator("enabled", "notify_risk", "allow_commands", mode="before")
     @classmethod
@@ -739,12 +763,12 @@ class AgentConfig(BaseModel):
     system_prompt_file: Path = Path("prompts/system.md")
     thinking: ThinkingLevel = True
     # 交付层开关：决定是否把模型返回的思考内容发到游戏内，不参与模型请求。
-    show_thinking: bool = False
+    show_thinking: StrictBool = False
     # 模型请求开关：向 provider 请求思考摘要/原文；None 表示不写入该字段。
-    thinking_summary: bool | None = None
+    thinking_summary: StrictBool | None = None
     context_output_reserve_tokens: int = Field(default=16_384, ge=0)
-    # 每轮注入的 <system_remind> 文本预算（token，与裁剪同一估算口径）。
-    reminder_max_tokens: int = Field(default=1500, ge=1)
+    # 每轮注入的 <system-reminder> 文本预算（token，与裁剪同一估算口径）。
+    reminder_max_tokens: int = Field(default=2048, ge=1)
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
     mid_turn: MidTurnConfig = Field(default_factory=MidTurnConfig)
     request_limit: int = Field(default=300, ge=1)
@@ -814,31 +838,6 @@ class AgentConfig(BaseModel):
             raise ValueError("system_prompt_file must not be blank")
         return value
 
-    @field_validator("thinking", mode="before")
-    @classmethod
-    def _valid_thinking(cls, value: Any) -> Any:
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, str) and value in _THINKING_EFFORTS:
-            return value
-        raise ValueError(
-            "thinking must be a boolean or one of: "
-            "minimal, low, medium, high, xhigh, max"
-        )
-
-    @field_validator("show_thinking", mode="before")
-    @classmethod
-    def _strict_show_thinking(cls, value: Any) -> Any:
-        if not isinstance(value, bool):
-            raise ValueError("show_thinking must be a boolean")
-        return value
-
-    @field_validator("thinking_summary", mode="before")
-    @classmethod
-    def _strict_thinking_summary(cls, value: Any) -> Any:
-        if value is not None and not isinstance(value, bool):
-            raise ValueError("thinking_summary must be a boolean or null")
-        return value
 
 class FlowControlConfig(BaseModel):
     """出站分片配置（SDK 负责实际分片）。"""
@@ -1144,11 +1143,32 @@ class AuthConfig(BaseModel):
         return cleaned
 
 
+class ServerTLSConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    cert_file: str | None = None
+    key_file: str | None = None
+
+    @model_validator(mode="after")
+    def _require_certificate_files(self) -> ServerTLSConfig:
+        if self.enabled:
+            missing = [
+                name
+                for name, path in (("cert_file", self.cert_file), ("key_file", self.key_file))
+                if not path or not path.strip()
+            ]
+            if missing:
+                raise ValueError(f"启用 server.tls 时必须填写：{', '.join(missing)}")
+        return self
+
+
 class ServerConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     host: str = "0.0.0.0"
     port: int = Field(default=8080, ge=1, le=65535)
+    tls: ServerTLSConfig = Field(default_factory=ServerTLSConfig)
 
 
 class Settings(BaseModel):
@@ -1227,6 +1247,10 @@ class Settings(BaseModel):
     def request_timeout_for(self, name: str | None = None) -> float:
         return self.provider(name).timeout or self.agent.request_timeout
 
+    def thinking_for(self, name: str | None = None) -> ThinkingLevel:
+        override = self.provider(name).thinking
+        return self.agent.thinking if override is None else override
+
     def provider_label(self, name: str | None = None) -> tuple[str, str]:
         key = name or self.providers.default
         return key, self.providers.get(key).model
@@ -1253,7 +1277,7 @@ def load_settings(path: Path = CONFIG_FILE) -> Settings:
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("config.json root must be an object")
-    env = _secret_environment()
+    env = secret_environment()
     missing_keys = _drop_blank_provider_keys(raw, env)
     try:
         resolved = _resolve_env_refs(raw, env)

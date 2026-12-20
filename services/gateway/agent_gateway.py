@@ -130,12 +130,47 @@ class V2SnapshotGateway:
             result = response.get("result")
             if isinstance(result, dict) and result.get("ok") is True:
                 value = result.get("world_id")
-                if isinstance(value, str) and UUID(value).version == 4:
-                    return str(UUID(value))
+                parsed: UUID | None = None
+                if isinstance(value, str):
+                    try:
+                        parsed = UUID(value)
+                    except ValueError:
+                        parsed = None
+                if parsed is not None and parsed.version == 4:
+                    world_id = str(parsed)
+                    source = result.get("source")
+                    logger.info(
+                        "world_identity_resolved",
+                        connection_id=str(connection_id),
+                        world_id=world_id,
+                        source=source if isinstance(source, str) else "unknown",
+                    )
+                    return world_id
+                # Never log the raw invalid value: it came from persisted world state.
+                logger.warning(
+                    "world_identity_invalid",
+                    connection_id=str(connection_id),
+                    stage="host_validation",
+                )
+                return None
+            stage = "unknown"
+            reason: str | None = None
+            if isinstance(result, dict):
+                if isinstance(result.get("stage"), str):
+                    stage = result["stage"]
+                if isinstance(result.get("reason"), str):
+                    reason = result["reason"]
+            logger.warning(
+                "world_identity_unavailable",
+                connection_id=str(connection_id),
+                stage=stage,
+                reason=reason,
+            )
         except Exception as exc:
             logger.warning(
                 "world_identity_unavailable",
                 connection_id=str(connection_id),
+                stage="request_failed",
                 error_type=type(exc).__name__,
             )
         return None

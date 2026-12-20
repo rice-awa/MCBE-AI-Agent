@@ -1,0 +1,29 @@
+{
+  "id": "script-reliability",
+  "name": "script-reliability",
+  "title": "脚本运行保障：异常主动反馈与工作区持久化",
+  "description": "按同一场景验收脚本异常主动送达、工作区跨重载恢复和正确的执行回执。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "rice-awa",
+  "assignee": "rice-awa",
+  "createdAt": "2026-12-16",
+  "completedAt": "2026-12-16",
+  "branch": null,
+  "base_branch": "dev",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-16-script-fault-followup",
+    "12-16-workspace-persistence"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "离线验收完成；实机项因测试设备 MCBE 1.21.132.1 低于 1.26.30 基线保持未勾选。",
+  "meta": {}
+}

@@ -89,6 +89,10 @@ pytest                                 # 运行离线测试
 - 不要提交或覆盖用户未明确要求处理的改动。
 - 小改动直达 `dev` 时，先执行 `git switch dev && git pull --ff-only origin dev`；较大功能或修复优先使用已被忽略的 `.worktrees/` 隔离开发。
 - 使用 worktree 时，分支仍按上文命名并从最新 `dev` 拉出；提交、合并或移除 worktree 前先检查 `git status --short` 和 `git worktree list`。
+- **新建 worktree 默认复用主工作树的依赖，不要重复安装。** 在新工作树中直接调用主工作树的
+  `.venv/bin/python -m pytest`；Addon、`services/agent/preflight` 和 `tools/audit/web` 按需将各自的
+  `node_modules` 软链接到主工作树的对应目录。不要覆盖已有目录或提交软链接。
+- 仅当依赖缺失或版本不兼容时，才在新工作树中独立安装受影响的依赖；安装前先断开对应软链接，禁止修改共享环境。
 - 推送 / 开 PR 前确认目标分支：主题分支指向 `dev`，发布 PR 指向 `master`。
 - 合并完成后检查对应远端分支是否仍存在，及时清理已合并分支。
 
@@ -176,8 +180,8 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   Shell、SubAgent、Code Mode 等有副作用或高权限能力
   必须先设计审批、超时与失败语义，不能作为普通工具直接暴露。动态 JS 与工作区导出是例外：
   默认关闭、仅管理员可用、不设逐次审批；动态 JS 靠管理员门禁 + 准入 guards +
-  `host.command.request` 的 denylist 控制，导出读取工作区快照、写独立产物目录（编译缓存
-  落在工作区 `build/`）并复用同一审计文件。工作区文件工具来自
+  `host.command.request` 的 denylist 控制，导出读取工作区快照、写独立产物目录并复用同一
+  审计文件。工作区文件工具来自
   Harness `FileSystem` capability，不经 `TOOL_REGISTRY`；同样仅管理员可见，写类工具受世界级
   写锁约束。
 - 跨轮调度：`execute_js` 使用稳定 `deployment_id`，同玩家同 ID 成功注册才替换；
@@ -225,11 +229,11 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   `step.compaction_started` / `step.compaction_finished` / `step.compaction_failed` 与轨迹
   `compact` 步骤；审计关闭时 no-op。
 - 上下文注入：`services/agent/reminders.py` 是唯一入口，把若干 `Reminder` 条目合并成一段
-  `<system_remind>` 文本，经 `AgentDeps.reminder_text` 交给 `build_agent` 挂载的
-  `SystemReminders`，以 request-scoped part 注入本次请求。harness 的动态提醒回调每个
-  model request 都会调用，所以文本由 `AgentDeps.take_reminder()` 取一次：一轮只在第一次
-  请求注入，工具调用产生的后续请求不再重复。条目按 key 去重、按 priority
-  截断，预算由 `agent.reminder_max_tokens`（默认 1500）控制。volatile 只本轮可见；durable
+  `<system-reminder>` 文本，经 `AgentDeps.reminder_text` 交给 `run_agent` 挂载的
+  `SystemReminders`，以 request-scoped part 注入本次请求。每次模型请求先由 `RunBudget`
+  更新失败计数，再由动态回调把本次预算警告和回合提醒合为一个块；回合提醒由
+  `AgentDeps.take_reminder()` 仅在第一次请求取出。回合条目按 key 去重、按 priority
+  截断，预算由 `agent.reminder_max_tokens`（默认 2048）控制。volatile 只本轮可见；durable
   以结构化条目写入 `turn` 行的 `reminders` 字段并在下一轮重新组装，渲染文本与提醒 part
   不进入 JSONL 的 `messages`（`run_agent` 用 `strip_reminder_parts()` 兜底）。审计记录
   `step.reminder`；轨迹里 system 消息是独立的 `remind` 行，不并进 `user` 行。
@@ -239,10 +243,10 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   「上一轮对话被中断/超时/失败…」。成功轮次清空错误标记、不注入。缓存键沿用
   `(connection_id, player_name)`，只同连接内有效；断线重连或切换对话会重置运行时、提醒
   丢失。提醒不写 JSONL、不计轮次；审计记录 `step.error_feedback`。
-- 思考强度由全局 `agent.thinking` 映射到 pydantic-ai `ModelSettings.thinking`；思考内容默认
-  不输出到游戏内。`agent.show_thinking=true` 时只追加灰色 tellraw，不发布 `host.events`
-  思考事件，也不改变 JSONL 中的思考消息。`agent.thinking_summary` 默认 `null`，只有显式
-  `true` 时才请求可读思考摘要；它不是界面显示开关。
+- `Settings.thinking_for(name)` 统一解析思考强度，映射到 Pydantic AI 的 `ModelSettings.thinking`。
+  实例 `thinking` 省略或为 `null` 时继承 `agent.thinking`，显式 `false` 请求关闭。
+  `agent.thinking_summary` 控制摘要请求，默认 `null` 交给框架处理；`agent.show_thinking`
+  默认关闭，开启时只追加灰色 tellraw，不发布 `host.events` 思考事件，也不改变 JSONL 中的思考消息。
 - 只有成功轮次追加 JSONL；失败、超时、取消不写历史，也不改变下一次成功轮次的上下文。
   失败时保留 `partial_text` 并写入审计（状态 `error`）。
 - 成功只来自 `AgentRunResultEvent`；超时、取消、usage limit、异常都转成明确的终止状态。
@@ -281,15 +285,15 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 
 `config.json` 中默认提供四个实例，可自行增删：
 
-- `main`：OpenAI 兼容 Chat Completions（默认指向 DeepSeek，示例带 `"vendor": "deepseek"`）
+- `main`：OpenAI 兼容 Chat Completions（默认指向 DeepSeek）
 - `openai-responses`：OpenAI Responses API
 - `anthropic`：Anthropic Messages
 - `gemini`：Google Generative Content
 
-`providers.<name>.vendor` 是显式模型语义开关，目前只接受 `deepseek`，且只能用于 OpenAI
-兼容协议；不要按实例名或 `base_url` 自动猜测。它不会改变 transport，而是选择 pydantic-ai
-内置的 `DeepSeekProvider`（自带思考字段与 `reasoning_content` 回传规则），不再手动传
-ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式配置一个实例。
+OpenAI 兼容协议按模型 ID 选择适配器，不按实例名或 `base_url` 猜测。标准 DeepSeek ID 用
+`DeepSeekProvider`，带 `组织/模型` 前缀的自定义网关模型用 `OpenAICompatibleProvider`，
+由 Pydantic AI 处理模型能力和思考回传。旧 `vendor` 仅支持 OpenAI 兼容协议的 `deepseek`，优先于自动选择。
+原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式配置一个实例。
 
 `providers.<name>.timeout` 默认 `null`，表示继承 `agent.request_timeout`；
 `Settings.request_timeout_for(name)` 是唯一解析点，`run_agent`、`cli.py info` 与
@@ -359,7 +363,8 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
   导出全程持写锁，失败不留半成品。产物双包须互相引用正确的 header UUID；展示名与描述
   不改变目录名。引擎基线取 `config/templates/addon/compat.json`，模块版本优先用工作区安装值。
   缺少 esbuild 时 `runtime` 返回 `ESBUILD_MISSING`，`dev` 仍导出源码并记录 warning。
-  两种模式复用编译缓存，运行时执行通道不读取该缓存；超限仅清理本次新增项。审计只写路径、体积与编译哈希。
+  两种模式均以本次快照为准，不跨请求缓存编译产物，不读取或清理旧 `build/`。
+  `dev` 按入口保留运行与类型依赖；无法精确解析时须明确提示范围。审计不写源码。
 - `storage.conversations_dir`：JSONL 会话根目录（默认 `data/conversations_v2`）；
   `storage.tokens_file`：按玩家索引的 JWT 文件（默认 `data/tokens.json`，格式
   `{"version": 2, "players": {...}}`）；`storage.broadcast_file`：广播策略文件（默认

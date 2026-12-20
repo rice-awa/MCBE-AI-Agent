@@ -1,4 +1,4 @@
-import { fmtAgo, fmtTokens } from "../format";
+import { fmtAgo } from "../format";
 import type { LoadStatus } from "../store";
 import type { SessionSummary } from "../types";
 import { StatusDot } from "./atoms";
@@ -53,13 +53,6 @@ export function SessionList({
                 <span className="audit-card__ago">{fmtAgo(session.last_activity_at, now)}</span>
               </div>
               <div className="audit-card__title">{session.title}</div>
-              <div className="audit-card__meta">
-                {session.turn_count} 轮 · {session.ok_count} 成功
-                {session.error_count > 0 ? <span className="bad"> · {session.error_count} 失败</span> : null}
-                {session.running_count > 0 ? <span className="run"> · {session.running_count} 运行中</span> : null}
-                {" · "}
-                {fmtTokens(session.input_tokens + session.output_tokens)} tok
-              </div>
             </button>
           );
         })

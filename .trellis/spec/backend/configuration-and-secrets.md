@@ -9,8 +9,16 @@
   `config.json` 中通过 `${VAR}` 引用这些值；`.env` 和 `config.json` 都不提交。
 
 [`config/settings.py`](../../../config/settings.py) 负责读取 JSON、加载 `.env` / 进程环境
-变量、解析 `${VAR}`、校验必填路径并构造 Pydantic `Settings`。进程环境变量覆盖同名 dotenv
-值。所有配置模型默认 `extra="forbid"`：拼错的字段会在启动时失败，而不是被静默忽略。
+变量、解析 `${VAR}`、校验必填路径并构造 Pydantic `Settings`。优先使用 `.env` 中的非空值，
+缺失或留空时才读取同名进程环境变量。所有配置模型默认 `extra="forbid"`：拼错的字段会在启动时失败，而不是被静默忽略。
+
+## 游戏端 WebSocket TLS
+
+- `server.tls.enabled` 默认关闭；不读取证书文件，原有 WS 地址和端口保持不变。
+- 启用时，Host 在监听前加载 PEM 证书链和私钥，通过公开的
+  `WebsocketTransportConfig.ssl_context` 交给 SDK。证书加载错误必须中止启动，不回退到明文。
+  证书路径是配置，私钥内容不得写入配置、日志或仓库。
+- 单个监听端口只用一种传输模式。TLS 不改变 MCBEWS/2 协商、Addon 或玩家认证。
 
 ## Provider 实例
 
@@ -27,7 +35,7 @@
       "base_url": "https://api.deepseek.com",
       "timeout": 60,
       "context_window": 128000,
-      "vendor": "deepseek"
+      "thinking": null
     }
   }
 }
@@ -36,10 +44,9 @@
 - `protocol` 只接受 `openai-chat-completions` / `openai-responses` /
   `anthropic-messages` / `google-generate-content`。
 - 实例名只是身份；第三方服务通过 `base_url` 接入，不要用实例名拼 `vendor:model` 字符串。
-- `vendor` 是显式模型语义开关，目前只接受 `deepseek`，且只能用于 OpenAI 兼容协议；
-  它选择 pydantic-ai 内置的 `DeepSeekProvider`（自带思考字段与 `reasoning_content`
-  回传规则），不再手动传 ModelProfile；不按实例名或 `base_url` 猜测。旧 `profile`
-  字段不再接受。
+- OpenAI 兼容协议按模型 ID 选择适配器，不按实例名或 URL 猜测。标准 DeepSeek ID 用
+  `DeepSeekProvider`，自定义网关的 `组织/模型` ID 用 `OpenAICompatibleProvider`。
+  旧 `vendor` 仅支持 OpenAI 兼容协议的 `deepseek`，优先于自动选择。旧 `profile` 字段不再接受。
 - `model: "deepseek-chat"` 不支持思考，配置校验阶段直接拒绝；使用
   `deepseek-v4-flash` 等支持思考的模型。
 - `default` 必须指向一个存在的实例。
@@ -51,12 +58,12 @@
   一次；文件缺失、不是文件或为空白时 `serve` 在监听前退出。旧 `agent.instructions` /
   `agent.prompt_dir` 不再接受。
 - `agent.thinking` 接受 `true` / `false` / `minimal` / `low` / `medium` / `high` /
-  `xhigh` / `max`，映射到 pydantic-ai `ModelSettings.thinking`。
+  `xhigh` / `max`。实例 `providers.<name>.thinking` 同类型，省略或为 `null` 时继承全局值。
+  `Settings.thinking_for(name)` 统一解析，保留显式 `false`，映射到 `ModelSettings.thinking`。
 - `agent.show_thinking` 默认 `false`；它只控制是否以灰色 tellraw 把思考内容输出到游戏内，
   不参与模型请求，不发布诊断事件，也不改变 JSONL 中保存的消息。
-- `agent.thinking_summary` 默认 `null`，表示不传递该参数、交给 provider 默认；只有显式
-  `true` 时才请求可读思考摘要（映射到 `ModelSettings.thinking_summary`）。它不是界面显示
-  开关，与 `show_thinking` 相互独立。
+- `agent.thinking_summary` 默认 `null`，不写入请求设置，交给框架处理。显式布尔值映射到
+  `ModelSettings.thinking_summary`，与 `show_thinking` 相互独立。
 
 ## Agent 预算与长程运行
 
@@ -71,7 +78,7 @@
 | `agent.idle_timeout` | `300.0` | 只有流式增量与工具事件刷新，连接心跳不刷新 |
 | `agent.agent_retries` | `5` | 传给 `Agent(retries=...)` |
 | `agent.context_output_reserve_tokens` | `16384` | 运行时与 `context_window // 4` 取小 |
-| `agent.reminder_max_tokens` | `1500` | `<system_remind>` 注入预算，与裁剪同一估算口径 |
+| `agent.reminder_max_tokens` | `2048` | `<system-reminder>` 注入预算，与裁剪同一估算口径 |
 | `agent.workspace.export.compile_timeout_seconds` | `60.0` | 编译超时，与写锁租约分开 |
 
 - `providers.<name>.timeout` 默认 `null`，表示继承 `agent.request_timeout`；
@@ -187,8 +194,8 @@
   `(development project)`）。`name` 与 `description` 应由模型先阅读工作区实际代码后生成，
   避免泛化名称。
 - 失败语义固定：除 `DEST_EXISTS` 外任何失败都删除临时目录且不写 `export_meta.json`；导出全程
-  持有工作区写锁，锁被其他玩家持有时立即返回 `BUSY`。`SIZE_EXCEEDED` 时若本次是新编译，
-  同时删除 `<workspace>/build/<compile_hash>/`；命中既有缓存时保留。审计复用
+  持有工作区写锁，锁被其他玩家持有时立即返回 `BUSY`。超限、编译失败或发布前失锁时
+  不清理历史导出；只有成功发布后才按 `keep_exports` 清理。审计复用
   `agent.dynamic_js.audit_file`，一行 `kind: "export"`，不写源码或密钥。
 - 两种模式都产出行为包 + 资源包双包，二者 `dependencies` 互指（BP 写 RP 的 header uuid，
   RP 写 BP 的 header uuid），导入后一起生效；导出时 `validate_linked_packs` 校验双向
@@ -196,9 +203,9 @@
   `payload/resource_packs/<pack>`，`dev` 为 `payload/<pack>/behavior_packs/<pack>` +
   `payload/<pack>/resource_packs/<pack>`。资源包只含 `resources` 模块，不声明
   `@minecraft/*`；工作区若 import `@minecraft/server-ui`，行为包依赖表自动补上对应模块。
-- 编译缓存：`<workspace>/build/<compile_hash>/main.js` 由导出的编译步骤写入，同一工作区的
-  `runtime` / `dev` 导出复用；运行时执行通道（`eval_execute`）直接执行 JS，不读取该缓存。
-  编译以工作区为 cwd、入口用相对路径传给 esbuild，导出 JS 中的模块注释只含工作区相对路径，
+- 每次从独立快照构建，`compile_hash` 标识本次编译产物，不是缓存键。旧 `build/` 排除在
+  快照外，不读写、不回收。编译器可执行文件的安装缓存不受影响。
+  编译以快照为 cwd、入口用相对路径传给 esbuild，导出 JS 中的模块注释只含工作区相对路径，
   不泄露主机绝对路径。
   关闭导出时 `export_workspace` 不出现在系统提示词的未启用工具说明里，但 `info` 与审计仍
   能看到它被禁用。
@@ -278,6 +285,6 @@
   缺失配置。
 - 旧 `data/conversations`、Task Harness、Trace、旧 MCP 运行时等配置已删除；提供明确的未知
   字段错误即可，不恢复兼容读取。内置只读 `agent.mcp` 与 `skills/` 是本仓库当前契约。
-- `mcbe-ws-sdk==0.4.0` 是当前依赖；发布门禁使用 `tools/check_sdk_wheel.py` 验证 wheel
+- SDK 版本以 `requirements.txt` 为准；发布门禁使用 `tools/check_sdk_wheel.py` 验证 wheel
   metadata、MCBEWS/2 符号和已删除的 MCBEWS/1 符号，不得用 nested editable checkout 掩盖
   缺失 API。

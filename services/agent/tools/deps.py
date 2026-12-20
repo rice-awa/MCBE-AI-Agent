@@ -40,12 +40,13 @@ class AgentDeps:
     world: WorldGateway
     wiki: WikiGateway
     request_id: str = ""
+    conversation_id: str = ""
     # Fail closed: an unbound binding reports UNAVAILABLE instead of executing.
     dynamic_js: DynamicCodeGateway = field(default_factory=DynamicCodeBinding)
     # Fail closed: a run path that forgets to inject settings still gets the
     # default denylist instead of an unrestricted command channel.
     command_denylist: tuple[str, ...] = DEFAULT_COMMAND_DENYLIST
-    # 本轮注入的 <system_remind> 文本；None 表示不注入。
+    # 本轮注入的 <system-reminder> 文本；None 表示不注入。
     reminder_text: str | None = None
     # harness 的 dynamic reminder 每个 model request 都会调用一次；标记保证一轮只注入一次。
     reminder_taken: bool = False
@@ -61,6 +62,8 @@ class AgentDeps:
     workspace_runtime: WorkspaceRuntime | None = None
     # 工作区导出服务；开关关闭时为 None（工具也已强制禁用，fail closed）。
     export_service: WorkspaceExporter | None = None
+    # 持久化写入权限沿用 put_js_deployment 的工具开关；None 表示直接调用未经过工具门禁。
+    workspace_persist_allowed: bool | None = None
     # 启动期解析出的 Skill 正文（名称 → 已渲染文本）；read_skill 只读这里。
     skills: Mapping[str, str] = field(default_factory=dict)
     progress: ProgressRun | None = None

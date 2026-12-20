@@ -5,8 +5,12 @@
 * 一轮从包含 ``UserPromptPart`` 的 ``ModelRequest`` 开始，工具调用与工具结果
   属于同一轮；
 * 只按整轮裁剪，永不拆散工具调用与工具结果的配对；
-* 预算 = ``context_window - output_reserve - estimate(instructions) - estimate(reserve_text)``；
+* 预算 = ``context_window - output_reserve - estimate(instructions) - estimate(reserve_text)
+  - reserve_tokens``；
 * 预算不足时至少保留最新一轮。
+
+``reserve_tokens`` 给独立于历史的结构化预留（脚本故障诊断的实际渲染文本）占位：它
+在裁剪前就已知上限，不需要先渲染。普通提醒文本继续走 ``reserve_text``。
 
 ``trim_history`` 是纯函数，只在压缩失败时作为内存内的紧急兜底：不落盘、不改写
 JSONL，下一轮仍从全量历史重新尝试压缩。
@@ -92,11 +96,13 @@ def token_budget(
     output_reserve: int,
     instructions: str = "",
     reserve_text: str = "",
+    reserve_tokens: int = 0,
 ) -> int:
     """本轮可用于历史消息的 token 预算。
 
-    ``reserve_text`` 是为最终 prompt 追加的文本（例如 ``<system_remind>``）预留的
-    额度：它只参与预算计算，不改变裁剪算法。
+    ``reserve_text`` 是为最终 prompt 追加的文本（例如 ``<system-reminder>``）预留的
+    额度；``reserve_tokens`` 是已经知道上限的结构化预留（脚本故障诊断）。
+    两者都只参与预算计算，不改变裁剪算法。
     """
 
     return (
@@ -104,6 +110,7 @@ def token_budget(
         - output_reserve
         - estimate_text_tokens(instructions)
         - estimate_text_tokens(reserve_text)
+        - max(0, reserve_tokens)
     )
 
 
@@ -177,6 +184,7 @@ def trim_history(
     output_reserve: int,
     instructions: str = "",
     reserve_text: str = "",
+    reserve_tokens: int = 0,
 ) -> list[ModelMessage]:
     """按整轮裁剪历史，保留最新完整轮次与工具配对。"""
 
@@ -188,6 +196,7 @@ def trim_history(
         output_reserve=output_reserve,
         instructions=instructions,
         reserve_text=reserve_text,
+        reserve_tokens=reserve_tokens,
     )
     return _flatten(_keep_within_budget(turns, budget))
 

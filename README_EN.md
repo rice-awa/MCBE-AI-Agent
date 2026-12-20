@@ -44,7 +44,8 @@ You'll need **Minecraft Bedrock Edition**, **Python 3.11+**, and a model API key
 - **Development features shown here:** Extract the [dev source](https://github.com/rice-awa/MCBE-AI-Agent/archive/refs/heads/dev.zip) and [build its Addon](docs/build-addon.md). Don't pair it with an older release.
 
 Open the `.mcaddon` file to import it. Enable both the **behavior and resource packs** and turn on **Beta APIs** in your world.
-Enable WebSockets in game settings and turn off the encryption requirement. Use a trusted network because the default connection is unencrypted.
+The quick start uses plain WS on a trusted network. Enable WebSockets in game settings and turn off
+the encryption requirement for this setup. To use TLS instead, see [Enable WSS](docs/configuration.md#启用游戏连接-wss).
 
 ### 2. Set up Python
 

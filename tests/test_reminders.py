@@ -1,4 +1,4 @@
-"""``<system_remind>`` 注入通道的契约测试。
+"""``<system-reminder>`` 注入通道的契约测试。
 
 覆盖纯函数边界（去重、优先级、预算截断、渲染格式、持久化前只剔除提醒 part）、
 harness 接线（模型能看到提醒、落库消息保持干净）与 durable 语义。全部离线，使用
@@ -17,6 +17,7 @@ from uuid import uuid4
 import pytest
 from pydantic_ai.messages import (
     DataCapabilityPart,
+    ModelMessage,
     ModelRequest,
     ModelResponse,
     OperatorSource,
@@ -31,6 +32,7 @@ from pydantic_ai_harness.system_reminders import GeneratedReminderPart, Reminder
 from config.settings import Settings
 from services.agent.agent_core import build_agent, run_agent
 from services.agent.application import AgentApplication
+from services.agent.budgets import RunBudget
 from services.agent.context import estimate_text_tokens
 from services.agent.contracts import SnapshotBinding, WorldBinding
 from services.agent.events import RunCompleted, RunFailed
@@ -47,7 +49,7 @@ class _OtherCapabilityPart(
     """测试用：一个与提醒无关的 capability part，必须被原样保留。"""
 
 
-def _reminder_part(text: str = "<system_remind>\n- x\n</system_remind>") -> ReminderPart:
+def _reminder_part(text: str = "<system-reminder>\n- x\n</system-reminder>") -> ReminderPart:
     return ReminderPart(
         content=OperatorText(text), source=OperatorSource(), scope="request"
     )
@@ -89,13 +91,13 @@ def test_render_format_and_priority_order() -> None:
         ],
         max_tokens=400,
     )
-    assert text == "<system_remind>\n- first\n- second\n</system_remind>"
+    assert text == "<system-reminder>\n- first\n- second\n</system-reminder>"
 
 
 def test_budget_drops_low_priority_entries() -> None:
     high = Reminder(key="high", text="H" * 40, priority=10)
     low = Reminder(key="low", text="L" * 40, priority=1)
-    max_tokens = estimate_text_tokens("<system_remind>\n- " + "H" * 40 + "\n</system_remind>")
+    max_tokens = estimate_text_tokens("<system-reminder>\n- " + "H" * 40 + "\n</system-reminder>")
     text = build_reminder_text([low, high], max_tokens=max_tokens)
     assert text is not None
     assert "H" * 40 in text
@@ -111,14 +113,14 @@ def test_single_over_budget_item_is_still_kept() -> None:
 def test_wrapper_overhead_counts_toward_budget() -> None:
     first = Reminder(key="a", text="hello", priority=2)
     second = Reminder(key="b", text="world", priority=1)
-    both = "<system_remind>\n- hello\n- world\n</system_remind>"
+    both = "<system-reminder>\n- hello\n- world\n</system-reminder>"
     exact = estimate_text_tokens(both)
 
     # 预算正好覆盖整段渲染文本（含标签与 bullet）时，两条都注入。
     assert build_reminder_text([first, second], max_tokens=exact) == both
     # 少一个 token 就放不下第二条；最高优先级的一条仍保留。
     text = build_reminder_text([first, second], max_tokens=exact - 1)
-    assert text == "<system_remind>\n- hello\n</system_remind>"
+    assert text == "<system-reminder>\n- hello\n</system-reminder>"
 
 
 def test_strip_reminder_parts_only_removes_reminder_parts() -> None:
@@ -142,7 +144,7 @@ def test_strip_reminder_parts_only_removes_reminder_parts() -> None:
 
 
 def test_strip_reminder_parts_is_noop_without_reminders() -> None:
-    messages = [
+    messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content="hi")]),
         ModelResponse(parts=[TextPart(content="ok")]),
     ]
@@ -173,6 +175,7 @@ def _settings(conversations_dir: str = "unused") -> Settings:
 
 async def _run_with_reminder(reminder_text: str | None) -> tuple[list[Any], Any]:
     captured: list[Any] = []
+    steps: list[str] = []
 
     async def stream(
         messages: list[Any], info: AgentInfo
@@ -203,8 +206,10 @@ async def _run_with_reminder(reminder_text: str | None) -> tuple[list[Any], Any]
         deps=deps,
         settings=settings,
         sink=None,
+        audit=lambda kind, payload: steps.append(kind),
     )
     assert outcome.success
+    assert "step.steered" not in steps
     return captured, outcome
 
 
@@ -227,7 +232,7 @@ def _user_prompt_texts(messages: Any) -> list[str]:
 
 @pytest.mark.asyncio
 async def test_run_agent_injects_reminder_but_strips_it_from_outcome() -> None:
-    text = "<system_remind>\n- 临时约束\n</system_remind>"
+    text = "<system-reminder>\n- 临时约束\n</system-reminder>"
     captured, outcome = await _run_with_reminder(text)
 
     # 模型请求能看到提醒（request-scoped，渲染成第二个 UserPromptPart）。
@@ -236,15 +241,35 @@ async def test_run_agent_injects_reminder_but_strips_it_from_outcome() -> None:
     # 落库消息必须干净：提醒不能出现在 RunOutcome.messages。
     assert not _has_reminder_part(outcome.messages)
     assert not any(
-        "system_remind" in content for content in _user_prompt_texts(outcome.messages)
+        "system-reminder" in content for content in _user_prompt_texts(outcome.messages)
     )
 
 
 @pytest.mark.asyncio
-async def test_reminder_is_injected_only_on_the_first_model_request() -> None:
-    """工具调用会让一轮产生多次 model request；提醒只跟第一次请求走，不重复注入。"""
+@pytest.mark.parametrize("turn_text", [None, "<system-reminder>\n- 临时约束\n</system-reminder>"])
+async def test_request_budget_warning_shares_one_system_reminder(
+    monkeypatch: pytest.MonkeyPatch, turn_text: str | None,
+) -> None:
+    # 强制第一请求即触发时间预算，避免真实睡眠；回合提醒存在时也只产生一条系统消息。
+    monkeypatch.setattr(RunBudget, "_warning", lambda self, ctx: "请优先验证并收尾。")
+    captured, outcome = await _run_with_reminder(turn_text)
+    texts = _user_prompt_texts(captured[-1])
+    assert len(texts) == 2
+    assert texts[0] == "你好"
+    reminder = texts[1]
+    assert reminder.count("<system-reminder>") == reminder.count("</system-reminder>") == 1
+    assert "system_remind" not in reminder
+    assert reminder.count("请优先验证并收尾。") == 1
+    assert ("临时约束" in reminder) == bool(turn_text)
+    assert _user_prompt_texts(outcome.messages) == ["你好"]
+    assert not _has_reminder_part(outcome.messages)
 
-    text = "<system_remind>\n- 临时约束\n</system_remind>"
+
+@pytest.mark.asyncio
+async def test_reminder_is_injected_only_on_the_first_model_request() -> None:
+    """回合提醒只跟第一次请求走；工具用量达到上限时，后续请求单独获得预算提醒。"""
+
+    text = "<system-reminder>\n- 临时约束\n</system-reminder>"
     requests: list[list[Any]] = []
 
     async def stream(messages: list[Any], info: AgentInfo) -> Any:
@@ -264,6 +289,7 @@ async def test_reminder_is_injected_only_on_the_first_model_request() -> None:
         yield "ok"
 
     settings = _settings()
+    settings.agent.tool_calls_limit = 1
     agent = build_agent(
         settings,
         instructions="你是测试助手。",
@@ -294,6 +320,11 @@ async def test_reminder_is_injected_only_on_the_first_model_request() -> None:
         for request in requests
     ]
     assert injected == [True, False]
+    follow_up = "\n".join(_user_prompt_texts(requests[1]))
+    assert follow_up.count("<system-reminder>") == follow_up.count("</system-reminder>") == 1
+    assert "工具调用 1/1" in follow_up
+    assert not _has_reminder_part(outcome.messages)
+    assert "请优先验证并收尾" not in str(outcome.messages)
 
 
 @pytest.mark.asyncio

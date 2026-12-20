@@ -71,12 +71,14 @@ def model_skills(catalog: SkillCatalog) -> dict[str, str]:
     }
 
 
-_DYNAMIC_JS_TOOLS = frozenset(
-    {"execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions"}
-)
-_WORKSPACE_TOOLS = frozenset(
-    {"workspace_lock", "workspace_unlock", "workspace_status"}
-)
+_SKILL_ENTRY_POINTS = {
+    "dynamic-js": {
+        "execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions",
+        "put_js_deployment", "list_js_deployments", "disable_js_deployment", "delete_js_deployment",
+    },
+    "script-workspace": {"workspace_lock", "workspace_unlock", "workspace_status", "run_workspace"},
+    "addon-export": {"export_workspace"},
+}
 
 
 def available_model_skills(
@@ -87,16 +89,14 @@ def available_model_skills(
 ) -> dict[str, str]:
     """返回本轮可见且可读取的 Skill 正文。"""
 
-    bodies = model_skills(catalog)
-    available: dict[str, str] = {}
-    if is_admin and _DYNAMIC_JS_TOOLS.issubset(available_tools) and "dynamic-js" in bodies:
-        available["dynamic-js"] = bodies["dynamic-js"]
-    if is_admin and _WORKSPACE_TOOLS.intersection(available_tools):
-        if "script-workspace" in bodies:
-            available["script-workspace"] = bodies["script-workspace"]
-        if "export_workspace" in available_tools and "addon-export" in bodies:
-            available["addon-export"] = bodies["addon-export"]
-    return available
+    if not is_admin or "read_skill" not in available_tools:
+        return {}
+    return {
+        skill.name: skill.render()
+        for skill in catalog.skills
+        if skill.model_invocable
+        and not available_tools.isdisjoint(_SKILL_ENTRY_POINTS.get(skill.name, ()))
+    }
 
 
 def skill_catalog_text(
