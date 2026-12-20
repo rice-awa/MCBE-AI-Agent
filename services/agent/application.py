@@ -542,6 +542,17 @@ class AgentApplication:
                     if self._skill_catalog is not None
                     else {}
                 )
+                # 目录随权限和工具集变化，但同一轮的每次模型请求都应看到相同的目录。
+                catalog_text = (
+                    skill_catalog_text(
+                        self._skill_catalog, available_tools=available_tools, is_admin=run_is_admin,
+                    )
+                    if self._skill_catalog is not None and run_skills
+                    else ""
+                )
+                run_instructions = (
+                    f"{self._instructions}\n\n{catalog_text}" if catalog_text else self._instructions
+                )
                 history = prepare_history(history, skills=run_skills)
                 model = self._model_for(config, provider_name)
                 model_settings = self._model_settings(provider_name)
@@ -565,6 +576,7 @@ class AgentApplication:
                         sink=sink,
                         player_name=player_name,
                         fault_reserve=fault_reserve,
+                        instructions=run_instructions,
                     )
 
                 # 提醒在压缩之后组装：压缩阈值口径不含提醒文本；提醒只通过
@@ -580,16 +592,6 @@ class AgentApplication:
                     world_id=world_id, player_name=player_name,
                     conversation_id=conversation, is_admin=run_is_admin, prompt=text,
                 )
-                if self._skill_catalog is not None:
-                    catalog_text = skill_catalog_text(
-                        self._skill_catalog,
-                        available_tools=available_tools,
-                        is_admin=run_is_admin,
-                    )
-                    if catalog_text:
-                        reminder_items.append(
-                            Reminder(key="available_skills", text=catalog_text, priority=100)
-                        )
                 # 上一轮失败/取消/超时：注入一次 volatile 提醒，取走即消费，不在下一轮重放。
                 previous = self._last_outcome.pop(player_key, None)
                 error_feedback = feedback_reminder(previous)
@@ -627,7 +629,7 @@ class AgentApplication:
                         history,
                         context_window=config.context_window,
                         output_reserve=agent_cfg.output_reserve_for(config.context_window),
-                        instructions=self._instructions,
+                        instructions=run_instructions,
                         reserve_text=reminder_text or "",
                         reserve_tokens=fault_reserve,
                     )
@@ -674,7 +676,8 @@ class AgentApplication:
                 )
                 outcome: RunOutcome = await run_agent(
                     binding.agent if binding else self._agent,
-                    instructions=self._instructions,
+                    instructions=run_instructions,
+                    skill_catalog=catalog_text,
                     model=model,
                     model_settings=model_settings,
                     prompt=text,
@@ -992,6 +995,7 @@ class AgentApplication:
         sink: EventSink,
         player_name: str,
         fault_reserve: int = 0,
+        instructions: str | None = None,
     ) -> tuple[list[ModelMessage], bool]:
         """启用压缩时的历史准备：超阈值才摘要，失败/超时降级，取消原样传播。
 
@@ -1009,7 +1013,7 @@ class AgentApplication:
             config=compaction,
             context_window=config.context_window,
             output_reserve=agent_cfg.output_reserve_for(config.context_window),
-            instructions=self._instructions,
+            instructions=instructions if instructions is not None else self._instructions,
             reserve_tokens=fault_reserve,
         )
         if plan is None:

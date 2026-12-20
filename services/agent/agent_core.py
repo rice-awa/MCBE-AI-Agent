@@ -59,7 +59,7 @@ from config.logging import get_logger
 from config.settings import Settings
 from services.agent.budgets import RunBudget, maintain_lease
 from services.agent.context import estimate_tokens, token_budget
-from services.agent.dynamic_js.public import list_history
+from services.agent.dynamic_js.public import LIST_TOOLS, list_history
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
 from services.agent.reminders import (
     ScriptFaultPart,
@@ -85,13 +85,10 @@ _monotonic = time.monotonic
 _SCRUBBED_TODO_RESULT = "任务详情已省略。"
 
 
-_LIST_TOOLS = ("list_js_deployments", "list_js_subscriptions")
-
-
 def _scrub_history_part(part: Any) -> Any:
     """隐藏计划与列表私有字段，同时保留 part 类型、工具名和调用 ID。"""
 
-    if isinstance(part, ToolReturnPart) and part.tool_name in _LIST_TOOLS:
+    if isinstance(part, ToolReturnPart) and part.tool_name in LIST_TOOLS:
         return replace(part, content=list_history(part.tool_name, part.content))
     if getattr(part, "tool_name", None) != "todo":
         return part
@@ -109,7 +106,7 @@ def _history_messages(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
     """对话可跨世界恢复；保留调用配对，任务详情仅在当前作用域内读取。"""
     history = strip_reminder_parts(messages)
     for index, message in enumerate(history):
-        if not any(getattr(part, "tool_name", None) in ("todo", *_LIST_TOOLS) for part in message.parts):
+        if not any(getattr(part, "tool_name", None) in ("todo", *LIST_TOOLS) for part in message.parts):
             continue
         if isinstance(message, (ModelResponse, ModelRequest)):
             # 两个 message 类型的 ``parts`` 是不同联合；先显式收集再一次性替换。
@@ -409,12 +406,14 @@ async def run_agent(
     response_id: str = "",
     provider_name: str = "",
     instructions: str = "",
+    skill_catalog: str = "",
     audit: AuditStepSink | None = None,
     workspace: WorkspaceBackend | None = None,
     request_limit: int | None = None,
 ) -> RunOutcome:
     """流式运行一次 Agent，返回唯一终态。
 
+    ``instructions`` 是含目录的完整预算文本；Agent 已绑定基础指令，只追加本轮的 ``skill_catalog``。
     每轮使用独立的 ``UsageLimits``，不把跨轮累计用量当作单轮预算。
 
     ``audit`` 是可选的步骤级审计回调（同步、不 await、不抛异常）；审计关闭时为
@@ -490,6 +489,7 @@ async def run_agent(
         async with maintain_lease(deps), idle, agent.run_stream_events(
             prompt,
             message_history=list(history),
+            instructions=skill_catalog or None,
             deps=deps,
             model=model,
             model_settings=request_settings,
