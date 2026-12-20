@@ -1,5 +1,7 @@
 import { memo, type KeyboardEvent, type ReactNode } from "react";
 import { compactJson, fmtClock, scriptDelivery } from "../../format";
+import { reminderBody } from "../../reminder";
+import { toolSummary } from "../../summary";
 import type { TrajectoryStep } from "../../types";
 import { Duration, KindTag, LiveDuration } from "../atoms";
 import { ThinkBlock } from "./ThinkBlock";
@@ -12,13 +14,12 @@ interface LedgerRowProps {
   /** 仅 think 行有意义：正文是否展开（Ledger 内部管理）。 */
   thinkOpen: boolean;
   onActivate: (step: TrajectoryStep) => void;
-  /** 挂在父行下的 sub 行数；0 / 不传 = 不是父行。 */
-  childCount?: number;
+  childCount: number;
   /** 子行是否展开（Ledger 内部管理）。 */
   childrenOpen?: boolean;
-  onToggleChildren?: () => void;
+  onToggleChildren: (id: string) => void;
   /** 作为父行的子行渲染：层级由缩进表达，sub 标签不再重复 host。 */
-  nested?: boolean;
+  depth: number;
 }
 
 /**
@@ -82,54 +83,66 @@ function rowContent(
       return <span className="audit-row__text">{step.text ?? ""}</span>;
 
     case "remind":
-      return <span className="audit-row__dim">{step.text ?? ""}</span>;
+      return <span className="audit-row__dim">{reminderBody(step.text ?? "")}</span>;
 
     case "think": {
       const text = step.text ?? "";
-      const lines = text.length > 0 ? text.split("\n").length : 0;
-      // 窄列下内容列只剩一百多像素，行数 / 字数先让位——「点击展开」是唯一可点提示，不能被省略号吃掉。
       return (
         <span className="audit-row__dim">
-          ▸ 思考过程
-          <span className="audit-row__stats">
-            {" "}
-            · {lines} 行 · {text.length} 字
-          </span>
-          （点击{thinkOpen ? "收起" : "展开"}）
+          {thinkOpen ? "▾" : "▸"} 思考过程 · {text.length} 字
         </span>
       );
+    }
+
+    case "compact": {
+      const parts = [
+        step.status === "error" ? "压缩失败" : "上下文压缩",
+        step.from_turns != null && step.kept_turns != null
+          ? `${step.from_turns} 轮 → 保留 ${step.kept_turns} 轮原文` : "",
+        step.summary_chars != null ? `摘要 ${step.summary_chars} 字` : "",
+        step.fallback === "emergency_trim" ? "已紧急裁剪" : "",
+        step.message,
+      ];
+      return <span>{parts.filter(Boolean).join(" · ")}</span>;
     }
 
     case "model": {
       const tools = step.tool_names ?? [];
       const summary =
-        tools.length > 0 ? `决定调用 ${tools.length} 个工具` : step.finish === "stop" ? "生成最终回答" : null;
+        tools.length > 0 ? `→ ${tools.join(", ")}` : step.finish === "stop" ? "生成最终回答" : null;
       return (
         <>
           <span className="audit-row__name">{step.model ?? "—"}</span>
           {summary ? <span className="audit-row__dim audit-row__gap">{summary}</span> : null}
-          {tools.length > 0 ? (
-            <span className="audit-row__args">
-              {" → "}
-              {tools.join(", ")}
-            </span>
-          ) : null}
         </>
       );
     }
 
     case "tool":
-    case "sub":
+    case "sub": {
+      const statusCode = (step.result as { status_code?: unknown } | null)?.status_code;
+      const summary = step.kind === "tool" ? toolSummary(step) :
+        typeof statusCode === "number" ? `HTTP ${statusCode}` : "";
+      const args = summary ? "" : compactJson(step.args ?? {});
       return (
         <>
           <span className="audit-row__name">
             {step.kind === "sub" ? subLabel(step, nested) : (step.tool ?? "—")}
           </span>
-          <span className="audit-row__args"> {compactJson(step.args ?? {})}</span>
-          <span className="audit-row__arrow">→</span>
-          {resultNode(step, running)}
+          {summary ? (
+            <span className={step.status === "error" ? "audit-row__err audit-row__gap" : "audit-row__detail"}>
+              {summary}
+            </span>
+          ) : (
+            <>
+              {args !== "{}" && <span className="audit-row__args"> {args}</span>}
+              <span className="audit-row__arrow">→</span>
+              {resultNode(step, running)}
+            </>
+          )}
         </>
       );
+    }
 
     case "script": {
       const script = step.script;
@@ -176,9 +189,18 @@ function rowMetrics(step: TrajectoryStep, running: boolean): ReactNode {
       );
 
     case "model":
+    case "compact":
     case "tool":
-    case "sub":
-      return <Duration ms={running || step.t1 == null ? null : (step.t1 - step.t0) * 1000} />;
+    case "sub": {
+      const state = step.business_status === "unknown" ? "结果未知" :
+        running ? "运行中" : step.status === "error" ? "失败" : "成功";
+      return (
+        <>
+          <span className={step.status === "error" ? "audit-row__err" : "audit-row__state"}>{state}</span>
+          <Duration ms={running || step.t1 == null ? null : (step.t1 - step.t0) * 1000} />
+        </>
+      );
+    }
 
     default:
       return null;
@@ -198,11 +220,12 @@ function LedgerRowImpl({
   childCount,
   childrenOpen = false,
   onToggleChildren,
-  nested = false,
+  depth,
 }: LedgerRowProps) {
   const running = isRunning(step);
   const thinkId = `think-${step.id}`;
-  const hasChildren = childCount !== undefined && childCount > 0;
+  const hasChildren = childCount > 0;
+  const nested = depth > 0;
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Enter" || event.key === " ") {
@@ -214,7 +237,7 @@ function LedgerRowImpl({
   const classes = [
     "audit-row",
     `audit-row--${step.kind}`,
-    step.kind === "sub" ? "audit-row--sub" : "",
+    depth === 2 ? "audit-row--deep" : "",
     nested ? "audit-row--nested" : "",
     step.status === "error" ? "audit-row--error" : "",
     running ? "audit-row--running" : "",
@@ -248,15 +271,15 @@ function LedgerRowImpl({
               type="button"
               className="audit-row__badge"
               aria-expanded={childrenOpen}
-              aria-label={`${childrenOpen ? "收起" : "展开"} ${childCount} 个子调用`}
+              aria-label={`${childrenOpen ? "收起" : "展开"} ${childCount} 个子步骤`}
               onClick={(event) => {
                 // 徽标只切子行，不改变整行的选中
                 event.stopPropagation();
-                onToggleChildren?.();
+                onToggleChildren(step.id);
               }}
               onKeyDown={(event) => event.stopPropagation()}
             >
-              {childCount} 个子调用
+              {childrenOpen ? "▾" : "▸"} {childCount}
             </button>
           ) : null}
         </span>

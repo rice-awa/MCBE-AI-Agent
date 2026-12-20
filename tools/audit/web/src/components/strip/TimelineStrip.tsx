@@ -1,5 +1,5 @@
 /**
- * 时间概览条：三条泳道（user / model / tool）+ 三种投影 + 拖选区间过滤。
+ * 时间概览条：三条泳道（user / model / tool）+ 三种投影 + 单击定位 / 拖选过滤。
  *
  * - 投影：`equal`（默认，每轮等宽）/ `duration`（轮宽 ∝ 耗时）/ `actual`（真实时间轴）。
  *   `equal` 与 `duration` 会把轮内超过 1s 的空档压成固定宽度并画斜纹带，
@@ -14,7 +14,7 @@ import {
   useMemo,
   useRef,
   useState,
-  type MouseEvent as ReactMouseEvent,
+  type PointerEvent,
 } from "react";
 import { createPortal } from "react-dom";
 import { Duration, KindTag } from "../atoms";
@@ -34,6 +34,8 @@ export interface TimelineStripProps {
   turns: TrajectoryTurn[];
   mode: StripMode;
   onModeChange: (mode: StripMode) => void;
+  selectedStepId: string | null;
+  onSelectStep: (stepId: string) => void;
   range: StripRange | null;
   onRangeChange: (range: StripRange | null) => void;
   /**
@@ -92,8 +94,8 @@ const OPEN_W = 44;
 /** 零宽步骤（user 圆点 / 瞬时工具）命中与渲染的最小宽度（px）。 */
 const MIN_HIT = 6;
 const HIT_PAD = 2;
-/** 区间宽度小于 0.6% 视为点击 → 清除区间。 */
-const MIN_RANGE = 0.006;
+/** 按屏幕像素而非时间比例判断手势，窄屏和宽屏有相同的点击容差。 */
+const DRAG_PX = 3;
 const EPS = 1e-6;
 
 /** 泳道纵向位置（px），必须与 styles/strip.css 的 `.strip-lane[data-lane]` 一致。 */
@@ -341,6 +343,8 @@ export function TimelineStrip({
   turns,
   mode,
   onModeChange,
+  selectedStepId,
+  onSelectStep,
   range,
   onRangeChange,
   now = null,
@@ -348,25 +352,22 @@ export function TimelineStrip({
 }: TimelineStripProps) {
   const layout = useMemo(() => computeLayout(turns, mode, now), [turns, mode, now]);
 
-  const canvasRef = useRef<HTMLDivElement>(null);
   const lineRef = useRef<HTMLDivElement>(null);
   const draftRef = useRef<HTMLDivElement>(null);
   const tipRef = useRef<HTMLDivElement>(null);
-  const dragRef = useRef<{ a: number } | null>(null);
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    a: number;
+    stepId: string | null;
+  } | null>(null);
   const anchorRef = useRef<{ x: number; y: number; bottom: number } | null>(null);
   const tipKeyRef = useRef("");
-  const layoutRef = useRef(layout);
-  const cbRef = useRef({ onModeChange, onRangeChange });
 
   const [tip, setTip] = useState<{ open: boolean; target: TipTarget | null }>({ open: false, target: null });
 
   // 投影切换：画布整体交叉淡入，不去动画每根条的几何（那会让人读错时间轴）。
   const canvasFade = useFadeOnChange(mode);
-
-  useEffect(() => {
-    layoutRef.current = layout;
-    cbRef.current = { onModeChange, onRangeChange };
-  });
 
   /** tooltip 用固定定位 + transform 摆位，不参与布局，也不做位移动画。 */
   const place = () => {
@@ -397,53 +398,50 @@ export function TimelineStrip({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
 
-  const findAt = (x: number, y: number, width: number): TipTarget | null => {
-    for (const w of layout.waits) {
-      if (x >= w.a && x <= w.b) return { kind: "wait", sec: w.sec };
-    }
-    const lane = laneAt(y);
-    const pad = HIT_PAD / width;
-    const minSpan = MIN_HIT / width;
-    const openSpan = OPEN_W / width;
+  /** 点击和悬停先取实际绘制在最上层的色块，再为极窄标记提供同泳道的命中容差。 */
+  const findAt = (e: PointerEvent<HTMLDivElement>, rect: DOMRect, x: number): TipTarget | null => {
+    const id = (e.target as HTMLElement).closest<HTMLElement>("[data-step-id]")?.dataset.stepId;
+    const direct = id && layout.marks.find((m) => m.step.id === id);
+    if (direct) return { kind: "step", step: direct.step };
+    const wait = layout.waits.find((w) => x >= w.a && x <= w.b);
+    if (wait) return { kind: "wait", sec: wait.sec };
+    const lane = laneAt(e.clientY - rect.top);
+    if (!lane) return null;
     let best: StripMark | null = null;
-    let bestW = Infinity;
+    let distance = HIT_PAD / rect.width;
     for (const m of layout.marks) {
-      if (lane && m.lane !== lane) continue;
-      const a = m.a;
-      const b = m.open ? m.a + openSpan : Math.max(m.b, m.a + minSpan);
-      if (x < a - pad || x > b + pad) continue;
-      const w = b - a;
-      // 同一泳道里取最窄的一条（sub 压在 tool 上时优先命中 sub）
-      if (w <= bestW) {
+      if (m.lane !== lane) continue;
+      const [a, b] = markBounds(m, rect.width);
+      const delta = Math.max(a - x, x - b, 0);
+      if (delta <= distance) {
         best = m;
-        bestW = w;
+        distance = delta;
       }
     }
     return best ? { kind: "step", step: best.step } : null;
   };
 
-  const paintDraft = (a: number, b: number) => {
-    const el = draftRef.current;
-    if (!el) return;
-    el.style.display = "block";
-    el.style.left = `${(a * 100).toFixed(3)}%`;
-    el.style.width = `${((b - a) * 100).toFixed(3)}%`;
-  };
-
-  const onCanvasMove = (e: ReactMouseEvent<HTMLDivElement>) => {
-    if (dragRef.current) return;
-    const cv = canvasRef.current;
-    if (!cv) return;
-    const rect = cv.getBoundingClientRect();
+  const onCanvasMove = (e: PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
     if (rect.width <= 0) return;
     const x = clamp01((e.clientX - rect.left) / rect.width);
+    const drag = dragRef.current;
+    if (drag) {
+      const draft = draftRef.current;
+      if (!draft || drag.pointerId !== e.pointerId) return;
+      draft.style.display = Math.abs(e.clientX - drag.startX) < DRAG_PX ? "none" : "block";
+      draft.style.left = `${Math.min(drag.a, x) * 100}%`;
+      draft.style.width = `${Math.abs(drag.a - x) * 100}%`;
+      return;
+    }
+    if (e.pointerType === "touch") return;
     const line = lineRef.current;
     if (line) {
       line.style.display = "block";
       line.style.left = `${(x * 100).toFixed(3)}%`;
     }
     anchorRef.current = { x: e.clientX, y: e.clientY, bottom: rect.bottom };
-    const hit = findAt(x, e.clientY - rect.top, rect.width);
+    const hit = findAt(e, rect, x);
     const key = hit ? (hit.kind === "step" ? hit.step.id : `wait:${hit.sec.toFixed(3)}`) : "";
     if (key !== tipKeyRef.current) {
       tipKeyRef.current = key;
@@ -452,63 +450,51 @@ export function TimelineStrip({
     place();
   };
 
-  const onCanvasDown = (e: ReactMouseEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    const cv = canvasRef.current;
-    if (!cv) return;
-    const rect = cv.getBoundingClientRect();
+  const onCanvasDown = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || dragRef.current) return;
+    const rect = e.currentTarget.getBoundingClientRect();
     if (rect.width <= 0) return;
-    e.preventDefault();
     const a = clamp01((e.clientX - rect.left) / rect.width);
-    dragRef.current = { a };
+    const hit = findAt(e, rect, a);
+    // 保留浏览器的默认失焦行为，搜索后点时间轴可立即用 Esc 和方向键。
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      a,
+      stepId: hit?.kind === "step" ? hit.step.id : null,
+    };
     hideTip();
-    paintDraft(a, a);
   };
 
-  // 拖选收尾挂在 window 上：只注册一次，避免随重渲染叠监听器
-  useEffect(() => {
-    const onMove = (e: MouseEvent) => {
-      const d = dragRef.current;
-      const cv = canvasRef.current;
-      if (!d || !cv) return;
-      const rect = cv.getBoundingClientRect();
-      if (rect.width <= 0) return;
-      const x = clamp01((e.clientX - rect.left) / rect.width);
-      paintDraft(Math.min(d.a, x), Math.max(d.a, x));
-    };
-    const onUp = (e: MouseEvent) => {
-      const d = dragRef.current;
-      if (!d) return;
-      dragRef.current = null;
-      const draft = draftRef.current;
-      if (draft) draft.style.display = "none";
-      const rect = canvasRef.current?.getBoundingClientRect();
-      const width = rect && rect.width > 0 ? rect.width : 0;
-      const x = width > 0 ? clamp01((e.clientX - rect!.left) / width) : d.a;
-      const a = Math.min(d.a, x);
-      const b = Math.max(d.a, x);
-      if (b - a < MIN_RANGE || width <= 0) {
-        cbRef.current.onRangeChange(null);
-        return;
-      }
-      const openSpan = OPEN_W / width;
-      const minSpan = MIN_HIT / width;
-      const stepIds = layoutRef.current.marks
-        .filter((m) => {
-          const mb = m.open ? m.a + openSpan : Math.max(m.b, m.a + minSpan);
-          return mb >= a - EPS && m.a <= b + EPS;
-        })
-        .map((m) => m.step.id);
-      cbRef.current.onRangeChange({ a, b, stepIds });
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-    return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const cancelDrag = (e: PointerEvent<HTMLDivElement>) => {
+    if (dragRef.current?.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+    if (draftRef.current) draftRef.current.style.display = "none";
+  };
+
+  const onCanvasUp = (e: PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    cancelDrag(e);
+    if (Math.abs(e.clientX - drag.startX) < DRAG_PX) {
+      onRangeChange(null);
+      if (drag.stepId) onSelectStep(drag.stepId);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const x = clamp01((e.clientX - rect.left) / rect.width);
+    const a = Math.min(drag.a, x);
+    const b = Math.max(drag.a, x);
+    const stepIds = layout.marks
+      .filter((m) => {
+        const [start, end] = markBounds(m, rect.width);
+        return end >= a - EPS && start <= b + EPS;
+      })
+      .map((m) => m.step.id);
+    onRangeChange({ a, b, stepIds });
+  };
 
   const changeMode = (next: StripMode) => {
     if (next === mode) return;
@@ -580,12 +566,14 @@ export function TimelineStrip({
           </div>
           <div
             className={`strip-canvas${canvasFade}`}
-            ref={canvasRef}
             role="img"
-            aria-label={`时间概览条：${turns.length} 轮，${layout.marks.length} 个可画步骤。拖选区间可过滤账本。`}
-            onMouseMove={onCanvasMove}
-            onMouseLeave={hideTip}
-            onMouseDown={onCanvasDown}
+            aria-label={`时间概览条：${turns.length} 轮，${layout.marks.length} 个可画步骤。单击步骤定位，拖选区间过滤。`}
+            onPointerMove={onCanvasMove}
+            onPointerLeave={hideTip}
+            onPointerDown={onCanvasDown}
+            onPointerUp={onCanvasUp}
+            onPointerCancel={cancelDrag}
+            onLostPointerCapture={cancelDrag}
             onContextMenu={(e) => {
               e.preventDefault();
               onRangeChange(null);
@@ -596,7 +584,7 @@ export function TimelineStrip({
                 {layout.marks
                   .filter((m) => m.lane === lane)
                   .map((m) => (
-                    <Mark key={m.step.id} mark={m} />
+                    <Mark key={m.step.id} mark={m} selected={m.step.id === selectedStepId} />
                   ))}
               </div>
             ))}
@@ -655,12 +643,23 @@ const TAIL_EDGE = 0.005;
 /** 运行中条的起始标记宽度（px），必须与 strip.css 的 `.strip-mark--open::before` 一致。 */
 const OPEN_MARK_W = 3;
 
-function Mark({ mark }: { mark: StripMark }) {
+/** 与 Mark 的右端贴边规则一致，避免时间轴最右侧的瞬时错误无法框选。 */
+function markBounds(mark: StripMark, width: number): [number, number] {
+  const atEnd = mark.a > 1 - TAIL_EDGE;
+  if (mark.open) {
+    return atEnd ? [1 - OPEN_MARK_W / width, 1] : [mark.a, mark.a + OPEN_W / width];
+  }
+  const span = Math.max(mark.b - mark.a, MIN_HIT / width);
+  return atEnd ? [1 - span, 1] : [mark.a, mark.a + span];
+}
+
+function Mark({ mark, selected }: { mark: StripMark; selected: boolean }) {
   const atEnd = mark.a > 1 - TAIL_EDGE;
   const classes = [
     "strip-mark",
     `strip-mark--${mark.variant}`,
     mark.open ? "strip-mark--open" : "",
+    selected ? "is-selected" : "",
     atEnd ? "strip-mark--tail" : "",
   ]
     .filter(Boolean)

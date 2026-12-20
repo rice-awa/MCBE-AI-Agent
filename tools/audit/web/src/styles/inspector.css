@@ -174,13 +174,13 @@
 .audit-insp-kv {
   display: grid;
   grid-template-columns: 92px minmax(0, 1fr);
-  gap: 5px 10px;
+  gap: 9px 10px;
   margin: 0;
   font-size: 12px;
 }
 
 .audit-insp-kv dt {
-  color: var(--text-3);
+  color: var(--text-2);
 }
 
 .audit-insp-kv dd {
@@ -190,12 +190,12 @@
 }
 
 /* 窄屏：长 ID 整行排（label 在上、值在下），不切成两三行碎片 */
-.audit-insp--overlay .audit-insp-kv {
+.audit-insp--narrow .audit-insp-kv {
   grid-template-columns: minmax(0, 1fr);
   gap: 2px;
 }
 
-.audit-insp--overlay .audit-insp-kv dd {
+.audit-insp--narrow .audit-insp-kv dd {
   margin-bottom: 4px;
 }
 
@@ -300,4 +300,31 @@
       opacity var(--dur-base) var(--ease-out),
       visibility 0s linear;
   }
+}
+
+.audit-insp--float {
+  width: var(--inspect-width, var(--drawer-w));
+  box-shadow: none;
+}
+
+.audit-insp-lead {
+  margin-bottom: 16px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.audit-insp-fold {
+  margin: 14px 0;
+  border-top: 1px solid var(--border-soft);
+}
+
+.audit-insp-fold summary {
+  cursor: pointer;
+  padding: 10px 0;
+  font-size: 12px;
+  color: var(--text-2);
 }

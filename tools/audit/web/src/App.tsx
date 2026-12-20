@@ -1,9 +1,9 @@
 import { App as AntdApp, Drawer } from "antd";
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { EmptyState } from "./components/EmptyState";
 import { FollowPill } from "./components/FollowPill";
 import { Inspector } from "./components/inspector/Inspector";
-import { Ledger } from "./components/ledger/Ledger";
+import { Ledger, matchesSearch } from "./components/ledger/Ledger";
 import { RequestTable } from "./components/RequestTable";
 import { ResizeHandle } from "./components/ResizeHandle";
 import { SessionHeader } from "./components/SessionHeader";
@@ -40,7 +40,7 @@ const TURN_HEAD_H = 30;
  * 布局与路由同步：会话 → 轮次 → 轨迹一条主轴。
  * 状态在 store.ts，轨迹 / 概览条 / inspector 是三个互不依赖的展示组件。
  *
- * 详情是**抽屉**（浮动覆盖层），不是常驻列：没选中行时账本独占整宽。
+ * 宽屏选中时给详情留出一列，不遮挡时间轴；窄屏使用浮动抽屉。
  */
 export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
   const { state, actions } = useAuditStore();
@@ -50,6 +50,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
   const { widths, setSide, setDrawer, commit: commitWidths } = usePanelWidths();
   const [sideOpen, setSideOpen] = useState(false);
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
+  const [revealStep, setRevealStep] = useState<{ id: string } | null>(null);
   const [visibleStepIds, setVisibleStepIds] = useState<string[]>([]);
   const [selectBy, setSelectBy] = useState<"pointer" | "keyboard">("pointer");
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -73,9 +74,20 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
     return null;
   }, [state.turns, state.selectedStepId]);
 
-  // 选中行滚进视口。上边界要扣掉 sticky 轮次头（否则行会藏在头底下）；
-  // 抽屉是浮在右侧的覆盖层、不占布局，行是整行宽，右侧被盖住的部分由 inspector 补齐。
-  useEffect(() => {
+  // 思考和提醒没有独立时长。仅在 span 明确对应单个模型调用时高亮该调用。
+  const stripStepId = useMemo(() => {
+    if (!selected) return null;
+    const { step, turn } = selected;
+    if ((step.kind === "think" || step.kind === "remind") && step.span_id) {
+      const models = turn.steps.filter(s => s.kind === "model" && s.span_id === step.span_id);
+      return models.length === 1 ? models[0].id : null;
+    }
+    return step.id;
+  }, [selected]);
+
+  // Ledger 在提交 DOM 前展开内部父级。时间轴重复单击同一行也要居中，普通选行则
+  // 只滚到可见位置。不能依赖 turns：实时数据更新不应把用户拉回选中行。
+  useLayoutEffect(() => {
     const id = state.selectedStepId;
     if (!id || !scrollEl) return;
     const row = scrollEl.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`);
@@ -83,9 +95,31 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
     const box = scrollEl.getBoundingClientRect();
     const rect = row.getBoundingClientRect();
     const top = box.top + TURN_HEAD_H;
-    if (rect.top < top) scrollEl.scrollTop -= top - rect.top;
-    else if (rect.bottom > box.bottom) scrollEl.scrollTop += rect.bottom - box.bottom;
-  }, [state.selectedStepId, scrollEl]);
+    if (revealStep?.id === id) {
+      scrollEl.scrollTop += rect.top - top - Math.max(0, (box.bottom - top - rect.height) / 2);
+    } else if (rect.top < top) {
+      scrollEl.scrollTop -= top - rect.top;
+    } else if (rect.bottom > box.bottom && rect.height < box.bottom - top) {
+      scrollEl.scrollTop += rect.bottom - box.bottom;
+    }
+    setFollow(false);
+  }, [state.selectedStepId, scrollEl, revealStep, setFollow]);
+
+  const selectFromStrip = (stepId: string) => {
+    for (const turn of state.turns) {
+      const step = turn.steps.find((item) => item.id === stepId);
+      if (!step) continue;
+      // 搜索同时控制左栏，只有确实会隐藏目标时才清除。
+      if (state.query && !matchesSearch(step, state.query.trim().toLowerCase())) {
+        actions.setQuery("");
+      }
+      if (state.collapsed.has(turn.request_id)) actions.toggleTurn(turn.request_id);
+      setSelectBy("pointer");
+      actions.selectStep(stepId);
+      setRevealStep({ id: stepId });
+      return;
+    }
+  };
 
   // Ledger 上报可见行顺序；内容没变时保持同一个数组引用，避免互相触发重渲染。
   const onVisibleStepsChange = useCallback((ids: string[]) => {
@@ -97,6 +131,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
   /** 点击 / Enter 选中：底色走 --dur-fast 的颜色过渡。 */
   const selectFromPointer = useCallback(
     (stepId: string) => {
+      setRevealStep(null);
       setSelectBy("pointer");
       actions.selectStep(stepId);
     },
@@ -106,6 +141,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
   /** ↑↓ 选中：必须瞬时。下一帧把 selectBy 还原，之后的 hover / 点击又有过渡。 */
   const selectFromKeyboard = useCallback(
     (stepId: string) => {
+      setRevealStep(null);
       setSelectBy("keyboard");
       actions.selectStep(stepId);
       window.requestAnimationFrame(() => setSelectBy("pointer"));
@@ -128,7 +164,10 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
   useHotkeys({
     onNext: () => move(1),
     onPrev: () => move(-1),
-    onEscape: () => actions.selectStep(null),
+    onEscape: () => {
+      if (state.selectedStepId) actions.selectStep(null);
+      else if (state.range) actions.setRange(null);
+    },
     onSearch: () => searchRef.current?.focus(),
   }, !usage);
 
@@ -240,7 +279,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
             } else actions.selectSession(player, conversation);
           }}
         />
-      ) : <div className="audit-body">
+      ) : <div className={`audit-body${selected && !narrowInspector ? " audit-body--inspecting" : ""}`}>
         {narrowSide ? (
           <Drawer
             open={sideOpen}
@@ -303,6 +342,8 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
                     turns={state.turns}
                     mode={state.mode}
                     onModeChange={actions.setMode}
+                    selectedStepId={stripStepId}
+                    onSelectStep={selectFromStrip}
                     range={state.range}
                     onRangeChange={actions.setRange}
                     now={state.serverTime}
@@ -322,6 +363,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
                       session={ledgerSession}
                       selectedStepId={state.selectedStepId}
                       onSelectStep={selectFromPointer}
+                      revealStep={revealStep}
                       collapsedTurnIds={state.collapsed}
                       onToggleTurn={actions.toggleTurn}
                       visibleStepIds={rangeIds}

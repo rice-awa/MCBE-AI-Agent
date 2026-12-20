@@ -11,7 +11,7 @@ async (page) => {
     throw new Error("精简会话头后丢失异常或运行状态");
   }
   await head.getByRole("button", { name: "折叠全部" }).click();
-  if (await ledger.locator(".audit-turn__body:not([inert]) .audit-row").count()) throw new Error("折叠后仍有步骤");
+  if (await ledger.locator(".audit-row").count()) throw new Error("折叠后仍有步骤");
   await head.getByRole("button", { name: "展开全部" }).click();
   await ledger.locator(".audit-row--model").first().waitFor();
   const follow = head.getByRole("button", { name: "跟随尾部" });

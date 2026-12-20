@@ -7,6 +7,7 @@
 /* 高度取视口而不是 100%：antd 的 ConfigProvider / App 会在 #root 与这里之间插包裹层，
    百分比高度链会断，账本就失去内部滚动（页面整条撑高）。 */
 .audit-app {
+  --inspect-width: min(var(--drawer-w), 36vw);
   height: 100vh;
   height: 100dvh;
   display: flex;
@@ -14,7 +15,7 @@
   overflow: hidden;
 }
 
-/* 只有两列：详情不再是常驻列，而是浮在右侧的抽屉（inspector.css）。
+/* 宽屏选中步骤时为详情留出空间，避免遮挡时间轴。
    `--side-w` / `--drawer-w` 由 App 写在 .audit-app 上（可拖动 + 持久化）。 */
 .audit-body {
   flex: 1;
@@ -22,6 +23,11 @@
   display: grid;
   grid-template-columns: var(--side-w) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
+}
+
+.audit-body--inspecting {
+  margin-right: var(--inspect-width);
+  grid-template-columns: min(var(--side-w), 22vw) minmax(0, 1fr);
 }
 
 .audit-side {

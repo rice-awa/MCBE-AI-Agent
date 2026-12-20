@@ -19,6 +19,8 @@ export interface TailFollow {
  */
 export function useTailFollow(el: HTMLElement | null, contentKey: unknown): TailFollow {
   const [follow, setFollow] = useState(true);
+  // 定位到接近底部的历史步骤时，浏览器稍后发送的 scroll 不是用户主动回到底部。
+  const pausedTop = useRef<number | null>(null);
   const followRef = useRef(follow);
   followRef.current = follow;
 
@@ -34,6 +36,8 @@ export function useTailFollow(el: HTMLElement | null, contentKey: unknown): Tail
   useEffect(() => {
     if (!el) return;
     const onScroll = () => {
+      if (pausedTop.current === el.scrollTop) return;
+      pausedTop.current = null;
       setFollow(el.scrollTop + el.clientHeight >= el.scrollHeight - BOTTOM_SLACK);
     };
     const onWheel = (event: WheelEvent) => {
@@ -49,10 +53,11 @@ export function useTailFollow(el: HTMLElement | null, contentKey: unknown): Tail
 
   const setFollowAndScroll = useCallback(
     (on: boolean) => {
+      pausedTop.current = on ? null : el?.scrollTop ?? null;
       setFollow(on);
       if (on) scrollToBottom();
     },
-    [scrollToBottom],
+    [el, scrollToBottom],
   );
 
   return { follow, setFollow: setFollowAndScroll, scrollToBottom };
