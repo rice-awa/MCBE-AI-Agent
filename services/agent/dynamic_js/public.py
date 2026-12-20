@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from services.agent.script_feedback import Publication
 
+LIST_TOOLS = ("list_js_deployments", "list_js_subscriptions")
 ENTRY_FIELDS = ("key", "signal", "owner", "owner_only", "hits", "filtered", "successes", "failures",
                 "async_tasks", "version", "last_trigger_tick")
 SCHEDULE_FIELDS = ("deployment_id", "owner", "key", "kind", "status", "last_success_tick",
@@ -41,6 +42,14 @@ def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
 
     data = result.get("data")
     if isinstance(data, dict):
+        if tool in LIST_TOOLS and result.get("ok") is True and result.get("status") == "executed":
+            # 公开列表按历史白名单排序；私有实例、故障等只保留在当前轮。
+            # hits 的含义已在工具说明中给出，无需重复附带网关的成功提示。
+            if tool == "list_js_subscriptions" and data.get("instances") == []:
+                data = {k: v for k, v in data.items() if k != "instances"}
+            history = list_history(tool, result)
+            if history.get("data") == data:
+                return history
         # execute_js 回放用 data.execution_id 关联取消请求，只去掉同值的顶层副本。
         if tool == "execute_js" and "execution_id" in data and result.get("execution_id") == data["execution_id"]:
             result.pop("execution_id", None)

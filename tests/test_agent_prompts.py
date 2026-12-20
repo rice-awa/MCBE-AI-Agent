@@ -246,12 +246,14 @@ async def test_skill_access_tracks_offered_tools_and_revocation(
     settings.agent.disabled_tools = disabled
     offered: set[str] = set()
     descriptions: dict[str, str] = {}
+    instructions: list[str] = []
     prompt = ""
     history: list[dict[str, Any]] = []
     result: dict[str, Any] = {}
 
     async def stream(messages: Any, info: Any) -> Any:
         nonlocal offered, prompt, history, result
+        instructions.append(info.instructions or "")
         if not offered:
             descriptions.clear()
             descriptions.update({tool.name: tool.description or "" for tool in info.function_tools})
@@ -282,6 +284,7 @@ async def test_skill_access_tracks_offered_tools_and_revocation(
         for admin in (True, False):
             settings.auth.admins = ["Alice"] if admin else []
             offered.clear()
+            instructions.clear()
             result = {}
             collector = _Collector()
             app.submit(
@@ -303,7 +306,9 @@ async def test_skill_access_tracks_offered_tools_and_revocation(
             if skill and admin:
                 assert result.get("status") == "loaded", result
                 assert result["name"] == skill and result["instructions"]
-                assert f"- {skill}：" in prompt
+                assert len(instructions) == 2 and instructions[0] == instructions[1]
+                assert f"- {skill}：" in instructions[0]
+                assert prompt.count("可用 Skill（") == 1
             else:
                 assert "可用 Skill（" not in prompt
                 if "read_skill" in offered:

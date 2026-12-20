@@ -1,5 +1,6 @@
 """脚本回执精简只影响模型请求，不改写审计、进度或 JSONL。"""
 
+import json
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from services.agent.contracts import (
     SnapshotBinding,
     WorldBinding,
 )
-from services.agent.dynamic_js.public import model_result
+from services.agent.dynamic_js.public import list_history, model_result
 from services.agent.history import ConversationStore
 from services.agent.progress import ProgressCapability, ProgressStore
 from services.agent.tools import AgentDeps, ToolManager
@@ -141,3 +142,24 @@ def test_script_diagnostics_and_distinct_runtime_status() -> None:
     })
     assert unknown["status"] == unknown["persistent"] == "unknown"
     assert unknown["side_effects"] == "possible" and unknown["remote_receipt"]
+
+
+@pytest.mark.parametrize("tool,data", [
+    ("list_js_deployments", {"deployments": [{"status": "ready", "hits": 4}], "schema": 1}),
+    ("list_js_subscriptions", {
+        "entries": [], "instances": [], "schedules": [], "size": None, "truncated": True,
+    }),
+])
+def test_public_list_prefix_survives_replay(tool: str, data: dict[str, Any]) -> None:
+    receipt = DynamicCodeOutcome(
+        DynamicCodeStatus.EXECUTED,
+        data=data,
+        value_type="deployment" if "deployments" in data else "subscriptions",
+        message="hits 是派发次数" if "deployments" in data else "",
+    ).as_tool_result()
+    live = model_result(tool, receipt)
+    replay = model_result(tool, list_history(tool, receipt))
+    assert json.dumps(live) == json.dumps(replay)
+    assert live["data"] == list_history(tool, receipt)["data"]
+    failed = DynamicCodeOutcome(DynamicCodeStatus.FAILED, message="查询失败").as_tool_result()
+    assert model_result(tool, failed)["message"] == "查询失败"
