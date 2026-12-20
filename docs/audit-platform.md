@@ -122,11 +122,11 @@ SQLite 三张表（`tools/audit/store.py`）：
 | `model` | `chat` span | TTFT、token、费用、finish、response id、决定调用的工具，以及真实请求/响应属性 |
 | `tool` | 按调用 ID 关联 `tool_call`、`execute_tool` 和 `step.tool_*` 事件 | 以结果里的 `ok` 布尔为准；缺失 span 时用事件补全，轮次已结束但没有返回的调用标为中断（`error`） |
 | `sub` | `opentelemetry.instrumentation.httpx` span | 挂到最近的工具或模型祖先；仅对 MCP 请求匹配唯一的 MCP 调用窗口（容差 20ms）。父调用尚未入库或归属不明确时保留 HTTP 明细 |
-| `answer` | 本轮 assistant 文本 part | 最终回答 |
+| `answer` | 每次含正文的 assistant 响应 | 同次响应的文本合并为一行，工具调用前的说明与最终回答分开展示 |
 | `compact` | 该请求的 `step.compaction_*` 事件 | 摘要式上下文压缩：`text` 为摘要正文，`status` 取 `ok` / `error` / `running`，失败带 `code` / `message` |
 | `error` | 终态为 error | `code` / `message`，`stack` 取根 span 的异常堆栈 |
 
-- 步骤 id 在会话内稳定唯一：`${request_id}:user:0` · `:answer:0` · `:think:${index}` ·
+- 步骤 id 在会话内稳定唯一：`${request_id}:user:0` · `:answer:${index}` · `:think:${index}` ·
   `:tool:${call_id}` · `:sub:${span_id}` · `:sub:setup:${host}` · `:model:${span_id}` ·
   `:compact:0` · `:error:0`。前端按 id 合并 SSE 增量，所以后端必须用同一方案。
 - 时间戳一律由后端给（epoch 秒）。运行中的步骤 `t1` 为 `null`，界面不得为它伪造递增耗时；

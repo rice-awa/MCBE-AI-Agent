@@ -32,7 +32,7 @@ export function groupSteps(steps: TrajectoryStep[]): Row[] {
   for (const row of rows) {
     const { kind, span_id, parent_span_id, call_id } = row.step;
     let parent: Row | null | undefined;
-    if (kind === "sub" && parent_span_id) parent = spans.get(parent_span_id);
+    if ((kind === "sub" || kind === "answer") && parent_span_id) parent = spans.get(parent_span_id);
     if (kind === "think" && span_id) parent = spans.get(span_id);
     if (kind === "tool") {
       parent = call_id && calls.has(call_id) ? calls.get(call_id) : spans.get(parent_span_id ?? "");

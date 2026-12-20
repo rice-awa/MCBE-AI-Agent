@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+- 审计轨迹按模型响应分开展示工具调用前的说明和最终回答，实时查看与历史回放均生效。
+
 - 配置优先读取本地 `.env`，缺失或留空时才使用系统环境变量，避免其他项目的同名 API Key 覆盖本地配置。
 - 四种模型协议统一用 `thinking` 调整思考强度。可在实例中覆盖 `agent.thinking`，用 `python cli.py info` 查看设置和来源。标准 DeepSeek 模型 ID 无需再填 `vendor`。
 
