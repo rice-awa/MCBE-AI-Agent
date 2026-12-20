@@ -120,16 +120,12 @@ def _load_dotenv(path: Path = DOTENV_FILE) -> dict[str, str]:
     return values
 
 
-def _secret_environment() -> dict[str, str]:
-    values = _load_dotenv()
-    values.update(os.environ)
-    return values
-
-
 def secret_environment() -> dict[str, str]:
-    """``.env`` 与进程环境的合并视图（进程环境优先）。"""
+    """优先使用本地 .env 的非空值，缺失或留空时使用进程环境变量。"""
 
-    return _secret_environment()
+    values = dict(os.environ)
+    values.update({key: value for key, value in _load_dotenv().items() if value.strip()})
+    return values
 
 
 def _resolve_env_refs(value: Any, env: dict[str, str], path: str = "") -> Any:
@@ -1297,7 +1293,7 @@ def load_settings(path: Path = CONFIG_FILE) -> Settings:
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("config.json root must be an object")
-    env = _secret_environment()
+    env = secret_environment()
     missing_keys = _drop_blank_provider_keys(raw, env)
     try:
         resolved = _resolve_env_refs(raw, env)

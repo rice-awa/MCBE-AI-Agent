@@ -9,8 +9,8 @@
   `config.json` 中通过 `${VAR}` 引用这些值；`.env` 和 `config.json` 都不提交。
 
 [`config/settings.py`](../../../config/settings.py) 负责读取 JSON、加载 `.env` / 进程环境
-变量、解析 `${VAR}`、校验必填路径并构造 Pydantic `Settings`。进程环境变量覆盖同名 dotenv
-值。所有配置模型默认 `extra="forbid"`：拼错的字段会在启动时失败，而不是被静默忽略。
+变量、解析 `${VAR}`、校验必填路径并构造 Pydantic `Settings`。优先使用 `.env` 中的非空值，
+缺失或留空时才读取同名进程环境变量。所有配置模型默认 `extra="forbid"`：拼错的字段会在启动时失败，而不是被静默忽略。
 
 ## 游戏端 WebSocket TLS
 

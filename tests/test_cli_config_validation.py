@@ -583,11 +583,17 @@ def test_empty_dotenv_provider_key_only_warns(tmp_path, monkeypatch) -> None:
     assert settings.providers.missing_api_keys() == {"main": "TEST_PROVIDER_KEY"}
 
 
-def test_known_provider_key_resolves_normally(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("local_key", "expected"),
+    [(None, "sk-test"), ("", "sk-test"), ("local-key", "local-key")],
+)
+def test_provider_key_prefers_nonempty_dotenv(tmp_path, monkeypatch, local_key, expected) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("SECRET_KEY", "test-secret")
     monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
     monkeypatch.setenv("TEST_PROVIDER_KEY", "sk-test")
+    if local_key is not None:
+        (tmp_path / ".env").write_text(f"TEST_PROVIDER_KEY={local_key}\n", encoding="utf-8")
     get_settings.cache_clear()
     data = _example(tmp_path)
     data["providers"]["main"]["api_key"] = "${TEST_PROVIDER_KEY}"
@@ -597,7 +603,7 @@ def test_known_provider_key_resolves_normally(tmp_path, monkeypatch) -> None:
 
     settings = load_settings()
 
-    assert settings.provider("main").api_key == "sk-test"
+    assert settings.provider("main").api_key == expected
     assert settings.providers.missing_api_keys() == {}
 
 
