@@ -1,5 +1,7 @@
 import { useRef, useState, type ReactNode } from "react";
-import { fmtClock, fmtSeconds, fmtTokens, prettyJson, scriptDelivery, TURN_STATUS_LABEL } from "../../format";
+import { fmtClock, fmtSeconds, prettyJson, scriptDelivery, TURN_STATUS_LABEL } from "../../format";
+import { reminderBody, reminderText } from "../../reminder";
+import { toolSummary } from "../../summary";
 import { CopyButton, Duration, JsonBlock, KindTag } from "../atoms";
 import { ResizeHandle } from "../ResizeHandle";
 import type {
@@ -182,14 +184,10 @@ function Overview({
       case "model":
         return (
           <dl className="audit-insp-kv">
-            <Row label="模型">{text(step.model)}</Row>
+            <Row label="状态" tone={step.status}>{STEP_STATUS_LABEL[step.status]}</Row>
             <Row label="Provider">{text(step.provider)}</Row>
             <Row label="TTFT">{fmtSeconds(step.ttft)}</Row>
-            <Row label="输入 token">{fmtTokens(step.tokens?.in)}</Row>
-            <Row label="输出 token">{fmtTokens(step.tokens?.out)}</Row>
-            <Row label="思考 token">{fmtTokens(step.tokens?.reasoning)}</Row>
-            <Row label="费用">{step.cost == null ? DASH : `$${step.cost.toFixed(5)}`}</Row>
-            <Row label="finish">{text(step.finish)}</Row>
+            <Row label="结束原因">{text(step.finish)}</Row>
             <Row label="响应 ID">{text(step.response_id)}</Row>
             <Row label="开始">{fmtClock(step.t0, true)}</Row>
             <Row label="结束">{endCell(step)}</Row>
@@ -201,25 +199,23 @@ function Overview({
         const status = step.status;
         return (
           <dl className="audit-insp-kv">
-            <Row label="工具">{text(step.tool)}</Row>
-            <Row label="通道">{step.channel ? CHANNEL_LABEL[step.channel] : DASH}</Row>
-            <Row label="调用 ID">{text(step.call_id)}</Row>
             <Row
               label="状态"
-              tone={status === "error" ? "error" : status === "running" ? "running" : "ok"}
+              tone={step.business_status === "unknown" ? "muted" : status}
             >
               {step.business_status === "unknown" ? "结果未知" : STEP_STATUS_LABEL[status]}
             </Row>
             <Row label="开始">{fmtClock(step.t0, true)}</Row>
             <Row label="结束">{endCell(step)}</Row>
             <Row label="耗时">{durationCell(step)}</Row>
+            {step.channel && <Row label="通道">{CHANNEL_LABEL[step.channel]}</Row>}
+            {step.call_id && <Row label="调用 ID">{step.call_id}</Row>}
           </dl>
         );
       }
       case "answer":
         return (
           <dl className="audit-insp-kv">
-            <Row label="输出 token">{fmtTokens(step.tokens?.out)}</Row>
             <Row label="字符数">{step.text?.length ?? 0}</Row>
             <Row label="时间">{fmtClock(step.t0, true)}</Row>
             <Row label="轮次">{turnLabel}</Row>
@@ -242,12 +238,19 @@ function Overview({
       case "remind":
         return (
           <dl className="audit-insp-kv">
-            <Row label="字符数">{step.text?.length ?? 0}</Row>
-            <Row label="说明" tone="muted">
-              request-scoped 系统提醒：只在该次模型请求里可见
-            </Row>
+            <Row label="可见范围">本次模型请求</Row>
             <Row label="时间">{fmtClock(step.t0, true)}</Row>
             <Row label="轮次">{turnLabel}</Row>
+          </dl>
+        );
+      case "compact":
+        return (
+          <dl className="audit-insp-kv">
+            <Row label="状态" tone={step.status}>{STEP_STATUS_LABEL[step.status]}</Row>
+            {step.text && <Row label="摘要">{step.text}</Row>}
+            {step.message && <Row label="原因" tone="error">{step.message}</Row>}
+            {step.fallback && <Row label="处理方式">紧急裁剪</Row>}
+            <Row label="耗时">{durationCell(step)}</Row>
           </dl>
         );
       case "script": {
@@ -308,23 +311,29 @@ function Overview({
     }
   })();
 
-  if (step.kind === "tool" || step.kind === "sub") {
+  if (step.kind === "remind") {
     return (
       <>
+        <div className="audit-prose audit-insp-lead">{reminderBody(step.text ?? "")}</div>
+        {body}
+      </>
+    );
+  }
+
+  if (step.kind === "tool" || step.kind === "sub") {
+    const summary = toolSummary(step);
+    return (
+      <>
+        {summary && <div className="audit-prose audit-insp-lead">{summary}</div>}
         {body}
         {step.timings_ms && step.tool === "run_command" && (
           <CommandTimings stages={step.timings_ms} />
         )}
-        <Section title="参数">
-          <JsonBlock value={step.args ?? {}} maxHeight={PREVIEW_MAX_HEIGHT} />
-        </Section>
-        <Section title="结果">
-          {step.status === "running" ? (
-            <p className="audit-insp-note">运行中…</p>
-          ) : (
+        {!summary && step.status !== "running" && step.result != null && (
+          <Section title="结果预览">
             <JsonBlock value={step.result} maxHeight={PREVIEW_MAX_HEIGHT} />
-          )}
-        </Section>
+          </Section>
+        )}
       </>
     );
   }
@@ -333,16 +342,10 @@ function Overview({
     const names = step.tool_names ?? [];
     return (
       <>
+        {names.length > 0 && (
+          <div className="audit-insp-lead">调用工具 · {names.join("、")}</div>
+        )}
         {body}
-        {step.tools != null ? (
-          <Section title="工具定义（gen_ai.tool.definitions）">
-            <JsonBlock value={step.tools} maxHeight={PREVIEW_MAX_HEIGHT} />
-          </Section>
-        ) : names.length ? (
-          <Section title="本次调用决定调用的工具">
-            <p className="audit-insp-note">{names.join(" · ")}</p>
-          </Section>
-        ) : null}
       </>
     );
   }
@@ -385,41 +388,90 @@ function toolCallsOf(step: TrajectoryStep, turn: TrajectoryTurn | null) {
   });
 }
 
+function MessageParts({ message }: { message: unknown }) {
+  if (message && typeof message === "object" && "__truncated__" in message && "omitted" in message && typeof message.omitted === "number") {
+    return <p className="audit-insp-note">记录已截断，末尾 {message.omitted} 条消息不可用。</p>;
+  }
+  if (!message || typeof message !== "object" || !("parts" in message) || !Array.isArray(message.parts)) {
+    return <JsonBlock value={message} maxHeight={BLOCK_MAX_HEIGHT} />;
+  }
+  const role = "role" in message ? message.role : null;
+  return message.parts.map((part: unknown, index: number) => {
+    if (part && typeof part === "object" && "type" in part) {
+      if ((part.type === "thinking" || part.type === "text") && "content" in part && typeof part.content === "string") {
+        const content = role === "user" || role === "system" ? reminderText(part.content) : part.content;
+        const label = part.type === "thinking" ? "思考" : role === "assistant" ? "回答" :
+          role === "system" ? "系统" : "输入";
+        return (
+          <Section key={index} title={label}>
+            <div className="audit-prose">{content}</div>
+          </Section>
+        );
+      }
+      if (part.type === "tool_call" || part.type === "tool_call_response") {
+        return (
+          <Section key={index} title={part.type === "tool_call" ? "工具调用" : "工具结果"}>
+            <JsonBlock value={part} maxHeight={BLOCK_MAX_HEIGHT} />
+          </Section>
+        );
+      }
+    }
+    return <JsonBlock key={index} value={part} maxHeight={BLOCK_MAX_HEIGHT} />;
+  });
+}
+
+/** 不提前为折叠的工具定义和历史构建数千个 JSON 高亮节点。 */
+function Fold({ title, children }: { title: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className="audit-insp-fold" onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary>{title}</summary>
+      {open && children}
+    </details>
+  );
+}
+
 function RequestTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTurn | null }) {
   const userText = turn?.steps.find((s) => s.kind === "user")?.text ?? null;
   const params =
     step.request_params && typeof step.request_params === "object" && !Array.isArray(step.request_params)
       ? (step.request_params as Record<string, unknown>)
       : {};
+  const input = step.input_messages;
+  const last: unknown = Array.isArray(input) ? input.at(-1) : null;
+  // 过长的消息数组以省略标记结尾，不能把截断前的历史当作本次输入。
+  const complete = last && typeof last === "object" && "parts" in last;
   return (
     <>
-      <Section title="gen_ai.request">
-        <JsonBlock
-          value={{ model: step.model ?? null, provider: step.provider ?? null, ...params }}
-          maxHeight={BLOCK_MAX_HEIGHT}
-        />
-      </Section>
-      {step.system_instructions != null ? (
-        <Section title="gen_ai.system_instructions">
-          <JsonBlock value={step.system_instructions} maxHeight={BLOCK_MAX_HEIGHT} />
-        </Section>
-      ) : null}
-      {step.input_messages != null ? (
-        <Section title="gen_ai.input.messages">
-          <JsonBlock value={step.input_messages} maxHeight={BLOCK_MAX_HEIGHT} />
-        </Section>
+      {Array.isArray(input) && input.length ? (
+        <>
+          <MessageParts message={last} />
+          {input.length > 1 && (
+            <Fold title={`${complete ? "历史消息" : "此前记录"} · ${input.length - 1}`}>
+              {input.slice(0, -1).map((message, i) => (
+                <MessageParts key={i} message={message} />
+              ))}
+            </Fold>
+          )}
+        </>
+      ) : input != null ? (
+        <Section title="输入消息"><JsonBlock value={input} maxHeight={BLOCK_MAX_HEIGHT} /></Section>
       ) : (
-        <Section title="gen_ai.input.messages（仅本轮用户消息）">
-          <JsonBlock
-            value={
-              userText == null
-                ? []
-                : [{ role: "user", parts: [{ type: "text", content: userText }] }]
-            }
-            maxHeight={BLOCK_MAX_HEIGHT}
-          />
-        </Section>
+        <Section title="仅记录本轮玩家消息"><div className="audit-prose">{text(userText)}</div></Section>
       )}
+      {step.system_instructions != null && (
+        <Fold title="系统指令">
+          <JsonBlock value={step.system_instructions} maxHeight={BLOCK_MAX_HEIGHT} />
+        </Fold>
+      )}
+      {step.tools != null && (
+        <Fold title="工具定义">
+          <JsonBlock value={step.tools} maxHeight={BLOCK_MAX_HEIGHT} />
+        </Fold>
+      )}
+      <Section title="请求参数">
+        <JsonBlock value={{ model: step.model, provider: step.provider, ...params }} maxHeight={BLOCK_MAX_HEIGHT} />
+      </Section>
     </>
   );
 }
@@ -459,19 +511,21 @@ function ResponseTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTur
       ];
   return (
     <>
-      {step.output_messages != null ? (
-        <Section title="gen_ai.output.messages">
+      {Array.isArray(step.output_messages) ? (
+        step.output_messages.map((message, i) => <MessageParts key={i} message={message} />)
+      ) : step.output_messages != null ? (
+        <Section title="输出消息">
           <JsonBlock value={step.output_messages} maxHeight={BLOCK_MAX_HEIGHT} />
         </Section>
       ) : (
-        <Section title="gen_ai.output.messages（该 span 没有这个属性）">
+        <Section title="推断输出">
           <JsonBlock value={inferred} maxHeight={BLOCK_MAX_HEIGHT} />
           <p className="audit-insp-note">
-            下面是按本轮步骤推断的本次调用输出，不是 span 属性。
+            未记录响应正文，以上内容按本轮步骤推断。
           </p>
         </Section>
       )}
-      <Section title="gen_ai.response">
+      <Section title="响应信息">
         <JsonBlock
           value={{
             id: step.response_id ?? null,
@@ -501,13 +555,13 @@ function TabBody({
       return <Overview step={step} turn={turn} session={session} />;
     case "args":
       return (
-        <Section title="gen_ai.tool.call.arguments">
+        <Section title="调用参数">
           <JsonBlock value={step.args ?? {}} maxHeight={BLOCK_MAX_HEIGHT} />
         </Section>
       );
     case "res":
       return (
-        <Section title="gen_ai.tool.call.result">
+        <Section title="工具结果">
           {step.status === "running" ? (
             <p className="audit-insp-note">运行中…</p>
           ) : (
@@ -520,7 +574,7 @@ function TabBody({
     case "resp":
       return <ResponseTab step={step} turn={turn} />;
     case "text":
-      return <div className="audit-prose">{step.text ?? ""}</div>;
+      return <div className="audit-prose">{step.kind === "remind" ? reminderText(step.text ?? "") : step.text}</div>;
     case "stack":
       return <pre className="audit-insp-stack">{step.stack ?? DASH}</pre>;
     case "raw": {
@@ -656,6 +710,7 @@ export function Inspector({
               onSelect={(id) => setTab({ kind: shown.kind, id })}
             />
             <div
+              key={shown.id + activeTab}
               className="audit-insp-body"
               role="tabpanel"
               id={panelId}

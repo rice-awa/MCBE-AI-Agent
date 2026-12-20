@@ -24,7 +24,7 @@ export type ToolChannel = "server" | "addon" | "http" | "mcp";
 export interface TokenUsage {
   in: number;
   out: number;
-  reasoning: number;
+  reasoning: number | null;
 }
 
 interface ToolFeedback {

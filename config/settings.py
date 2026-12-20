@@ -766,7 +766,7 @@ class AgentConfig(BaseModel):
     # 模型请求开关：向 provider 请求思考摘要/原文；None 表示不写入该字段。
     thinking_summary: bool | None = None
     context_output_reserve_tokens: int = Field(default=16_384, ge=0)
-    # 每轮注入的 <system_remind> 文本预算（token，与裁剪同一估算口径）。
+    # 每轮注入的 <system-reminder> 文本预算（token，与裁剪同一估算口径）。
     reminder_max_tokens: int = Field(default=2048, ge=1)
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
     mid_turn: MidTurnConfig = Field(default_factory=MidTurnConfig)

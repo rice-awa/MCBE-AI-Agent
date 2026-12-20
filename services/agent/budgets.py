@@ -15,13 +15,13 @@ from pydantic_ai.messages import (
     ModelRequest,
     RetryPromptPart,
     ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext
 
 from config.settings import AgentConfig
 from services.agent.compaction import compact_request, resolve_threshold
 from services.agent.dynamic_js.public import model_result
+from services.agent.reminders import with_budget_warning
 from services.agent.tool_feedback import result_failed
 from services.agent.tools.deps import AgentDeps
 from services.agent.tools.manager import DYNAMIC_JS_TOOL_NAMES
@@ -105,6 +105,11 @@ class RunBudget(AbstractCapability[AgentDeps]):
             warning += "连续五次相同失败，请检查输入或调整方案。"
         return warning
 
+    def reminder(self, ctx: RunContext[AgentDeps]) -> str | None:
+        """在本次工具失败计数更新后，由 SystemReminders 统一注入。"""
+
+        return with_budget_warning(ctx.deps.take_reminder(), self._warning(ctx))
+
     async def before_model_request(
         self, ctx: RunContext[AgentDeps], request_context: ModelRequestContext
     ) -> ModelRequestContext:
@@ -118,10 +123,6 @@ class RunBudget(AbstractCapability[AgentDeps]):
                 key = (part.tool_name, error) if error else None
                 self.streak = self.streak + 1 if key and key == self.failure else int(bool(key))
                 self.failure = key
-        warning = self._warning(ctx)
-        if warning:
-            reminder = UserPromptPart(f"<system_remind>{warning}</system_remind>")
-            messages = [*messages[:-1], replace(last, parts=[*last.parts, reminder])]
         original = messages
         for index, message in enumerate(original):
             projected = _script_view(message)

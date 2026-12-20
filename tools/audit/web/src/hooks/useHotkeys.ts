@@ -11,11 +11,12 @@ export interface HotkeyHandlers {
  * 全局键盘：↑ ↓ 选行、Esc 关闭 inspector、`/` 聚焦搜索。
  * 输入框聚焦时不拦截（Esc 只让输入框失焦）。
  */
-export function useHotkeys(handlers: HotkeyHandlers): void {
+export function useHotkeys(handlers: HotkeyHandlers, enabled = true): void {
   const ref = useRef(handlers);
   ref.current = handlers;
 
   useEffect(() => {
+    if (!enabled) return;
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inField =
@@ -46,5 +47,5 @@ export function useHotkeys(handlers: HotkeyHandlers): void {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [enabled]);
 }

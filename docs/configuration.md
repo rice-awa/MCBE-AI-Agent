@@ -71,7 +71,7 @@ JSON 路径和变量名。
 | `agent.context_output_reserve_tokens` | 为输出预留的 token；实际取 `min(该值, context_window // 4)` | `16384` |
 | `agent.request_limit` / `agent.tool_calls_limit` | 每轮模型请求 / 工具调用上限，分别计数 | `300` / `1000` |
 | `agent.run_timeout` / `request_timeout` / `idle_timeout` | 整轮 / 单次请求 / 空闲超时（秒）；整轮可显式 `null` 关闭 | `3600` / `300` / `300` |
-| `agent.reminder_max_tokens` | 每轮 `<system_remind>` 注入文本的 token 预算。已有配置中的显式值（如 `400`）优先于默认值 | `2048` |
+| `agent.reminder_max_tokens` | 每轮 `<system-reminder>` 注入文本的 token 预算。已有配置中的显式值（如 `400`）优先于默认值 | `2048` |
 | `agent.agent_retries` | Agent 重试次数 | `5` |
 | `agent.max_pending_per_player` | 每玩家排队上限 | `4` |
 | `agent.wiki_base_url` / `agent.wiki_timeout_seconds` | Wiki 服务地址与请求超时 | `https://mcwiki.rice-awa.top` / `10` |

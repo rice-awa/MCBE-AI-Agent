@@ -1,11 +1,11 @@
-"""统一 ``<system_remind>`` 上下文注入通道。
+"""统一 ``<system-reminder>`` 上下文注入通道。
 
 一次模型请求组装时，把若干条 :class:`Reminder` 合并成一段受控文本：
 
 * 按 ``key`` 去重（``priority`` 高者胜，同优先级后出现者胜）；
 * 按 ``priority`` 降序累加，超出 token 预算时丢弃低优先级条目；
 * 至少保留优先级最高的一条；
-* 渲染成固定格式的 ``<system_remind>`` 块。
+* 渲染成固定格式的 ``<system-reminder>`` 块。
 
 ``strip_reminder_parts`` 在持久化边界剔除 harness 注入的 ``ReminderPart`` /
 ``GeneratedReminderPart``，保证只对本次请求可见的提醒不进入 JSONL。
@@ -25,8 +25,8 @@ from pydantic_ai_harness.system_reminders import GeneratedReminderPart, Reminder
 
 from services.agent.context import estimate_text_tokens
 
-_OPEN_TAG = "<system_remind>"
-_CLOSE_TAG = "</system_remind>"
+_OPEN_TAG = "<system-reminder>"
+_CLOSE_TAG = "</system-reminder>"
 
 
 @dataclass(kw_only=True)
@@ -71,8 +71,19 @@ def _render(items: Sequence[Reminder]) -> str:
     return "\n".join(lines)
 
 
+def with_budget_warning(text: str | None, warning: str) -> str | None:
+    """预算警告按请求触发，不能被回合提醒的条目预算截掉。"""
+
+    if not warning:
+        return text
+    if text and text.startswith(_OPEN_TAG) and text.endswith(_CLOSE_TAG):
+        return f"{text.removesuffix(_CLOSE_TAG).rstrip()}\n- {warning}\n{_CLOSE_TAG}"
+    items = [Reminder(key="turn", text=text)] if text else []
+    return _render([*items, Reminder(key="budget", text=warning)])
+
+
 def build_reminder_text(items: Sequence[Reminder], *, max_tokens: int) -> str | None:
-    """把条目合并成 ``<system_remind>`` 文本；没有可注入内容时返回 ``None``。"""
+    """把条目合并成 ``<system-reminder>`` 文本；没有可注入内容时返回 ``None``。"""
 
     candidates = _select(items)
     if not candidates:
@@ -156,4 +167,5 @@ __all__ = [
     "render_fault_tokens",
     "script_fault_part",
     "strip_reminder_parts",
+    "with_budget_warning",
 ]

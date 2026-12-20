@@ -22,6 +22,18 @@ export interface StatsResponse {
   output_tokens: number;
 }
 
+export type TokenPair = Pick<StatsResponse, "input_tokens" | "output_tokens">;
+export type Ranking = TokenPair & { name: string };
+export interface UsageResponse extends TokenPair {
+  reasoning_tokens: number | null;
+  cost: number | null;
+  series: (TokenPair & { time: number })[];
+  players: Ranking[];
+  models: Ranking[];
+  sessions: (TokenPair & Pick<SessionSummary, "player" | "conversation">)[];
+  filters: { players: string[]; models: string[] };
+}
+
 export interface MetaResponse {
   db: string;
   facets: { players: string[]; providers: string[]; models: string[] };
@@ -87,6 +99,7 @@ async function getJson<T>(path: string, query?: Query, signal?: AbortSignal): Pr
 const seg = (value: string) => encodeURIComponent(value);
 
 export const api = {
+  usage: (params: Query, signal: AbortSignal) => getJson<UsageResponse>("/api/usage", params, signal),
   meta: (signal?: AbortSignal) => getJson<MetaResponse>("/api/meta", undefined, signal),
   stats: (signal?: AbortSignal) => getJson<StatsResponse>("/api/stats", undefined, signal),
   sessions: (params: SessionParams = {}, signal?: AbortSignal) =>

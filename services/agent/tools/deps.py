@@ -46,7 +46,7 @@ class AgentDeps:
     # Fail closed: a run path that forgets to inject settings still gets the
     # default denylist instead of an unrestricted command channel.
     command_denylist: tuple[str, ...] = DEFAULT_COMMAND_DENYLIST
-    # 本轮注入的 <system_remind> 文本；None 表示不注入。
+    # 本轮注入的 <system-reminder> 文本；None 表示不注入。
     reminder_text: str | None = None
     # harness 的 dynamic reminder 每个 model request 都会调用一次；标记保证一轮只注入一次。
     reminder_taken: bool = False

@@ -221,7 +221,7 @@ class ConversationStore:
         """Append one successful turn; failures never call this method.
 
         ``reminders`` 只写入结构化 durable 条目（``key`` / ``text`` / ``priority``）；
-        volatile 条目被忽略。不写渲染后的 ``<system_remind>`` 文本，也不混进
+        volatile 条目被忽略。不写渲染后的 ``<system-reminder>`` 文本，也不混进
         ``messages``。没有 durable 条目不写该字段，保持旧行的形状。
         """
 

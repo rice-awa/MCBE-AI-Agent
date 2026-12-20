@@ -11,7 +11,7 @@
    ``think`` 行（有 ``step.think_*`` 事件时用真实块时钟），``tool_call`` → ``tool`` 行，
    ``tool_call_response`` 并入对应 ``tool`` 行（按 ``tool_call.id``），assistant ``text``
    拼成**一条** ``answer`` 行；system ``text``（request-scoped 系统提示，如
-   ``<system_remind>``）→ ``remind`` 行，一条消息一行，不并进 ``user`` 行。
+   ``<system-reminder>``）→ ``remind`` 行，一条消息一行，不并进 ``user`` 行。
 3. ``chat`` span → ``model`` 行；``execute_tool`` span → ``tool`` 行；
    ``opentelemetry.instrumentation.httpx`` 子 span → ``sub`` 行。``sub`` 的父行按三级
    顺序判定：最近的 ``execute_tool`` / ``chat`` 祖先；MCP 请求匹配唯一的工具窗口；
@@ -45,6 +45,8 @@ from __future__ import annotations
 import json
 from typing import Any
 from urllib.parse import urlsplit
+
+from tools.audit.usage import COST_KEY, REASONING_KEY
 
 #: 排序用的 kind 优先级（``t0`` 相同时的次级键）。
 KIND_PRIORITY: dict[str, int] = {
@@ -380,16 +382,16 @@ def _finish_reason(attributes: dict[str, Any]) -> str | None:
     return None
 
 
-def _usage(attributes: dict[str, Any]) -> dict[str, int] | None:
+def chat_usage(attributes: dict[str, Any]) -> dict[str, int | None] | None:
     input_tokens = _int(attributes.get("gen_ai.usage.input_tokens"))
     output_tokens = _int(attributes.get("gen_ai.usage.output_tokens"))
-    if input_tokens is None and output_tokens is None:
+    reasoning = _int(attributes.get(REASONING_KEY))
+    if input_tokens is None and output_tokens is None and reasoning is None:
         return None
     return {
         "in": input_tokens or 0,
         "out": output_tokens or 0,
-        "reasoning": _int(attributes.get("gen_ai.usage.details.reasoning_tokens"), 0)
-        or 0,
+        "reasoning": reasoning,
     }
 
 
@@ -782,7 +784,7 @@ def build_trajectory(
                 if role == "assistant":
                     answer_parts.append(text)
                 elif role == "system":
-                    # request-scoped 系统提示（``<system_remind>`` 走这条路）。``visible=False``
+                    # request-scoped 系统提示（``<system-reminder>`` 走这条路）。``visible=False``
                     # 表示是更早一次请求的残留，模型这次看不到，不画行。
                     if part.get("visible") is False:
                         continue
@@ -996,8 +998,8 @@ def build_trajectory(
                 provider=attributes.get("gen_ai.provider.name")
                 or attributes.get("gen_ai.system"),
                 ttft=_float(attributes.get("gen_ai.client.operation.time_to_first_chunk")),
-                tokens=_usage(attributes),
-                cost=_float(attributes.get("operation.cost")),
+                tokens=chat_usage(attributes),
+                cost=_float(attributes.get(COST_KEY)),
                 finish=_finish_reason(attributes),
                 response_id=attributes.get("gen_ai.response.id"),
                 tool_names=[name for name in names if name],

@@ -2,9 +2,92 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from pathlib import Path
 
 from tools.audit.store import AuditStore
+
+
+def test_usage_aggregates_all_requests_before_session_limit(tmp_path: Path) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    try:
+        for n in range(1, 205):
+            store.upsert_request(
+                str(n),
+                {
+                    "player": "Alex" if n < 204 else "Steve",
+                    "conversation": str(n % 12),
+                    "model": "test" if n < 204 else None,
+                    "started_at": 57_600.0 if n == 204 else 57_599.9,
+                    "input_tokens": n,
+                    "output_tokens": 1,
+                },
+            )
+        usage = store.usage(offset_minutes=480)
+        stats = store.stats()
+        assert usage["input_tokens"] == stats["input_tokens"] == sum(range(1, 205))
+        assert usage["output_tokens"] == stats["output_tokens"] == 204
+        assert [row["time"] for row in usage["series"]] == [-28_800, 57_600]
+        assert [row["name"] for row in usage["players"]] == ["Alex", "Steve"]
+        assert [row["name"] for row in usage["models"]] == ["test", "未知模型"]
+        assert len(usage["sessions"]) == 10
+        first = usage["sessions"][0]
+        assert first["player"] == "Alex" and first["conversation"] == "11"
+        assert first["input_tokens"] == sum(range(11, 204, 12))
+    finally:
+        store.close()
+
+
+def test_usage_indexes_old_chat_spans_and_tracks_upserts(tmp_path: Path) -> None:
+    db = tmp_path / "audit.sqlite3"
+    store = AuditStore(db)
+    span = {
+        "trace_id": "t",
+        "request_id": None,
+        "parent_id": None,
+        "name": "chat",
+        "kind": "INTERNAL",
+        "scope": "pydantic-ai",
+        "operation": "chat",
+        "status": "OK",
+        "start_ns": 1,
+        "end_ns": 2,
+        "events_json": "[]",
+    }
+    metrics = json.dumps({"gen_ai.usage.details.reasoning_tokens": 3, "operation.cost": 0.01})
+    try:
+        store.upsert_request("r", {"trace_id": "t", "input_tokens": 50, "output_tokens": 10})
+        for key, attrs in [("1", metrics), ("2", metrics), ("3", "{…[truncated]"), ("4", "{}")]:
+            store.upsert_span({**span, "span_id": key, "attributes_json": attrs})
+        store.upsert_span({**span, "span_id": "5", "attributes_json": metrics, "operation": "tool"})
+        store.upsert_span({**span, "span_id": "6", "attributes_json": metrics, "trace_id": "other"})
+    finally:
+        store.close()
+    # 模拟尚未建立用量索引的旧库。
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("DROP INDEX idx_chat_usage")
+    finally:
+        conn.close()
+
+    store = AuditStore(db)
+    try:
+        usage = store.usage()
+        assert usage["input_tokens"] == 50 and usage["output_tokens"] == 10
+        assert usage["reasoning_tokens"] == 6 and usage["cost"] == 0.02
+        for key in ("1", "2"):
+            store.upsert_span(
+                {
+                    **span,
+                    "span_id": key,
+                    "attributes_json": '{"gen_ai.usage.details.reasoning_tokens": 0}',
+                }
+            )
+        updated = store.usage()
+        assert updated["reasoning_tokens"] == 0 and updated["cost"] is None
+    finally:
+        store.close()
 
 
 def test_store_persists_requests_spans_and_events(tmp_path: Path) -> None:

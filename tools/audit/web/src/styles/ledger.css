@@ -3,7 +3,7 @@
  *
  * - Ledger **不建滚动容器**：滚动容器与跟随尾部归 App，轮次头 `position: sticky` 相对它。
  * - 颜色 / 圆角 / 阴影 / 动效曲线与时长一律取 tokens.css；这里只声明组件自己的列宽几何。
- * - 动效只有三处：新行进入（keyframes）、折叠手风琴（grid-template-rows）、
+ * - 动效只有两处：新行进入（keyframes）、
  *   行底色（background-color，--dur-fast）。↑↓ 键盘选中的那一次提交瞬时；轮次头的
  *   hover / 折叠箭头不做动画。
  * - 列宽用容器查询收窄：账本所在的那一列变窄（而不是视口变窄）时同样生效。
@@ -11,9 +11,9 @@
 
 .audit-ledger {
   --ledger-idx-w: 24px;
-  --ledger-kind-w: 76px;
+  --ledger-kind-w: 66px;
   --ledger-gap: 10px;
-  --ledger-metrics-w: 320px;
+  --ledger-metrics-w: max-content;
   --ledger-pad-r: 16px;
 
   container-type: inline-size;
@@ -55,12 +55,24 @@
 
 .audit-turn-head__id {
   flex: none;
-  font: 600 11px var(--mono);
+  font: 600 12px var(--mono);
   letter-spacing: 0.02em;
   color: var(--text);
 }
 
+.audit-turn-head__title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
 .audit-turn-head__meta {
+  margin-left: auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -69,23 +81,17 @@
   color: var(--text-3);
 }
 
-.audit-turn-head__sep {
-  margin: 0 6px;
-  color: var(--text-3);
-}
-
 .audit-turn-head__status {
   flex: none;
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  margin-left: auto;
-  font: 600 10px var(--mono);
+  font: 600 12px var(--sans);
   letter-spacing: 0.05em;
 }
 
 .audit-turn-head__status--ok {
-  color: var(--user);
+  color: var(--text-2);
 }
 
 .audit-turn-head__status--error {
@@ -113,23 +119,10 @@
 
 /* ── 行 ─────────────────────────────────────────────────────────────── */
 
-/* 折叠手风琴：grid-template-rows 1fr → 0fr（height 之外唯一允许的布局属性过渡）。
-   内容始终挂载，所以收起时给内部加 inert（见 Ledger.tsx）。 */
-.audit-turn__wrap {
-  display: grid;
-  grid-template-rows: 1fr;
-  transition: grid-template-rows var(--dur-base) var(--ease-in-out);
-}
-
-.audit-turn--folded .audit-turn__wrap {
-  grid-template-rows: 0fr;
-}
-
 .audit-turn__body {
   min-height: 0;
   overflow: hidden;
-  margin-left: 17px;
-  border-left: 2px solid var(--border-strong);
+  margin-left: 10px;
 }
 
 .audit-row {
@@ -203,8 +196,33 @@
   color: var(--text-3);
 }
 
-.audit-row__dim {
-  color: var(--text-3);
+.audit-row__dim,
+.audit-row__detail {
+  color: var(--text-2);
+}
+
+.audit-row__detail {
+  margin-left: 10px;
+}
+
+.audit-row--model {
+  background: var(--surface-2);
+  border-bottom-color: var(--border);
+}
+
+.audit-row__metrics .audit-dur {
+  display: inline-block;
+  min-width: 48px;
+}
+
+.audit-row__metrics .audit-row__state,
+.audit-row__metrics .audit-row__err {
+  margin-right: 8px;
+}
+
+.audit-row__metrics .audit-row__state {
+  color: var(--text-2);
+  font-family: var(--sans);
 }
 
 /* 名字与摘要之间用真实间距：窄列下只省略摘要，名字与展开提示不参与省略。 */
@@ -236,19 +254,13 @@
   color: var(--text-2);
 }
 
-.audit-row__sep {
-  margin: 0 7px;
-  color: var(--text-3);
-}
-
-/* 子调用：顶层平铺（MCP 握手汇总行）时内容额外缩进 */
-.audit-row--sub .audit-row__content {
-  padding-left: 28px;
-}
-
-/* 嵌套到父行下的 sub：整行缩进 + 一条淡色竖线，层级不靠颜色区分 */
+/* 模型 → 工具 / 思考 → HTTP 子调用。 */
 .audit-row--nested {
-  padding-left: 24px;
+  padding-left: 16px;
+}
+
+.audit-row--deep {
+  padding-left: 32px;
 }
 
 .audit-row--nested::before {
@@ -256,26 +268,25 @@
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 10px;
-  border-left: 1px solid var(--border);
+  left: 12px;
+  border-left: 1px solid var(--border-strong);
   pointer-events: none;
 }
 
-/* 层级由缩进表达，嵌套行不再叠加平铺时的内容缩进 */
-.audit-row--nested .audit-row__content {
-  padding-left: 0;
+.audit-row--deep::before {
+  left: 28px;
 }
 
 /* 父行右侧的子调用计数徽标：点开 / 收起子行 */
 .audit-row__badge {
   flex: none;
-  height: 18px;
-  padding: 0 7px;
+  height: 24px;
+  padding: 0 6px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-sm);
   background: var(--surface-2);
   color: var(--text-3);
-  font: 10px/1 var(--mono);
+  font: 12px/1 var(--mono);
   white-space: nowrap;
   cursor: pointer;
 }
@@ -297,7 +308,9 @@
 }
 
 /* 选中态放在 hover 之后：同优先级下选中要赢 */
-.audit-row--on {
+.audit-row--on,
+.audit-row--on:hover {
+  box-shadow: inset 3px 0 0 var(--brand);
   background: var(--brand-soft);
 }
 
@@ -347,15 +360,9 @@
 
 /* ── 窄列收窄 ───────────────────────────────────────────────────────── */
 /* 容器查询匹配的是容器的后代，所以覆盖写在 `.audit-ledger > *` 上 */
-@container (max-width: 860px) {
-  .audit-ledger > * {
-    --ledger-metrics-w: 200px;
-  }
-}
-
 @container (max-width: 620px) {
   .audit-ledger > * {
-    --ledger-metrics-w: 120px;
+    --ledger-pad-r: 10px;
     --ledger-kind-w: 64px;
     --ledger-gap: 8px;
   }
@@ -368,14 +375,13 @@
     display: none;
   }
 
-  /* 只留最右边的耗时，TTFT / token 段让位给内容列 */
+  /* 窄列只留耗时和异常状态 */
   .audit-row__metrics > *:not(:last-child) {
     display: none;
   }
 
-  /* 思考行只留「▸ 思考过程（点击展开）」，行数 / 字数让位 */
-  .audit-row__stats {
-    display: none;
+  .audit-row__metrics .audit-row__err {
+    display: inline;
   }
 
   .audit-think {
@@ -383,14 +389,10 @@
   }
 }
 
-/* ── 减少动效：保留透明度，去掉位移与手风琴的高度动画 ───────────────── */
+/* ── 减少动效：保留透明度，去掉位移 ───────────────── */
 @media (prefers-reduced-motion: reduce) {
   /* audit-enter 在 atoms.css 的 reduced-motion 块里已去掉 transform；这里再兜一次 */
   .audit-row--fresh {
     transform: none;
-  }
-
-  .audit-turn__wrap {
-    transition: none;
   }
 }
