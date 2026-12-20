@@ -41,6 +41,9 @@ def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
 
     data = result.get("data")
     if isinstance(data, dict):
+        # execute_js 回放用 data.execution_id 关联取消请求，只去掉同值的顶层副本。
+        if tool == "execute_js" and "execution_id" in data and result.get("execution_id") == data["execution_id"]:
+            result.pop("execution_id", None)
         # 列表的截断标记与总数一起保留，和跨轮历史使用相同路径。
         if tool == "list_js_subscriptions" and "truncated" in data:
             result.pop("truncated", None)

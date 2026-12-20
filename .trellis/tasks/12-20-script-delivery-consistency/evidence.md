@@ -1,6 +1,6 @@
 # 验收记录｜离线验证与实机待验项
 
-基线 `33b147e`；规划和复审原文单独提交在 `1f70b2b`。第一批 `d1c7093`、第二批 `643a2c2`、第三批 `73797e6`。最终候选为 `fix/script-delivery-consistency` 上随本记录提交的复审修复。复审观察列为原报告，实测列为本次复现和验证。
+基线 `33b147e`；规划和复审原文单独提交在 `1f70b2b`。第一批 `d1c7093`、第二批 `643a2c2`、第三批 `73797e6`，复审修复 `a6cabbf`。复审观察列为原报告，实测列为本次复现和验证。
 
 ## 离线反例与对照
 
@@ -82,6 +82,10 @@ Linux x86_64，Node 22.23.5、pnpm 11.20.0、Vitest 4.1.10、@minecraft/server 2
 .venv/bin/ruff check $(git diff --name-only 33b147e -- '*.py')
 .venv/bin/python -m mypy --explicit-package-bases $(git diff --name-only 33b147e -- 'services/*.py')
 ```
+
+### PR #54 回放修复
+
+首次全量 CI 的两条 Python 流程均在 `test_session_25_timeout_then_fill` 的两种分支失败：模型视图去重丢失了与取消请求关联的 `data.execution_id`。`execute_js` 改为只移除同值的顶层副本，不同值和原始回执均保留。原回放断言不变，另以 `test_execute_js_preserves_nested_execution_id` 覆盖去重和不同值场景。
 
 ## 实机记录｜未实机验证
 

@@ -120,6 +120,14 @@ async def test_script_view_across_requests(
     assert [p.content for p in returns] == audited
 
 
+def test_execute_js_preserves_nested_execution_id() -> None:
+    receipt = {"status": "unknown", "execution_id": "e1", "data": {"execution_id": "e1"}}
+    assert model_result("execute_js", receipt) == {"status": "unknown", "data": {"execution_id": "e1"}}
+    assert receipt["execution_id"] == "e1"
+    distinct = {**receipt, "execution_id": "e2"}
+    assert model_result("execute_js", distinct) == distinct
+
+
 def test_script_diagnostics_and_distinct_runtime_status() -> None:
     error = {"status": "rejected", "typecheck_status": "failed", "diagnostics": [{"line": 3}]}
     assert model_result("run_workspace", error) == error
