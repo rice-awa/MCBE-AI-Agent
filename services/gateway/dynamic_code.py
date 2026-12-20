@@ -120,8 +120,7 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
         execution_id: str = "",
         **call: Any,
     ) -> tuple[dict[str, Any] | None, DynamicCodeOutcome]:
-        # 只有工作区的同快照产物有这个内部类型；模型参数不能跳过检查。
-        if isinstance(code, WorkspaceCode):
+        if mode == "function" and WorkspaceCode.checked(code):
             checked = code.preflight
             source_map = code.source_map
         else:
@@ -142,7 +141,7 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
         params["code"] = str(code)
         conversation = self._turn_conversations.get((connection_id, player_name, request), "")
         record = self.scripts.begin(connection_id, player_name, request, target, key, execution,
-                                    workspace=isinstance(code, WorkspaceCode), source_map=source_map,
+                                    workspace=source_map is not None, source_map=source_map,
                                     conversation=conversation)
         if record is None:
             return None, DynamicCodeOutcome(status=DynamicCodeStatus.REJECTED,
@@ -414,6 +413,8 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
         turn_id: str = "",
         execution_id: str = "",
     ) -> DynamicCodeOutcome:
+        if mode != "function" or type(code) is not WorkspaceCode:
+            code = str.__str__(code)
         grants = self._grants()
         rejection = await self._authorize(
             connection_id,
@@ -540,6 +541,7 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
         temporary: bool = False,
         request_id: str = "",
     ) -> DynamicCodeOutcome:
+        code = str.__str__(code)
         grants = ["world_write"]
         rejection = await self._authorize(
             connection_id,
@@ -656,6 +658,8 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
                 reason="INVALID_PARAMS",
                 message="部署类型必须是 event 或 workspace。",
             )
+        if kind != "workspace" or type(code) is not WorkspaceCode:
+            code = str.__str__(code)
         grants = ["world_write"]
         rejection = await self._authorize(
             connection_id, player_name, code=code, mode="", grants=grants
@@ -1040,7 +1044,7 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
             )
 
         rules = self._rules
-        if code:
+        if code and not WorkspaceCode.checked(code, rules):
             violation = check_code(code, rules)
             if violation is not None:
                 await self._audit_rejection(

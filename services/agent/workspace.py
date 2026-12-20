@@ -399,7 +399,9 @@ class WorkspaceRuntime:
                             },
                         ),
                     )
-                violation = check_code(code, self.rules)
+                source_map = SourceMap.read(snapshot_root / "workspace.js.map", sources)
+                artifact = WorkspaceCode(code, source_map, report)
+                violation = artifact._admit(self.rules)
                 if violation:
                     culprit = self.entry
                     for path in snapshot_root.rglob("*.ts"):
@@ -410,8 +412,7 @@ class WorkspaceRuntime:
                         None, reason=violation.reason,
                         diagnostics=({"file": culprit, "message": violation.detail},),
                     )
-                source_map = SourceMap.read(snapshot_root / "workspace.js.map", sources)
-                return WorkspaceCompileResult(WorkspaceCode(code, source_map, report))
+                return WorkspaceCompileResult(artifact)
         except WorkspaceSnapshotConflict as exc:
             return WorkspaceCompileResult(
                 None,

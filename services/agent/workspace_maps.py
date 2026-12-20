@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
+
+from services.agent.dynamic_js.guards import GuardRules, GuardViolation, check_code
 
 _DIGITS = {c: i for i, c in enumerate('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/')}
 
@@ -68,14 +71,44 @@ class SourceMap:
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class _Admission:
+    text: str
+    rules: GuardRules
+    report: dict[str, Any]
+    snapshot: dict[str, Any]
+
+
 class WorkspaceCode(str):
     """Gateway 在发送前取出地图；序列化到游戏的值仍是普通 JS。"""
 
     source_map: SourceMap
     preflight: dict[str, Any]
+    _admission: _Admission | None = None
 
     def __new__(cls, code: str, source_map: SourceMap, preflight: dict[str, Any]) -> WorkspaceCode:
         result = super().__new__(cls, code)
         result.source_map = source_map
         result.preflight = preflight
         return result
+
+    def _admit(self, rules: GuardRules) -> GuardViolation | None:
+        """只在编译器完成语义预检后调用，凭据与最终发送的文本、规则和报告绑定。"""
+        code = str(self)
+        violation = check_code(code, rules)
+        if violation is None and self.preflight.get("typecheck_status") == "passed":
+            self._admission = _Admission(code, rules, self.preflight, deepcopy(self.preflight))
+        return violation
+
+    @staticmethod
+    def checked(code: str, rules: GuardRules | None = None) -> TypeGuard[WorkspaceCode]:
+        """语义预检绑定同一份报告；复用 Guards 时还须核对当前规则。"""
+        if type(code) is not WorkspaceCode or not isinstance(code._admission, _Admission):
+            return False
+        proof = code._admission
+        return (
+            code == proof.text
+            and code.preflight is proof.report
+            and code.preflight == proof.snapshot
+            and (rules is None or rules == proof.rules)
+        )

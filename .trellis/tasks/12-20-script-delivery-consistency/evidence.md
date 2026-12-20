@@ -11,12 +11,32 @@
 | A2 | players/Zed/old.d.ts 写入 declare const old: ;。复审导出成功但 npm run build 报 TS1110 | 无关声明不入包，必要声明和数据可用；把错误移至必要声明应暴露诊断 | 旧工程构建报 TS1110。入口工程不含旧声明；test_dev_type_closure_and_missing_type 保留两层声明、传递 import type 和纯类型 UI，独立重建输出 ready；删除 schema.d.ts 后定位到 src/types.ts 的 ./schema。 |
 | A3/B1 | 临时工作区预置匹配的旧 meta.json 和输出 stale 的 main.js。复审导出 stale | 两次导出及重启后均为 current；旧文件原样，无新增 build 缓存；错误源码不发布 | 基线真实导出 `console.log("stale");`。修复后跨两个 Python 进程依次 runtime、runtime、dev、runtime 均为 current，旧文件内容和集合未变。错误源码返回 COMPILE_FAILED，上一版仍在。相邻断言见 test_export_inputs、test_export_compiler、test_export_failures、test_export_lease。 |
 | A4 | 每种 after 事件按本人、他人、非玩家、来源缺失各一次 | 每种 hits/filtered/successes/failures = 4/3/1/0，实际标记一次；失效实体另测 | 两个 after 修复前均为 4/4/0/0，修复后均 4/3/1/0，各写一次；实体失效后 5/4/1/0，没有追加写入。before 同步只取消本人；世界订阅可接收他人事件。Host 即时及脱敏历史保留计数。 |
-| B2 | 同规则、换规则、无证明、直接 JS、非管理员 | 成功工作区同规则 Host 一次，Addon 另验；变化重检，拒绝零下发 | 待测 |
-| B3/C1 | 成功、拒绝、partial、unknown、迟到停用、截断空行 | 逐例并排记录模型字段/字节、桥调用、进度、审计与历史；新实例继续收故障 | 待测 |
+| B2 | 同规则、换规则、无证明、直接 JS、非管理员 | 成功工作区同规则 Host 一次，Addon 另验；变化重检，拒绝零下发 | 基线仅预检一次、四种下发各两次；候选仅预检、无进度执行、带进度执行、调度、持久发布各扫描一次，规则变化重新扫描。普通 JS、替换报告和手工包装均走检查；撤权等拒绝不发执行或清理请求。test_workspace_admission 8 通过。 |
+| B3/C1 | 成功、拒绝、partial、unknown、迟到停用、截断空行 | 逐例并排记录模型字段/字节、桥调用、进度、审计与历史；新实例继续收故障 | 见第二批模型输入对照及第三批生命周期记录。 |
 
 ### 第一批验证环境与命令
 
 Linux x86_64，Node 22.23.5、pnpm 11.20.0、Vitest 4.1.10、@minecraft/server 2.8.0、SDK 0.4.4。Addon 运行 `node_modules/.bin/vitest run tests/bridge/eval tests/bridge/script-replay.test.ts` 191 通过，`pnpm test` 317 通过，`pnpm build` 含协议校验、TS 和打包通过。Host 的 test_list_history_private_once、test_list_subscriptions_filters_by_owner、test_registry_preserves_scoped_totals 共 15 通过。
+
+### 第二批：模型输入与内部回执
+
+用同一入口和 FakeBridge 脚本，在基线和候选分别经 FunctionModel 抓取下一请求的 ToolReturnPart。表中为顶层字段数和紧凑 JSON UTF-8 字节数（非 token 数），历史字节指 JSONL 重读后的工具内容。步骤审计列给出业务状态，桥方法均省略 eval_；每个非空方法只调用一次。剔除执行 ID、耗时等变量后，桥调用、进度、步骤审计、动态 JS 审计和历史与基线一致。审计失败或无效回执等异步边界另见 C1。
+
+| 场景 | 模型字段 | 模型字节 | 桥方法 | 进度 | 步骤审计 | 历史字节 |
+|---|---:|---:|---|---|---|---:|
+| 仅预检 | 20→3 | 726→134 | — | — | checked | 726 |
+| 本地参数拒绝 | 12→12 | 482→482 | — | not_sent | rejected | 482 |
+| 远端准入拒绝 | 32→21 | 1085→535 | deployment_put | failed | rejected | 1085 |
+| 重复解绑 | 8→7 | 205→174 | unsubscribe | failed | rejected | 205 |
+| 已保存未核验 | 32→22 | 1606→813 | deployment_put | acknowledged | executed | 1606 |
+| 入口失败但已保存 | 32→22 | 1213→664 | deployment_put | partial | failed | 1213 |
+| 存储未知 | 32→22 | 1268→721 | deployment_put | unknown | unknown | 1268 |
+| 迟到停用 | 7→6 | 200→187 | deployment_disable | acknowledged | executed | 200 |
+| 截断空行 | 8→6 | 225→195 | registry | — | executed | 141 |
+| 过滤计数 | 8→6 | 312→282 | registry | — | executed | 228 |
+| 登记调度 | 24→14 | 1133→627 | execute | acknowledged | executed | 1133 |
+
+无告警的预检成功只给 status、code_bytes、message；拒绝保留原因，重复解绑保留远端 NOT_FOUND，入口失败保留已保存及可能副作用，存储未知不变成失败。列表在 data 中保留总数、truncated、filtered；历史去掉私有错误且工具 ID 配对。迟到停用仅核销旧执行，新实例仍接收故障。回归入口：test_script_model_view、test_script_feedback、test_workspace_execution。
 
 ### 性能对照
 
@@ -24,8 +44,14 @@ Linux x86_64，Node 22.23.5、pnpm 11.20.0、Vitest 4.1.10、@minecraft/server 2
 
 | 工程数 | 版本 | 快照/解析/编译 ms | 首次/重复导出 ms | 并发聊天 ms | 扫描/读取次数 |
 |---|---|---|---|---|---|
-| 1 | 基线 → 候选 | 待测 | 待测 | 待测 | 待测 |
-| 20 | 基线 → 候选 | 待测 | 待测 | 待测 | 待测 |
+| 1 | 33b147e | 39.33 / 71.95 / 39.64 | 106.53 / 44.56 | 60.23 | 3 / 105 |
+| 1 | 候选 | 57.85 / 72.98 / 41.44 | 141.73 / 91.17 | 90.37 | 2 / 79 |
+| 20 | 33b147e | 617.81 / 239.00 / 313.21 | 953.25 / 940.70 | 92.01 | 3 / 2081 |
+| 20 | 候选 | 736.04 / 70.87 / 40.30 | 867.61 / 674.42 | 107.94 | 2 / 1561 |
+
+20 工程的编译和预检耗时下降；单工程导出、两组快照和并发聊天在本轮更慢。共享机器另有并行测试，不能据此断言所有负载都提速。移除了缓存键遍历、旧 meta.json 搜索、正常 dev 全树收集和源码字符串扫描。仍保留复制前后两次一致性读取、快照复制、适配器及已安装模块版本读取。运行预检按需读取入口依赖，编译器仍需读取实际输入；dev 从同一次编译图补齐被擦除的类型。
+
+快照受并发修改时仍拒绝交付；取消先等待复制线程或编译子进程退出，再清理快照。test_workspace_snapshot、test_cancel_reaps_compiler、test_cancel_waits_for_snapshot、test_snapshot_exit_preserves_cancellation 共 5 通过。
 
 ### 性能测量口径
 

@@ -187,6 +187,19 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 失败返回 `UNAVAILABLE`。Addon 的 `ctx.cmd` 走反向方法 `host.command.request`，在
 `HostBusiness` 内复用认证、管理员判定、denylist 与 `WorldGateway`。
 
+### 工作区准入与脚本回执
+
+- `WorkspaceCode.checked(code, rules)` 仅在编译器对同一字符串、同一份未变预检报告和等值
+  不可变规则完成准入时成立。只检查字符串子类或 `typecheck_status` 会把伪造的结果当作证明。
+  规则变化必须重跑 Guards；缺失预检证明重走普通检查。开关、当前玩家权限、目标、大小及
+  Addon 独立准入始终生效。本地拒绝不得派发或登记临时清理。见 `tests/test_workspace_admission.py`。
+- `RunBudget.before_model_request` 在判断失败后只替换模型请求副本。无告警的
+  `run_workspace(check_only=true)` 只需 `status=checked`、`code_bytes` 和未执行说明；
+  保留有效警告和诊断截断。禁止从原工具结果删除进度、审计或历史消费者需要的字段。
+  `NOT_FOUND` 的远端回执不等同于未发出，`partial` 与 `unknown` 均需核对实际效果；
+  `persistent=true` 只证明已保存。列表截断时保留本人总数及过滤计数。
+  用 `tests/test_script_model_view.py` 同时核对 FunctionModel 请求、步骤审计、进度和 JSONL 配对。
+
 ### 游戏刻调度
 
 Addon 的 `MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/scheduler.ts` 是不依赖桥与宿主

@@ -95,6 +95,9 @@ Host 与当前世界会话期间有效，不随世界重载恢复，也不能对
 
 玩家说“没用”时，先看上次用了什么工具。`subscribe_js` 的 `active=true` 只在当时有效，
 下轮列表为空符合预期，不能推断玩家退过世界。需要长期绑定时改用持久事件部署。
+`list_js_subscriptions` 的 `data.size` 和 `data.schedule_size` 分别是本人订阅和调度总数；
+`data.truncated=true` 时即使返回空行也不能认定目标不存在。`filtered` 是未派给本人回调的次数。
+重复解绑收到 `remote_receipt=true` 和 `NOT_FOUND`，表示附加包未找到本人的订阅，不是本地拒绝。
 
 已有持久绑定就用 `list_js_deployments` 查原 ID。比较同一版本、同一次加载内玩家操作前后的记录：
 
