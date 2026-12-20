@@ -30,7 +30,7 @@ When you play with friends, everyone has their own conversations and model prefe
 
 ## Demo video
 
-https://github.com/user-attachments/assets/894f823c-8a2e-43f8-8e96-95831ae956b0
+https://github.com/user-attachments/assets/27fc35cf-586c-4c63-9499-4fbe68d7421e
 
 In 45 seconds: ask `@ai` about your inventory, identify the block under your crosshair, then build a two-player Pong minigame in front of you from one sentence. The footage is a gameplay simulation, not an in-game recording.
 
