@@ -51,8 +51,8 @@ function check(request) {
     : request.snapshot ? snapshotFiles(request.snapshot, request.suffixes, request.limit)
     : new Map(Object.entries(request.files).map(([k,v]) => [root + k, v]));
   const edges = [];
-  const record = (from, name, to) => {
-    if (to) edges.push([from.slice(root.length), name, to.slice(root.length)]);
+  const record = (from, name, to, typeOnly) => {
+    if (to && !typeOnly) edges.push([from.slice(root.length), name, to.slice(root.length)]);
   };
   const p = program(files, entry, workspace, false, workspace ? record : undefined);
   if (!p.getSourceFile(entry)) throw Error('Missing entry');

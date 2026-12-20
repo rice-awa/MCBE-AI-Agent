@@ -340,6 +340,7 @@ class WorkspaceRuntime:
                     "--metafile=workspace.meta.json",
                     "--sourcemap=external",
                     "--sources-content=false",
+                    "--ignore-annotations",
                     "--tsconfig-raw={}",
                     "--log-level=warning",
                     "--log-limit=20",

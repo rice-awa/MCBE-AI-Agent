@@ -28,7 +28,13 @@ function attachResolver(ts, host, options, root, record) {
     }
     // 包括仅有 .ts 时的 .js 替换、声明和 import type。
     const result = standard();
-    record?.(importer, name, result.resolvedModule?.resolvedFileName);
+    const target = result.resolvedModule?.resolvedFileName;
+    // TS 按“引用文件 + 模块名”复用符号。只在类型和运行文件确实不同时，
+    // 将虚拟 AST 的类型边绑定到实际类型文件；保留源码和诊断偏移。
+    if (typeOnly && target && target !== file && host.fileExists(file)) {
+      literal.text = './' + path.relative(path.dirname(importer), target);
+    }
+    record?.(importer, name, target, typeOnly);
     return result;
   });
 }

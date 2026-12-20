@@ -1,6 +1,6 @@
 # 验收记录｜离线验证与实机待验项
 
-基线 `33b147e`；规划和复审原文单独提交在 `1f70b2b`。候选为 `fix/script-delivery-consistency` 上本记录随附的工作树。复审观察列为原报告，实测列为本次复现和验证。
+基线 `33b147e`；规划和复审原文单独提交在 `1f70b2b`。第一批 `d1c7093`、第二批 `643a2c2`、第三批 `73797e6`。最终候选为 `fix/script-delivery-consistency` 上随本记录提交的复审修复。复审观察列为原报告，实测列为本次复现和验证。
 
 ## 离线反例与对照
 
@@ -38,7 +38,7 @@ Linux x86_64，Node 22.23.5、pnpm 11.20.0、Vitest 4.1.10、@minecraft/server 2
 
 无告警的预检成功只给 status、code_bytes、message；拒绝保留原因，重复解绑保留远端 NOT_FOUND，入口失败保留已保存及可能副作用，存储未知不变成失败。列表在 data 中保留总数、truncated、filtered；历史去掉私有错误且工具 ID 配对。迟到停用仅核销旧执行，新实例仍接收故障。回归入口：test_script_model_view、test_script_feedback、test_workspace_execution。
 
-### 性能对照
+### 性能对照（第二批候选）
 
 复用[已有样本定义](../12-19-workspace-export/evidence.md)，每工程 25 个约 1 KiB 模块，入口只引用 x0；预热 1 次，至少 10 次取中位数。基线和候选同机同版本，改动 x0 与不改重复导出分列。无缓存后不把重复导出称为命中。
 
@@ -63,6 +63,26 @@ Linux x86_64，Node 22.23.5、pnpm 11.20.0、Vitest 4.1.10、@minecraft/server 2
 - 新增无效信封、发送前拒绝、业务失败和发布关联失败的审计对照。无消息的 ENTRY_FAILED / STORAGE_STATE_UNKNOWN 之前都被描述成“附加包拒绝了动态 JS 请求”，现分别为入口执行失败和结果无法确认，已保存与未知证据仍在。重复解绑和迟到停用的动态 JS 审计补上 rejected / executed 状态；旧停用不清新版。11 例的桥调用与进度分类不变。
 - 第一轮网关、故障、进度和回放 195 通过；调整审计和只读补查后相关 44 通过；错误消息与持久化分支 10 通过。基线曾有一次 dev 回放打包超出 60 秒，候选的独立构建与双包回放已通过。具体断言见 test_cancel_in_flight_when_sdk_times_out、test_execute_audits_classified_outcome、test_audit_write_failure_does_not_change_the_result 和 test_script_feedback。
 
+### 主代理复审与复测
+
+在 `643a2c2` 上另构造两个入口，均复现了会影响交付的差异。
+
+1. `package.json` 声明 `sideEffects:false`，入口只用 `import "./init"` 注册副作用。工作区打印 init、main，runtime 只打印 main，尽管编译清单仍列出 init。统一忽略裁剪标注后，两个目标均打印 init、main；独立工程也按相同选项打包。
+2. 对同一 `./a.js` 同时导入值 x 和类型 T，类型文件 a.ts 的同名值为数字，a.js 的值为字符串。原实现按导入顺序选错类型或报引用冲突。现在分别跟踪类型、运行引用；`test_type_and_value_same_specifier` 的两种顺序在三目标均打印 init、from-JS；改 JS 为数字后，工作区报 TS2322。
+
+复审还发现模型回执投影的类型范围包括框架专用工具发现与能力加载回执。限制为普通脚本工具结果后，`test_script_model_view.py` 5 通过。
+
+### 最终候选回归
+
+仓库根目录运行以下离线检查，前两组分别 197、404 通过，合计 **601 通过、无跳过**。Addon 复用上文同一版本完整 317 项与构建结果。Ruff 通过；mypy 检查变更的 15 个生产文件，仍返回非零，与 33b147e 逐行对照均为下游 8 个文件的相同 9 项既有错误，变更文件无新增报错（基线不含新增的 dynamic_receipts.py）。涉及 tools/audit/{store,span_mapping}、services/gateway/delivery、services/agent/{mcp,history,tools/export,application} 和 config/observability，未在本任务改动。
+
+```bash
+.venv/bin/python -m pytest -q tests/test_export*.py tests/test_workspace*.py tests/test_script_preflight.py tests/test_script_replay.py --tb=short --disable-warnings
+.venv/bin/python -m pytest -q tests/test_dynamic_js*.py tests/test_script_feedback.py tests/test_script_model_view.py tests/test_agent_prompts.py tests/test_skills.py tests/test_progress*.py tests/test_agent_budget.py tests/test_audit_integration.py tests/test_audit_trajectory.py --tb=short
+.venv/bin/ruff check $(git diff --name-only 33b147e -- '*.py')
+.venv/bin/python -m mypy --explicit-package-bases $(git diff --name-only 33b147e -- 'services/*.py')
+```
+
 ## 实机记录｜未实机验证
 
 按用户决定，实机项保留待验。沿用 [T12 原验收表](../12-19-script-world-acceptance/evidence.md)。测试负责人准备授权世界备份、两名独立玩家、匹配的 Host/Addon 与干净导入环境；记录客户端版本、候选提交、脱敏世界代号、包 UUID、版本和实例对应关系。无条件时停在此处，不推断通过。
@@ -80,4 +100,6 @@ Linux x86_64，Node 22.23.5、pnpm 11.20.0、Vitest 4.1.10、@minecraft/server 2
 
 ### C4/C5 离线交付对照
 
-在仓库外生成 runtime 和 dev，移走工作区。入口显式引用 helper.js（同目录有 helper.ts），安装 UI 和每 40 tick 的计数器，另放无关错误声明。Node 22.23.5、npm 10.9.9；工程无 node_modules 链接，按 README 执行 npm install（335 个包）、npm run build 通过。npm run lint 首次仅因测试入口的 Prettier 格式失败；用工程内 Prettier 格式化测试入口后 lint 通过。运行包和 dev 的 dist/scripts/main.js 在隔离 Node 模块中分别注入模拟 server 与 server-ui：各注册 1 个 40 tick 定时器和 1 个物品事件，调用两次计数为 1、2，一次交互得到标题 from-JS、正文 2、按钮 OK。将独立工程的 helper.js 标记改为 edited-JS，重建及相同检查通过，标题随之改变。此处没有客户端加载或真实游戏画面。
+在仓库外生成 runtime 和 dev，移走工作区。入口显式引用 helper.js（同目录有 helper.ts），使用 ActionFormData 和每 40 tick 的计数器，另放无关错误声明。Node 22.23.5、npm 10.9.9；工程无 node_modules 链接，按 README 执行 npm install（335 个包）、npm run build 通过。npm run lint 首次仅因测试入口的 Prettier 格式失败；用工程内 Prettier 格式化测试入口后 lint 通过。运行包和 dev 的 dist/scripts/main.js 在隔离 Node 模块中分别注入模拟 server 与 server-ui：各注册 1 个 40 tick 定时器和 1 个物品事件，调用两次计数为 1、2，一次交互得到标题 from-JS、正文 2、按钮 OK。将独立工程的 helper.js 标记改为 edited-JS，重建及相同检查通过，标题随之改变。此处没有客户端加载或真实游戏画面。
+
+复审修复后在新的独立目录重做安装，实际使用 TypeScript 5.9.3、esbuild 0.27.7。runtime 和 dev 的宿主编译标识同为 `cefbf7b1cfcaaeab`；npm run lint、npm run build 通过，模拟交互与上述记录一致。更改标记后 npm run mcaddon 生成双包，npm run build:production 移除了测试用 dev 标签并产出 dist/debug/main.js.map，两次产物均重新验证到 edited-JS。未实机验证。

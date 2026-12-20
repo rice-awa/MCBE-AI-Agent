@@ -474,3 +474,42 @@ async def test_scheduler_hash_and_dev_recovery(make_exporter, workspace_root, bi
     assert rescue.ok and not rescue.compile_hash
     assert any("未裁剪" in item for item in rescue.warnings)
     assert next(payload(rescue).glob("*/scripts/src/util.ts")).is_file()
+
+
+@pytest.mark.parametrize("types_first", [True, False])
+async def test_type_and_value_same_specifier(make_exporter, workspace_root, binary, types_first):
+    src = workspace_root / "src"
+    # 编译器不能让 package.json 裁掉初始化。普通 JSON 作为数据仍可引用。
+    (workspace_root / "package.json").write_text('{"sideEffects":false}')
+    (src / "package.json").write_text('{"sideEffects":false}')
+    (src / "init.ts").write_text('console.log("init");')
+    (src / "a.ts").write_text('export type T = string; export const x = 42;')
+    helper = src / "a.js"
+    helper.write_text('export const x = "from-JS";')
+    value = 'import { x } from "./a.js";'
+    types = 'import type { T } from "./a.js";'
+    (src / "main.ts").write_text(
+        'import "./init";' + (types + value if types_first else value + types)
+        + 'const y: T = x; console.log(y);'
+    )
+    runtime = build_workspace(Settings.model_validate({"agent": {"workspace": {
+        "enabled": True, "root_dir": str(workspace_root), "export": {"esbuild_path": binary},
+    }}}))
+    assert runtime is not None
+    runtime.ensure_root()
+    service = make_exporter(esbuild_path=binary)
+    checked = await runtime.compile_execution_target()
+    assert checked.code, checked
+    pack = payload(await export(service))
+    project = next(payload(await export(service, "dev")).iterdir())
+    assert not list((project / "scripts").rglob("package.json"))
+    assert (project / "scripts/src/a.ts").is_file()
+    assert (project / "scripts/src/a.js").is_file()
+
+    helper.write_text('export const x = 42;')
+    failed = await runtime.compile_execution_target()
+    assert failed.reason == "SAPI_TYPE_ERROR" and failed.diagnostics[0]["code"] == "TS2322"
+    workspace_root.rename(workspace_root.with_name("removed"))
+    assert execute_marker(checked.code) == "init\nfrom-JS"
+    assert execute_marker(next(pack.glob("behavior_packs/*/scripts/main.js")).read_text()) == "init\nfrom-JS"
+    assert execute_marker(build_dev(project)) == "init\nfrom-JS"

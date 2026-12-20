@@ -6,6 +6,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from typing import TypeGuard
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability
@@ -49,16 +50,19 @@ def _failure(part: ToolReturnPart | RetryPromptPart) -> str | None:
     return None
 
 
+def _script_return(part: object) -> TypeGuard[ToolReturnPart]:
+    # 框架专用的工具发现和能力加载回执有各自的内容结构。
+    return type(part) is ToolReturnPart and (
+        part.tool_name == "run_workspace" or part.tool_name in DYNAMIC_JS_TOOL_NAMES
+    )
+
+
 def _script_view(message: ModelMessage) -> ModelMessage:
     if not isinstance(message, ModelRequest):
         return message
     parts = None
     for index, part in enumerate(message.parts):
-        if (
-            isinstance(part, ToolReturnPart)
-            and (part.tool_name == "run_workspace" or part.tool_name in DYNAMIC_JS_TOOL_NAMES)
-            and isinstance(part.content, dict)
-        ):
+        if _script_return(part) and isinstance(part.content, dict):
             if parts is None:
                 parts = list(message.parts)
             parts[index] = replace(part, content=model_result(part.tool_name, part.content))

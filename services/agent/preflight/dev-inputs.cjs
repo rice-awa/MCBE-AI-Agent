@@ -28,7 +28,7 @@ attachResolver(ts, host, options, root, (from, name, to, typeOnly) => {
     if (!typeOnly && name === '@minecraft/server-ui') runtime.add(name);
   }
   if (name.startsWith('./') || name.startsWith('../')) {
-    edges.push([from.slice(root.length), name, to?.slice(root.length)]);
+    if (!typeOnly || !to) edges.push([from.slice(root.length), name, to?.slice(root.length)]);
   }
 });
 const program = ts.createProgram([root + process.argv[3]], options, host);

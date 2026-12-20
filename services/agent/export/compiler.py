@@ -284,6 +284,7 @@ def _command(
         "--platform=neutral",
         "--target=es2022",
         "--packages=external",
+        "--ignore-annotations",
         "--tsconfig-raw={}",
         "--log-override:unsupported-dynamic-import=error",
         "--log-override:unsupported-require-call=error",
