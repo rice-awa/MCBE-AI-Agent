@@ -1,4 +1,4 @@
-# 验收记录｜离线实施中，未实机验证
+# 验收记录｜离线验证与实机待验项
 
 基线 `33b147e`；规划和复审原文单独提交在 `1f70b2b`。候选为 `fix/script-delivery-consistency` 上本记录随附的工作树。复审观察列为原报告，实测列为本次复现和验证。
 
@@ -20,7 +20,7 @@ Linux x86_64，Node 22.23.5、pnpm 11.20.0、Vitest 4.1.10、@minecraft/server 2
 
 ### 第二批：模型输入与内部回执
 
-用同一入口和 FakeBridge 脚本，在基线和候选分别经 FunctionModel 抓取下一请求的 ToolReturnPart。表中为顶层字段数和紧凑 JSON UTF-8 字节数（非 token 数），历史字节指 JSONL 重读后的工具内容。步骤审计列给出业务状态，桥方法均省略 eval_；每个非空方法只调用一次。剔除执行 ID、耗时等变量后，桥调用、进度、步骤审计、动态 JS 审计和历史与基线一致。审计失败或无效回执等异步边界另见 C1。
+用同一入口和 FakeBridge 脚本，在基线和候选分别经 FunctionModel 抓取下一请求的 ToolReturnPart。表中为顶层字段数和紧凑 JSON UTF-8 字节数（非 token 数），历史字节指 JSONL 重读后的工具内容。步骤审计列给出业务状态，桥方法均省略 eval_；每个非空方法只调用一次。第二批剔除执行 ID、耗时等变量后，桥调用、进度、步骤审计、动态 JS 审计和历史与基线一致。表中采用第三批复测值，回退消息和动态 JS 审计字段的变化见 C1。
 
 | 场景 | 模型字段 | 模型字节 | 桥方法 | 进度 | 步骤审计 | 历史字节 |
 |---|---:|---:|---|---|---|---:|
@@ -29,8 +29,8 @@ Linux x86_64，Node 22.23.5、pnpm 11.20.0、Vitest 4.1.10、@minecraft/server 2
 | 远端准入拒绝 | 32→21 | 1085→535 | deployment_put | failed | rejected | 1085 |
 | 重复解绑 | 8→7 | 205→174 | unsubscribe | failed | rejected | 205 |
 | 已保存未核验 | 32→22 | 1606→813 | deployment_put | acknowledged | executed | 1606 |
-| 入口失败但已保存 | 32→22 | 1213→664 | deployment_put | partial | failed | 1213 |
-| 存储未知 | 32→22 | 1268→721 | deployment_put | unknown | unknown | 1268 |
+| 入口失败但已保存 | 32→22 | 1213→657 | deployment_put | partial | failed | 1206 |
+| 存储未知 | 32→22 | 1268→726 | deployment_put | unknown | unknown | 1273 |
 | 迟到停用 | 7→6 | 200→187 | deployment_disable | acknowledged | executed | 200 |
 | 截断空行 | 8→6 | 225→195 | registry | — | executed | 141 |
 | 过滤计数 | 8→6 | 312→282 | registry | — | executed | 228 |
@@ -56,6 +56,12 @@ Linux x86_64，Node 22.23.5、pnpm 11.20.0、Vitest 4.1.10、@minecraft/server 2
 ### 性能测量口径
 
 从基线和候选各自的仓库根运行 `PYTHONPATH=.:tests <主树>/.venv/bin/python <主树>/.trellis/tasks/12-20-script-delivery-consistency/bench.py`。Linux 7.0.0-48 x86_64，Python 3.14.4，esbuild 0.27.7。首次指本轮修改 x0 后的 runtime 导出；重复指不修改源码立刻再导出。总耗时包含写锁、快照、编译、组包、发布、清理和审计。快照计至可读，编译含 esbuild 解析依赖图及基线缓存处理。工作区解析与 TS 语义预检在独立快照上单独测量，不计入导出。聊天是提交至 FunctionModel 终态。预热时统计一次 runtime 导出 Host 的 os.walk 次数和 .ts 读打开次数，不含编译器子进程或输出写入。
+
+### 第三批：C1 传输与业务回执
+
+- 基线 FakeBridge 在 Host 发出取消后暂停其回执，再让 SDK 超时：首个取消命中仍发了第二次；首个取消未命中时审计反而先记录 hit、再记录 miss。修复后同一请求先等首个回执，命中只发一次，明确未命中才按线 ID 补发（miss → hit），执行终态始终为 unknown。没有重发业务请求。
+- 新增无效信封、发送前拒绝、业务失败和发布关联失败的审计对照。无消息的 ENTRY_FAILED / STORAGE_STATE_UNKNOWN 之前都被描述成“附加包拒绝了动态 JS 请求”，现分别为入口执行失败和结果无法确认，已保存与未知证据仍在。重复解绑和迟到停用的动态 JS 审计补上 rejected / executed 状态；旧停用不清新版。11 例的桥调用与进度分类不变。
+- 第一轮网关、故障、进度和回放 195 通过；调整审计和只读补查后相关 44 通过；错误消息与持久化分支 10 通过。基线曾有一次 dev 回放打包超出 60 秒，候选的独立构建与双包回放已通过。具体断言见 test_cancel_in_flight_when_sdk_times_out、test_execute_audits_classified_outcome、test_audit_write_failure_does_not_change_the_result 和 test_script_feedback。
 
 ## 实机记录｜未实机验证
 

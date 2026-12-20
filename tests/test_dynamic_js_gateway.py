@@ -369,6 +369,9 @@ async def test_frame_too_large_is_rejected(tmp_path: Path) -> None:
 
     assert outcome.status is DynamicCodeStatus.REJECTED
     assert outcome.reason == "FRAME_TOO_LARGE"
+    [line] = _audit(tmp_path / "dynamic_js_audit.jsonl")
+    assert line["reason"] == outcome.reason and line["status"] == outcome.status.value
+    assert "receipt" not in line and "response_bytes" not in line
 
 
 @pytest.mark.asyncio
@@ -930,6 +933,66 @@ async def test_list_subscriptions_filters_by_owner(tmp_path: Path) -> None:
     assert bridge.calls[0][1] == "eval_registry"
 
 
+@pytest.mark.parametrize("hit", [True, False])
+async def test_cancel_in_flight_when_sdk_times_out(tmp_path, monkeypatch, hit):
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    monkeypatch.setattr(dynamic_code, "DEADLINE_SECONDS", 0.01)
+    started = asyncio.Event()
+    timed_out = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(method, params):
+        if method == "eval_execute":
+            await started.wait()
+            timed_out.set()
+            raise RequestTimeoutError("p.epoch.42")
+        if not started.is_set():
+            started.set()
+            await release.wait()
+            return {"result": {"ok": True, "cancelled": hit}}
+        return {"result": {"ok": True, "cancelled": True}}
+
+    bridge.handler = handler
+    task = asyncio.create_task(gateway.execute(uuid4(), "Admin", code="return 1", mode="function"))
+    await asyncio.wait_for(timed_out.wait(), timeout=10)
+    await asyncio.sleep(0)  # 让迟到观察者接收 SDK 超时
+    release.set()
+    result = await task
+    assert result.status == DynamicCodeStatus.UNKNOWN
+    await asyncio.gather(*gateway._transport._watchers)
+    execution = bridge.calls[0][2]["execution_id"]
+    cancels = [params for _, method, params in bridge.calls if method == "eval_cancel"]
+    expected = [{"id": execution, "request_id": execution}]
+    if not hit:
+        expected.append({"id": "p.epoch.42", "request_id": execution})
+    assert cancels == expected
+    lines = _audit(tmp_path / "dynamic_js_audit.jsonl")
+    assert [line["cancel_outcome"] for line in lines if line["kind"] == "cancel"] == (
+        ["hit"] if hit else ["miss", "hit"]
+    )
+    [execute] = [line for line in lines if line["kind"] == "execute"]
+    assert execute["cancel_outcome"] == ("hit" if hit else "miss")
+
+
+@pytest.mark.parametrize(("reply", "status", "reason", "receipt"), [
+    ({"ok": 1}, "unknown", "INVALID_RESPONSE", "invalid"),
+    ({"ok": False}, "unknown", "INVALID_RESPONSE", "invalid"),
+    ({"ok": True, "business_ok": False}, "failed", "BUSINESS_FAILED", "handled"),
+    ({"ok": True, "runtime": {}}, "unknown", "UNCORRELATED_RUNTIME", "handled"),
+    ({"ok": False, "reason": "GUARD_REJECTED"}, "rejected", "GUARD_REJECTED", "handled"),
+])
+async def test_execute_audits_classified_outcome(tmp_path, reply, status, reason, receipt):
+    bridge = FakeBridge()
+    bridge.handler = lambda *_: asyncio.sleep(0, result={"result": reply})
+    gateway = _gateway(bridge, tmp_path)
+    result = await gateway.execute(uuid4(), "Admin", code="return 1", mode="function")
+    assert (result.status.value, result.reason) == (status, reason)
+    [line] = _audit(tmp_path / "dynamic_js_audit.jsonl")
+    assert (line["status"], line["reason"], line["receipt"]) == (status, reason, receipt)
+    assert line["ok"] is False and len(bridge.calls) == 1
+
+
 @pytest.mark.asyncio
 async def test_outer_deadline_returns_unknown_and_cancels_by_correlation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -997,8 +1060,6 @@ async def test_missing_receipt_is_audited_as_timeout_with_one_cancel(
     cancels = [call for call in bridge.calls if call[1] == "eval_cancel"]
     assert len(cancels) == 1
     assert cancels[0][2] == {"id": execution_id, "request_id": execution_id}
-    # A miss is not treated as a hit: the timeout watcher may still retry it.
-    assert execution_id not in gateway._cancelled_executions
 
     await asyncio.sleep(0.25)
 
@@ -1066,6 +1127,7 @@ async def test_execution_timeout_receipt_is_unknown_and_not_replayed(
     assert outcome.reason == "EXECUTION_TIMEOUT"
     assert outcome.execution_phase == "unknown"
     assert outcome.side_effects == "possible"
+    assert "execution timed out" in outcome.message
     assert "不要原样重放写操作" in outcome.message
 
     [execute] = _audit(audit_path)
@@ -1109,8 +1171,7 @@ async def test_cancel_hit_and_miss_are_recorded_separately(
     assert cancel["ok"] is True
     assert isinstance(cancel["cancel_ms"], float)
 
-    execution_id = bridge.calls[0][2]["request_id"]
-    assert (execution_id in gateway._cancelled_executions) is acknowledged
+    assert len([c for c in bridge.calls if c[1] == "eval_cancel"]) == 1
 
     await asyncio.sleep(0.25)
 
@@ -1605,6 +1666,27 @@ async def test_workspace_deployment_uses_world_kind_payload_and_reports_persiste
     assert event.status is DynamicCodeStatus.EXECUTED
     assert set(bridge.calls[0][2]) == {"deployment_id", "signal", "code", "player", "execution_id"}
     assert "kind" not in bridge.calls[0][2]
+
+
+@pytest.mark.parametrize(("reply", "status", "expected"), [
+    ({"reason": "STORAGE_STATE_UNKNOWN"}, "unknown", "无法确认"),
+    ({"reason": "ENTRY_FAILED", "phase": "running", "persisted": True}, "failed", "入口执行失败"),
+    ({"reason": "ENTRY_FAILED", "phase": "running", "persisted": True,
+      "error": {"message": "初始化失败：缺少记分板"}}, "failed", "初始化失败：缺少记分板"),
+])
+async def test_workspace_failure_message_matches_receipt(tmp_path, reply, status, expected):
+    bridge = FakeBridge()
+    bridge.handler = lambda *_: asyncio.sleep(0, result={"result": {"ok": False, **reply}})
+    gateway = _gateway(bridge, tmp_path)
+    result = await gateway.put_workspace_deployment(
+        uuid4(), "Admin", deployment_id="project", code="ctx.log('workspace');",
+    )
+    assert result.status.value == status
+    assert expected in result.message and "拒绝" not in result.message
+    assert result.data["remote_receipt"] is True
+    assert result.data.get("persisted") == reply.get("persisted")
+    [line] = _audit(tmp_path / "dynamic_js_audit.jsonl")
+    assert line["status"] == status and line["reason"] == reply["reason"] and not line["ok"]
 
 
 @pytest.mark.asyncio

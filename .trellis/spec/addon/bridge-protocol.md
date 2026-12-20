@@ -169,6 +169,8 @@ export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
   `DEADLINE_SECONDS`）负责：到期先发一次定向 `eval_cancel`，再返回 `UNKNOWN/TIMEOUT`。
   `V2Bridge.timeout_seconds` 必须比它多出一次取消往返（`CANCEL_MARGIN_SECONDS`），
   SDK 超时只做兜底，不能先于网关触发。
+  同一次请求的 SDK 超时若与首个取消重叠，先等待该取消回执。只有明确未命中时才用
+  SDK 线 ID 和原执行 ID 补发取消；命中后不再取消，永不重放执行。
 - 同一 `V2Bridge` 上的快照/世界查询/命令调用另带 5s 自有截止
   （`services/gateway/agent_gateway.py` 的 `_bounded_request`），不要因为它们共享
   桥接超时而让失败等待变长。

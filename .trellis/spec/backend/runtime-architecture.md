@@ -187,6 +187,15 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 失败返回 `UNAVAILABLE`。Addon 的 `ctx.cmd` 走反向方法 `host.command.request`，在
 `HostBusiness` 内复用认证、管理员判定、denylist 与 `WorldGateway`。
 
+### 传输、终态与发布关联
+
+`DynamicCodeTransport.request` 负责一次 RPC、截止时间、原始回执和取消观察。Gateway
+通过 `dynamic_receipts.interpret` 解释 SDK 异常和 Addon 信封，核实发布关联后再写审计。
+`ScriptRegistry` 负责将回执归到具体发布并处理定向补查、换版和停用。
+同名旧停用回执只按原世界、目标和 `stopped_execution_id` 核销，不能按部署名清掉新版。
+未决操作先查证，不能用新的成功回执替它确认。验证见 `test_dynamic_js_gateway.py`、
+`test_script_feedback.py` 和 `test_script_replay.py`。
+
 ### 工作区准入与脚本回执
 
 - `WorkspaceCode.checked(code, rules)` 仅在编译器对同一字符串、同一份未变预检报告和等值
