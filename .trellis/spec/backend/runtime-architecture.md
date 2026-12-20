@@ -150,16 +150,32 @@ WebSocket 服务。
 
 - `services/agent/export/service.py` 依次执行开关、管理员、mode、entry 与写锁门禁；非管理员
   在触碰文件系统前返回 `NOT_ADMIN`，锁被其他玩家持有时立即 `BUSY`。
-- 编译由 `compiler.py` 调用 esbuild（不经 shell），产物落到
-  `<workspace>/build/<compile_hash>/main.js`；同一源码集合再次导出直接复用缓存。找不到
+- 编译由 `compiler.py` 调用 esbuild（不经 shell），仅本次使用编译结果与入口依赖图。找不到
   esbuild 时 `runtime` 返回 `ESBUILD_MISSING` 且不产出目录，`dev` 照常导出源码并写
   `compile.status="unavailable"`。
 - `runtime_pack.py` / `dev_project.py` 在 `<output_dir>/<server_id>/<world_id>/.tmp-*` 内组装 payload，
   校验 manifest 与体积后一次 `rename` 成最终目录；失败删除临时目录，调用方看不到半成品。
-- 产物 `payload/<pack_name>/scripts/main.js` 与编译缓存字节相同；manifest 的 header 与 module
-  uuid 每次新生成 v4，`min_engine_version` 与依赖版本来自模板 `compat.json`。
+- `runtime` 将本次产物写入 `payload/behavior_packs/<pack_name>/scripts/main.js`；manifest
+  的 header 与 module UUID 每次新生成 v4。引擎基线来自 `compat.json`，模块版本依次取
+  工作区安装值、声明值和模板默认值。
 - 审计由 `audit.py` 写入 `agent.dynamic_js.audit_file`（`kind: "export"`），失败只记 warning，
   不改变导出结果。
+
+### 入口选择与独立构建
+
+同一源码版本的 `run_workspace`、`export_workspace(mode="runtime")` 和 `dev` 重建须选中
+相同的业务模块。比较键是「引用文件 + 模块说明符」，不是全局文件名。运行仍产出受限
+IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
+
+| 输入 | 选择与验证 |
+|---|---|
+| `helper.js` 与 `helper.ts` 共存 | `./helper.js` 选 JS，`./helper` 优先 TS，显式 `./helper.ts` 仍选 TS。不能让 TS 的默认扩展名替换遮住实际 JS |
+| 只有 `helper.ts` | 保留 `.js` → `.ts` 替换。再删除 TS 则报告相对路径和引用，不得改用旧产物 |
+| 仅用于类型检查的依赖 | 从入口补齐声明引用、类型和数据；类型专用 UI 属于开发依赖，不是行为包运行模块 |
+| 无本地类型解析器 | 源码救援必须提示未裁剪范围和未验证限制；不得把全树复制作为正常成功路径 |
+
+回归见 `tests/test_export_inputs.py`。在真实编译器上执行三份产物比较标记，移动原世界目录后
+再独立构建。无关的错误声明不得参与；不可仅比文件集合、编译哈希或成功状态。
 
 ## 动态 JS 链路
 

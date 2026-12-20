@@ -14,7 +14,6 @@ from uuid import uuid4
 import pytest
 
 from services.agent.export import service as export_service
-from services.agent.export.compiler import compile_workspace
 from services.agent.export.models import ExportErrorCode
 from services.agent.export.service import (
     ExportConfigurationError,
@@ -194,46 +193,14 @@ async def test_export_compiles_and_copies_from_workspace_snapshot(
 
 
 @pytest.mark.asyncio
-async def test_size_limit_removes_staged_payload(make_exporter) -> None:
+async def test_size_limit_removes_staged_payload(make_exporter, workspace_root: Path) -> None:
     exporter = make_exporter(max_export_bytes=1)
 
     outcome = await _export(exporter)
 
     assert outcome.reason is ExportErrorCode.SIZE_EXCEEDED
     _assert_no_partial_output(exporter)
-
-
-@pytest.mark.asyncio
-async def test_size_limit_removes_fresh_compile_cache(
-    make_exporter, workspace_root: Path
-) -> None:
-    exporter = make_exporter(max_export_bytes=1)
-
-    outcome = await _export(exporter)
-
-    assert outcome.reason is ExportErrorCode.SIZE_EXCEEDED
-    build = workspace_root / "build"
-    assert not build.exists() or list(build.iterdir()) == []
-
-
-@pytest.mark.asyncio
-async def test_size_limit_keeps_existing_compile_cache(
-    make_exporter, workspace_root: Path, fake_esbuild: str
-) -> None:
-    artifact = await compile_workspace(
-        workspace_root,
-        "src/main.ts",
-        esbuild_path=fake_esbuild,
-        timeout_seconds=5,
-    )
-    exporter = make_exporter(max_export_bytes=1)
-
-    outcome = await _export(exporter)
-
-    assert outcome.reason is ExportErrorCode.SIZE_EXCEEDED
-    assert (
-        workspace_root / "build" / artifact.compile_hash / "main.js"
-    ).is_file()
+    assert not (workspace_root / "build").exists()
 
 
 def test_incomplete_templates_fail_before_serving(

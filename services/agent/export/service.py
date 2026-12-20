@@ -26,14 +26,12 @@ from config.logging import get_logger
 from services.agent.export.audit import append_export_audit
 from services.agent.export.compiler import (
     CompileError,
-    artifact_dir,
     compile_workspace,
+    dev_inputs,
     find_esbuild,
-    source_files,
 )
 from services.agent.export.dev_project import build_dev_project
 from services.agent.export.models import (
-    CompileArtifact,
     CompileDiagnostic,
     ExportCompileMeta,
     ExportErrorCode,
@@ -137,14 +135,12 @@ class WorkspaceExporter:
         world_id: UUID | None = None,
         templates: AddonTemplates | None = None,
         snapshot: Callable[[], AbstractContextManager[Path]] | None = None,
-        compiler_version: Callable[[], str | None] | None = None,
         compiler_path: Callable[[], str | None] | None = None,
     ) -> None:
         self._config = config
         self._root = _resolve_path(root)
         self._lock = lock
         self._snapshot_factory = snapshot
-        self._compiler_version = compiler_version
         self._compiler_path = compiler_path
         self._audit_file = Path(audit_file)
         self._templates = templates or export_templates(config)
@@ -438,8 +434,6 @@ class WorkspaceExporter:
                     entry_rel,
                     esbuild_path=esbuild,
                     timeout_seconds=config.compile_timeout_seconds,
-                    cache_root=self._root,
-                    compiler_version=self._compiler_version() if self._compiler_version else None,
                 )
 
             self._prepare_output_root()
@@ -480,20 +474,19 @@ class WorkspaceExporter:
                     versions=versions,
                 )
             else:
-                sources = await disk_io(lambda: source_files(source_root))
-                modules = artifact.modules if artifact else ()
-                if not artifact and await disk_io(
-                    lambda: any(b"@minecraft/server-ui" in p.read_bytes() for p in sources)
-                ):
-                    modules = ("@minecraft/server-ui",)
+                inputs = await dev_inputs(
+                    source_root, entry_rel, artifact, config.compile_timeout_seconds
+                )
+                warnings += inputs.warnings
                 header_uuid = await disk_io(lambda: build_dev_project(
                     payload,
                     self._templates,
                     pack_name=pack_name,
                     source_root=source_root,
                     entry_rel=entry_rel,
-                    source_files=sources,
-                    modules=modules,
+                    source_files=inputs.files,
+                    source_modules=inputs.modules,
+                    modules=inputs.runtime,
                     include_pack_icon=config.include_pack_icon,
                     display_name=pack_title,
                     description=pack_description,
@@ -502,7 +495,6 @@ class WorkspaceExporter:
 
             file_count, byte_count = await disk_io(lambda: _directory_stats(payload))
             if byte_count > config.max_export_bytes:
-                self._discard_new_compile_cache(artifact)
                 raise _ExportFailure(
                     ExportErrorCode.SIZE_EXCEEDED,
                     f"导出体积 {byte_count} 字节超过上限 "
@@ -626,17 +618,6 @@ class WorkspaceExporter:
             return
         shutil.rmtree(staging, ignore_errors=True)
 
-    def _discard_new_compile_cache(
-        self, artifact: CompileArtifact | None
-    ) -> None:
-        """导出失败时清掉本次新写的编译缓存；命中既有缓存则保留。"""
-
-        if artifact is None or not artifact.new_directory:
-            return
-        shutil.rmtree(
-            artifact_dir(self._root, artifact.compile_hash), ignore_errors=True
-        )
-
     def _prune(self, current: Path) -> None:
         """仅清理同世界可确认的历史产物，本次发布始终保留。"""
         entries = []
@@ -727,7 +708,6 @@ def build_exporter(
         audit_file=settings.agent.dynamic_js.audit_file,
         snapshot=getattr(workspace, "snapshot", None),
         compiler_path=lambda: workspace.compiler.path,
-        compiler_version=lambda: workspace.compiler.version,
     )
 
 

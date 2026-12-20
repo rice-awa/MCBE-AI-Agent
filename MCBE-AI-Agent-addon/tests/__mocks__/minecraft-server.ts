@@ -467,6 +467,8 @@ export const world = {
   },
   afterEvents: {
     itemUse: afterEventHub("itemUse"),
+    entityItemPickup: afterEventHub("entityItemPickup"),
+    entityItemDrop: afterEventHub("entityItemDrop"),
     entityHitEntity: afterEventHub("entityHitEntity"),
     entityHurt: afterEventHub("entityHurt"),
     playerLeave: afterEventHub("playerLeave"),

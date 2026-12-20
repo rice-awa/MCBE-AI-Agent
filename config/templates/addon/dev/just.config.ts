@@ -1,4 +1,4 @@
-import { argv, parallel, series, task, tscTask } from "just-scripts";
+import { argv, parallel, series, task } from "just-scripts";
 import {
   BundleTaskParameters,
   CopyTaskParameters,
@@ -43,7 +43,16 @@ const archiveOptions: ZipTaskParameters = {
 };
 
 task("lint", coreLint(["scripts/**/*.ts"], argv().fix));
-task("typescript", tscTask());
+task("typescript", async () => {
+  const ts = require("typescript");
+  const { attachResolver } = require("./resolution.cjs");
+  const config = ts.parseJsonConfigFileContent(require("./tsconfig.json"), ts.sys, __dirname);
+  const host = ts.createCompilerHost(config.options);
+  attachResolver(ts, host, config.options, __dirname.replaceAll("\\", "/") + "/scripts/");
+  const program = ts.createProgram(config.fileNames, config.options, host);
+  const errors = [...config.errors, ...ts.getPreEmitDiagnostics(program)];
+  if (errors.length) throw new Error(ts.formatDiagnostics(errors, host));
+});
 task("bundle", bundleTask(bundleOptions));
 task("build", series("typescript", "bundle"));
 task("clean-local", cleanTask(DEFAULT_CLEAN_DIRECTORIES));

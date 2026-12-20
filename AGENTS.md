@@ -180,8 +180,8 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   Shell、SubAgent、Code Mode 等有副作用或高权限能力
   必须先设计审批、超时与失败语义，不能作为普通工具直接暴露。动态 JS 与工作区导出是例外：
   默认关闭、仅管理员可用、不设逐次审批；动态 JS 靠管理员门禁 + 准入 guards +
-  `host.command.request` 的 denylist 控制，导出读取工作区快照、写独立产物目录（编译缓存
-  落在工作区 `build/`）并复用同一审计文件。工作区文件工具来自
+  `host.command.request` 的 denylist 控制，导出读取工作区快照、写独立产物目录并复用同一
+  审计文件。工作区文件工具来自
   Harness `FileSystem` capability，不经 `TOOL_REGISTRY`；同样仅管理员可见，写类工具受世界级
   写锁约束。
 - 跨轮调度：`execute_js` 使用稳定 `deployment_id`，同玩家同 ID 成功注册才替换；
@@ -363,7 +363,8 @@ ModelProfile。原生 Ollama 已删除；需要时按 OpenAI 兼容协议显式�
   导出全程持写锁，失败不留半成品。产物双包须互相引用正确的 header UUID；展示名与描述
   不改变目录名。引擎基线取 `config/templates/addon/compat.json`，模块版本优先用工作区安装值。
   缺少 esbuild 时 `runtime` 返回 `ESBUILD_MISSING`，`dev` 仍导出源码并记录 warning。
-  两种模式复用编译缓存，运行时执行通道不读取该缓存；超限仅清理本次新增项。审计只写路径、体积与编译哈希。
+  两种模式均以本次快照为准，不跨请求缓存编译产物，不读取或清理旧 `build/`。
+  `dev` 按入口保留运行与类型依赖；无法精确解析时须明确提示范围。审计不写源码。
 - `storage.conversations_dir`：JSONL 会话根目录（默认 `data/conversations_v2`）；
   `storage.tokens_file`：按玩家索引的 JWT 文件（默认 `data/tokens.json`，格式
   `{"version": 2, "players": {...}}`）；`storage.broadcast_file`：广播策略文件（默认

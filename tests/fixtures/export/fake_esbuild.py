@@ -4,7 +4,7 @@
 通过环境变量控制行为：
 
 * ``FAKE_ESBUILD_MODE``：``ok``（默认）/ ``fail`` / ``timeout``。
-* ``FAKE_ESBUILD_LOG``：每次调用追加一行 JSON（argv 与 mode），用于断言缓存复用。
+* ``FAKE_ESBUILD_LOG``：每次调用追加一行 JSON（argv 与 mode），用于核对编译次数和参数。
 
 产物是确定性的：``// fake esbuild bundle`` 加上入口源码，足以断言字节相等与
 compile hash。它不解析 import，也不联网。

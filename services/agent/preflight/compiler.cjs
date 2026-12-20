@@ -1,4 +1,4 @@
-// 唯一能读磁盘的部分：固定声明闭包。CompilerHost 本身只看内存中的虚拟树。
+// 固定声明闭包在启动时载入；CompilerHost 只读取固定声明和本次 /src/ 虚拟树。
 const fs = require('node:fs');
 const ts = require('./node_modules/typescript');
 const dependencies = require('./package.json').dependencies;
@@ -25,7 +25,7 @@ for (const dir of [library, '/node_modules/@minecraft/vanilla-data/lib']) {
 declarations.set('/console.d.ts', ts.createSourceFile('/console.d.ts',
   'declare const console: Record<"log"|"warn"|"error"|"info"|"debug", (...args: unknown[]) => void>;',
   ts.ScriptTarget.ES2022, true));
-function program(files, entry, strict, verify = false) {
+function program(files, entry, strict, verify = false, record) {
   const options = {
     target: ts.ScriptTarget.ES2022, types: [], lib: ['lib.es2022.d.ts'],
     module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
@@ -42,6 +42,7 @@ function program(files, entry, strict, verify = false) {
     getCanonicalFileName: name => name, getCurrentDirectory: () => '/',
     useCaseSensitiveFileNames: () => true, getNewLine: () => '\n', writeFile() {},
   };
+  if (record) require('./resolution.cjs').attachResolver(ts, host, options, '/src/', record);
   return ts.createProgram([...modules, '/console.d.ts', ...(entry ? [entry] : [])], options, host);
 }
 // 验收完整声明后记录完整性；启动时拒绝缺损或被同版本错误声明替换的安装。

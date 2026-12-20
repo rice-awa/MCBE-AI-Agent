@@ -4,16 +4,16 @@
 
 ## 第一批 · 让三种交付选同一份代码
 
-- [ ] A1：扩展 tests/test_export_inputs.py 与 test_workspace_execution.py，公用同一份真实文件夹具。先复现 TS/JS 标记分叉，再改 preflight/compiler.cjs、checker.cjs、script_preflight.py、workspace.py 与 export/compiler.py。核对运行目标、runtime 包及 dev 重建产物，不只看状态码。
-- [ ] A2：替换 dev_project.py 全树复制、声明 glob 和无关源码字符串探测。覆盖无关错误声明、必要声明链、纯类型 UI、JS/JSON、显式 .ts、调度适配和缺工具链。移走原目录再构建。
-- [ ] A3：用旧格式夹具重现非空错误缓存；直接移除生产缓存路径。验证当前源码生效、无旧目录修改、失败无回退，再验证 keep_exports=1 同秒逆序、超限、失锁和取消。
-- [ ] A4：先在 Addon eval-subscriptions.test.ts 用实际字段构造事件，分别验证两个 after 信号，再补 subscriptions.ts。检查 Host 即时列表与跨轮历史，不引入新协议字段。
+- [x] A1：扩展 tests/test_export_inputs.py 与 test_workspace_execution.py，公用同一份真实文件夹具。先复现 TS/JS 标记分叉，再改 preflight/compiler.cjs、checker.cjs、script_preflight.py、workspace.py 与 export/compiler.py。核对运行目标、runtime 包及 dev 重建产物，不只看状态码。
+- [x] A2：替换 dev_project.py 全树复制、声明 glob 和无关源码字符串探测。覆盖无关错误声明、必要声明链、纯类型 UI、JS/JSON、显式 .ts、调度适配和缺工具链。移走原目录再构建。
+- [x] A3：用旧格式夹具重现非空错误缓存；直接移除生产缓存路径。验证当前源码生效、无旧目录修改、失败无回退，再验证 keep_exports=1 同秒逆序、超限、失锁和取消。
+- [x] A4：先在 Addon eval-subscriptions.test.ts 用实际字段构造事件，分别验证两个 after 信号，再补 subscriptions.ts。检查 Host 即时列表与跨轮历史，不引入新协议字段。
 
 **进入第二批条件**：三种正常构建目标同一实现，失败诊断可定位；缺工具链降级单独验证。无实机条件可继续离线工作。
 
 ## 第二批 · 删除重复工作并验证代价
 
-- [ ] B1：全仓核对缓存生产者、读取点、测试、基准和文档，删除失效分支与假命中断言；旧历史报告不改。更新 AGENTS.md 中缓存约定、相关开发规约、用户说明及 CHANGELOG Unreleased。
+- [x] B1：全仓核对缓存生产者、读取点、测试、基准和文档，删除失效分支与假命中断言；旧历史报告不改。更新 AGENTS.md 中缓存约定、相关开发规约、用户说明及 CHANGELOG Unreleased。
 - [ ] B2：在工具→进度→Gateway 路径统计准入调用，覆盖 check_only、无进度、真实执行、持久发布、规则变化、普通脚本及撤权；确认被拒绝的本地请求不发 cleanup。
 - [ ] B3：先归纳内部消费字段，再改模型投影和相邻 Skill。用 FunctionModel 抓取下一次模型请求，比较同一案例精简前后的字段与序列化字节数；检查 JSONL 工具配对和脱敏、进度终态、审计。
 - [ ] B4：对照旧 bench.py 的样本，不改历史记录。记录快照/解析/编译/导出总耗时、读取文件次数、重复导出和并发聊天。确认减少的遍历不是靠关闭一致性检查换来的。

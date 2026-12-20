@@ -1,29 +1,39 @@
-# 验收记录｜待执行
+# 验收记录｜离线实施中，未实机验证
 
-基线 33b147e。以下“复审观察”来自原文，不代表新候选通过。每次填写候选提交、平台、工具链版本、命令、实际值、预期差异与脱敏证据位置。失败保留原记录，修复后另列复测。
+基线 `33b147e`；规划和复审原文单独提交在 `1f70b2b`。候选为 `fix/script-delivery-consistency` 上本记录随附的工作树。复审观察列为原报告，实测列为本次复现和验证。
 
 ## 离线反例与对照
 
 | 项 | 输入及复审观察 | 候选应观察到 | 实测 |
 |---|---|---|---|
-| A1 | main.ts 从 ./helper.js 引用 x；helper.ts 与 helper.js 分别导出 from-TS、from-JS。复审运行 TS、导出 JS | 三目标实际执行均输出 from-JS；移走 JS 后均为 from-TS；再删 TS 明确失败 | 待测 |
-| A1 变体 | 二级目录再导出、同名不同目录、无扩展名、显式引用两份、换入口 | 按每条引用确定目标，不全局替换；业务标记一致，不要求 IIFE 与 ESM 字节相同 | 待测 |
-| A2 | players/Zed/old.d.ts 写入 declare const old: ;。复审导出成功但 npm run build 报 TS1110 | 无关声明不入包，必要声明和数据可用；把错误移至必要声明应暴露诊断 | 待测 |
-| A3/B1 | 临时工作区预置匹配的旧 meta.json 和输出 stale 的 main.js。复审导出 stale | 两次导出及重启后均为 current；旧文件原样，无新增 build 缓存；错误源码不发布 | 待测 |
-| A4 | 每种 after 事件按本人、他人、非玩家、来源缺失各一次 | 每种 hits/filtered/successes/failures = 4/3/1/0，实际标记一次；失效实体另测 | 待测 |
+| A1 | main.ts 从 ./helper.js 引用 x；helper.ts 与 helper.js 分别导出 from-TS、from-JS。复审运行 TS、导出 JS | 三目标实际执行均输出 from-JS；移走 JS 后均为 from-TS；再删 TS 明确失败 | 原实现实测 from-TS / from-JS / from-JS。test_entry_graph_agrees 在移开工作区后运行 npm run build，三者输出均为 from-JS；改名后均为 from-TS，再删除 TS 则三者均失败。 |
+| A1 变体 | 二级目录再导出、同名不同目录、无扩展名、显式引用两份、换入口 | 按每条引用确定目标，不全局替换；业务标记一致，不要求 IIFE 与 ESM 字节相同 | nested/index.ts 同时再导出 ../helper.js 和 ../helper，另放无关 nested/helper.ts，三者均输出 from-JS from-TS。test_resolution_changes 另验换入口、改名及删除。 |
+| A2 | players/Zed/old.d.ts 写入 declare const old: ;。复审导出成功但 npm run build 报 TS1110 | 无关声明不入包，必要声明和数据可用；把错误移至必要声明应暴露诊断 | 旧工程构建报 TS1110。入口工程不含旧声明；test_dev_type_closure_and_missing_type 保留两层声明、传递 import type 和纯类型 UI，独立重建输出 ready；删除 schema.d.ts 后定位到 src/types.ts 的 ./schema。 |
+| A3/B1 | 临时工作区预置匹配的旧 meta.json 和输出 stale 的 main.js。复审导出 stale | 两次导出及重启后均为 current；旧文件原样，无新增 build 缓存；错误源码不发布 | 基线真实导出 `console.log("stale");`。修复后跨两个 Python 进程依次 runtime、runtime、dev、runtime 均为 current，旧文件内容和集合未变。错误源码返回 COMPILE_FAILED，上一版仍在。相邻断言见 test_export_inputs、test_export_compiler、test_export_failures、test_export_lease。 |
+| A4 | 每种 after 事件按本人、他人、非玩家、来源缺失各一次 | 每种 hits/filtered/successes/failures = 4/3/1/0，实际标记一次；失效实体另测 | 两个 after 修复前均为 4/4/0/0，修复后均 4/3/1/0，各写一次；实体失效后 5/4/1/0，没有追加写入。before 同步只取消本人；世界订阅可接收他人事件。Host 即时及脱敏历史保留计数。 |
 | B2 | 同规则、换规则、无证明、直接 JS、非管理员 | 成功工作区同规则 Host 一次，Addon 另验；变化重检，拒绝零下发 | 待测 |
 | B3/C1 | 成功、拒绝、partial、unknown、迟到停用、截断空行 | 逐例并排记录模型字段/字节、桥调用、进度、审计与历史；新实例继续收故障 | 待测 |
 
-性能：复用[已有样本定义](../12-19-workspace-export/evidence.md)，每工程 25 个约 1 KiB 模块，入口只引用 x0；预热 1 次，至少 10 次取中位数。基线和候选同机同版本，改动 x0 与不改重复导出分列。无缓存后不把重复导出称为命中。
+### 第一批验证环境与命令
+
+Linux x86_64，Node 22.23.5、pnpm 11.20.0、Vitest 4.1.10、@minecraft/server 2.8.0、SDK 0.4.4。Addon 运行 `node_modules/.bin/vitest run tests/bridge/eval tests/bridge/script-replay.test.ts` 191 通过，`pnpm test` 317 通过，`pnpm build` 含协议校验、TS 和打包通过。Host 的 test_list_history_private_once、test_list_subscriptions_filters_by_owner、test_registry_preserves_scoped_totals 共 15 通过。
+
+### 性能对照
+
+复用[已有样本定义](../12-19-workspace-export/evidence.md)，每工程 25 个约 1 KiB 模块，入口只引用 x0；预热 1 次，至少 10 次取中位数。基线和候选同机同版本，改动 x0 与不改重复导出分列。无缓存后不把重复导出称为命中。
 
 | 工程数 | 版本 | 快照/解析/编译 ms | 首次/重复导出 ms | 并发聊天 ms | 扫描/读取次数 |
 |---|---|---|---|---|---|
 | 1 | 基线 → 候选 | 待测 | 待测 | 待测 | 待测 |
 | 20 | 基线 → 候选 | 待测 | 待测 | 待测 | 待测 |
 
+### 性能测量口径
+
+从基线和候选各自的仓库根运行 `PYTHONPATH=.:tests <主树>/.venv/bin/python <主树>/.trellis/tasks/12-20-script-delivery-consistency/bench.py`。Linux 7.0.0-48 x86_64，Python 3.14.4，esbuild 0.27.7。首次指本轮修改 x0 后的 runtime 导出；重复指不修改源码立刻再导出。总耗时包含写锁、快照、编译、组包、发布、清理和审计。快照计至可读，编译含 esbuild 解析依赖图及基线缓存处理。工作区解析与 TS 语义预检在独立快照上单独测量，不计入导出。聊天是提交至 FunctionModel 终态。预热时统计一次 runtime 导出 Host 的 os.walk 次数和 .ts 读打开次数，不含编译器子进程或输出写入。
+
 ## 实机记录｜未实机验证
 
-沿用 [T12 原验收表](../12-19-script-world-acceptance/evidence.md)。测试负责人准备授权世界备份、两名独立玩家、匹配的 Host/Addon 与干净导入环境；记录客户端版本、候选提交、脱敏世界代号、包 UUID、版本和实例对应关系。无条件时停在此处，不推断通过。
+按用户决定，实机项保留待验。沿用 [T12 原验收表](../12-19-script-world-acceptance/evidence.md)。测试负责人准备授权世界备份、两名独立玩家、匹配的 Host/Addon 与干净导入环境；记录客户端版本、候选提交、脱敏世界代号、包 UUID、版本和实例对应关系。无条件时停在此处，不推断通过。
 
 | 项 | 操作与判定 | 现场证据 |
 |---|---|---|
@@ -31,7 +41,11 @@
 | C2 故障 | 首拍报错后同进程重连 resume，换版、切会话、撤权；仅原有效发布者收到一次，分别核对模型消费、私聊提交、可见次数 | 待脱敏回执与双端对照 |
 | C3 生命周期 | 顶层计数、每 40 tick 计数和事件同时观测。启用重进只初始化一次；停用关 Host 重进、重建后删除重进均不复活；另测满额、迟到替换、异常清理后再次执行 | 待版本、实例、计数和重进顺序 |
 | C4 runtime | 相同入口与数据，干净世界只导入 BP/RP，断开 Host；核对依赖 UUID、UI 文案、模块标记、一次交互和周期次数 | 待源世界与目标世界对照 |
-| C5 dev | 移走原工作区及共享链接，在独立目录按导出 README 安装构建，加载后复做 C4；改标记重建确认可继续开发 | 待安装构建记录与实机画面 |
+| C5 dev | 移走原工作区及共享链接，在独立目录按导出 README 安装构建，加载后复做 C4；改标记重建确认可继续开发 | 独立安装和构建见下；待客户端加载、交互及画面 |
 | C6 smoke | 按仓库发布清单核对 READY_V2、sender/source、双人 AI/@ai、会话切换与重连恢复、CJK/emoji 461 B、长响应、断线清理、拒绝旧端和无包 | 待逐项记录 |
 
 同一候选的现场证据可引用已有有效记录，不重复执行。未知写入先停并核对，不自动重放。不可提交密码、令牌、原始聊天或真实玩家隐私。
+
+### C4/C5 离线交付对照
+
+在仓库外生成 runtime 和 dev，移走工作区。入口显式引用 helper.js（同目录有 helper.ts），安装 UI 和每 40 tick 的计数器，另放无关错误声明。Node 22.23.5、npm 10.9.9；工程无 node_modules 链接，按 README 执行 npm install（335 个包）、npm run build 通过。npm run lint 首次仅因测试入口的 Prettier 格式失败；用工程内 Prettier 格式化测试入口后 lint 通过。运行包和 dev 的 dist/scripts/main.js 在隔离 Node 模块中分别注入模拟 server 与 server-ui：各注册 1 个 40 tick 定时器和 1 个物品事件，调用两次计数为 1、2，一次交互得到标题 from-JS、正文 2、按钮 OK。将独立工程的 helper.js 标记改为 edited-JS，重建及相同检查通过，标题随之改变。此处没有客户端加载或真实游戏画面。

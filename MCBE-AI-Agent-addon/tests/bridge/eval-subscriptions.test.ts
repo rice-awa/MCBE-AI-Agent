@@ -299,6 +299,30 @@ describe("eval subscriptions", () => {
     expect(encodeResult(result)).not.toContain("alex");
   });
 
+  it.each(["entityItemPickup", "entityItemDrop"])("dispatches personal %s only for the acting player", async (name) => {
+    const signal = "world.afterEvents." + name;
+    await expect(handleEvalSubscribe({
+      key: "personal", owner: "player:rice", signal,
+      code: 'world.setDynamicProperty("runs", (world.getDynamicProperty("runs") ?? "") + "x");',
+    }, makeHarness().context)).resolves.toMatchObject({ ok: true });
+
+    const mine = { typeId: "minecraft:player", name: "rice" };
+    __emitAfterEvent(name, { entity: { ...mine, name: "alex" }, items: [] });
+    __emitAfterEvent(name, { entity: { ...mine, typeId: "minecraft:zombie" }, items: [] });
+    __emitAfterEvent(name, { items: [], source: mine });
+    expect(world.getDynamicProperty("runs")).toBeUndefined();
+    __emitAfterEvent(name, { entity: mine, items: [] });
+    const result = registryResult({ player: "rice" });
+    expect(result.entries).toMatchObject([{ hits: 4, filtered: 3, successes: 1, failures: 0 }]);
+    expect(encodeResult(result)).not.toContain("alex");
+    expect(world.getDynamicProperty("runs")).toBe("x");
+
+    const invalid = { typeId: "minecraft:player", get name() { throw new Error("invalid entity"); } };
+    __emitAfterEvent(name, { entity: invalid, items: [] });
+    expect(handleEvalRegistry().entries).toMatchObject([{ hits: 5, filtered: 4, successes: 1, failures: 0 }]);
+    expect(world.getDynamicProperty("runs")).toBe("x");
+  });
+
   it("removes a long key outside the registry budget for its owner only", async () => {
     const harness = makeHarness();
     expect(registryResult({player:"rice"})).toMatchObject({size:0, schedule_size:0, entries:[], schedules:[]});
@@ -356,22 +380,24 @@ describe("eval subscriptions", () => {
     ]);
   });
 
-  it("does not player-filter world-scoped deployments", async () => {
+  it.each(["itemUse", "entityItemPickup", "entityItemDrop"])("does not player-filter world-scoped %s", async (name) => {
     const harness = makeHarness();
     await handleEvalSubscribe(
       {
         key: "world-handler",
-        signal: "world.afterEvents.itemUse",
+        signal: "world.afterEvents." + name,
         code: "return { ok: true };",
         owner: "world-deployment:daily",
+        player: "rice",
       },
       harness.context
     );
 
-    __emitAfterEvent("itemUse", { source: { name: "alex" } });
+    const alex = { typeId: "minecraft:player", name: "alex" };
+    __emitAfterEvent(name, name === "itemUse" ? { source: alex } : { entity: alex, items: [] });
 
     expect(handleEvalRegistry().entries).toMatchObject([
-      { owner: "world-deployment:daily", owner_only: false, hits: 1, successes: 1 },
+      { owner: "world-deployment:daily", owner_only: false, hits: 1, filtered: 0, successes: 1 },
     ]);
   });
 

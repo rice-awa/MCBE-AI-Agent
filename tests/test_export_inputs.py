@@ -258,18 +258,72 @@ async def test_ambiguous_history_kept(make_exporter, monkeypatch):
     assert "export_prune_failed" in warnings
 
 
-async def test_failed_export_leaves_history_and_cache(make_exporter, workspace_root, monkeypatch):
+def _seed_legacy_build(root, binary):
+    """重现 33b147e 的单入口缓存键：源码匹配，但缓存内容已被改写。"""
+    import hashlib
+
+    from services.agent.export.compiler import standalone_scheduler
+
+    entry = "src/main.ts"
+    data = (root / entry).read_bytes()
+    stat = Path(binary).stat()
+    identity = f"{binary}:None:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
+    digest = hashlib.sha256(
+        (standalone_scheduler() + identity + "\0" + entry + "\0").encode()
+        + len(data).to_bytes(8, "big") + data
+    )
+    directory = root / "build" / "0123456789abcdef"
+    directory.mkdir(parents=True)
+    (directory / "meta.json").write_text(json.dumps({
+        "source_hash": digest.hexdigest(), "entry": entry, "compile_hash": directory.name,
+        "target": "esm-es2022-neutral-graph-v1", "modules": [], "inputs": [entry],
+    }))
+    (directory / "main.js").write_text('console.log("stale");')
+
+
+async def test_export_ignores_stale_build(make_exporter, tmp_path, binary):
+    root = tmp_path / "single"
+    entry = root / "src/main.ts"
+    entry.parent.mkdir(parents=True)
+    entry.write_text('console.log("current");')
+    _seed_legacy_build(root, binary)
+
+    def build_files():
+        return {p: p.read_bytes() for p in (root / "build").rglob("*") if p.is_file()}
+
+    before = build_files()
+    service = make_exporter(root=root, esbuild_path=binary, keep_exports=1)
+    for mode in ("runtime", "runtime", "dev", "runtime"):
+        if mode == "dev":
+            service = make_exporter(root=root, esbuild_path=binary, keep_exports=1)
+        result = await export(service, mode)
+        output = payload(result)
+        script = next(output.rglob("main.js" if mode == "runtime" else "main.ts"))
+        content = script.read_text()
+        assert '"current"' in content and "stale" not in content
+        assert build_files() == before
+
+    entry.write_text("const broken = ;")
+    assert (await export(service)).reason == ExportErrorCode.COMPILE_FAILED
+    assert list(service.output_root.iterdir()) == [output.parent]
+    assert build_files() == before
+
+
+async def test_failed_export_leaves_history_and_legacy_build(
+    make_exporter, workspace_root, monkeypatch,
+):
     service = make_exporter(keep_exports=1)
     previous = await export(service)
     old = payload(previous)
-    cache = workspace_root / "build" / previous.compile_hash / "main.js"
-    cached = cache.read_bytes()
+    legacy = workspace_root / "build" / previous.compile_hash / "main.js"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"legacy")
     sibling = service.output_root.parent / str(uuid4()) / previous.export_id
     sibling.mkdir(parents=True)
     limited = make_exporter(keep_exports=1, max_export_bytes=1)
     monkeypatch.setattr(limited, "_prune", lambda *_: pytest.fail("失败导出不应清理历史"))
     assert (await export(limited)).reason == ExportErrorCode.SIZE_EXCEEDED
-    assert cache.read_bytes() == cached and next(old.rglob("main.js")).is_file()
+    assert legacy.read_bytes() == b"legacy" and next(old.rglob("main.js")).is_file()
     assert payload(await export(service)).is_dir()
     assert sibling.is_dir() and not old.exists()
 
@@ -299,3 +353,124 @@ async def test_cancel_waits_for_snapshot(make_exporter, workspace_root):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert closed.is_set() and not list(service.output_root.glob("*"))
+
+
+def execute_marker(code):
+    return subprocess.run(
+        ["node", "--input-type=module"], input=code, capture_output=True,
+        text=True, check=True, timeout=10,
+    ).stdout.strip()
+
+
+async def test_entry_graph_agrees(make_exporter, workspace_root, binary):
+    src = workspace_root / "src"
+    entry = src / "main.ts"
+    entry.write_text('import { x } from "./helper.js"; console.log(x);')
+    js = src / "helper.js"
+    ts = src / "helper.ts"
+    js.write_text('export const x = "from-JS";')
+    ts.write_text('export const x = "from-TS";')
+    old = workspace_root / "players/Zed/old.d.ts"
+    old.parent.mkdir(parents=True)
+    old.write_text("declare const old: ;")
+    runtime = build_workspace(Settings.model_validate({"agent": {"workspace": {
+        "enabled": True, "root_dir": str(workspace_root), "export": {"esbuild_path": binary},
+    }}}))
+    assert runtime is not None
+    runtime.ensure_root()
+    service = make_exporter(esbuild_path=binary)
+
+    async def markers():
+        checked = await runtime.compile_execution_target()
+        assert checked.code, checked
+        pack = payload(await export(service))
+        project = next(payload(await export(service, "dev")).iterdir())
+        detached = workspace_root.rename(workspace_root.with_name("removed"))
+        try:
+            return (
+                execute_marker(checked.code),
+                execute_marker(next(pack.glob("behavior_packs/*/scripts/main.js")).read_text()),
+                execute_marker(build_dev(project)),
+            )
+        finally:
+            detached.rename(workspace_root)
+
+    assert await markers() == ("from-JS",) * 3
+    nested = src / "nested"
+    nested.mkdir()
+    (nested / "index.ts").write_text(
+        'export { x as fromJS } from "../helper.js"; export { x as fromTS } from "../helper";'
+    )
+    (nested / "helper.ts").write_text('export const x = "wrong-directory";')
+    entry.write_text('import { fromJS, fromTS } from "./nested"; console.log(fromJS, fromTS);')
+    assert await markers() == ("from-JS from-TS",) * 3
+    entry.write_text('import { x } from "./helper.js"; console.log(x);')
+    js.rename(src / "unused.js")
+    assert await markers() == ("from-TS",) * 3
+    ts.unlink()
+    assert (await runtime.compile_execution_target()).code is None
+    for mode in ("runtime", "dev"):
+        outcome = await export(service, mode)
+        assert outcome.reason == ExportErrorCode.COMPILE_FAILED
+        assert "./helper.js" in outcome.message
+
+
+async def test_dev_type_closure_and_missing_type(make_exporter, workspace_root, binary):
+    src = workspace_root / "src"
+    (src / "main.ts").write_text(
+        '/// <reference path="./ambient.d.ts" />\n'
+        'import type { Title } from "./types";\n'
+        'const title: Title = "ready"; console.log(title);'
+    )
+    (src / "ambient.d.ts").write_text('/// <reference path="./base.d.ts" />\n')
+    (src / "base.d.ts").write_text("type Base = string;")
+    (src / "types.ts").write_text('import type {Text} from "./schema"; export type Title = Text;')
+    (src / "schema.d.ts").write_text(
+        'import type { ModalFormData } from "@minecraft/server-ui";'
+        'export type Text = Base | ModalFormData;'
+    )
+    (src / "old.ts").write_text('import "@minecraft/agent";')
+    service = make_exporter(esbuild_path=binary)
+    outcome = await export(service, "dev")
+    project = next(payload(outcome).iterdir())
+    assert not (project / "agent.ts").exists()
+    assert "@minecraft/server-ui" not in versions(outcome)
+    assert "@minecraft/server-ui" in json.loads((project / "package.json").read_text())["devDependencies"]
+    assert sorted(p.name for p in (project / "scripts/src").iterdir()) == [
+        "ambient.d.ts", "base.d.ts", "main.ts", "schema.d.ts", "types.ts",
+    ]
+    source_only = await export(make_exporter(esbuild_path="missing-esbuild"), "dev")
+    assert "@minecraft/server-ui" not in versions(source_only)
+    assert not next(payload(source_only).iterdir()).joinpath("scripts/src/old.ts").exists()
+    (src / "schema.d.ts").unlink()
+    missing = await export(service, "dev")
+    assert missing.reason == ExportErrorCode.COMPILE_FAILED
+    assert "src/types.ts" in missing.message and "./schema" in missing.message
+    workspace_root.rename(workspace_root.with_name("removed"))
+    assert execute_marker(build_dev(project)) == "ready"
+    (project / "scripts/src/base.d.ts").write_text("type Base = ;")
+    broken = subprocess.run(
+        ["npm", "run", "build"], cwd=project, capture_output=True, text=True, timeout=90,
+    )
+    assert broken.returncode and "base.d.ts" in broken.stdout + broken.stderr
+    assert "TS1110" in broken.stdout + broken.stderr
+
+
+async def test_scheduler_hash_and_dev_recovery(make_exporter, workspace_root, binary, monkeypatch):
+    (workspace_root / "src/main.ts").write_text(
+        'import { ctx } from "@minecraft/agent"; ctx.every("clock", 20, () => console.log("tick"));'
+    )
+    service = make_exporter(esbuild_path=binary)
+    runtime = await export(service)
+    script = next(payload(runtime).glob("behavior_packs/*/scripts/main.js")).read_text()
+    assert "mcbe-export-" not in script and "tick" in script
+    dev = await export(service, "dev")
+    assert dev.ok and runtime.compile_hash == dev.compile_hash
+    assert next(payload(dev).glob("*/agent.ts")).is_file()
+
+    monkeypatch.setattr("services.agent.export.compiler._type_parser", lambda: None)
+    service = make_exporter(esbuild_path="missing-esbuild")
+    rescue = await export(service, "dev")
+    assert rescue.ok and not rescue.compile_hash
+    assert any("未裁剪" in item for item in rescue.warnings)
+    assert next(payload(rescue).glob("*/scripts/src/util.ts")).is_file()

@@ -34,7 +34,9 @@ from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FileSystem
 from config.settings import Settings
 from services.agent.dynamic_js.guards import GuardRules, check_code, load_guard_rules
 from services.agent.export.compiler import (
+    CompileError,
     parse_diagnostics,
+    validate_execution_inputs,
 )
 from services.agent.script_preflight import check_workspace
 from services.agent.tools.deps import AgentDeps
@@ -289,6 +291,7 @@ class WorkspaceRuntime:
                 report = await check_workspace(snapshot_root, entry.as_posix())
                 api_exports = report.pop("imports", {})
                 sources = set(report.pop("sources", ()))
+                edges = report.pop("edges", ())
                 if report["typecheck_status"] != "passed":
                     return WorkspaceCompileResult(
                         None, tuple(report["diagnostics"]), report["reason"], report,
@@ -334,6 +337,7 @@ class WorkspaceRuntime:
                     "--platform=neutral",
                     "--target=es2022",
                     "--outfile=workspace.js",
+                    "--metafile=workspace.meta.json",
                     "--sourcemap=external",
                     "--sources-content=false",
                     "--tsconfig-raw={}",
@@ -368,6 +372,15 @@ class WorkspaceRuntime:
                             },
                         ),
                         reason="COMPILE_FAILED",
+                    )
+                try:
+                    await disk_io(lambda: validate_execution_inputs(
+                        snapshot_root, set(aliases.values()), edges,
+                    ))
+                except CompileError as exc:
+                    return WorkspaceCompileResult(
+                        None, reason="COMPILE_FAILED",
+                        diagnostics=({"file": self.entry, "message": exc.message},),
                     )
                 code = (snapshot_root / "workspace.js").read_text(encoding="utf-8")
                 if len(code.encode("utf-8")) > self.max_execution_bytes:
