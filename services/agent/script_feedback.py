@@ -279,6 +279,94 @@ class ScriptRegistry:
         if publication in self._records:
             self._records.remove(publication)
 
+    def settle(
+        self, connection: UUID, record: Publication, result: dict[str, Any] | None, *,
+        workspace: bool, pending: bool,
+    ) -> str:
+        """只接受本次发布的凭据；未决写入保留到定向补查。"""
+        if result is None:
+            if not pending:
+                self.discard(record)
+            return ""
+        runtime = result.get("runtime")
+        if workspace and not (
+            result.get("persistent") is True and result.get("restore_on_reload") is True
+            and result.get("deployment_id") == record.key and type(result.get("version")) is int
+            and result["version"] > 0 and result.get("status") == "ready"
+            and isinstance(runtime, dict) and record.matches(runtime)
+            and runtime.get("version") == result["version"]
+        ):
+            return "INVALID_RESPONSE"
+        if result.get("business_ok") is False:
+            self.discard(record)
+        elif not self.confirm(record, runtime, connection=connection):
+            if record.target in {"schedule", "temporary"} and "runtime" in result:
+                return "UNCORRELATED_RUNTIME"
+            self.discard(record)
+        return ""
+
+    def stop_from_receipt(
+        self, world: str, player: str, target: str, key: str, result: dict[str, Any],
+    ) -> None:
+        """旧请求的迟到回执只能核销明确停止的那次执行。"""
+        execution = result.get("stopped_execution_id")
+        if not isinstance(execution, str) or not execution:
+            return
+        if target == "subscription":
+            if (result.get("removed") is not True or result.get("owner") != f"player:{player}"
+                    or result.get("key") != key):
+                return
+        elif (result.get("deployment_id") != key or result.get("target", "world") != target
+              or result.get("removed") is False):
+            return
+        self.stop(world, player, target, key, execution=execution)
+
+    def reconcile(
+        self, connection: UUID, record: Publication, result: dict[str, Any], *,
+        defer_terminal: bool,
+    ) -> None:
+        """定向查询只接受唯一活跃实例。并发核验期间不按较早快照注销旧实例。"""
+        instances = result.get("instances")
+        if (not isinstance(instances, list) or record.world != self.world(connection)
+                or record.superseded or record not in self._records):
+            return
+        matching = [row for row in instances if isinstance(row, dict) and record.matches(row)]
+        live = [row for row in matching
+                if row.get("state") in ("registered", "waiting_event", "running", "failed")]
+        errors = result.get("errors")
+        if not live and isinstance(errors, list) and self.confirm_restore_failure(
+                connection, record, matching, errors):
+            return
+        if len(live) == 1:
+            self.confirm(record, live[0], connection=connection)
+        elif not live:
+            for row in matching:
+                if (row.get("instance_id") == record.instance
+                        and row.get("state") in ("replaced", "stopped", "completed")):
+                    if not defer_terminal:
+                        self.confirm(record, row, connection=connection)
+                    return
+        if isinstance(errors, list):
+            for error in errors:
+                if isinstance(error, dict) and record.matches(error):
+                    self.receive(connection, error)
+
+    def reconcile_signals(
+        self, connection: UUID, original: Publication, pending: list[dict[str, Any]],
+    ) -> Publication | None:
+        """接收已确认的故障；仅当另一个新实例仍待核验时请求尾查。"""
+        current = next((r for r in self.records_for(connection, original.player, original.conversation)
+                        if r.execution == original.execution and r.version == original.version), None)
+        if current is None or current.restore_failed:
+            return None
+        for item in pending:
+            if current.instance == item["instance_id"]:
+                self.accept_verified(connection, current, item)
+        if any(item["instance_id"] != current.instance and item["instance_id"] not in current.retired
+               for item in pending[1:]):
+            return current
+        return None
+
     def stop(self, world: str, player: str, target: str, key: str, *,
              execution: str | None = None, except_record: Publication | None = None) -> None:
         for r in self._records:

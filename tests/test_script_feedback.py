@@ -332,6 +332,10 @@ async def test_list_history_private_once(tmp_path, monkeypatch, tool, summary, r
 
     cid, world = uuid4(), str(uuid4())
     seen, compact, pairs = [], [], []
+    subscription = {
+        "owner": "player:Alex", "signal": "world.afterEvents.entityItemPickup",
+        "hits": 4, "filtered": 3, "successes": 1, "failures": 0,
+    }
     settings = _admin_settings(tmp_path)
     binding, snapshot = DynamicCodeBinding(), SnapshotBinding()
 
@@ -363,7 +367,7 @@ async def test_list_history_private_once(tmp_path, monkeypatch, tool, summary, r
             return {"result": {"ok": True, "owner": "player:Alex", "entries": [],
                                "schedules": [], **{k: v for k, v in summary.items() if v is not None}}}
         return {"result": {"ok": True, "instances": [], "deployments": [{"hits": 17}],
-                           "entries": [{"owner": "player:Alex", "hits": 17}]}}
+                           "entries": [{**subscription, "last_trigger_player": "Other"}]}}
 
     monkeypatch.setattr(server._v2, "request", bridge)
     monkeypatch.setattr(app, "_maybe_compact_history", inspect)
@@ -416,6 +420,9 @@ async def test_list_history_private_once(tmp_path, monkeypatch, tool, summary, r
         assert (call.part_kind, returned.part_kind) == ("tool-call", "tool-return")
         if summary is not None:
             assert returned.content["data"] == {"entries": [], "schedules": [], **summary}
+        elif tool == "list_js_subscriptions":
+            for request in (pairs[1], pairs[-1]):
+                assert request[-1].content["data"]["entries"] == [subscription]
     finally:
         await app.shutdown()
 

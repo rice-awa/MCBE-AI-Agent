@@ -619,3 +619,24 @@ def test_remote_receipt_shared_state(name):
     assert _state({**rejection, "side_effects": "possible"}, name) == "partial"
     assert _state({**rejection, "status": "unknown"}, name) == "unknown"
     assert _state({"status": "rejected", "data": rejection}, name) == "not_sent"
+
+
+async def test_checked_js_is_the_executed_module(tmp_path, binary):
+    ctx = _context(tmp_path / "ws", str(binary))
+    runtime = ctx.deps.workspace_runtime
+    src = runtime.root / "nested/src"
+    (src / "main.ts").write_text('import { x } from "./helper.js"; console.log(x);')
+    (src / "helper.ts").write_text('export const x = "from-TS";')
+    helper = src / "helper.js"
+    helper.write_text('export const x = unknownName;')
+    failed = await runtime.compile_execution_target()
+    assert failed.reason == "SAPI_TYPE_ERROR" and failed.code is None
+    assert failed.diagnostics[0]["file"] == "nested/src/helper.js"
+    helper.write_text('export const x = "from-JS";')
+    (src / "helper.ts").write_text("const invalid: = 1;")
+    checked = await runtime.compile_execution_target()
+    assert checked.code and "from-JS" in checked.code
+    assert "helper.ts" not in checked.code
+    (src / "data.json").write_text('{"title":"not executable"}')
+    (src / "main.ts").write_text('import data from "./data.json"; console.log(data);')
+    assert (await runtime.compile_execution_target()).code is None

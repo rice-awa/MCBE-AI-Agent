@@ -73,6 +73,11 @@ class GuardRules:
     banned_identifiers: frozenset[str]
     c_style_for: bool = True
 
+    def __post_init__(self) -> None:
+        # 直接构造时也切断外部可变集合；工作区与网关按规则内容复用准入。
+        object.__setattr__(self, "banned_keywords", frozenset(self.banned_keywords))
+        object.__setattr__(self, "banned_identifiers", frozenset(self.banned_identifiers))
+
 
 @dataclass(frozen=True, slots=True)
 class GuardViolation:

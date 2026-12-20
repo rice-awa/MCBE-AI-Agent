@@ -43,8 +43,13 @@ transport_failed、received 等阶段，包含请求/trace ID、帧类型和字�
 `request_bytes` / `response_bytes` / `receipt`（`handled`/`timeout`/`closed`/`invalid`）/
 `cancel_outcome`（`hit`/`miss`/`failed`/`not_sent`）/ `cancel_ms` / `queue_ms` /
 `execution_ms` / `round_trip_ms` / `transport_estimate_ms`。只记录实际观测到的阶段：
-没有回执就不写 `response_bytes`，没发取消就写 `not_sent`。`kind="cancel"` 另带 addon 返回的
-`cancelled` 布尔值。不要记录源码正文、密钥或原始报文；`code_hash` 与字节数足够定位。
+没有回执就不写 `response_bytes`；正常完成不写取消字段，传输失败且未发取消时记
+`not_sent`。`kind="cancel"` 仅在收到有效确认时记录 Addon 返回的 `cancelled` 布尔值。
+不要记录源码正文、密钥或原始报文；`code_hash` 与字节数足够定位。
+
+审计使用业务终态，不按信封的 `ok` 独立判成功。例如 `business_ok=false` 为
+`failed/BUSINESS_FAILED`，不能关联的调度回执为 `unknown/UNCORRELATED_RUNTIME`。
+审计写失败只告警，不改变玩家回执。见 `tests/test_dynamic_js_gateway.py`。
 
 ## 流式可观察性
 

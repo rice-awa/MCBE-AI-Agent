@@ -6,16 +6,25 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from typing import TypeGuard
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelRequest, RetryPromptPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    RetryPromptPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import ModelRequestContext
 
 from config.settings import AgentConfig
 from services.agent.compaction import compact_request, resolve_threshold
+from services.agent.dynamic_js.public import model_result
 from services.agent.tool_feedback import result_failed
 from services.agent.tools.deps import AgentDeps
+from services.agent.tools.manager import DYNAMIC_JS_TOOL_NAMES
 
 
 @asynccontextmanager
@@ -39,6 +48,25 @@ def _failure(part: ToolReturnPart | RetryPromptPart) -> str | None:
     if result_failed(data):
         return str(data.get("code") or data.get("error") or data.get("message") or status)
     return None
+
+
+def _script_return(part: object) -> TypeGuard[ToolReturnPart]:
+    # 框架专用的工具发现和能力加载回执有各自的内容结构。
+    return type(part) is ToolReturnPart and (
+        part.tool_name == "run_workspace" or part.tool_name in DYNAMIC_JS_TOOL_NAMES
+    )
+
+
+def _script_view(message: ModelMessage) -> ModelMessage:
+    if not isinstance(message, ModelRequest):
+        return message
+    parts = None
+    for index, part in enumerate(message.parts):
+        if _script_return(part) and isinstance(part.content, dict):
+            if parts is None:
+                parts = list(message.parts)
+            parts[index] = replace(part, content=model_result(part.tool_name, part.content))
+    return replace(message, parts=parts) if parts is not None else message
 
 
 class RunBudget(AbstractCapability[AgentDeps]):
@@ -94,6 +122,13 @@ class RunBudget(AbstractCapability[AgentDeps]):
         if warning:
             reminder = UserPromptPart(f"<system_remind>{warning}</system_remind>")
             messages = [*messages[:-1], replace(last, parts=[*last.parts, reminder])]
+        original = messages
+        for index, message in enumerate(original):
+            projected = _script_view(message)
+            if projected is not message:
+                if messages is original:
+                    messages = list(original)
+                messages[index] = projected
         if self.threshold and ctx.usage.requests:
             messages = compact_request(messages, self.threshold, self.config.compaction)
         return replace(request_context, messages=messages)

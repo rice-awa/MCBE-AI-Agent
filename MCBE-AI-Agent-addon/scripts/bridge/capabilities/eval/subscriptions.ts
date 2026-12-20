@@ -103,6 +103,8 @@ function triggerPlayer(signal: string, event: unknown): string | undefined {
       case "system.afterEvents.scriptEventReceive":
         return player(e.sourceEntity);
       case "world.beforeEvents.entityItemPickup":
+      case "world.afterEvents.entityItemPickup":
+      case "world.afterEvents.entityItemDrop":
         return player(e.entity);
       case "world.afterEvents.entityHitBlock":
       case "world.afterEvents.entityHitEntity":

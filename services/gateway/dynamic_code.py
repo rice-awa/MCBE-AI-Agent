@@ -8,16 +8,19 @@ timeout: when it expires the gateway sends one targeted ``eval_cancel`` and the
 tool returns ``UNKNOWN``.  Execution requests carry a host-generated
 ``request_id`` that the addon uses as its active-execution key, so a cancelled
 tool run (``#stop`` / disconnect) can send ``eval_cancel`` right away and a
-background watcher can retry it when the SDK reports its own timeout.
+background watcher retries a confirmed miss only if the SDK also times out.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -48,13 +51,13 @@ from services.agent.script_feedback import Publication, ScriptInbox, ScriptRegis
 from services.agent.script_preflight import check_js
 from services.agent.workspace_maps import WorkspaceCode
 from services.gateway.auth import is_admin
-from services.gateway.dynamic_transport import (
-    DynamicCodeTransport,
+from services.gateway.dynamic_receipts import (
     _integer,
-    _Receipt,
     _string,
     _string_tuple,
+    interpret,
 )
+from services.gateway.dynamic_transport import Cancellation, DynamicCodeTransport, Receipt
 
 logger = get_logger(__name__)
 
@@ -82,11 +85,12 @@ def _owner(player_name: str) -> str:
     return f"{_OWNER_PREFIX}{player_name}"
 
 
-class V2DynamicCodeGateway(DynamicCodeTransport):
+class V2DynamicCodeGateway:
     """Gate, forward, classify and audit dynamic-JS capability calls."""
 
     def __init__(self, bridge: V2Bridge, settings: Settings) -> None:
-        super().__init__(bridge, settings)
+        self._transport = DynamicCodeTransport(bridge)
+        self._config = settings.agent.dynamic_js
         self._settings = settings
         self.scripts = ScriptRegistry()
         self._private_access: Callable[[UUID, str, str], bool] | None = None
@@ -110,18 +114,63 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
         self._turn_conversations: dict[tuple[UUID, str, str], str] = {}
         self._turn_conversation_order: deque[tuple[UUID, str, str]] = deque()
 
-    @property
-    def _deadline(self) -> float:
-        return DEADLINE_SECONDS
+    async def _call(
+        self, connection_id: UUID, player_name: str, *, method: str, params: dict[str, object],
+        kind: str, code: str, mode: str, grants: object, audit: bool = True,
+        execution_id: str = "", report: Receipt | None = None,
+        publication: Publication | None = None,
+    ) -> tuple[dict[str, Any] | None, DynamicCodeOutcome]:
+        async def audit_cancel(cancel: Cancellation) -> None:
+            timing: dict[str, object] = {"cancel_ms": cancel.elapsed_ms, "cancel_outcome": cancel.outcome}
+            if cancel.outcome in ("hit", "miss"):
+                timing["cancelled"] = cancel.outcome == "hit"
+            await self._audit(
+                "cancel", connection_id, player_name, code=code, mode=mode, grants=grants,
+                cancel=cancel, timing=timing, execution_id=execution_id,
+            )
+
+        observed = await self._transport.request(
+            connection_id, method, params, deadline=DEADLINE_SECONDS, execution_id=execution_id,
+            on_cancel=audit_cancel, report=report,
+        )
+        workspace = kind == "deployment_put" and params.get("kind") == "workspace"
+        result, outcome = interpret(observed, kind, workspace=workspace)
+        if publication is not None:
+            failure = self.scripts.settle(
+                connection_id, publication, result, workspace=workspace,
+                pending=outcome.status is DynamicCodeStatus.UNKNOWN or bool((outcome.data or {}).get("persisted")),
+            )
+            if failure:
+                result = None
+                outcome = DynamicCodeOutcome(
+                    status=DynamicCodeStatus.UNKNOWN, reason=failure,
+                    message=("保存回执缺少本次发布的关联证据。" if failure == "INVALID_RESPONSE"
+                             else "运行回执无法关联本次执行；先核对，不要直接重放。"),
+                    execution_phase="unknown", side_effects="possible",
+                )
+        if kind == "unsubscribe" and result is not None and result.get("removed") is not True:
+            result = None
+            outcome = DynamicCodeOutcome(
+                status=DynamicCodeStatus.REJECTED, reason="NOT_FOUND",
+                message=f"没有属于你的订阅：{params['key']}", data={"remote_receipt": True},
+            )
+        if audit:
+            receipt = result or outcome.data or {}
+            await self._audit(
+                kind, connection_id, player_name, code=code, mode=mode, grants=grants,
+                outcome=outcome, ticks=_integer(receipt.get("ticks")),
+                execution_id=publication.execution if workspace and publication else "",
+                frames=len(_string_tuple(receipt.get("frames"))) if result else len(outcome.frames),
+            )
+        return result, outcome
 
     async def _publish(
         self, connection_id: UUID, player_name: str, *, request: str, target: str,
         key: str, params: dict[str, object], code: str, mode: str, grants: list[str],
-        execution_id: str = "",
-        **call: Any,
+        method: str, kind: str, execution_id: str = "",
+        report: Receipt | None = None,
     ) -> tuple[dict[str, Any] | None, DynamicCodeOutcome]:
-        # 只有工作区的同快照产物有这个内部类型；模型参数不能跳过检查。
-        if isinstance(code, WorkspaceCode):
+        if mode == "function" and WorkspaceCode.checked(code):
             checked = code.preflight
             source_map = code.source_map
         else:
@@ -142,7 +191,7 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
         params["code"] = str(code)
         conversation = self._turn_conversations.get((connection_id, player_name, request), "")
         record = self.scripts.begin(connection_id, player_name, request, target, key, execution,
-                                    workspace=isinstance(code, WorkspaceCode), source_map=source_map,
+                                    workspace=source_map is not None, source_map=source_map,
                                     conversation=conversation)
         if record is None:
             return None, DynamicCodeOutcome(status=DynamicCodeStatus.REJECTED,
@@ -151,85 +200,39 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
         if request and (target == "temporary" or params.get("temporary") is True):
             # 下发后的取消或超时仍可能留下本轮资源。
             self._temporary_requests[(player_name, request)] = connection_id
-        result, outcome = await self._call(connection_id, player_name, params=params, code=code,
-                                           mode=mode, grants=grants,
-                                           execution_id=execution if target in ("temporary", "schedule") else "", **call)
-        if result is None:
-            if outcome.status != DynamicCodeStatus.UNKNOWN and not (outcome.data or {}).get("persisted"):
-                self.scripts.discard(record)
-        elif params.get("kind") == "workspace" and not (
-            result.get("persistent") is True and result.get("restore_on_reload") is True
-            and result.get("deployment_id") == key and type(result.get("version")) is int
-            and result["version"] > 0 and result.get("status") == "ready"
-            and isinstance(runtime := result.get("runtime"), dict) and record.matches(runtime)
-            and runtime.get("version") == result["version"]
-        ):
-            # A bare success bit or another execution's receipt cannot confirm this write.
-            return None, DynamicCodeOutcome(status=DynamicCodeStatus.UNKNOWN, reason="INVALID_RESPONSE",
-                                             message="保存回执缺少本次发布的关联证据。",
-                                             execution_phase="unknown", side_effects="possible")
-        elif result.get("business_ok") is False:
-            self.scripts.discard(record)
-        elif not self.scripts.confirm(record, result.get("runtime"), connection=connection_id):
-            if target in {"schedule", "temporary"} and "runtime" in result:
-                # An explicitly foreign/malformed runtime is evidence about a
-                # different instance, not proof of our own registration.
-                return None, DynamicCodeOutcome(status=DynamicCodeStatus.UNKNOWN, reason="UNCORRELATED_RUNTIME",
-                                                message="运行回执无法关联本次执行；先核对，不要直接重放。",
-                                                execution_phase="unknown", side_effects="possible")
-            self.scripts.discard(record)
-        return result, outcome
+        return await self._call(
+            connection_id, player_name, params=params, code=code, mode=mode, grants=grants,
+            execution_id=execution if target in ("temporary", "schedule") else "",
+            publication=record, method=method, kind=kind, audit=kind != "execute", report=report,
+        )
 
     async def _recover(self, connection_id: UUID, record: Publication, *,
                        checking: list[dict[str, Any]] | None = None,
                        still_current: Callable[[], bool] | None = None) -> None:
         # 查询也只用本机发布账本中的玩家和执行 ID；不信任通知声称的触发者。
-        params = {"player": record.player, "execution_id": record.execution}
-        try:
-            response = await self._bridge.request(connection_id, _REGISTRY_METHOD, params)
-        except Exception as exc:  # 只读补查失败不阻断会话，不打印错误原文
-            logger.warning("script_recovery_unavailable", error_type=type(exc).__name__)
+        observed = await self._transport.query(
+            connection_id, _REGISTRY_METHOD, {"player": record.player, "execution_id": record.execution},
+        )
+        if observed.error is not None:
+            logger.warning("script_recovery_unavailable", error_type=type(observed.error).__name__)
             return
+        response = observed.response
         result = response.get("result") if isinstance(response, dict) else None
         if not isinstance(result, dict) or result.get("ok") is not True:
             return
-        instances = result.get("instances")
         if still_current is not None and not still_current():
             return
-        if not isinstance(instances, list) or record.world != self.scripts.world(connection_id):
+        if self._private_access is not None and not self._can_read_private(
+                connection_id, record.player, record.conversation):
             return
-        if record.superseded or (self._private_access is not None and not self._can_read_private(
-                connection_id, record.player, record.conversation)):
-            return
-        # A retired row can precede the live one in the Addon's historical registry.
-        # Require one unambiguous live match before changing the current instance.
-        matching = [row for row in instances if isinstance(row, dict) and record.matches(row)]
-        terminal = {"replaced", "stopped", "completed"}
-        live = [row for row in matching if row.get("state") in {"registered", "waiting_event", "running", "failed"}]
-        errors = result.get("errors")
-        if not live and isinstance(errors, list) and self.scripts.confirm_restore_failure(
-                connection_id, record, matching, errors):
-            return
-        if len(live) == 1:
-            self.scripts.confirm(record, live[0], connection=connection_id)
-        elif not live:
-            # 普通补查可能早于新实例的第一条通知。核验在途时只让核验任务
-            # 确认旧实例终态；有独立新信号时等它的最后一次有界尾查。
-            for row in matching:
-                if row.get("instance_id") != record.instance or row.get("state") not in terminal:
-                    continue
-                verifier = self._instance_checks.get((connection_id, record.execution))
-                if verifier and not verifier.done() and verifier is not asyncio.current_task():
-                    return
-                if checking and len(checking) > 1:
-                    return
-                self.scripts.confirm(record, row, connection=connection_id)
-                # 终态快照内残留的旧错误不触发诊断。
-                return
-        if isinstance(errors, list):
-            for error in errors:
-                if isinstance(error, dict) and record.matches(error):
-                    self.scripts.receive(connection_id, error)
+        verifier = self._instance_checks.get((connection_id, record.execution))
+        self.scripts.reconcile(
+            connection_id, record, result,
+            defer_terminal=bool(
+                (verifier and not verifier.done() and verifier is not asyncio.current_task())
+                or (checking and len(checking) > 1)
+            ),
+        )
 
     async def reconcile_faults(self, connection_id: UUID, world_id: str | None, player_name: str,
                                conversation_id: str) -> None:
@@ -329,19 +332,10 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
                         pass
                 if not valid():
                     return
-                refreshed = next((r for r in self.scripts.records_for(connection_id, pub.player, pub.conversation)
-                                if r.execution == pub.execution and r.version == pub.version), None)
-                if refreshed is None or refreshed.restore_failed:
+                refreshed = self.scripts.reconcile_signals(connection_id, pub, pending)
+                if refreshed is None:
                     return
                 current = refreshed
-                for item in pending:
-                    if current.instance == item["instance_id"]:
-                        self.scripts.accept_verified(connection_id, current, item)
-                # A snapshot confirming B may predate a signal from C. Only
-                # new, still unverified signals warrant the trailing request.
-                if not any(item["instance_id"] != current.instance and item["instance_id"] not in current.retired
-                           for item in pending[1:]):
-                    return
 
         def finished(task: asyncio.Task[None]) -> None:
             # Runs even if cancelled before verify() had its first timeslice.
@@ -414,6 +408,8 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
         turn_id: str = "",
         execution_id: str = "",
     ) -> DynamicCodeOutcome:
+        if mode != "function" or type(code) is not WorkspaceCode:
+            code = str.__str__(code)
         grants = self._grants()
         rejection = await self._authorize(
             connection_id,
@@ -451,7 +447,7 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
         if turn_id:
             params["turn_id"] = turn_id
         started = time.monotonic()
-        report = _Receipt()
+        report = Receipt()
         result, outcome = await self._publish(
             connection_id, player_name, request=turn_id,
             target="schedule" if deployment_id else "temporary", key=deployment_id or "",
@@ -462,7 +458,6 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
             mode=mode,
             grants=grants,
             execution_id=execution_id,
-            audit=False,
             report=report,
         )
         if outcome.data and outcome.data.get("typecheck_status") in ("failed", "unavailable"):
@@ -505,29 +500,31 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
             details["schedules"] = schedules
         if schedule_count:
             details["scheduled_count"] = schedule_count
-        await self._audit(
-            "execute", connection_id, player_name, code=code, mode=mode, grants=grants,
-            ok=result is not None, reason=outcome.reason, ticks=_integer(receipt.get("ticks")),
-            frames=len(_string_tuple(receipt.get("frames"))),
-            timing={**timing, **report.timing()},
-            execution_id=execution_id, status=outcome.status.value,
-        )
         if result is None:
             if outcome.status is DynamicCodeStatus.UNKNOWN:
                 outcome = replace(outcome, execution_phase="unknown", side_effects="possible")
-            return replace(outcome, data=details)
-        return DynamicCodeOutcome(
-            status=outcome.status,
-            value_preview=_string(result.get("value_preview")),
-            value_type=_string(result.get("value_type")),
-            logs=_string_tuple(result.get("logs")),
-            frames=_string_tuple(result.get("frames")),
-            reason=_string(result.get("reason")),
-            execution_phase=("registered" if details.get("schedules") or schedule_count > 0 or active_runtime
-                             else _string(result.get("phase")) or "completed"),
-            data=details,
-            side_effects=_string(result.get("side_effects")) or "possible",
+            outcome = replace(outcome, data=details)
+        else:
+            outcome = DynamicCodeOutcome(
+                status=outcome.status,
+                value_preview=_string(result.get("value_preview")),
+                value_type=_string(result.get("value_type")),
+                logs=_string_tuple(result.get("logs")),
+                frames=_string_tuple(result.get("frames")),
+                reason=_string(result.get("reason")),
+                execution_phase=("registered" if details.get("schedules") or schedule_count > 0 or active_runtime
+                                 else _string(result.get("phase")) or "completed"),
+                data=details,
+                side_effects=_string(result.get("side_effects")) or "possible",
+            )
+        await self._audit(
+            "execute", connection_id, player_name, code=code, mode=mode, grants=grants,
+            outcome=outcome, ticks=_integer(receipt.get("ticks")),
+            frames=len(outcome.frames) or len(_string_tuple(receipt.get("frames"))),
+            timing={**timing, **report.timing()},
+            execution_id=execution_id,
         )
+        return outcome
 
     async def subscribe(
         self,
@@ -540,6 +537,7 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
         temporary: bool = False,
         request_id: str = "",
     ) -> DynamicCodeOutcome:
+        code = str.__str__(code)
         grants = ["world_write"]
         rejection = await self._authorize(
             connection_id,
@@ -656,6 +654,8 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
                 reason="INVALID_PARAMS",
                 message="部署类型必须是 event 或 workspace。",
             )
+        if kind != "workspace" or type(code) is not WorkspaceCode:
+            code = str.__str__(code)
         grants = ["world_write"]
         rejection = await self._authorize(
             connection_id, player_name, code=code, mode="", grants=grants
@@ -685,7 +685,7 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
             connection_id, player_name, request=request_id, target="world", key=deployment_id,
             method="eval_deployment_put",
             execution_id=execution_id, params=params,
-            kind="deployment_put", audit=kind != "workspace",
+            kind="deployment_put",
             code=code,
             mode="function" if kind == "workspace" else "deployment",
             grants=grants,
@@ -694,10 +694,6 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
             outcome = self._deployment_outcome(result, "deployment_put", kind=kind)
         if kind == "workspace" and params.get("execution_id"):
             execution = _string(params["execution_id"])
-            # Record the validated outcome, not just an uncorrelated bridge success bit.
-            await self._audit("deployment_put", connection_id, player_name, code=code,
-                              mode="function", grants=grants, ok=result is not None,
-                              reason=outcome.reason, execution_id=execution, status=outcome.status.value)
             return replace(outcome, data={**(outcome.data or {}), "execution_id": execution})
         return outcome
 
@@ -830,12 +826,8 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
             return outcome
         # 元数据仅供账本核销，不向执行停用操作的其他管理员披露发布关联。
         result = result.copy()
-        stopped = result.pop("stopped_execution_id", None)
-        if (isinstance(stopped, str) and stopped
-                and result.get("deployment_id") == deployment_id
-                and result.get("target", "world") == target
-                and result.get("removed") is not False):
-            self.scripts.stop(world, player_name, target, deployment_id, execution=stopped)
+        self.scripts.stop_from_receipt(world, player_name, target, deployment_id, result)
+        result.pop("stopped_execution_id", None)
         if target == "schedule":
             return DynamicCodeOutcome(
                 status=DynamicCodeStatus.EXECUTED,
@@ -901,26 +893,10 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
             code="",
             mode="",
             grants=(),
-            audit=False,
-        )
-        removed = result is not None and result.get("removed") is True
-        await self._audit(
-            "unsubscribe", connection_id, player_name, ok=removed,
-            reason=outcome.reason if result is None else "" if removed else "NOT_FOUND",
         )
         if result is None:
             return outcome
-        if not removed:
-            return DynamicCodeOutcome(
-                status=DynamicCodeStatus.REJECTED,
-                reason="NOT_FOUND",
-                message=f"没有属于你的订阅：{key}",
-                data={"remote_receipt": True},
-            )
-        stopped = result.get("stopped_execution_id")
-        if (isinstance(stopped, str) and stopped and result.get("owner") == owner
-                and result.get("key") == key):
-            self.scripts.stop(world, player_name, "subscription", key, execution=stopped)
+        self.scripts.stop_from_receipt(world, player_name, "subscription", key, result)
         return DynamicCodeOutcome(
             status=DynamicCodeStatus.EXECUTED,
             value_preview=key,
@@ -1040,7 +1016,7 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
             )
 
         rules = self._rules
-        if code:
+        if code and not WorkspaceCode.checked(code, rules):
             violation = check_code(code, rules)
             if violation is not None:
                 await self._audit_rejection(
@@ -1081,10 +1057,74 @@ class V2DynamicCodeGateway(DynamicCodeTransport):
             code=code,
             mode=mode,
             grants=grants,
-            ok=False,
-            reason=reason,
+            rejection=reason,
             byte_count=byte_count,
         )
+
+    async def _audit(
+        self,
+        kind: str,
+        connection_id: UUID,
+        player_name: str,
+        *,
+        code: str = "",
+        mode: str = "",
+        grants: object = (),
+        outcome: DynamicCodeOutcome | None = None,
+        cancel: Cancellation | None = None,
+        rejection: str = "",
+        ticks: int = 0,
+        frames: int = 0,
+        byte_count: int | None = None,
+        timing: dict[str, object] | None = None,
+        execution_id: str = "",
+    ) -> None:
+        bytes_used = (
+            len(code.encode("utf-8")) if byte_count is None else byte_count
+        )
+        if outcome is not None:
+            ok, reason = outcome.status is DynamicCodeStatus.EXECUTED, outcome.reason
+        elif cancel is not None:
+            ok, reason = cancel.outcome in ("hit", "miss"), cancel.reason
+        else:
+            ok, reason = False, rejection
+        payload: dict[str, object] = {
+            "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "kind": kind,
+            "player": player_name,
+            "connection_id": str(connection_id),
+            "code_hash": (
+                hashlib.sha256(code.encode("utf-8")).hexdigest()[:16]
+                if code
+                else ""
+            ),
+            "mode": mode,
+            "grants": list(grants) if isinstance(grants, (list, tuple)) else [],
+            "ok": ok,
+            "reason": reason or None,
+            "ticks": ticks,
+            "bytes": bytes_used,
+            "frames": frames,
+        }
+        if timing is not None:
+            payload.update(timing)
+        if execution_id:
+            payload["execution_id"] = execution_id
+        if outcome is not None:
+            payload["status"] = outcome.status.value
+        try:
+            await asyncio.to_thread(self._append_audit_line, payload)
+        except Exception as exc:  # noqa: BLE001 - audit never changes the result
+            logger.warning(
+                "dynamic_js_audit_failed",
+                path=str(self._config.audit_file),
+                error_type=type(exc).__name__,
+            )
+
+    def _append_audit_line(self, payload: dict[str, object]) -> None:
+        path = Path(self._config.audit_file)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
 
 __all__ = [

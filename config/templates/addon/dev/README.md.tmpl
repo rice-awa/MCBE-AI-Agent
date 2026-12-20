@@ -1,6 +1,8 @@
 # {{PACK_NAME}}
 
-独立的 Minecraft Bedrock TypeScript Addon 工程。此目录可脱离 MCBE AI Agent 仓库使用。
+独立的 Minecraft Bedrock TypeScript Addon 工程。入口为 `{{ENTRY_PATH}}`，可脱离 MCBE AI Agent 仓库开发。
+修改或新增模块后，从入口直接或间接引用它。若同目录同时有 `helper.js` 和 `helper.ts`，
+`./helper.js` 选中 JS，`./helper` 优先选中 TS。
 
 ## 安装与构建
 

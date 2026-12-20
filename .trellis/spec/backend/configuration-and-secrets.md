@@ -195,8 +195,8 @@
   `(development project)`）。`name` 与 `description` 应由模型先阅读工作区实际代码后生成，
   避免泛化名称。
 - 失败语义固定：除 `DEST_EXISTS` 外任何失败都删除临时目录且不写 `export_meta.json`；导出全程
-  持有工作区写锁，锁被其他玩家持有时立即返回 `BUSY`。`SIZE_EXCEEDED` 时若本次是新编译，
-  同时删除 `<workspace>/build/<compile_hash>/`；命中既有缓存时保留。审计复用
+  持有工作区写锁，锁被其他玩家持有时立即返回 `BUSY`。超限、编译失败或发布前失锁时
+  不清理历史导出；只有成功发布后才按 `keep_exports` 清理。审计复用
   `agent.dynamic_js.audit_file`，一行 `kind: "export"`，不写源码或密钥。
 - 两种模式都产出行为包 + 资源包双包，二者 `dependencies` 互指（BP 写 RP 的 header uuid，
   RP 写 BP 的 header uuid），导入后一起生效；导出时 `validate_linked_packs` 校验双向
@@ -204,9 +204,9 @@
   `payload/resource_packs/<pack>`，`dev` 为 `payload/<pack>/behavior_packs/<pack>` +
   `payload/<pack>/resource_packs/<pack>`。资源包只含 `resources` 模块，不声明
   `@minecraft/*`；工作区若 import `@minecraft/server-ui`，行为包依赖表自动补上对应模块。
-- 编译缓存：`<workspace>/build/<compile_hash>/main.js` 由导出的编译步骤写入，同一工作区的
-  `runtime` / `dev` 导出复用；运行时执行通道（`eval_execute`）直接执行 JS，不读取该缓存。
-  编译以工作区为 cwd、入口用相对路径传给 esbuild，导出 JS 中的模块注释只含工作区相对路径，
+- 每次从独立快照构建，`compile_hash` 标识本次编译产物，不是缓存键。旧 `build/` 排除在
+  快照外，不读写、不回收。编译器可执行文件的安装缓存不受影响。
+  编译以快照为 cwd、入口用相对路径传给 esbuild，导出 JS 中的模块注释只含工作区相对路径，
   不泄露主机绝对路径。
   关闭导出时 `export_workspace` 不出现在系统提示词的未启用工具说明里，但 `info` 与审计仍
   能看到它被禁用。

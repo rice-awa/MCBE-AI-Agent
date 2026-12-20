@@ -101,7 +101,7 @@ TOOL_REGISTRY: tuple[ToolSpec, ...] = _build_registry(
 
 # ``agent.dynamic_js.enabled=false`` 是安全开关：即使 ``enabled_tools`` 显式
 # 列出这些工具，也不注册它们。
-_DYNAMIC_JS_TOOL_NAMES = frozenset(
+DYNAMIC_JS_TOOL_NAMES = frozenset(
     {
         "execute_js",
         "subscribe_js",
@@ -169,7 +169,7 @@ class ToolManager:
         forced_disabled: set[str] = set()
         hidden_note_names: set[str] = set()
         if not config.dynamic_js.enabled:
-            forced_disabled |= _DYNAMIC_JS_TOOL_NAMES
+            forced_disabled |= DYNAMIC_JS_TOOL_NAMES
             forced_disabled.add("run_workspace")
             hidden_note_names.add("run_workspace")
         if not config.workspace.enabled:
@@ -191,7 +191,7 @@ class ToolManager:
             dynamic_requested = (
                 set()
                 if config.dynamic_js.enabled
-                else _DYNAMIC_JS_TOOL_NAMES & enabled_names
+                else DYNAMIC_JS_TOOL_NAMES & enabled_names
             )
             if dynamic_requested:
                 logger.warning(
@@ -257,6 +257,7 @@ class ToolManager:
 
 
 __all__ = [
+    "DYNAMIC_JS_TOOL_NAMES",
     "TOOL_REGISTRY",
     "ToolConfigurationError",
     "ToolFunc",

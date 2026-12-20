@@ -1,4 +1,4 @@
-"""列表即时读取和跨会话历史共用的公开字段。"""
+"""脚本工具的模型视图与跨会话列表历史。"""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
@@ -14,6 +14,45 @@ SCHEDULE_FIELDS = ("deployment_id", "owner", "key", "kind", "status", "last_succ
 
 def public(row: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
     return {k: row[k] for k in fields if k in row and not isinstance(row[k], (dict, list))}
+
+
+def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
+    """仅精简模型请求副本。不同层的同名字段可能代表不同状态。"""
+    if tool == "run_workspace" and receipt.get("status") == "checked":
+        checked = public(receipt, ("status", "code_bytes", "message"))
+        if receipt.get("diagnostics"):
+            checked["diagnostics"] = receipt["diagnostics"]
+        if receipt.get("truncated") is True:
+            checked["truncated"] = True
+        return checked
+
+    result = receipt.copy()
+    if not result.get("message"):
+        result.pop("message", None)
+    if tool == "run_workspace" and result.get("preflight_status") == "succeeded":
+        for key in (
+            "type_profile", "typecheck_status", "typecheck_ms", "typecheck_cold",
+            "compile_status", "preflight_status", "compile_hash", "run_status",
+        ):
+            result.pop(key, None)
+        if not result.get("diagnostics") and not result.get("truncated"):
+            result.pop("diagnostics", None)
+            result.pop("truncated", None)
+
+    data = result.get("data")
+    if isinstance(data, dict):
+        # execute_js 回放用 data.execution_id 关联取消请求，只去掉同值的顶层副本。
+        if tool == "execute_js" and "execution_id" in data and result.get("execution_id") == data["execution_id"]:
+            result.pop("execution_id", None)
+        # 列表的截断标记与总数一起保留，和跨轮历史使用相同路径。
+        if tool == "list_js_subscriptions" and "truncated" in data:
+            result.pop("truncated", None)
+        details = {k: v for k, v in data.items() if k not in result or result[k] != v}
+        if details:
+            result["data"] = details
+        else:
+            result.pop("data")
+    return result
 
 
 def public_deployments(result: dict[str, Any], owned: tuple[Publication, ...] = ()) -> dict[str, Any]:

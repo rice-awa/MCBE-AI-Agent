@@ -14,7 +14,6 @@ from uuid import uuid4
 
 from services.agent.export.compiler import SCRIPT_SUFFIXES
 from services.agent.preflight.prepare import NODE, RECOVERY, ROOT
-from services.agent.workspace_io import disk_io
 
 _NODE = ROOT / "node_modules" / NODE
 _LIMIT = 8 * 1024 * 1024
@@ -134,24 +133,13 @@ async def check_js(
     })
     result.pop('imports', None)
     result.pop('sources', None)
+    result.pop('edges', None)
     return result
 
 
-def _source_files(snapshot: Path) -> dict[str, str] | None:
-    files = {}
-    size = 0
-    for path in snapshot.rglob('*'):
-        if path.suffix not in SCRIPT_SUFFIXES or not path.is_file():
-            continue
-        size += path.stat().st_size
-        if size > _LIMIT:
-            return None
-        files[path.relative_to(snapshot).as_posix()] = path.read_text(encoding='utf-8')
-    return files
-
-
 async def check_workspace(snapshot: Path, entry: str) -> dict[str, Any]:
-    files = await disk_io(lambda: _source_files(snapshot))
-    if files is None:
-        return _failure('TYPECHECK_INPUT_LIMIT', '检查输入超过 8 MiB。', unavailable=False)
-    return await _checker.request({'kind': 'workspace', 'files': files, 'entry': entry})
+    """只让检查器按引用读取本次受限快照，保持 8 MiB 检查输入预算。"""
+    return await _checker.request({
+        'kind': 'workspace', 'entry': entry, 'snapshot': str(snapshot.absolute()),
+        'suffixes': sorted(SCRIPT_SUFFIXES), 'limit': _LIMIT,
+    })
