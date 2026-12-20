@@ -112,7 +112,7 @@ harness + 审批流 + 独立 AgentWorker 队列）→ **MCBEWS/2** 单一线协�
 
 | 维度 | 旧（`c8a4300`） | 当前 | 状态 |
 |---|---|---|---|
-| provider | 扁平 `providers.<name>`，仅 `model`/`base_url`/`api_key`，含原生 `ollama` | 命名实例 + 显式 `protocol`（`openai-chat-completions`/`openai-responses`/`anthropic-messages`/`google-generate-content`）+ `vendor`（仅 `deepseek`）；原生 Ollama 删除（按 OpenAI 兼容显式接入） | **保留但行为变化**（旧扁平 provider 字段被拒绝） |
+| provider | 扁平 `providers.<name>`，仅 `model`/`base_url`/`api_key`，含原生 `ollama` | 命名实例 + 显式 `protocol`（`openai-chat-completions`/`openai-responses`/`anthropic-messages`/`google-generate-content`），支持实例级 `thinking`；原生 Ollama 删除（按 OpenAI 兼容显式接入） | **保留但行为变化**（旧扁平 provider 字段被拒绝） |
 | 命令面 | `minecraft.commands`（扁平） | `minecraft.command_tree`（层级，`SUPPORTED_COMMAND_TYPES` 白名单）；旧 `commands` 不再接受 | **保留但行为变化** |
 | 聊天触发 | 无 `chat_mentions` | `minecraft.chat_mentions`（默认 `["@ai","＠ai"]`，大小写不敏感） | **新增** |
 | Agent 压缩 | `agent.compression_*` | `agent.compaction {enabled,notify_in_game,summary_max_tokens,timeout_seconds,provider}` | **保留但行为变化**（见第 2 节） |
@@ -138,7 +138,7 @@ harness + 审批流 + 独立 AgentWorker 队列）→ **MCBEWS/2** 单一线协�
    `minecraft.commands`、`mcp.*`、`agent.runtime_harness.*`、`agent.system_prompt`（内联）、
    `agent.compression_*` 等均不再接受；请从新的 `config.example.json` 重新生成并按需填充。
 4. **provider 需显式 protocol**：每个实例声明四协议之一；第三方服务用 `base_url` 接入，
-   DeepSeek 用 `vendor: deepseek`（仅限 OpenAI 兼容协议）。
+   标准 DeepSeek 模型 ID 无需 `vendor`。旧 `vendor: deepseek` 仍可用于 OpenAI 兼容协议。
 5. **旧 Addon 不兼容**：仅支持 MCBEWS/2 产品 Addon；旧 MCBEWS/1 Addon 会被拒绝，需使用
    与新 SDK 匹配的 Addon。
 6. **会话历史不迁移**：旧 `data/conversations_v2/**/*.json` 不读取、不迁移；升级后从空会话

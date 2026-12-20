@@ -316,9 +316,13 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 
 Provider 实例写在 `config.json` 的 `providers` 下，字段为
 `protocol` / `model` / `api_key` / `base_url` / `timeout` / `context_window` /
-`vendor`。`vendor` 目前只接受 `deepseek`，且只能用于 OpenAI 兼容协议；它显式选择
-pydantic-ai 内置的 `DeepSeekProvider`（自带思考字段与 `reasoning_content` 回传规则），
-不再手动传 ModelProfile，也不按实例名或 `base_url` 猜测。旧 `profile` 字段不再接受。
+`thinking`。实例的 `thinking` 省略或为 `null` 时继承 `agent.thinking`，显式 `false` 请求关闭。
+`Settings.thinking_for(name)` 是统一解析入口，供 CLI 和 `ModelRegistry.model_settings` 共用。
+
+OpenAI 兼容协议按模型 ID 选择适配器，不按实例名或 `base_url` 猜测。标准 DeepSeek ID 用
+`DeepSeekProvider`，带 `组织/模型` 前缀的自定义网关模型用 `OpenAICompatibleProvider`，
+由 Pydantic AI 处理模型能力和思考回传。旧 `vendor` 仅支持 OpenAI 兼容协议的 `deepseek`，优先于自动选择。旧 `profile` 字段不再接受。
+
 `protocol` 只接受：
 
 - `openai-chat-completions`

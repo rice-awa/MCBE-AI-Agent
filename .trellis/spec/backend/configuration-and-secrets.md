@@ -35,7 +35,7 @@
       "base_url": "https://api.deepseek.com",
       "timeout": 60,
       "context_window": 128000,
-      "vendor": "deepseek"
+      "thinking": null
     }
   }
 }
@@ -44,10 +44,9 @@
 - `protocol` 只接受 `openai-chat-completions` / `openai-responses` /
   `anthropic-messages` / `google-generate-content`。
 - 实例名只是身份；第三方服务通过 `base_url` 接入，不要用实例名拼 `vendor:model` 字符串。
-- `vendor` 是显式模型语义开关，目前只接受 `deepseek`，且只能用于 OpenAI 兼容协议；
-  它选择 pydantic-ai 内置的 `DeepSeekProvider`（自带思考字段与 `reasoning_content`
-  回传规则），不再手动传 ModelProfile；不按实例名或 `base_url` 猜测。旧 `profile`
-  字段不再接受。
+- OpenAI 兼容协议按模型 ID 选择适配器，不按实例名或 URL 猜测。标准 DeepSeek ID 用
+  `DeepSeekProvider`，自定义网关的 `组织/模型` ID 用 `OpenAICompatibleProvider`。
+  旧 `vendor` 仅支持 OpenAI 兼容协议的 `deepseek`，优先于自动选择。旧 `profile` 字段不再接受。
 - `model: "deepseek-chat"` 不支持思考，配置校验阶段直接拒绝；使用
   `deepseek-v4-flash` 等支持思考的模型。
 - `default` 必须指向一个存在的实例。
@@ -59,12 +58,12 @@
   一次；文件缺失、不是文件或为空白时 `serve` 在监听前退出。旧 `agent.instructions` /
   `agent.prompt_dir` 不再接受。
 - `agent.thinking` 接受 `true` / `false` / `minimal` / `low` / `medium` / `high` /
-  `xhigh` / `max`，映射到 pydantic-ai `ModelSettings.thinking`。
+  `xhigh` / `max`。实例 `providers.<name>.thinking` 同类型，省略或为 `null` 时继承全局值。
+  `Settings.thinking_for(name)` 统一解析，保留显式 `false`，映射到 `ModelSettings.thinking`。
 - `agent.show_thinking` 默认 `false`；它只控制是否以灰色 tellraw 把思考内容输出到游戏内，
   不参与模型请求，不发布诊断事件，也不改变 JSONL 中保存的消息。
-- `agent.thinking_summary` 默认 `null`，表示不传递该参数、交给 provider 默认；只有显式
-  `true` 时才请求可读思考摘要（映射到 `ModelSettings.thinking_summary`）。它不是界面显示
-  开关，与 `show_thinking` 相互独立。
+- `agent.thinking_summary` 默认 `null`，不写入请求设置，交给框架处理。显式布尔值映射到
+  `ModelSettings.thinking_summary`，与 `show_thinking` 相互独立。
 
 ## Agent 预算与长程运行
 

@@ -493,6 +493,8 @@ def info() -> None:
     missing_keys = settings.providers.missing_api_keys()
     for name in settings.providers.names():
         provider = settings.providers.get(name)
+        thinking = settings.thinking_for(name)
+        effort = ("默认强度" if thinking else "关闭") if isinstance(thinking, bool) else thinking
         key_state = (
             f" / 缺少 API Key（{missing_keys[name] or '配置为空'}）"
             if name in missing_keys
@@ -503,6 +505,7 @@ def info() -> None:
             f" / base_url={provider.base_url or '<default>'}{key_state}"
             f" / 单次请求={settings.request_timeout_for(name):g}s"
             f" ({'provider.timeout' if provider.timeout is not None else 'agent.request_timeout'})"
+            f" / 思考={effort} ({'provider.thinking' if provider.thinking is not None else 'agent.thinking'})"
             f" / 输出预留={agent.output_reserve_for(provider.context_window)} tokens"
         )
     if missing_keys:
