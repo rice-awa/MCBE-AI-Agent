@@ -87,7 +87,7 @@ function titleOf(step: TrajectoryStep): string {
     case "think":
       return "思考";
     case "answer":
-      return "最终回答";
+      return step.parent_span_id ? "工具调用前的说明" : step.t1 == null ? "模型消息" : "最终回答";
     case "script":
       return step.status === "error" ? "脚本运行错误" : "脚本故障提醒";
     case "compact":

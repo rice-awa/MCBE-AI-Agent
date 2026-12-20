@@ -434,6 +434,8 @@ async def run_agent(
     final: AgentRunResult[str] | None = None
     streamed: list[str] = []
     text_buffer = _StepTextBuffer(audit)
+    answer_index = 0
+    has_answer = False
     think_index = 0
     current_think_index: int | None = None
     think_started_at: dict[int, float] = {}
@@ -515,6 +517,10 @@ async def run_agent(
                 if isinstance(event, (PartStartEvent, PartDeltaEvent, FunctionToolCallEvent, FunctionToolResultEvent)):
                     idle.reschedule(asyncio.get_running_loop().time() + settings.agent.idle_timeout)
                 if isinstance(event, PartStartEvent):
+                    # 每次模型响应从 part 0 开始；无正文的工具调用不占 answer 序号。
+                    if event.index == 0 and has_answer:
+                        answer_index += 1
+                        has_answer = False
                     part = getattr(event, "part", None)
                     if isinstance(part, ThinkingPart):
                         # 每个 thinking part 占一个序号（与轨迹 think 行的 index 一致），
@@ -543,7 +549,8 @@ async def run_agent(
                                 )
                     elif isinstance(part, TextPart) and part.content:
                         _capture(part.content)
-                        text_buffer.add("text", 0, part.content)
+                        has_answer = True
+                        text_buffer.add("text", answer_index, part.content)
                         await _emit(
                             sink,
                             TextDelta(
@@ -569,7 +576,8 @@ async def run_agent(
                             )
                     elif isinstance(delta, TextPartDelta) and delta.content_delta:
                         _capture(delta.content_delta)
-                        text_buffer.add("text", 0, delta.content_delta)
+                        has_answer = True
+                        text_buffer.add("text", answer_index, delta.content_delta)
                         await _emit(
                             sink,
                             TextDelta(
@@ -587,11 +595,11 @@ async def run_agent(
                     tool_name = getattr(part, "tool_name", "")
                     call_id = getattr(part, "tool_call_id", "") or ""
                     args = _audit_args(part)
+                    text_buffer.flush()
                     timing = ToolTiming()
                     started = timing.wall_start
                     if call_id:
                         deps.tool_timings[call_id] = timing
-                    text_buffer.flush()
                     _audit_emit(
                         audit,
                         "step.tool_started",

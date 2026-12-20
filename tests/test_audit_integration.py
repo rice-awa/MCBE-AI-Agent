@@ -177,6 +177,7 @@ async def _stream_with_tool(messages, info):
             if isinstance(part, ToolReturnPart):
                 yield "你在 0, 64, 0。"
                 return
+    yield "先查坐标。"
     yield {
         0: DeltaToolCall(
             name="get_player_snapshot", json_args="{}", tool_call_id="c1"
@@ -321,10 +322,12 @@ def test_agent_application_writes_step_events_during_run(
         assert finished["payload"]["duration_ms"] >= 0
         assert finished["payload"]["result"]["status"] == "ok"
 
-        text = next(e for e in events if e["type"] == "step.text")
-        assert text["payload"]["kind"] == "text"
-        assert text["payload"]["index"] == 0
-        assert "0, 64, 0" in text["payload"]["delta"]
+        texts = [e["payload"] for e in events if e["type"] == "step.text"]
+        assert [(p["kind"], p["index"], p["delta"]) for p in texts] == [
+            ("text", 0, "先查坐标。"),
+            ("text", 1, "你在 0, 64, 0。"),
+        ]
+        assert types.index("step.text") < types.index("step.tool_started")
     finally:
         store.close()
 
