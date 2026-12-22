@@ -212,6 +212,7 @@ export function finalizeResult(result: Record<string, unknown>): Record<string, 
 
   const minimal: Record<string, unknown> = {
     ok: result.ok === true,
+    truncated: true,
     ...(Array.isArray(result.schedules) ? { scheduled_count: result.schedules.length } : {}),
     ticks: typeof result.ticks === "number" ? result.ticks : 0,
   };

@@ -9,7 +9,7 @@ It performs two independent jobs:
 
 Tellraw flushes at sentence boundaries (or roughly every 80 characters) so a
 long answer starts appearing before the model finishes, while the completion
-event carries the merged text exactly once.  No keys, secrets or full usage
+event carries the committed answer exactly once.  No keys, secrets or full usage
 dictionaries are published.
 """
 
@@ -82,7 +82,7 @@ def make_tellraw_sender(
 
     async def send(text: str, color: str = "") -> None:
         delivery = build_outbound_delivery(state, flow, log_raw=log_raw) if state is not None else None
-        if delivery is None:
+        if state is None or delivery is None:
             if require_submission:
                 raise RuntimeError("private delivery unavailable")
             return
@@ -127,20 +127,15 @@ class TextDelivery:
         self._agent_color = agent_color
         self._error_color = error_color
         self._pending = ""
-        self._full = ""
+        self._has_text = False
         self._thinking_pending = ""
         self._thinking_open = False
 
     def reset(self) -> None:
-        """Drop buffered text so the next run can reuse this delivery.
-
-        ``AgentApplication`` reuses the sink when it requeues messages that
-        arrived after a run finished; clearing the buffers keeps the previous
-        answer out of the new ``text.done``.
-        """
+        """Clear the previous run's streaming state before a queued follow-up."""
 
         self._pending = ""
-        self._full = ""
+        self._has_text = False
         self._thinking_pending = ""
         self._thinking_open = False
 
@@ -164,7 +159,8 @@ class TextDelivery:
     async def _on_delta(self, event: TextDelta) -> None:
         # 正文开始前先收尾思考块，避免答案被包在标记里面。
         await self._finish_thinking()
-        self._full += event.text
+        if event.text:
+            self._has_text = True
         self._pending += event.text
         self._publish(
             {
@@ -205,18 +201,18 @@ class TextDelivery:
     async def _on_completed(self, event: RunCompleted) -> None:
         await self._finish_thinking()
         await self._flush()
-        if not self._full and event.text:
+        if not self._has_text and event.text:
             # Some non-streaming paths only surface the text on the final
             # result; make sure the in-game answer is not lost.
             await self._send_tellraw(event.text, self._agent_color)
-        merged = self._full or event.text
         self._publish(
             {
                 "type": "text.done",
                 "player_name": event.player_name,
                 "conversation_id": event.conversation_id,
                 "response_id": event.response_id,
-                "text": merged,
+                # 流式预览可能包含改口前的内容；完成帧与已落盘的答复一致。
+                "text": event.text,
                 "usage": _compact_usage(event.usage),
             }
         )
@@ -240,7 +236,7 @@ class TextDelivery:
 
     async def _on_notice(self, event: Notice) -> None:
         # 独立提示（压缩开始 / 降级等）：只发灰色 tellraw，不发布 DDUI 事件，
-        # 也不进入答案流（不累积到 ``_full``）。
+        # 也不进入答案流。
         await self._send_tellraw(event.text, _THINKING_TEXT_COLOR)
 
     def _should_flush(self, latest: str, pending: str) -> bool:

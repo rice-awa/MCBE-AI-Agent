@@ -45,7 +45,8 @@ WebSocket 服务。
 - `session(...)` 只处理 `list` / `new` / `clear` / `resume` / `history`，返回
   `SessionResult`；`resume` 接受完整 conversation id 或数字 ID。`save` / `restore` /
   `delete` / `status` / `saved` / `switch` 已删除。
-- 成功轮次先追加 JSONL，再发 `text.done`；失败/超时/取消不追加。
+- 成功轮次先追加 JSONL，再用 `RunCompleted.text` 发 `text.done`。不能把中途改口前的
+  `text.delta` 拼进最终答复。失败/超时/取消不追加。
 - `cancel_connection` / `cancel_player` / `active_conversation` / `shutdown` 管理生命周期，
   并按连接+玩家清理 active 会话。
 - `start()` 在监听前解析 `skills/`（失败即部署错误）并逐个有界探测 `agent.mcp.servers`；
@@ -190,7 +191,8 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 门禁，再由 `server.v2.request` 调用 `eval_execute` / `eval_subscribe` /
 `eval_unsubscribe` / `eval_registry`。拒绝路径不产生请求；超时返回 `UNKNOWN`，连接/协商
 失败返回 `UNAVAILABLE`。Addon 的 `ctx.cmd` 走反向方法 `host.command.request`，在
-`HostBusiness` 内复用认证、管理员判定、denylist 与 `WorldGateway`。
+`HostBusiness` 内复用认证、管理员判定、denylist 与 `WorldGateway`。接收端也必须检查
+`dynamic_js.enabled` 与 `allow_commands`；任一关闭都返回 `DISABLED`，不得调用世界。
 
 ### 传输、终态与发布关联
 
@@ -198,6 +200,10 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 通过 `dynamic_receipts.interpret` 解释 SDK 异常和 Addon 信封，核实发布关联后再写审计。
 `ScriptRegistry` 负责将回执归到具体发布并处理定向补查、换版和停用。
 同名旧停用回执只按原世界、目标和 `stopped_execution_id` 核销，不能按部署名清掉新版。
+退订后，`records_for` 仍只返回活动记录。原对话恢复或新一轮开始时，可按原执行 ID 补查
+`eval_registry`：每批最多 4 条退订记录，每个实例最多查 2 次，显式列表不消耗次数。
+只接收与终态实例匹配的 `stage=cleanup`，保留 `attempts`。普通旧故障、其他玩家或对话均不可见；
+收到清理错误不恢复实例、不唤醒主动诊断。回归须模拟先退订、丢失通知、补查时仍在重试、再读到错误。
 未决操作先查证，不能用新的成功回执替它确认。验证见 `test_dynamic_js_gateway.py`、
 `test_script_feedback.py` 和 `test_script_replay.py`。
 
@@ -230,7 +236,9 @@ Addon 的 `MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/scheduler.ts` �
   成"正在运行"。
 - 每个 owner 最多 16 个定时器、全局最多 64 个；`ctx.after` 用内部序号，不占用稳定 key。
   违反：无界注册会把 tick 预算拖垮。
-- `schedules` 中的 `scheduled` 只表示已排程；`last_success_tick` / `completed` / `total` /
+- `eval_execute` 仅凭本次关联的活动 `runtime` 确认新登记。只有历史 `schedules` 或
+  `scheduled_count` 时不得宣称替换成功；仅监听器的实例查 `instances` 中的 `waiting_event`。
+  `schedules` 中的 `scheduled` 只表示已排程；`last_success_tick` / `completed` / `total` /
   `error` 才是运行证据，宿主与模型都必须把注册回执与效果验证分开。
 - 未传 `deployment_id` 的临时作业在本轮结束时清理。当前 `host.events` 关闭或重绑时，
   Addon 也会取消临时作业与临时订阅，拒绝旧连接尚未完成的临时注册。传了

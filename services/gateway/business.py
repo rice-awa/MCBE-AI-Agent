@@ -409,6 +409,10 @@ class HostBusiness:
         if not is_admin(self._settings, player_name):
             return _command_failure("FORBIDDEN", "administrator role required")
 
+        dynamic_js = self._settings.agent.dynamic_js
+        if not dynamic_js.enabled or not dynamic_js.allow_commands:
+            return _command_failure("DISABLED", "动态 JS 命令未启用，未执行。")
+
         denied = find_denied_command(
             command, self._settings.agent.command_denylist
         )

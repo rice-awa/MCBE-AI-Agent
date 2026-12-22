@@ -45,6 +45,7 @@ _MAX_SEGMENT_LENGTH = 120
 _MAX_RECENT_TURNS = 200
 
 _MessageList = list[ModelMessage]
+_TurnList = list[dict[str, object]]
 
 
 def _now_iso() -> str:
@@ -323,8 +324,12 @@ class ConversationStore:
         provider: str | None,
         model: str | None,
         usage: dict[str, int] | None,
-    ) -> None:
-        """Append a summary row replacing a prefix of the stored turns.
+        expected_history: list[ModelMessage] | None = None,
+    ) -> list[ModelMessage] | None:
+        """Append a summary, or return fresh history if the input changed.
+
+        Compare the effective history before request-specific redaction while
+        holding the same player lock as the write. A stale summary is discarded.
 
         ``messages`` is the compacted summary prefix; ``kept_messages`` is the
         verbatim tail length kept after it. The absolute boundary
@@ -351,6 +356,10 @@ class ConversationStore:
             turn_messages = self._collect_turn_messages(
                 lines, player_name=player_name, conversation_id=conversation_id
             )
+            if expected_history is not None:
+                current = self._effective_history(lines, turn_messages, player_name, conversation_id)
+                if current != expected_history:
+                    return current
             covered_messages = max(0, len(turn_messages) - int(kept_messages))
 
             summary = {
@@ -374,6 +383,7 @@ class ConversationStore:
             new_lines = [json.dumps(meta, ensure_ascii=False) + "\n", *body]
             new_lines.append(json.dumps(summary, ensure_ascii=False) + "\n")
             self._write_lines(path, new_lines)
+            return None
 
     @staticmethod
     def _latest_summary(lines: Sequence[str]) -> dict[str, Any] | None:
@@ -522,6 +532,11 @@ class ConversationStore:
         turn_messages = self._collect_turn_messages(
             lines, player_name=player_name, conversation_id=conversation_id
         )
+        return self._effective_history(lines, turn_messages, player_name, conversation_id)
+
+    def _effective_history(
+        self, lines: Sequence[str], turn_messages: _MessageList, player_name: str, conversation_id: str,
+    ) -> _MessageList:
         summary = self._latest_summary(lines[1:])
         if summary is None:
             return turn_messages
@@ -556,8 +571,7 @@ class ConversationStore:
 
     @staticmethod
     def _starts_with_tool_return(message: ModelMessage) -> bool:
-        parts = getattr(message, "parts", ())
-        return bool(parts) and isinstance(parts[0], ToolReturnPart)
+        return bool(message.parts) and isinstance(message.parts[0], ToolReturnPart)
 
     def list(
         self,
@@ -624,13 +638,13 @@ class ConversationStore:
 
     def recent_turns(
         self, player_name: str, conversation_id: str, limit: int
-    ) -> list[dict[str, object]]:
+    ) -> _TurnList:
         """Return the last ``limit`` turns without their full message payloads."""
 
         if not isinstance(limit, int) or limit <= 0:
             return []
         limit = min(limit, _MAX_RECENT_TURNS)
-        turns: list[dict[str, object]] = []
+        turns: _TurnList = []
         for line in self._read_lines(
             self._conversation_path(player_name, conversation_id)
         )[1:]:

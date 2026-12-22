@@ -79,7 +79,7 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 | `agent.compaction.summary_max_tokens` | 摘要正文 token 上限 | `1200` |
 | `agent.compaction.timeout_seconds` | 摘要调用超时（秒） | `30.0` |
 | `agent.compaction.provider` | 摘要使用的 provider 实例；`null` = 本轮实例 | `null` |
-| `agent.mid_turn.mode` | 回合中途消息语义：`steer` 注入当前 run，`queue` 排在当前轮之后 | `steer` |
+| `agent.mid_turn.mode` | `steer` 将同一模型实例的补充注入当前轮；切换实例后的新问题独立排队。`queue` 始终独立排队 | `steer` |
 | `agent.mid_turn.notify_in_game` | steer 受理时发一条灰色 tellraw 提示 | `true` |
 | `agent.context_output_reserve_tokens` | 为输出预留的 token；实际取 `min(该值, context_window // 4)` | `16384` |
 | `agent.request_limit` / `agent.tool_calls_limit` | 每轮模型请求 / 工具调用上限，分别计数 | `300` / `1000` |
@@ -95,10 +95,10 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 | `agent.enabled_tools` | 显式启用的工具名列表；存在时以它为准，`disabled_tools` 被忽略 | `null`（全部启用） |
 | `agent.disabled_tools` | 禁用的工具名列表；未知工具名会让启动失败并指出字段 | `[]` |
 | `agent.dynamic_js.enabled` | 管理员动态 JS 执行；关闭时动态 JS 工具强制禁用，优先于 `enabled_tools` | `false` |
-| `agent.dynamic_js.max_code_bytes` / `timeout_ms` / `max_subscriptions` | 代码字节上限、Host 请求截止与订阅上限 | `16384` / `3000` / `32` |
+| `agent.dynamic_js.max_code_bytes` / `timeout_ms` / `max_subscriptions` | 代码字节上限、Addon 入口时限（毫秒）与订阅上限 | `16384` / `3000` / `32` |
 | `agent.dynamic_js.guards_file` / `audit_file` | 双端共享准入规则与审计路径；网关构造时无条件校验 | 见示例 |
 | `agent.dynamic_js.notify_risk` / `allow_commands` | 首次执行风险提示 / 是否授予 `ctx.cmd` | `true` / `true` |
-| `agent.dynamic_js.fault_feedback.enabled` | 脚本故障的主动诊断：末次请求后或轮次结束后补一次受限诊断；关闭后仅在同轮自然请求中注入 | `true` |
+| `agent.dynamic_js.fault_feedback.enabled` | 活动实例在末次请求后报错时，额外发起一次受限诊断。关闭后仍可在原对话的后续请求中读取故障 | `true` |
 | `agent.dynamic_js.fault_feedback.reserve_tokens` | 故障诊断独立预留的 token（按实际渲染含标签计算，不从提醒预算扣） | `512` |
 | `agent.dynamic_js.fault_feedback.cooldown_seconds` | 同一玩家故障唤醒的冷却期，期间到达的故障合并处理 | `30` |
 | `flow_control.*` | 出站长文本分片与刷新节奏 | 见示例 |

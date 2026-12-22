@@ -69,7 +69,10 @@ async def test_skill_body_covers_constraints() -> None:
     catalog = await load_skill_catalog(build_skills())
     body = next(skill.body for skill in catalog.skills if skill.name == "dynamic-js")
 
+    assert "这些句柄不受部署所有者管理" not in body
     for required in (
+        "`instances`",
+        "`waiting_event`",
         "execute_js",
         "subscribe_js",
         "ctx.repeat",
@@ -102,6 +105,7 @@ def test_dynamic_js_tool_descriptions_match_skill_contract() -> None:
     assert "本轮结束自动清理" in subscribe_doc
     assert "put_js_deployment" in subscribe_doc
     assert "ready 仅表示已注册" in (put_js_deployment.__doc__ or "")
+    assert "instances" in list_doc
     assert "list_js_deployments" in list_doc
     assert "缺失的计数表示未知" in (list_js_deployments.__doc__ or "")
     assert "hits`` 表示事件派发次数" in list_doc

@@ -391,8 +391,8 @@ class CompactionConfig(BaseModel):
 class MidTurnConfig(BaseModel):
     """回合中途消息的受理语义。
 
-    ``steer``：玩家在活跃 run 期间再发一条消息时，把它注入当前 run 的下一次
-    model request；``queue``：作为独立的一轮排在当前轮之后（原有行为）。
+    ``steer``：同一实例的补充注入当前 run 的下一次模型请求，切换实例后独立排队；
+    ``queue``：每条消息都作为独立的一轮排队。
     """
 
     model_config = ConfigDict(extra="forbid")

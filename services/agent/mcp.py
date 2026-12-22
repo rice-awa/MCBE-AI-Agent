@@ -16,8 +16,9 @@ from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from fastmcp.client.transports import StdioTransport
 from pydantic_ai.exceptions import ModelRetry, ToolFailed
-from pydantic_ai.mcp import MCPToolset, StdioTransport
+from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import (
     AbstractToolset,
@@ -114,7 +115,7 @@ class DegradableToolset(AbstractToolset[Any]):
     MCP 只是查询能力，这里选择降级：本轮看不到 MCP 工具，聊天照常完成。
     """
 
-    def __init__(self, inner: MCPToolset[Any]) -> None:
+    def __init__(self, inner: AbstractToolset[Any]) -> None:
         self._inner = inner
         self._entered = False
 
@@ -125,6 +126,10 @@ class DegradableToolset(AbstractToolset[Any]):
     @property
     def label(self) -> str:
         return self._inner.label
+
+    async def for_run(self, ctx: RunContext[Any]) -> DegradableToolset:
+        # 客户端共享，是否成功进入只属于这一轮。
+        return DegradableToolset(self._inner)
 
     async def __aenter__(self) -> DegradableToolset:
         try:

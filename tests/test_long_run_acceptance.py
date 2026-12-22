@@ -10,14 +10,120 @@ from uuid import uuid4
 
 import pytest
 from pydantic_ai.models.function import DeltaToolCall
-from test_agent_minimal import Collector, _last_tool_return, _model_factory, _settings, _wait_until
+from test_agent_minimal import (
+    Collector,
+    _last_tool_return,
+    _model_factory,
+    _settings,
+    _wait_until,
+)
 from test_dynamic_js_gateway import FakeBridge, _audit, _gateway
 
+from services.agent.agent_core import RunOutcome
 from services.agent.application import AgentApplication
-from services.agent.contracts import PlayerSnapshotOutcome, SnapshotStatus
+from services.agent.contracts import (
+    DynamicCodeBinding,
+    DynamicCodeOutcome,
+    PlayerSnapshotOutcome,
+    SnapshotBinding,
+    SnapshotStatus,
+)
 from services.agent.events import Notice, RunCompleted, RunFailed
+from services.agent.history import ConversationStore
 from services.agent.progress import ProgressRun
 from services.gateway.agent_gateway import V2SnapshotGateway
+from services.gateway.delivery import TextDelivery
+from services.gateway.events import ConnectionEventBus
+
+
+@pytest.mark.parametrize("case", ["done", "in_progress", "unknown"])
+async def test_handoff_before_game_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    cid = uuid4()
+    seen: list[dict[str, object]] = []
+
+    class Snapshots(SnapshotBinding):
+        async def world_identity(self, connection_id: Any) -> str:
+            return str(uuid4())
+
+    class SlowCleanup(DynamicCodeBinding):
+        async def cleanup(self, player_name: str, request_id: str) -> DynamicCodeOutcome:
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+            return await super().cleanup(player_name, request_id)
+
+    async def run(agent: Any, *, deps: Any, prompt: str, **kwargs: Any) -> RunOutcome:
+        progress = deps.progress
+        if prompt == "第一轮":
+            lease = await deps.workspace_lock.acquire("Alice", request_id=deps.request_id)
+            deps.workspace_lease_token = lease.state.lease_token
+            status = "in_progress" if case == "in_progress" else "done"
+            assert (await progress.update(0, [{"id": "1", "title": "建场", "status": status}]))["ok"]
+            if case == "unknown":
+                assert (await progress.record({"id": "op", "state": "unknown"}))["ok"]
+        else:
+            assert not (await deps.workspace_lock.status()).held
+            seen.append(await progress.read())
+        return RunOutcome(success=True, text="ok")
+
+    monkeypatch.setattr("services.agent.application.run_agent", run)
+    settings = _settings(tmp_path, workspace={"enabled": True, "root_dir": str(tmp_path / "ws")})
+    settings.auth.admins = ["Alice"]
+    app = AgentApplication(
+        settings, Snapshots(), dynamic_code=SlowCleanup(), model_factory=_model_factory(run),
+    )
+    sink = Collector()
+    try:
+        app.submit(connection_id=cid, player_name="Alice", conversation_id=None, text="第一轮", sink=sink)
+        await asyncio.wait_for(entered.wait(), 5)
+        app.submit(connection_id=cid, player_name="Alice", conversation_id=None, text="第二轮", sink=sink)
+        await sink.wait_terminal(2, timeout=1)
+        assert all(isinstance(event, RunCompleted) for event in sink.terminals())
+        assert seen[0]["goal"] == ("第二轮" if case == "done" else "第一轮")
+        assert bool(seen[0]["steps"]) == (case != "done")
+        assert bool(seen[0]["unresolved"]) == (case == "unknown")
+    finally:
+        release.set()
+        await app.shutdown()
+
+
+async def test_steered_panel_done_matches_history(tmp_path: Path) -> None:
+    cid = uuid4()
+    bus = ConnectionEventBus()
+    items: list[dict[str, object]] = []
+    delivery = TextDelivery(player_name="Alice", conversation_id="c", bus=bus)
+
+    async def consume() -> None:
+        async for item in bus.subscribe():
+            items.append(item)
+            if item["type"] == "text.delta" and item["text"] == "改前":
+                assert app.submit(connection_id=cid, player_name="Alice", conversation_id="c",
+                                  text="改口", sink=delivery).reason == "STEERED"
+                steered.set()
+
+    steered = asyncio.Event()
+
+    async def stream(messages: Any, info: Any) -> AsyncIterator[str]:
+        if not steered.is_set():
+            yield "改前"
+            await steered.wait()
+        else:
+            yield "改后"
+
+    settings = _settings(tmp_path)
+    app = AgentApplication(settings, SnapshotBinding(), model_factory=_model_factory(stream))
+    task = asyncio.create_task(consume())
+    try:
+        app.submit(connection_id=cid, player_name="Alice", conversation_id="c", text="开局", sink=delivery)
+        await _wait_until(lambda: any(item["type"] == "text.done" for item in items))
+    finally:
+        await app.shutdown()
+        bus.close()
+        await task
+    store = ConversationStore(settings.storage.conversations_dir)
+    turn, = store.recent_turns("Alice", "c", limit=1)
+    assert [item["text"] for item in items if item["type"] == "text.done"] == [turn["assistant"]] == ["改后"]
 
 
 async def test_steer_survives_compaction(
@@ -100,7 +206,9 @@ async def test_player_execution_notices(tmp_path: Path, case: str, notice: str) 
             "ok": case != "partial", "business_ok": case != "business",
             "phase": "running" if case == "partial" else "completed",
             "side_effects": "partial" if case == "partial" else "possible",
-            "scheduled_count": int(case == "success"),
+            **({"runtime": {"target": "schedule", "deployment_id": "pong", "instance_id": "ball",
+                            "execution_id": params["execution_id"], "state": "running"}}
+               if case == "success" else {}),
         }}
 
     async def stream(messages: Any, info: Any) -> AsyncIterator[Any]:

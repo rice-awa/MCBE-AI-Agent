@@ -200,11 +200,20 @@ class V2DynamicCodeGateway:
         if request and (target == "temporary" or params.get("temporary") is True):
             # 下发后的取消或超时仍可能留下本轮资源。
             self._temporary_requests[(player_name, request)] = connection_id
-        return await self._call(
+        result, outcome = await self._call(
             connection_id, player_name, params=params, code=code, mode=mode, grants=grants,
             execution_id=execution if target in ("temporary", "schedule") else "",
             publication=record, method=method, kind=kind, audit=kind != "execute", report=report,
         )
+
+        # 工作区由 run_workspace 合并预检报告。短脚本的 truncated 留给游戏回执。
+        if source_map is None and checked.get("diagnostics"):
+            outcome = replace(
+                outcome,
+                data={**(outcome.data or {}), "diagnostics": checked["diagnostics"]},
+                message=outcome.message + ("预检诊断已截断。" if checked.get("truncated") else ""),
+            )
+        return result, outcome
 
     async def _recover(self, connection_id: UUID, record: Publication, *,
                        checking: list[dict[str, Any]] | None = None,
@@ -236,11 +245,11 @@ class V2DynamicCodeGateway:
 
     async def reconcile_faults(self, connection_id: UUID, world_id: str | None, player_name: str,
                                conversation_id: str) -> None:
-        """Resume and natural/list reads: reconcile scoped publications, never poll."""
+        """恢复和自然轮次核对活跃实例，并为原会话补查退订后的解绑故障。"""
         if not world_id or not self._config.enabled or not is_admin(self._settings, player_name):
             return
         self.scripts.bind(connection_id, world_id)
-        await self._reconcile(connection_id, player_name, conversation_id)
+        await self._reconcile(connection_id, player_name, conversation_id, include_cleanup=True)
 
     def disconnect(self, connection_id: UUID) -> None:
         self.scripts.disconnect(connection_id)
@@ -251,15 +260,20 @@ class V2DynamicCodeGateway:
                 self._checking_events.pop(key, None)
                 task.cancel()
 
-    async def _reconcile(self, connection_id: UUID, player_name: str, conversation_id: str) -> None:
+    async def _reconcile(
+        self, connection_id: UUID, player_name: str, conversation_id: str, *,
+        include_cleanup: bool = False,
+    ) -> None:
         records = self.scripts.records_for(connection_id, player_name, conversation_id)
-        if not records:
+        if not records and not include_cleanup:
             return
         # 即使重连复用连接标识和世界，断线前的普通补查也不能写回账本。
         scope = self._reconcile_scopes.setdefault(connection_id, object())
+        world = self.scripts.world(connection_id)
 
         def valid() -> bool:
-            return self._reconcile_scopes.get(connection_id) is scope
+            return (self._reconcile_scopes.get(connection_id) is scope
+                    and self.scripts.world(connection_id) == world)
 
         # 不为每拍轮询；在相关轮次或显式查看时做有界只读核对。
         try:
@@ -268,7 +282,18 @@ class V2DynamicCodeGateway:
                     if not valid():
                         return
                     await asyncio.gather(*(
-                        self._recover(connection_id, r, still_current=valid) for r in records[i:i+4]
+                        self._recover(connection_id, r, still_current=valid)
+                        for r in records[i:i+4] if not r.superseded
+                    ))
+                if include_cleanup and valid() and (
+                    self._private_access is None
+                    or self._can_read_private(connection_id, player_name, conversation_id)
+                ):
+                    cleanup = self.scripts.take_cleanup_reads(
+                        connection_id, player_name, conversation_id, limit=4,
+                    )
+                    await asyncio.gather(*(
+                        self._recover(connection_id, r, still_current=valid) for r in cleanup
                     ))
         except TimeoutError:
             logger.warning("script_recovery_timeout", connection_id=str(connection_id))
@@ -478,15 +503,17 @@ class V2DynamicCodeGateway:
         schedules = receipt.get("schedules")
         schedule_count = _integer(receipt.get("scheduled_count"))
         if result is not None and result.get("business_ok") is False:
-            outcome = DynamicCodeOutcome(
-                status=DynamicCodeStatus.FAILED, reason="BUSINESS_FAILED",
-                message="脚本已执行，但业务返回失败；请核实可能已生效的改动。",
+            outcome = replace(
+                outcome, status=DynamicCodeStatus.FAILED, reason="BUSINESS_FAILED",
+                message=outcome.message + "脚本已执行，但业务返回失败；请核实可能已生效的改动。",
                 execution_phase="completed", side_effects="possible",
                 value_preview=_string(result.get("value_preview")),
                 logs=_string_tuple(result.get("logs")),
             )
             result = None
         details = dict(outcome.data or {})
+        if receipt.get("truncated") is True:
+            details["truncated"] = True
         details.update(timing)
         details["execution_id"] = execution_id
         if deployment_id:
@@ -505,6 +532,11 @@ class V2DynamicCodeGateway:
                 outcome = replace(outcome, execution_phase="unknown", side_effects="possible")
             outcome = replace(outcome, data=details)
         else:
+            message = outcome.message
+            if deployment_id and not active_runtime:
+                message += "入口已完成，未登记新调度，未替换同名旧版。"
+            elif deployment_id and isinstance(runtime, dict) and runtime.get("state") == "waiting_event":
+                message += "仅登记了监听器，请查 list_js_subscriptions 的 instances，再触发目标事件验证。"
             outcome = DynamicCodeOutcome(
                 status=outcome.status,
                 value_preview=_string(result.get("value_preview")),
@@ -512,8 +544,8 @@ class V2DynamicCodeGateway:
                 logs=_string_tuple(result.get("logs")),
                 frames=_string_tuple(result.get("frames")),
                 reason=_string(result.get("reason")),
-                execution_phase=("registered" if details.get("schedules") or schedule_count > 0 or active_runtime
-                                 else _string(result.get("phase")) or "completed"),
+                execution_phase="registered" if active_runtime else "completed",
+                message=message,
                 data=details,
                 side_effects=_string(result.get("side_effects")) or "possible",
             )
@@ -585,6 +617,7 @@ class V2DynamicCodeGateway:
             return outcome
 
         data: dict[str, object] = {
+            **(outcome.data or {}),
             "key": _string(result.get("key")) or key,
             "signal": _string(result.get("signal")) or signal,
             "active": result.get("active") is not False,
@@ -597,7 +630,7 @@ class V2DynamicCodeGateway:
             data.update(lifetime="turn", temporary=True, expires_at="turn_end")
         return DynamicCodeOutcome(
             status=DynamicCodeStatus.EXECUTED,
-            message=("仅本轮有效，轮次结束自动清理；回复后仍需触发请用 put_js_deployment。" if temporary else ""),
+            message=outcome.message + ("仅本轮有效，轮次结束自动清理；回复后仍需触发请用 put_js_deployment。" if temporary else ""),
             value_preview=_string(data.get("key")),
             value_type="subscription",
             data=data,
@@ -691,7 +724,8 @@ class V2DynamicCodeGateway:
             grants=grants,
         )
         if result is not None:
-            outcome = self._deployment_outcome(result, "deployment_put", kind=kind)
+            deployed = self._deployment_outcome({**result, **(outcome.data or {})}, "deployment_put", kind=kind)
+            outcome = replace(deployed, message=outcome.message + deployed.message)
         if kind == "workspace" and params.get("execution_id"):
             execution = _string(params["execution_id"])
             return replace(outcome, data={**(outcome.data or {}), "execution_id": execution})

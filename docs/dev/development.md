@@ -222,6 +222,8 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   `load()` 应用最后一条 summary 行 = 摘要前缀 + `turn` 消息流中 `covered_messages` 之后的
   原文（旧行无该字段时回退为末 `kept_messages` 条）；`AI 对话 list` 轮次计数不变。
   摘要只在成功后写入，失败 / 超时 / 取消不写任何行。
+- **并发写入**：`append_summary` 在存储锁内核对压缩前读取的原始有效历史。若另一连接已更新
+  同一会话，丢弃旧摘要，用本轮权限重新处理最新历史，计入提醒和故障预留后按整轮裁剪请求副本。
 - **审计**：产生 `step.compaction_started` / `step.compaction_finished` /
   `step.compaction_failed` 事件，轨迹新增 `compact` 步骤行（kind=`compact`，标签
   「压缩」）。审计关闭（`logfire.audit_db: null`）时一律 no-op。
@@ -302,12 +304,13 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 }
 ```
 
-- 只有该玩家存在活跃 run（已注册 inbox）时才走 steer；compaction / trim 等 run 开始前的
-  窗口与 `mode="queue"` 一样走普通排队。
-- 容量复用 `agent.max_pending_per_player`，超限返回 `BUSY`；`submit` 返回
-  `accepted=True, reason="STEERED"`。
-- `#stop` / 断线取消时未送达的 steer 消息丢弃，不自动续跑；正常完成或失败结束时，残留
-  消息在 `TextDelivery.reset()` 后作为下一轮重新入队。
+- 只有当前轮仍接收补充、且玩家选择的实例与当前轮一致时，`submit` 才返回 `STEERED`。
+  比较实例名而非模型 ID；未指定实例时按默认实例判断。切换实例、压缩历史或正在发送终态时，
+  新问题作为独立轮次排队。
+- 运行中、已排队的请求和未送达的补充共用 `agent.max_pending_per_player`，超限返回 `BUSY`。
+- `#stop` / 断线丢弃未送达的补充。正常完成或失败时，残留补充由原实例续跑，排在后到的新问题之前。
+  交出玩家锁前完成计划结算和工作区写锁释放，游戏端清理在锁外等待。
+- `text.delta` 用于预览，`text.done` 只使用已写入历史的最终答复，不能拼接改口前的内容。
 - 审计新增 `step.steered`（`enqueue_id`、`text_chars`），审计关闭时 no-op。
 - **未实机验证**：真实 MCBE 客户端下「工具执行中再发一条」与「流式回复中再发一条」的
   端到端行为尚未实机验证；离线测试使用 `FunctionModel`。

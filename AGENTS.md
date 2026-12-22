@@ -333,10 +333,10 @@ OpenAI 兼容协议按模型 ID 选择适配器，不按实例名或 `base_url` 
   `min(该值, context_window // 4)`。
 - `agent.compaction.trigger_tokens` 与 `trigger_ratio` 互斥。关闭压缩仍应用已有摘要。
 - `agent.mid_turn`：回合中途消息语义，默认 `{"mode": "steer", "notify_in_game": true}`。
-  `steer` 时玩家在活跃 run 期间再发一条消息会注入当前 run 的下一次 model request（不创建
-  新 task、不改变 `response_id`、不递增 generation）；`queue` 时作为独立的一轮排在当前轮
-  之后。容量复用 `agent.max_pending_per_player`，超限返回 `BUSY`；`#stop` / 断线丢弃
-  未送达消息，正常结束或失败则重排为下一轮。审计写 `step.steered`，`python cli.py info`
+  `steer` 只向同一 provider 实例仍接收补充的活跃 run 注入消息（不创建新 task、不改变
+  `response_id`、不递增 generation）；切换实例后新问题与 `queue` 模式一样独立排队。
+  运行、排队和未送达补充共用 `agent.max_pending_per_player`，超限返回 `BUSY`；`#stop` / 断线丢弃
+  未送达补充，正常结束或失败则按原实例续跑，不让后到消息插队。审计写 `step.steered`，`python cli.py info`
   打印当前模式。
 - Wiki 失败返回 `unavailable`；MCP 每个 server 名唯一，HTTP 的 `url` 和 stdio 的 `command` 互斥。
   `python cli.py info` 会探测已启用的 MCP 服务。

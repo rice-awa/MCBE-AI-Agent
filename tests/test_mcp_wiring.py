@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fastmcp.client.transports import StdioTransport
 from pydantic_ai import AgentRunResult
 from pydantic_ai.exceptions import ToolFailed
-from pydantic_ai.mcp import StdioTransport
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
@@ -173,7 +174,7 @@ async def test_probe_success_wraps_toolset_and_lists_prefixed_tools() -> None:
 
 
 @pytest.mark.asyncio
-async def test_probe_failure_skips_only_that_server(caplog) -> None:
+async def test_probe_failure_skips_only_that_server() -> None:
     async def probe(toolset: Any) -> tuple[str, ...]:
         if toolset.id == "broken":
             raise TimeoutError("no route")
@@ -194,8 +195,6 @@ async def test_probe_failure_skips_only_that_server(caplog) -> None:
 
 @pytest.mark.asyncio
 async def test_probe_timeout_is_bounded() -> None:
-    import asyncio
-
     async def probe(_toolset: Any) -> tuple[str, ...]:
         await asyncio.sleep(5)
         return ("never",)
@@ -234,9 +233,65 @@ async def test_duplicate_tool_across_servers_is_rejected() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_concurrent_mcp_runs_keep_independent_entry_state(tmp_path: Path, cancel: bool) -> None:
+    class CountingInner(FunctionToolset[Any]):
+        entered = exited = 0
+
+        async def __aenter__(self) -> CountingInner:
+            self.entered += 1
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            self.exited += 1
+
+    calls: list[str] = []
+
+    async def query() -> str:
+        calls.append("query")
+        return "pong"
+
+    inner = CountingInner([query], id="fake_mcp")
+    settings = _settings(tmp_path)
+    agent = build_agent(
+        settings, instructions="base", tools=ToolManager.from_settings(settings.agent),
+        toolsets=[McpToolset(DegradableToolset(inner), prefix=MCP_TOOL_PREFIX, server_id="fake_mcp")],
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def first(messages: Any, info: AgentInfo) -> ModelResponse:
+        entered.set()
+        await release.wait()
+        return ModelResponse(parts=[TextPart("done")])
+
+    async def second(messages: Any, info: AgentInfo) -> ModelResponse:
+        assert "mcp_query" in {tool.name for tool in info.function_tools}
+        if calls:
+            return ModelResponse(parts=[TextPart("ok")])
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            release.set()
+            await task
+        return ModelResponse(parts=[ToolCallPart("mcp_query", {})])
+
+    task = asyncio.create_task(agent.run("first", model=FunctionModel(first), deps=_deps()))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        result = await agent.run("second", model=FunctionModel(second), deps=_deps())
+        assert result.output == "ok" and calls == ["query"]
+        assert inner.entered == inner.exited == 2
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_degradable_toolset_swallows_enter_failure() -> None:
     inner = _FakeInner(enter_error=RuntimeError("connection refused"))
-    toolset = DegradableToolset(inner)  # type: ignore[arg-type]
+    toolset = DegradableToolset(inner)
 
     entered = await toolset.__aenter__()
     assert entered is toolset
@@ -248,7 +303,7 @@ async def test_degradable_toolset_swallows_enter_failure() -> None:
 @pytest.mark.asyncio
 async def test_degradable_toolset_swallows_tools_failure() -> None:
     inner = _FakeInner(tools_error=RuntimeError("server down"))
-    toolset = DegradableToolset(inner)  # type: ignore[arg-type]
+    toolset = DegradableToolset(inner)
 
     await toolset.__aenter__()
     assert await toolset.get_tools(None) == {}  # type: ignore[arg-type]
@@ -400,7 +455,7 @@ async def test_build_agent_survives_unreachable_mcp_in_run(tmp_path: Path) -> No
         settings,
         instructions="base",
         tools=ToolManager.from_settings(settings.agent),
-        toolsets=[DegradableToolset(inner)],  # type: ignore[list-item]
+        toolsets=[DegradableToolset(inner)],
     )
     result = await agent.run(
         "hi", model=_function_model(captured), deps=_deps()

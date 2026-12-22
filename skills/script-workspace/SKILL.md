@@ -44,9 +44,9 @@ ctx.batch("floor", blocks, (block) => place(block));
 这里只示范三种用法；分批施工完成、核实场地后再启动游戏。每项保持短小，用
 `ctx.status("floor")` 查看进度，`ctx.stop("ball")` 停指定循环。单次延迟和周期的单位是游戏刻。
 正式游戏用 `run_workspace` 传稳定 `deployment_id`，成功注册后整体替换该部署；事件触发后再启动受管循环，局末停止循环但保留监听，以允许下一局重开。临时任务随整轮清理。
-这只属于本人跨轮 schedule，不是世界持久工程，Host 不在线或世界重载后不会恢复。查询 `list_js_subscriptions` 的 `schedules`，核实最近成功 tick 与实际玩法。
+这只属于本人跨轮 schedule，不是世界持久工程，`#stop` 和 Host 断线都不会自动停掉已登记的个人调度，世界重载后不恢复。用 `list_js_subscriptions` 查 `schedules` 的最近成功 tick；仅登记监听器时查 `instances` 的 `waiting_event` 和监听数，再触发目标事件验证。
 停用该调度用 `disable_js_deployment` 并显式指定 `target="schedule"`；默认目标是世界持久部署。
-没有受管资源的成功执行为 `completed`，不是已登记调度。旧调度 ID（如 `球场.v1`）继续有效。注册成功不代表游戏已可玩。
+没有留下受管资源时，`completed` 仅表示入口完成，未替换同名旧调度。旧调度 ID（如 `球场.v1`）继续有效。注册成功不代表游戏已可玩。
 
 ## 世界持久工程
 

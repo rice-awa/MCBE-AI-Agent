@@ -9,7 +9,7 @@ DTO、DDUI 类型或分片逻辑。
 * 新连接的玩家初始没有 active 会话；第一次聊天或 ``new`` 时创建。
 * 每轮只有 ``outcome.success`` 才追加到 JSONL，失败/超时/取消不写。
 * 上下文从会话历史加载：启用压缩时超阈值才摘要最旧整轮并按 ``keep_tokens`` 保留
-  尾部原文；压缩失败/超时只在内存内做一次紧急裁剪，不改变本轮终态，也不落盘。
+  尾部原文；压缩失败、超时或摘要过期时只在内存内按预算裁剪，不改变本轮终态，也不落盘。
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import asyncio
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -186,6 +187,7 @@ class AgentApplication:
         self._skill_catalog: SkillCatalog | None = None
 
         self._locks: dict[PlayerKey, asyncio.Lock] = {}
+        self._admission: dict[PlayerKey, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._session_locks: dict[PlayerKey, asyncio.Lock] = {}
         self._active: dict[PlayerKey, str] = {}
         self._generations: dict[PlayerKey, int] = defaultdict(int)
@@ -305,33 +307,31 @@ class AgentApplication:
         if not prompt:
             return SubmitResult.rejected("EMPTY_MESSAGE")
 
-        resolved_provider = provider_name or None
+        resolved_provider = provider_name or self._settings.default_provider
         try:
             config = self._settings.provider(resolved_provider)
         except KeyError:
             return SubmitResult.rejected("UNKNOWN_PROVIDER")
 
         player_key: PlayerKey = (connection_id, player)
-        if self._pending[player_key] >= self._settings.agent.max_pending_per_player:
+        steer_inbox = self._steer_inboxes.get(player_key)
+        buffered = len(steer_inbox) if steer_inbox is not None else 0
+        if self._pending[player_key] + buffered >= self._settings.agent.max_pending_per_player:
             return SubmitResult.busy()
 
         # 玩家输入优先：正在跑的主动诊断让位，让这条消息不必等待诊断结束。
         self._cancel_fault_task(player_key)
 
-        # 活跃 run 期间的第二条消息：steer 模式注入当前 run，不创建新 task、
-        # 不改变 response_id、不递增 generation；其余情况走普通 queue 路径。
-        if self._settings.agent.mid_turn.mode == "steer":
-            steer_inbox = self._steer_inboxes.get(player_key)
-            if steer_inbox is not None:
-                if (
-                    len(steer_inbox) + self._pending[player_key]
-                    >= self._settings.agent.max_pending_per_player
-                ):
-                    return SubmitResult.busy()
-                if not steer_inbox.push(prompt):
-                    return SubmitResult.busy()
-                self._notify_steered(player_key, sink)
-                return SubmitResult.steered()
+        if (
+            self._settings.agent.mid_turn.mode == "steer"
+            and steer_inbox is not None
+            and steer_inbox.accepting
+            and steer_inbox.provider_name == resolved_provider
+        ):
+            if not steer_inbox.push(prompt):
+                return SubmitResult.busy()
+            self._notify_steered(player_key, sink)
+            return SubmitResult.steered()
 
         # 客户端传入的 conversation_id 只对直接调用者生效；gateway 会先
         # ``ensure_session`` 再把宿主的 active 会话传进来。
@@ -341,6 +341,18 @@ class AgentApplication:
             or self._new_conversation_id()
         )
         self._active[player_key] = conversation
+        return self._enqueue(
+            player_key, conversation, prompt, sink, config, resolved_provider,
+            wait_for_handoff=steer_inbox.handoff if steer_inbox is not None and buffered else None,
+        )
+
+    def _enqueue(
+        self, player_key: PlayerKey, conversation: str, prompt: str, sink: EventSink,
+        config: ProviderConfig, resolved_provider: str,
+        *, wait_for_handoff: asyncio.Event | None = None, residual: bool = False,
+    ) -> SubmitResult:
+        """已受理的玩家输入或未送达的补充，作为独立的可停止请求排队。"""
+        connection_id, player = player_key
         response_id = uuid4().hex
         generation = self._generations[player_key]
         self._pending[player_key] += 1
@@ -350,7 +362,7 @@ class AgentApplication:
             request_id=response_id,
             player=player,
             conversation=conversation,
-            provider=resolved_provider or self._settings.default_provider,
+            provider=resolved_provider,
             model=config.model,
             prompt=prompt,
         )
@@ -364,6 +376,8 @@ class AgentApplication:
                 sink=sink,
                 config=config,
                 provider_name=resolved_provider,
+                residual=residual,
+                wait_for_handoff=wait_for_handoff,
                 generation=generation,
                 response_id=response_id,
             )
@@ -399,32 +413,6 @@ class AgentApplication:
         self._notice_tasks.add(task)
         task.add_done_callback(self._notice_tasks.discard)
 
-    def _requeue_steered(
-        self, player_key: PlayerKey, texts: list[str], sink: EventSink
-    ) -> None:
-        """把本轮结束时仍未送达的 steer 消息作为下一轮重新入队。
-
-        此时 inbox 已注销，``submit`` 走普通 queue 路径；复用同一 sink 前先清空
-        交付层缓冲，避免上一轮文本混进新的 ``text.done``。
-        """
-
-        reset = getattr(sink, "reset", None)
-        if callable(reset):
-            reset()
-        result = self.submit(
-            connection_id=player_key[0],
-            player_name=player_key[1],
-            conversation_id=self._active.get(player_key),
-            text="\n".join(texts),
-            sink=sink,
-        )
-        if not result.accepted:
-            logger.warning(
-                "steer_requeue_rejected",
-                player_name=player_key[1],
-                reason=result.reason,
-            )
-
     async def _run(
         self,
         *,
@@ -434,12 +422,13 @@ class AgentApplication:
         text: str,
         sink: EventSink,
         config: ProviderConfig,
-        provider_name: str | None,
+        provider_name: str,
+        residual: bool,
+        wait_for_handoff: asyncio.Event | None,
         generation: int,
         response_id: str,
     ) -> None:
         player_key: PlayerKey = (connection_id, player_name)
-        provider_label = provider_name or self._settings.default_provider
         audit_finished = False
         terminal_sent = False
         # 本轮进入历史后才算成功；在此之前的所有退出路径都记成非 ok 终态。
@@ -468,7 +457,6 @@ class AgentApplication:
         steer_inbox: SteerInbox | None = None
         inbox = None
         release_reason = "LLM_ERROR"
-        discard_steer = False
         run_deps: AgentDeps | None = None
         progress: ProgressRun | None = None
         announced: set[str] = set()
@@ -494,8 +482,67 @@ class AgentApplication:
                 streamed.append(event.text)
             await self._emit(sink, event)
 
+        progress_note: str | None = None
+
+        async def finish_player_turn() -> None:
+            nonlocal progress_note
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                self._stoppable_tasks.discard(current_task)
+            if self._steer_inboxes.get(player_key) is steer_inbox:
+                self._steer_inboxes.pop(player_key, None)
+            if self._active_responses.get(player_key) == response_id:
+                self._active_responses.pop(player_key, None)
+            # 在第一次 await 前交接，#stop 始终能找到原轮或续跑请求。
+            if steer_inbox is not None:
+                try:
+                    if (
+                        steer_inbox
+                        and current_task is not None
+                        and not current_task.cancelling()
+                        and not self._shutdown
+                        and not self._is_stale(player_key, generation)
+                    ):
+                        reset = getattr(sink, "reset", None)
+                        if callable(reset):
+                            reset()
+                        self._enqueue(
+                            player_key, conversation, "\n".join(steer_inbox.drain()),
+                            sink, config, provider_name, residual=True,
+                        )
+                finally:
+                    # 续跑任务先排玩家锁；尚未启动的独立请求也必须等到它排好。
+                    asyncio.get_running_loop().call_soon(steer_inbox.handoff.set)
+            if (
+                run_deps is not None
+                and run_deps.workspace_lock is not None
+                and run_deps.workspace_lease_token is not None
+            ):
+                await run_deps.workspace_lock.release(
+                    player_name,
+                    lease_token=run_deps.workspace_lease_token,
+                    request_id=response_id,
+                )
+            if progress is not None:
+                try:
+                    saved = steer_inbox is None or await steer_inbox.flush()
+                    progress_note = await progress.finish(success=succeeded)
+                    if not saved:
+                        logger.warning("steer_checkpoint_failed", response_id=response_id)
+                        progress_note = "部分补充指令未能保存到任务进度。"
+                except Exception as exc:
+                    logger.warning("checkpoint_finish_failed", error_type=type(exc).__name__)
+
         try:
-            async with self._lock_for(player_key):
+            # 独立提交按到达顺序进入玩家锁。即使模型已取走补充，后到请求也不能
+            # 越过正在等交接的队首。续跑直接排玩家锁，不等待自己的交接。
+            if not residual:
+                async with self._admission[player_key]:
+                    if wait_for_handoff is not None:
+                        await wait_for_handoff.wait()
+            # 下一轮会接管进度记录，必须先在玩家锁内完成本地交接。游戏清理留在锁外。
+            async with self._lock_for(player_key), AsyncExitStack() as handoff:
+                handoff.push_async_callback(finish_player_turn)
                 if self._is_stale(player_key, generation):
                     finish(
                         request_id=response_id,
@@ -509,7 +556,7 @@ class AgentApplication:
                 conversation = await self.ensure_session(
                     connection_id, player_name
                 )
-                history = await asyncio.to_thread(
+                stored_history = await asyncio.to_thread(
                     self._store.load, player_name, conversation
                 )
                 world_id = await self._resolve_world(connection_id)
@@ -553,24 +600,25 @@ class AgentApplication:
                 run_instructions = (
                     f"{self._instructions}\n\n{catalog_text}" if catalog_text else self._instructions
                 )
-                history = prepare_history(history, skills=run_skills)
+                history = prepare_history(stored_history, skills=run_skills)
                 model = self._model_for(config, provider_name)
                 model_settings = self._model_settings(provider_name)
 
                 compaction = self._settings.agent.compaction
                 # 脚本故障诊断有独立的结构化预留，先于任何历史裁剪占位。
                 fault_reserve = self._fault_reserve(run_is_admin)
-                needs_emergency_trim = False
+                needs_budget_check = False
                 if compaction.enabled:
                     # 摘要式压缩：超阈值时把最旧整轮折叠成摘要，并按 keep_tokens 保留
-                    # 尾部原文。失败/超时返回 (原历史, True)，在提醒组装之后按硬预算
-                    # 紧急裁剪；取消原样向上传播。
-                    history, needs_emergency_trim = await self._maybe_compact_history(
+                    # 尾部原文。失败、超时或写入冲突时，组装提醒后再按硬预算裁剪。
+                    history, needs_budget_check = await self._maybe_compact_history(
                         history=history,
+                        stored_history=stored_history,
+                        skills=run_skills,
                         model=model,
                         model_settings=model_settings,
                         config=config,
-                        provider_label=provider_label,
+                        provider_label=provider_name,
                         conversation=conversation,
                         response_id=response_id,
                         sink=sink,
@@ -580,7 +628,7 @@ class AgentApplication:
                     )
 
                 # 提醒在压缩之后组装：压缩阈值口径不含提醒文本；提醒只通过
-                # reserve_text 参与紧急裁剪的硬预算，也不会被当成历史轮次。
+                # reserve_text 参与裁剪的硬预算，也不会被当成历史轮次。
                 agent_cfg = self._settings.agent
                 durable_reminders = await asyncio.to_thread(
                     self._store.latest_durable_reminders,
@@ -622,9 +670,8 @@ class AgentApplication:
                         },
                     )
 
-                if needs_emergency_trim:
-                    # 压缩失败：只在内存里裁到硬预算（含提醒文本），不落盘、不改
-                    # JSONL；下一轮仍从全量历史重新尝试压缩。
+                if needs_budget_check:
+                    # 只裁剪请求副本（计入提醒文本），下一轮仍从全量历史尝试压缩。
                     history = trim_history(
                         history,
                         context_window=config.context_window,
@@ -636,6 +683,7 @@ class AgentApplication:
 
                 steer_inbox = SteerInbox(
                     capacity=self._settings.agent.max_pending_per_player,
+                    provider_name=provider_name,
                     checkpoint=progress.steer,
                 )
                 self._steer_inboxes[player_key] = steer_inbox
@@ -688,21 +736,14 @@ class AgentApplication:
                     player_name=player_name,
                     conversation_id=conversation,
                     response_id=response_id,
-                    provider_name=provider_label,
+                    provider_name=provider_name,
                     # 步骤级审计：审计关闭时是 None，Agent 事件循环直接跳过。
                     audit=step_event_recorder(response_id),
                     workspace=workspace.backend if workspace else None,
                 )
 
-                # run 已结束：立即注销 inbox，让落盘/收尾窗口内到达的消息走普通
-                # queue；finally 再兜底清理并重排本轮未送达的残留消息。
-                if self._steer_inboxes.get(player_key) is steer_inbox:
-                    self._steer_inboxes.pop(player_key, None)
-                if self._active_responses.get(player_key) == response_id:
-                    self._active_responses.pop(player_key, None)
-
-                # 补充已独立交给模型；在交出玩家锁前收完后台写入，不改运行终态。
-                await steer_inbox.flush()
+                # 落盘和发送终态期间不再接收补充；未送达消息仍占容量，直到锁内交接。
+                steer_inbox.accepting = False
 
                 release_reason = "turn_completed" if outcome.success else outcome.error_code or "LLM_ERROR"
 
@@ -839,8 +880,6 @@ class AgentApplication:
                 terminal_sent = True
         except asyncio.CancelledError:
             release_reason = "cancelled"
-            # ``#stop`` / 断线：尚未送达的 steer 消息直接丢弃，不自动续跑新的一轮。
-            discard_steer = True
             # 写入已提交但终态尚未记录：回滚该轮，避免取消的轮次留在 JSONL。
             if turn_run_id is not None:
                 await self._rollback_turn(
@@ -907,21 +946,11 @@ class AgentApplication:
         finally:
             if inbox is not None:
                 inbox.release(release_reason)
-            current_task = asyncio.current_task()
-            if current_task is not None:
-                self._stoppable_tasks.discard(current_task)
-            if self._steer_inboxes.get(player_key) is steer_inbox:
-                self._steer_inboxes.pop(player_key, None)
-            if (
-                run_deps is not None
-                and run_deps.workspace_lock is not None
-                and run_deps.workspace_lease_token is not None
-            ):
-                await run_deps.workspace_lock.release(
-                    player_name,
-                    lease_token=run_deps.workspace_lease_token,
-                    request_id=response_id,
-                )
+            if progress_note and not self._is_stale(player_key, generation):
+                await self._emit(sink, Notice(
+                    player_name=player_name, conversation_id=conversation,
+                    response_id=response_id, text=progress_note,
+                ))
             try:
                 cleanup = await asyncio.wait_for(
                     self._dynamic_code.cleanup(player_name, response_id),
@@ -939,20 +968,6 @@ class AgentApplication:
                     request_id=response_id,
                     exc_info=True,
                 )
-            if progress is not None:
-                try:
-                    saved = steer_inbox is None or await steer_inbox.flush()
-                    note = await progress.finish(success=succeeded)
-                    if not saved:
-                        logger.warning("steer_checkpoint_failed", response_id=response_id)
-                        note = "部分补充指令未能保存到任务进度。"
-                    if note and not self._is_stale(player_key, generation):
-                        await self._emit(sink, Notice(
-                            player_name=player_name, conversation_id=conversation,
-                            response_id=response_id, text=note,
-                        ))
-                except Exception as exc:
-                    logger.warning("checkpoint_finish_failed", error_type=type(exc).__name__)
             if not recorded_outcome and player_key in self._locks:
                 # 兜底：任何没走到已知终态的退出（例如任务在拿到锁之前就被取消）
                 # 都记成失败，下一轮据此告诉模型上一轮没有完成。运行时已被清理时
@@ -970,17 +985,6 @@ class AgentApplication:
                 recover = self._fault_deferred.pop(player_key)
                 if not self._is_stale(player_key, generation):
                     self._schedule_fault_check(connection_id, player_name, recover=recover)
-            if steer_inbox is not None:
-                if self._active_responses.get(player_key) == response_id:
-                    self._active_responses.pop(player_key, None)
-                leftover = steer_inbox.drain()
-                if (
-                    leftover
-                    and not discard_steer
-                    and not self._shutdown
-                    and not self._is_stale(player_key, generation)
-                ):
-                    self._requeue_steered(player_key, leftover, sink)
 
     async def _maybe_compact_history(
         self,
@@ -994,11 +998,14 @@ class AgentApplication:
         response_id: str,
         sink: EventSink,
         player_name: str,
+        stored_history: list[ModelMessage],
+        skills: dict[str, str],
         fault_reserve: int = 0,
         instructions: str | None = None,
     ) -> tuple[list[ModelMessage], bool]:
         """启用压缩时的历史准备：超阈值才摘要，失败/超时降级，取消原样传播。
 
+        并发写入使原历史失效时跳过摘要，返回 ``(按本轮权限处理的新历史, True)``。
         成功时落一条 ``summary`` 行（``turn`` 行不改）并返回
         ``(压缩后的历史, False)``；失败/超时返回 ``(原历史, True)``，由调用方在提醒组装
         之后按硬预算做一次内存内紧急裁剪；没有可折叠内容时返回 ``(原历史, False)``，
@@ -1070,14 +1077,15 @@ class AgentApplication:
         )
         t1 = time.time()
 
+        current = None
         if outcome.status == "summarized":
-            # 绝对边界由 store 从落盘 turn 流推导（见 append_summary 文档）：这里只传
-            # 摘要前缀与保留尾部长度，避免用「有效历史长度」算错多次压缩的边界。
-            await asyncio.to_thread(
+            # 用脱敏前的原历史核对并发修改，绝对边界仍由 store 从落盘 turn 流推导。
+            current = await asyncio.to_thread(
                 self._store.append_summary,
                 player_name,
                 conversation,
                 run_id=response_id,
+                expected_history=stored_history,
                 messages=outcome.history[: len(outcome.history) - outcome.kept_messages],
                 kept_messages=outcome.kept_messages,
                 covered_turns=outcome.covered_turns,
@@ -1085,6 +1093,11 @@ class AgentApplication:
                 model=summary_model_name,
                 usage=outcome.usage,
             )
+            if current is not None:
+                # 另一连接已更新会话。丢弃旧摘要，新历史仍须按本轮可见范围处理。
+                history = prepare_history(current, skills=skills)
+
+        if outcome.status == "summarized" and current is None:
             kept_turns = (
                 count_user_turns(outcome.history[-outcome.kept_messages :])
                 if outcome.kept_messages
@@ -1109,10 +1122,8 @@ class AgentApplication:
             )
             return outcome.history, False
 
-        if outcome.status == "skipped":
-            # 没有可折叠内容不是失败：不提示、不写 summary 行、不改变历史。仍要收尾
-            # 这个压缩周期（记 finished + skipped），否则轨迹里的 compact 步骤会一直
-            # 停在 running。
+        if outcome.status == "skipped" or current is not None:
+            # 无可折叠内容或摘要过期均以 skipped 收尾。只有重读的新历史还需核对预算。
             record_step_event(
                 response_id,
                 "step.compaction_finished",
@@ -1127,7 +1138,7 @@ class AgentApplication:
                     "ok": True,
                 },
             )
-            return history, False
+            return history, current is not None
 
         # 失败 / 超时（取消不走到这里）：审计 + 游戏内提示，由调用方做紧急裁剪。
         record_step_event(
@@ -1502,11 +1513,14 @@ class AgentApplication:
         # 避免停止之后又被同一批故障重新唤醒。
         fault_task = self._fault_tasks.get(player_key)
         self._fault_deferred.pop(player_key, False)
-        stopped_fault = fault_task is not None and not fault_task.done()
-        if stopped_fault:
-            fault_task.cancel()
+        stopped_fault = fault_task is not None and fault_task.cancel()
         if not tasks:
             return stopped_fault
+        # cancel() 到下一次让出事件循环才生效；同步关掉入口并释放未送达补充的名额。
+        steer_inbox = self._steer_inboxes.get(player_key)
+        if steer_inbox is not None:
+            steer_inbox.accepting = False
+            steer_inbox.drain()
         for task in tasks:
             self._stoppable_tasks.discard(task)
             task.cancel()
@@ -1939,6 +1953,7 @@ class AgentApplication:
             self._pending,
             self._tasks,
             self._locks,
+            self._admission,
             self._session_locks,
             self._last_outcome,
             self._steer_inboxes,
@@ -1951,6 +1966,7 @@ class AgentApplication:
     def _purge_player(self, player_key: PlayerKey) -> None:
         self._active.pop(player_key, None)
         self._locks.pop(player_key, None)
+        self._admission.pop(player_key, None)
         self._session_locks.pop(player_key, None)
         self._generations.pop(player_key, None)
         self._pending.pop(player_key, None)
