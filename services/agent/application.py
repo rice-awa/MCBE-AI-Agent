@@ -9,7 +9,7 @@ DTO、DDUI 类型或分片逻辑。
 * 新连接的玩家初始没有 active 会话；第一次聊天或 ``new`` 时创建。
 * 每轮只有 ``outcome.success`` 才追加到 JSONL，失败/超时/取消不写。
 * 上下文从会话历史加载：启用压缩时超阈值才摘要最旧整轮并按 ``keep_tokens`` 保留
-  尾部原文；压缩失败/超时只在内存内做一次紧急裁剪，不改变本轮终态，也不落盘。
+  尾部原文；压缩失败、超时或摘要过期时只在内存内按预算裁剪，不改变本轮终态，也不落盘。
 """
 
 from __future__ import annotations
@@ -556,7 +556,7 @@ class AgentApplication:
                 conversation = await self.ensure_session(
                     connection_id, player_name
                 )
-                history = await asyncio.to_thread(
+                stored_history = await asyncio.to_thread(
                     self._store.load, player_name, conversation
                 )
                 world_id = await self._resolve_world(connection_id)
@@ -600,20 +600,21 @@ class AgentApplication:
                 run_instructions = (
                     f"{self._instructions}\n\n{catalog_text}" if catalog_text else self._instructions
                 )
-                history = prepare_history(history, skills=run_skills)
+                history = prepare_history(stored_history, skills=run_skills)
                 model = self._model_for(config, provider_name)
                 model_settings = self._model_settings(provider_name)
 
                 compaction = self._settings.agent.compaction
                 # 脚本故障诊断有独立的结构化预留，先于任何历史裁剪占位。
                 fault_reserve = self._fault_reserve(run_is_admin)
-                needs_emergency_trim = False
+                needs_budget_check = False
                 if compaction.enabled:
                     # 摘要式压缩：超阈值时把最旧整轮折叠成摘要，并按 keep_tokens 保留
-                    # 尾部原文。失败/超时返回 (原历史, True)，在提醒组装之后按硬预算
-                    # 紧急裁剪；取消原样向上传播。
-                    history, needs_emergency_trim = await self._maybe_compact_history(
+                    # 尾部原文。失败、超时或写入冲突时，组装提醒后再按硬预算裁剪。
+                    history, needs_budget_check = await self._maybe_compact_history(
                         history=history,
+                        stored_history=stored_history,
+                        skills=run_skills,
                         model=model,
                         model_settings=model_settings,
                         config=config,
@@ -627,7 +628,7 @@ class AgentApplication:
                     )
 
                 # 提醒在压缩之后组装：压缩阈值口径不含提醒文本；提醒只通过
-                # reserve_text 参与紧急裁剪的硬预算，也不会被当成历史轮次。
+                # reserve_text 参与裁剪的硬预算，也不会被当成历史轮次。
                 agent_cfg = self._settings.agent
                 durable_reminders = await asyncio.to_thread(
                     self._store.latest_durable_reminders,
@@ -669,9 +670,8 @@ class AgentApplication:
                         },
                     )
 
-                if needs_emergency_trim:
-                    # 压缩失败：只在内存里裁到硬预算（含提醒文本），不落盘、不改
-                    # JSONL；下一轮仍从全量历史重新尝试压缩。
+                if needs_budget_check:
+                    # 只裁剪请求副本（计入提醒文本），下一轮仍从全量历史尝试压缩。
                     history = trim_history(
                         history,
                         context_window=config.context_window,
@@ -998,11 +998,14 @@ class AgentApplication:
         response_id: str,
         sink: EventSink,
         player_name: str,
+        stored_history: list[ModelMessage],
+        skills: dict[str, str],
         fault_reserve: int = 0,
         instructions: str | None = None,
     ) -> tuple[list[ModelMessage], bool]:
         """启用压缩时的历史准备：超阈值才摘要，失败/超时降级，取消原样传播。
 
+        并发写入使原历史失效时跳过摘要，返回 ``(按本轮权限处理的新历史, True)``。
         成功时落一条 ``summary`` 行（``turn`` 行不改）并返回
         ``(压缩后的历史, False)``；失败/超时返回 ``(原历史, True)``，由调用方在提醒组装
         之后按硬预算做一次内存内紧急裁剪；没有可折叠内容时返回 ``(原历史, False)``，
@@ -1074,14 +1077,15 @@ class AgentApplication:
         )
         t1 = time.time()
 
+        current = None
         if outcome.status == "summarized":
-            # 绝对边界由 store 从落盘 turn 流推导（见 append_summary 文档）：这里只传
-            # 摘要前缀与保留尾部长度，避免用「有效历史长度」算错多次压缩的边界。
-            await asyncio.to_thread(
+            # 用脱敏前的原历史核对并发修改，绝对边界仍由 store 从落盘 turn 流推导。
+            current = await asyncio.to_thread(
                 self._store.append_summary,
                 player_name,
                 conversation,
                 run_id=response_id,
+                expected_history=stored_history,
                 messages=outcome.history[: len(outcome.history) - outcome.kept_messages],
                 kept_messages=outcome.kept_messages,
                 covered_turns=outcome.covered_turns,
@@ -1089,6 +1093,11 @@ class AgentApplication:
                 model=summary_model_name,
                 usage=outcome.usage,
             )
+            if current is not None:
+                # 另一连接已更新会话。丢弃旧摘要，新历史仍须按本轮可见范围处理。
+                history = prepare_history(current, skills=skills)
+
+        if outcome.status == "summarized" and current is None:
             kept_turns = (
                 count_user_turns(outcome.history[-outcome.kept_messages :])
                 if outcome.kept_messages
@@ -1113,10 +1122,8 @@ class AgentApplication:
             )
             return outcome.history, False
 
-        if outcome.status == "skipped":
-            # 没有可折叠内容不是失败：不提示、不写 summary 行、不改变历史。仍要收尾
-            # 这个压缩周期（记 finished + skipped），否则轨迹里的 compact 步骤会一直
-            # 停在 running。
+        if outcome.status == "skipped" or current is not None:
+            # 无可折叠内容或摘要过期均以 skipped 收尾。只有重读的新历史还需核对预算。
             record_step_event(
                 response_id,
                 "step.compaction_finished",
@@ -1131,7 +1138,7 @@ class AgentApplication:
                     "ok": True,
                 },
             )
-            return history, False
+            return history, current is not None
 
         # 失败 / 超时（取消不走到这里）：审计 + 游戏内提示，由调用方做紧急裁剪。
         record_step_event(

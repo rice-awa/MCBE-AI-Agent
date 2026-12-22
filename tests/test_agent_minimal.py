@@ -33,12 +33,13 @@ from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 
 from config.settings import Settings
-from services.agent.agent_core import RunOutcome, _tool_args_detail, run_agent
+from services.agent.agent_core import RunOutcome, _tool_args_detail, prepare_history, run_agent
 from services.agent.application import AgentApplication
 from services.agent.compaction import CompactionOutcome
 from services.agent.context import (
     estimate_tokens,
     split_turns,
+    token_budget,
     trim_history,
 )
 from services.agent.contracts import (
@@ -51,6 +52,7 @@ from services.agent.contracts import (
 from services.agent.events import Notice, RunCompleted, RunFailed, ToolStatus
 from services.agent.history import ConversationStore
 from services.agent.providers import ModelRegistry
+from services.agent.reminders import Reminder, build_reminder_text
 from services.agent.workspace_lock import WorkspaceLock
 
 SNAPSHOT_DATA = {"position": "100, 64, 200", "dimension": "主世界", "health": 20}
@@ -1634,6 +1636,106 @@ async def test_compaction_failure_emergency_trims_without_persisting(
 
 
 @pytest.mark.asyncio
+async def test_compaction_discards_stale_summary_and_reloads_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _compaction_settings(tmp_path, context_window=1800, trigger_tokens=10,
+                                    system_prompt_file=_short_prompt(tmp_path))
+    app = AgentApplication(settings, FakeSnapshotGateway())
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart("ok")]))
+    store = app._store
+    for i in (1, 3, 5):
+        store.append_turn("Alice", "c", run_id=str(i), user=str(i), assistant=str(i + 1), usage=None,
+                          messages=[ModelRequest(parts=[UserPromptPart(str(i))], instructions="old"),
+                                    ModelResponse(parts=[TextPart(str(i + 1))])])
+    tail = store.load("Alice", "c")[-2:]
+    pair: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart("probe", {}, tool_call_id="7")]),
+        ModelRequest(parts=[ToolReturnPart("probe", "8", tool_call_id="7")]),
+    ]
+
+    async def compact(history: list[ModelMessage], **kwargs: Any) -> CompactionOutcome:
+        if len(history) == 6:
+            store.append_turn("Alice", "c", run_id="7", user="7", assistant="8", usage=None, messages=pair)
+        summary = ModelRequest(parts=[CompactionPart(content="前四条")])
+        return CompactionOutcome(history=[summary, *history[4:]], status="summarized",
+                                 kept_messages=len(history) - 4, covered_turns=2)
+
+    monkeypatch.setattr("services.agent.application.maybe_compact", compact)
+    try:
+        for attempt in range(2):
+            stored = store.load("Alice", "c")
+            history, needs_budget_check = await app._maybe_compact_history(
+                history=prepare_history(stored, skills={}), stored_history=stored, skills={}, model=model,
+                model_settings=None, config=settings.provider(), provider_label="main",
+                conversation="c", response_id=str(attempt), sink=Collector(), player_name="Alice",
+            )
+            assert needs_budget_check is (attempt == 0)
+            disk = store.load("Alice", "c")
+            assert len(disk) == (8 if attempt == 0 else 5)
+            assert disk[-4:] == [*tail, *pair]
+            assert history == prepare_history(disk, skills={})
+            assert all(disk.count(message) == 1 for message in [*tail, *pair])
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("added_size", "reminder_size", "first_kept"), [
+    (100, 0, 1), (650, 0, 3), (100, 230, 3),
+])
+async def test_compaction_conflict_first_request_budget(
+    tmp_path: Path, added_size: int, reminder_size: int, first_kept: int,
+) -> None:
+    settings = _compaction_settings(tmp_path, context_window=1800, trigger_tokens=900,
+                                    system_prompt_file=_short_prompt(tmp_path))
+    connection = uuid4()
+    store = ConversationStore(settings.storage.conversations_dir)
+    seen: list[list[ModelMessage]] = []
+    reminders = [Reminder("test", "提" * reminder_size, durability="durable")] if reminder_size else []
+    for i in (1, 3, 5):
+        store.append_turn("Alice", "c", run_id=str(i), user=str(i), assistant=str(i + 1), usage=None,
+                          messages=[ModelRequest(parts=[UserPromptPart(str(i))]),
+                                    ModelResponse(parts=[TextPart(str(i + 1) + "答" * 500)])])
+
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        store.append_turn("Alice", "c", run_id="7", user="7", assistant="8", usage=None,
+                          reminders=reminders, messages=[
+                              ModelRequest(parts=[UserPromptPart("7")]),
+                              ModelResponse(parts=[ToolCallPart("probe", {}, tool_call_id="pair")]),
+                              ModelRequest(parts=[ToolReturnPart("probe", "结果", tool_call_id="pair")]),
+                              ModelResponse(parts=[TextPart("8" + "答" * added_size)]),
+                          ])
+        return ModelResponse(parts=[TextPart("过期摘要")])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(list(messages))
+        yield "ok"
+
+    app = AgentApplication(settings, FakeSnapshotGateway(), model_factory=lambda config: FunctionModel(
+        function=summarize, stream_function=stream, model_name=config.model,
+    ))
+    sink = Collector()
+    try:
+        app.submit(connection_id=connection, player_name="Alice", conversation_id="c", text="9", sink=sink)
+        await sink.wait_terminal(1)
+        assert isinstance(sink.terminals()[0], RunCompleted) and len(seen) == 1
+        history = seen[0][:-1]
+        budget = token_budget(context_window=1800, output_reserve=0, instructions="sys",
+                              reserve_text=build_reminder_text(reminders, max_tokens=2048) or "")
+        assert estimate_tokens(history) <= budget
+        disk = store.load("Alice", "c")
+        assert _user_texts(disk) == ["1", "3", "5", "7", "9"]
+        assert history == disk[first_kept - 1:-2]
+        assert [part.tool_call_id for message in history for part in message.parts
+                if isinstance(part, (ToolCallPart, ToolReturnPart))] == ["pair", "pair"]
+        lines = store._conversation_path("Alice", "c").read_text("utf-8").splitlines()
+        assert [json.loads(line)["kind"] for line in lines] == ["meta", *["turn"] * 5]
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_compaction_skipped_closes_audit_cycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1669,7 +1771,7 @@ async def test_compaction_skipped_closes_audit_cycle(
     )
     history = [message for index in range(4) for message in _turn(index)]
     result, emergency = await app._maybe_compact_history(
-        history=history,
+        history=history, stored_history=history, skills={},
         model=app._model_for(settings.provider("main"), "main"),
         model_settings=None,
         config=settings.provider("main"),

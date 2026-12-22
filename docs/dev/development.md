@@ -222,6 +222,8 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   `load()` 应用最后一条 summary 行 = 摘要前缀 + `turn` 消息流中 `covered_messages` 之后的
   原文（旧行无该字段时回退为末 `kept_messages` 条）；`AI 对话 list` 轮次计数不变。
   摘要只在成功后写入，失败 / 超时 / 取消不写任何行。
+- **并发写入**：`append_summary` 在存储锁内核对压缩前读取的原始有效历史。若另一连接已更新
+  同一会话，丢弃旧摘要，用本轮权限重新处理最新历史，计入提醒和故障预留后按整轮裁剪请求副本。
 - **审计**：产生 `step.compaction_started` / `step.compaction_finished` /
   `step.compaction_failed` 事件，轨迹新增 `compact` 步骤行（kind=`compact`，标签
   「压缩」）。审计关闭（`logfire.audit_db: null`）时一律 no-op。
