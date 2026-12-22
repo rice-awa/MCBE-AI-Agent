@@ -262,6 +262,9 @@ async def test_failed_steer_checkpoint_still_delivers_and_dispatches_once(
                 name="execute_js", tool_call_id="write", json_args='{"code":"return 1"}'
             )}
         else:
+            part = _last_tool_return(messages)
+            assert part is not None and part.tool_call_id == "write"
+            assert part.content["status"] == "completed"
             yield "改为 5 分。"
 
     async def respond(method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -289,7 +292,7 @@ async def test_failed_steer_checkpoint_still_delivers_and_dispatches_once(
         terminal = sink.terminals()[0]
         assert isinstance(terminal, RunCompleted)
         assert len(seen) == 2 and seen[-1].count("改成先得 5 分") == 1
-        assert "executed" in seen[-1]
+        assert _audit(tmp_path / "dynamic_js_audit.jsonl")[-1]["status"] == "executed"
         assert [p["code"] for _, m, p in bridge.calls if m == "eval_execute"] == ["return 1"]
         await _wait_until(lambda: not app._tasks.get((connection, "Admin")))
         notices = [e.text for e in sink.events if isinstance(e, Notice)]

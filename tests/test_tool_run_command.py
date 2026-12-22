@@ -120,9 +120,11 @@ async def test_denylist_sees_execute_run() -> None:
 
 
 @pytest.mark.asyncio
-async def test_empty_command_is_not_executed() -> None:
+@pytest.mark.parametrize("executor", ["server", "addon"])
+async def test_empty_command_is_not_executed(executor) -> None:
     world = FakeWorld()
-    result = await run_command(make_ctx(world), "  /  ")
+    result = await run_command(make_ctx(world), "  /  ", executor=executor)
+    assert result["executor"] == executor and result["command"] == ""
     assert result["status"] == "not_executed"
     assert world.calls == []
 

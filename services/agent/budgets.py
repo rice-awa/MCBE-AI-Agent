@@ -6,7 +6,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from typing import TypeGuard
+from typing import Any, TypeGuard
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability
@@ -20,6 +20,7 @@ from pydantic_ai.models import ModelRequestContext
 
 from config.settings import AgentConfig
 from services.agent.compaction import compact_request, resolve_threshold
+from services.agent.contracts import CommandStatus, SnapshotStatus
 from services.agent.dynamic_js.public import model_result
 from services.agent.reminders import with_budget_warning
 from services.agent.tool_feedback import result_failed
@@ -50,22 +51,56 @@ def _failure(part: ToolReturnPart | RetryPromptPart) -> str | None:
     return None
 
 
-def _script_return(part: object) -> TypeGuard[ToolReturnPart]:
-    # 框架专用的工具发现和能力加载回执有各自的内容结构。
-    return type(part) is ToolReturnPart and (
-        part.tool_name == "run_workspace" or part.tool_name in DYNAMIC_JS_TOOL_NAMES
-    )
+_QUERIES = ("get_player_snapshot", "get_inventory_snapshot", "get_look_block", "find_entities")
 
 
-def _script_view(message: ModelMessage) -> ModelMessage:
+def _model_content(tool: str, raw: dict[str, Any]) -> dict[str, Any]:
+    status = raw.get("status")
+    if tool in DYNAMIC_JS_TOOL_NAMES or tool == "run_workspace":
+        return model_result(tool, raw)
+    if tool in _QUERIES and status in tuple(SnapshotStatus):
+        view = raw.copy()
+        view.pop("ok", None)
+        if not view.get("message"):
+            view.pop("message", None)
+        return view
+    if tool != "run_command" or status not in tuple(CommandStatus) or "error" in raw:
+        return raw
+    view = raw.copy()
+    message = view.pop("message", None)
+    output = view.get("output")
+    if status in ("ok", "failed"):
+        view.pop("status")
+        view["ok"] = status == "ok"
+    else:
+        view.pop("ok", None)
+    if status == "ok":
+        if message and message != output:
+            view["message"] = message
+    elif message or output:
+        view["error"] = message or output
+        if view["error"] == output:
+            view.pop("output", None)
+    return view
+
+
+def _ordinary_return(part: object) -> TypeGuard[ToolReturnPart]:
+    # 框架专用回执有自己的结构，不投影子类。
+    return type(part) is ToolReturnPart
+
+
+def _model_view(message: ModelMessage) -> ModelMessage:
     if not isinstance(message, ModelRequest):
         return message
     parts = None
     for index, part in enumerate(message.parts):
-        if _script_return(part) and isinstance(part.content, dict):
+        if _ordinary_return(part) and isinstance(part.content, dict):
+            content = _model_content(part.tool_name, part.content)
+            if content is part.content:
+                continue
             if parts is None:
                 parts = list(message.parts)
-            parts[index] = replace(part, content=model_result(part.tool_name, part.content))
+            parts[index] = replace(part, content=content)
     return replace(message, parts=parts) if parts is not None else message
 
 
@@ -125,7 +160,7 @@ class RunBudget(AbstractCapability[AgentDeps]):
                 self.failure = key
         original = messages
         for index, message in enumerate(original):
-            projected = _script_view(message)
+            projected = _model_view(message)
             if projected is not message:
                 if messages is original:
                     messages = list(original)
