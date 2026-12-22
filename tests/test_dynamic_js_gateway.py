@@ -1313,7 +1313,27 @@ def _command_business(
 
 
 def _command_settings() -> Settings:
-    return Settings.model_validate({"auth": {"admins": ["Admin"]}})
+    return Settings.model_validate({
+        "auth": {"admins": ["Admin"]},
+        "agent": {"dynamic_js": {"enabled": True, "allow_commands": True}},
+    })
+
+
+@pytest.mark.parametrize("switch", ["enabled", "allow_commands"])
+async def test_host_command_request_respects_switches(switch: str) -> None:
+    settings = _command_settings()
+    setattr(settings.agent.dynamic_js, switch, False)
+    sessions = HostSessionStore()
+    cid = uuid4()
+    sessions.create(cid)
+    sessions.player(cid, "Admin").authenticated = True
+    world = FakeWorld()
+    result = await _command_business(settings, sessions, world)._handle_command_request(
+        "host.command.request", {"command": "say hi", "player": "Admin"},
+        CapabilityContext(connection_id=str(cid)),
+    )
+    assert world.calls == []
+    assert not result["ok"] and result["reason"] == "DISABLED"
 
 
 @pytest.mark.asyncio

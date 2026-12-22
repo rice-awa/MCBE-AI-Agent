@@ -190,7 +190,8 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 门禁，再由 `server.v2.request` 调用 `eval_execute` / `eval_subscribe` /
 `eval_unsubscribe` / `eval_registry`。拒绝路径不产生请求；超时返回 `UNKNOWN`，连接/协商
 失败返回 `UNAVAILABLE`。Addon 的 `ctx.cmd` 走反向方法 `host.command.request`，在
-`HostBusiness` 内复用认证、管理员判定、denylist 与 `WorldGateway`。
+`HostBusiness` 内复用认证、管理员判定、denylist 与 `WorldGateway`。接收端也必须检查
+`dynamic_js.enabled` 与 `allow_commands`；任一关闭都返回 `DISABLED`，不得调用世界。
 
 ### 传输、终态与发布关联
 
