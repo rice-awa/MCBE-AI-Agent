@@ -45,7 +45,8 @@ WebSocket 服务。
 - `session(...)` 只处理 `list` / `new` / `clear` / `resume` / `history`，返回
   `SessionResult`；`resume` 接受完整 conversation id 或数字 ID。`save` / `restore` /
   `delete` / `status` / `saved` / `switch` 已删除。
-- 成功轮次先追加 JSONL，再发 `text.done`；失败/超时/取消不追加。
+- 成功轮次先追加 JSONL，再用 `RunCompleted.text` 发 `text.done`。不能把中途改口前的
+  `text.delta` 拼进最终答复。失败/超时/取消不追加。
 - `cancel_connection` / `cancel_player` / `active_conversation` / `shutdown` 管理生命周期，
   并按连接+玩家清理 active 会话。
 - `start()` 在监听前解析 `skills/`（失败即部署错误）并逐个有界探测 `agent.mcp.servers`；

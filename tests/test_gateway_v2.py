@@ -561,6 +561,22 @@ async def test_text_delivery_completion_without_deltas_reaches_chat():
 
 
 @pytest.mark.asyncio
+async def test_text_delivery_reset_keeps_non_streaming_follow_up_visible() -> None:
+    told: list[str] = []
+
+    async def tellraw(text: str, color: str) -> None:
+        told.append(text)
+
+    delivery = TextDelivery(player_name="Alice", conversation_id="c1", tellraw=tellraw)
+    await delivery(TextDelta("Alice", "c1", "r1", "第一轮。"))
+    await delivery(RunCompleted("Alice", "c1", "r1", "第一轮。", {}))
+    delivery.reset()
+    await delivery(TextDelta("Alice", "c1", "r2", ""))
+    await delivery(RunCompleted("Alice", "c1", "r2", "补充答复。", {}))
+    assert told == ["第一轮。", "补充答复。"]
+
+
+@pytest.mark.asyncio
 async def test_text_delivery_streams_thinking_without_bus_items():
     bus = ConnectionEventBus(maxsize=16)
     items: list[dict[str, object]] = []
