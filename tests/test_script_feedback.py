@@ -70,7 +70,7 @@ async def test_feedback_real_request(monkeypatch: pytest.MonkeyPatch) -> None:
     async def stream(messages: list[Any], info: Any) -> Any:
         requests.append(str(messages))
         if len(requests) == 1:
-            assert registry.receive(connection, fault())
+            assert registry.receive(connection, fault(phase="event", stage="cleanup", attempts=8))
         if len(requests) < 3:
             yield {0: DeltaToolCall(name="get_player_snapshot", json_args="{}", tool_call_id=f"call-{len(requests)}")}
             return
@@ -87,8 +87,178 @@ async def test_feedback_real_request(monkeypatch: pytest.MonkeyPatch) -> None:
         prompt="检查", history=[], deps=deps, settings=settings, sink=None)
     assert outcome.success, outcome
     assert ["落点无效" in request for request in requests] == [False, True, False]
+    assert '"stage":"cleanup"' in requests[1] and '"attempts":8' in requests[1]
     assert "落点无效" not in str(outcome.messages)
     assert [event[2]["status"] for event in events] == ["received", "claimed", "delivered"]
+
+
+@pytest.mark.parametrize("source", ["unsubscribe", "terminal_query", "lost_notification", "list_first"])
+async def test_cleanup_after_unsubscribe_reaches_original_model(tmp_path: Path, source: str) -> None:
+    from test_dynamic_js_gateway import FakeBridge, _gateway, _settings
+
+    connection, world = uuid4(), str(uuid4())
+    settings = _settings(tmp_path)
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    registry = gateway.scripts
+    notified: list[str] = []
+    gateway.set_fault_listener(
+        lambda cid, player: notified.append(player),
+        access=lambda cid, player, conversation: player == "Admin" and conversation == "c",
+    )
+    queries: list[str] = []
+    unsubscribing, release_receipt = asyncio.Event(), asyncio.Event()
+    runtime = {"target": "subscription", "key": "demo", "instance_id": "old"}
+    signal = "world.afterEvents.itemUse"
+    cleanup = {
+        "seq": 2, "phase": "event", "signal": signal, "stage": "cleanup", "attempts": 8,
+        "tick": 42, "occurrences": 1, "faulted_task_stopped": False,
+        "error": {"name": "Error", "message": "unbind permanently failed"},
+    }
+
+    ordinary = {k: v for k, v in cleanup.items() if k not in ("stage", "attempts")}
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_subscribe":
+            runtime["execution_id"] = params["execution_id"]
+            return {"result": {"ok": True, "runtime": dict(runtime, state="waiting_event")}}
+        if method == "eval_unsubscribe":
+            if source == "list_first":
+                unsubscribing.set()
+                await release_receipt.wait()
+            return {"result": {"ok": True, "removed": True, "owner": "player:Admin", "key": "demo",
+                               "stopped_execution_id": runtime["execution_id"]}}
+        assert method == "eval_registry" and params["player"] == "Admin"
+        if "execution_id" not in params:
+            return {"result": {"ok": True, "entries": [], "size": 0}}
+        queries.append(params["execution_id"])
+        errors = [{**runtime, **cleanup}]
+        if source in ("lost_notification", "list_first") and len(queries) == 1:
+            # 已停止分发，但引擎仍在重试解绑；普通回调错误不能补给模型。
+            errors = [{**runtime, **ordinary, "seq": 1}]
+        return {"result": {"ok": True, "instances": [dict(runtime, state="stopped")],
+                           "errors": errors}}
+
+    bridge.handler = handler
+    inbox = await gateway.script_inbox(connection, world, "Admin", "turn", 1500, conversation_id="c")
+    result = await gateway.subscribe(connection, "Admin", key="demo", signal=signal,
+                                     code="return 1", temporary=True, request_id="turn")
+    assert result.status is DynamicCodeStatus.EXECUTED
+    if source == "list_first":
+        # 退订回执尚在途中，列表已先查到 stopped，但解绑仍在重试。
+        pending = asyncio.create_task(gateway.unsubscribe(connection, "Admin", key="demo"))
+        try:
+            await asyncio.wait_for(unsubscribing.wait(), 2)
+            listed = await gateway.list_subscriptions(connection, "Admin", conversation_id="c")
+            assert listed.status is DynamicCodeStatus.EXECUTED
+            assert queries == [runtime["execution_id"]]
+            original, = registry.owned(connection, "Admin")
+            assert original.superseded and not original.errors
+            expires = original.expires
+        finally:
+            release_receipt.set()
+            stopped = await pending
+        assert stopped.status is DynamicCodeStatus.EXECUTED
+        assert original.expires == expires
+        inbox = await gateway.script_inbox(
+            connection, world, "Admin", "next", 1500, conversation_id="c",
+        )
+        assert queries == [runtime["execution_id"]] * 2
+    elif source == "terminal_query":
+        await gateway.reconcile_faults(connection, world, "Admin", "c")
+    else:
+        stopped = await gateway.unsubscribe(connection, "Admin", key="demo")
+        assert stopped.status is DynamicCodeStatus.EXECUTED
+    if source == "lost_notification":
+        for _ in range(2):
+            listed = await gateway.list_subscriptions(connection, "Admin", conversation_id="c")
+            assert listed.status is DynamicCodeStatus.EXECUTED
+            assert listed.data and "errors" not in listed.data
+        assert not queries  # 列表只查活跃实例，不消耗恢复和自然轮次的解绑补查额度。
+        gateway.disconnect(connection)
+        connection = uuid4()
+        await gateway.reconcile_faults(connection, str(uuid4()), "Admin", "c")
+        await gateway.reconcile_faults(connection, world, "Admin", "other")
+        assert not queries
+        await gateway.reconcile_faults(connection, world, "Admin", "c")
+        assert queries == [runtime["execution_id"]]
+        assert not registry.claimable(connection, "Admin", "c")
+        inbox = await gateway.script_inbox(
+            connection, world, "Admin", "next", 1500, conversation_id="c",
+        )
+        await gateway.reconcile_faults(connection, world, "Admin", "c")
+        assert queries == [runtime["execution_id"]] * 2
+    assert not registry.records_for(connection, "Admin", "c")
+    new = registry.begin(connection, "Admin", "new", "subscription", "demo", "new-e", conversation="c")
+    assert new and registry.confirm(new, dict(runtime, execution_id="new-e", instance_id="new"))
+    packet = {**runtime, **cleanup}
+    assert not gateway.receive_runtime_error(uuid4(), packet)
+    assert not gateway.receive_runtime_error(connection, dict(packet, instance_id="foreign"))
+    assert not gateway.receive_runtime_error(connection, dict(packet, execution_id="foreign"))
+    assert not gateway.receive_runtime_error(connection, {**runtime, **ordinary, "seq": 1})
+    if source == "unsubscribe":
+        assert gateway.receive_runtime_error(connection, packet)
+    assert not registry.claimable(connection, "Bob", "c")
+    assert not registry.claimable(connection, "Admin", "other")
+    assert not notified and not registry.diagnosis_due(connection, "Admin", "c")
+    assert not registry.claimable(connection, "Admin", "c", origin_request="turn")
+    assert registry.records_for(connection, "Admin", "c") == [new] and not new.errors
+    requests: list[str] = []
+
+    async def stream(messages: list[Any], info: Any) -> Any:
+        requests.append(str(messages))
+        yield "ok"
+
+    agent = build_agent(settings, instructions="助手", tools=ToolManager.from_settings(settings.agent))
+    deps = AgentDeps(connection_id=connection, player_name="Admin", snapshots=SnapshotBinding(),
+                     world=WorldBinding(), wiki=UnavailableWikiGateway(), script_inbox=inbox)
+    outcome = await run_agent(agent, model=FunctionModel(stream_function=stream), model_settings=None,
+                              prompt="检查", history=[], deps=deps, settings=settings, sink=None)
+    assert outcome.success and len(requests) == 1
+    assert '"stage":"cleanup"' in requests[0] and '"attempts":8' in requests[0]
+    assert '"instance_id":"old"' in requests[0] and "unbind permanently failed" in requests[0]
+    assert not registry.claimable(connection, "Admin", "c")
+    assert "unbind permanently failed" not in str(outcome.messages)
+
+
+async def test_unsubscribe_backfill_is_bounded_without_faults(tmp_path: Path) -> None:
+    from test_dynamic_js_gateway import FakeBridge, _gateway
+
+    connection, world = uuid4(), str(uuid4())
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    gateway.scripts.bind(connection, world)
+    queries: list[str] = []
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_unsubscribe":
+            return {"result": {"ok": True, **params, "removed": True,
+                               "stopped_execution_id": params["key"]}}
+        assert method == "eval_registry"
+        queries.append(params["execution_id"])
+        return {"result": {"ok": True, "instances": [], "errors": []}}
+
+    bridge.handler = handler
+    keys = [f"sub-{i}" for i in range(5)]
+    for key in keys:
+        record = gateway.scripts.begin(connection, "Admin", "turn", "subscription", key, key,
+                                       conversation="c")
+        assert record and gateway.scripts.confirm(record, {
+            "target": "subscription", "key": key, "execution_id": key, "instance_id": key,
+        })
+        stopped = await gateway.unsubscribe(connection, "Admin", key=key)
+        assert stopped.status is DynamicCodeStatus.EXECUTED
+
+    for attempt in range(5):
+        before = len(queries)
+        await gateway.reconcile_faults(connection, world, "Admin", "c")
+        assert len(queries) - before <= 4
+        if attempt in (0, 1):
+            # 同一回执迟到或重复到达，不重置已用或已耗尽的补查额度。
+            repeated = await gateway.unsubscribe(connection, "Admin", key=queries[0])
+            assert repeated.status is DynamicCodeStatus.EXECUTED
+    assert sorted(queries) == sorted(keys * 2)
+
 
 # ---------------------------------------------------------------------------
 # A：主动诊断（有界、无工具、不写历史）
@@ -518,6 +688,7 @@ def test_long_error_keeps_location_and_shrinks_message() -> None:
     _confirmed(registry, connection, "c-1")
     long_message = "x" * 180
     registry.receive(connection, fault(
+        phase="event", stage="cleanup", attempts=8,
         error={"name": "RangeError", "message": long_message, "frames": [{"line": 3}],
                "truncated": True},
     ))
@@ -526,6 +697,7 @@ def test_long_error_keeps_location_and_shrinks_message() -> None:
     content = inbox.select()
     assert content
     assert render_fault_tokens(content) <= budget
+    assert '"stage":"cleanup"' in content and '"attempts":8' in content
     assert '"name":"RangeError"' in content
     assert '"instance_id"' in content
     assert '"line":3' in content

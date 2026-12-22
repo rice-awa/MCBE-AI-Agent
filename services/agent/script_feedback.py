@@ -92,7 +92,7 @@ class Fault:
         keys = (
             'name', 'message', 'instance_id', 'deployment_id', 'schedule_key', 'signal',
             'key', 'line', 'file', 'generated_line', 'mapping_reason',
-            'faulted_task_stopped', 'phase', 'version', 'truncated',
+            'faulted_task_stopped', 'phase', 'stage', 'attempts', 'version', 'truncated',
         )
         data = {k: self.payload[k] for k in keys if k in self.payload}
         if message is not None:
@@ -118,12 +118,25 @@ class Publication:
     conversation: str = ''
     expires: float = field(default_factory=lambda: time.monotonic() + _RECENT_SECONDS)
     superseded: bool = False
+    cleanup_reads_left: int = 0
     restore_failed: bool = False
     #: 每个原发布请求最多一次额外模型请求。
     diagnosis_used: bool = False
     buffered: list[dict[str, Any]] = field(default_factory=list)
     errors: dict[int, Fault] = field(default_factory=dict)
     overflow: bool = False
+
+    def retire(self, *, stopped: bool = False) -> None:
+        """停止快照和退订回执可能乱序，只在首次退役时设置保留期和补查额度。"""
+        if self.superseded:
+            return
+        self.superseded = True
+        self.expires = time.monotonic() + _RECENT_SECONDS
+        if (stopped and self.target == 'subscription' and self.instance and self.request
+                and self.conversation and not any(f.payload.get('stage') == 'cleanup'
+                                                  for f in self.errors.values())):
+            # 首次补查可能早于引擎解绑重试结束，留一次后续请求再查。
+            self.cleanup_reads_left = 2
 
     def matches(self, data: Mapping[str, Any]) -> bool:
         if self.target != data.get('target') or self.execution != data.get('execution_id'):
@@ -176,6 +189,10 @@ class Publication:
                'name': _safe(error['name'], 64), 'message': _safe(error['message'])}
         for key in ('seq', 'occurrences', 'tick', 'phase', 'faulted_task_stopped'):
             out[key] = data[key]
+        if data.get('stage') == 'cleanup':
+            out['stage'] = 'cleanup'
+            if _number(data.get('attempts')):
+                out['attempts'] = data['attempts']
         for key in ('schedule_key', 'signal', 'key'):
             if key in data:
                 if not _identifier(data[key]):
@@ -325,27 +342,34 @@ class ScriptRegistry:
         self, connection: UUID, record: Publication, result: dict[str, Any], *,
         defer_terminal: bool,
     ) -> None:
-        """定向查询只接受唯一活跃实例。并发核验期间不按较早快照注销旧实例。"""
+        """活跃实例须唯一；已退订实例只从本实例终态取回解绑故障。"""
         instances = result.get("instances")
         if (not isinstance(instances, list) or record.world != self.world(connection)
-                or record.superseded or record not in self._records):
+                or record not in self._records):
             return
         matching = [row for row in instances if isinstance(row, dict) and record.matches(row)]
+        errors = result.get("errors")
         live = [row for row in matching
                 if row.get("state") in ("registered", "waiting_event", "running", "failed")]
-        errors = result.get("errors")
-        if not live and isinstance(errors, list) and self.confirm_restore_failure(
-                connection, record, matching, errors):
-            return
-        if len(live) == 1:
+        if record.superseded:
+            if record.target != "subscription" or not any(
+                row["instance_id"] == record.instance and row.get("state") == "stopped"
+                for row in matching
+            ):
+                return
+        elif len(live) == 1:
             self.confirm(record, live[0], connection=connection)
         elif not live:
+            if isinstance(errors, list) and self.confirm_restore_failure(
+                    connection, record, matching, errors):
+                return
             for row in matching:
                 if (row.get("instance_id") == record.instance
                         and row.get("state") in ("replaced", "stopped", "completed")):
-                    if not defer_terminal:
-                        self.confirm(record, row, connection=connection)
-                    return
+                    if defer_terminal:
+                        return
+                    self.confirm(record, row, connection=connection)
+                    break  # 终态快照也可能带有该实例的解绑失败。
         if isinstance(errors, list):
             for error in errors:
                 if isinstance(error, dict) and record.matches(error):
@@ -374,9 +398,8 @@ class ScriptRegistry:
                 break  # a late receipt must not retire a newer in-flight candidate
             if (r.world == world and r.target == target and r.key == key
                     and (execution is None or r.execution == execution)
-                    and (target == 'world' or r.player == player) and not r.superseded):
-                r.superseded = True
-                r.expires = time.monotonic() + _RECENT_SECONDS
+                    and (target == 'world' or r.player == player)):
+                r.retire(stopped=execution is not None)
 
     def confirm(self, r: Publication, runtime: object, *, connection: UUID | None = None,
                 restore_failed: bool = False) -> bool:
@@ -387,8 +410,7 @@ class ScriptRegistry:
         if r.instance:
             if r.instance == instance:
                 if terminal:
-                    r.superseded = True
-                    r.expires = time.monotonic() + _RECENT_SECONDS
+                    r.retire(stopped=runtime.get('state') == 'stopped')
                 return True
             # 只有持久部署可从定向、已鉴权的查询中恢复为新实例。
             if (r.target != 'world' or r.superseded or instance in r.retired
@@ -398,8 +420,7 @@ class ScriptRegistry:
             # 在原位置换代，避免把恢复误当作晚于其他 pending 的新发布。
             if terminal:
                 return False
-            r.superseded = True
-            r.expires = time.monotonic() + _RECENT_SECONDS
+            r.retire()
             index = self._records.index(r)
             newer = replace(r, superseded=False, errors={}, buffered=[], overflow=False,
                             retired=r.retired | {r.instance})
@@ -410,8 +431,8 @@ class ScriptRegistry:
         r.instance = instance
         r.version = runtime.get('version')
         r.restore_failed = restore_failed
-        if r.superseded or terminal:
-            r.superseded = True
+        if terminal:
+            r.retire(stopped=runtime.get('state') == 'stopped')
         elif r.target != 'temporary':
             self.stop(r.world, r.player, r.target, r.key, except_record=r)
             if r.target != 'subscription' or not r.request:
@@ -460,7 +481,12 @@ class ScriptRegistry:
         self._prune()
         world = self.world(connection)
         for r in list(self._records):
-            if r.world != world or r.superseded:
+            if r.world != world:
+                continue
+            if r.superseded and (
+                data.get('stage') != 'cleanup' or not r.instance or not r.conversation
+                or not r.request or connection not in self._worlds
+            ):
                 continue
             item = r.parse(data)
             if item is None:
@@ -469,7 +495,11 @@ class ScriptRegistry:
                 continue
             if r.restore_failed:
                 return False
-            if r.instance:
+            if r.superseded:
+                # 引擎解绑可能在退订回执之后才失败。仅留给原会话，不唤醒主动诊断。
+                r.cleanup_reads_left = 0
+                r.accept(item)
+            elif r.instance:
                 self.accept_verified(connection, r, item)
             else:
                 r.buffer(item, r.buffered)
@@ -499,8 +529,27 @@ class ScriptRegistry:
                 and not r.superseded
                 and conversation and r.conversation == conversation]
 
-    def pending_for(self, connection: UUID, player: str, conversation: str) -> list[Fault]:
-        return [f for r in self.records_for(connection, player, conversation) for f in r.errors.values()]
+    def take_cleanup_reads(
+        self, connection: UUID, player: str, conversation: str, *, limit: int,
+    ) -> list[Publication]:
+        """仅在原会话恢复或自然轮次开始时领取一批退订补查。"""
+        batch = []
+        for record in self.owned(connection, player):
+            if record.conversation == conversation and record.cleanup_reads_left:
+                record.cleanup_reads_left -= 1
+                batch.append(record)
+                if len(batch) == limit:
+                    break
+        return batch
+
+    def pending_for(
+        self, connection: UUID, player: str, conversation: str, origin_request: str = ''
+    ) -> list[Fault]:
+        return [f for r in self.owned(connection, player)
+                if conversation and r.conversation == conversation
+                and (not origin_request or r.request == origin_request)
+                for f in r.errors.values()
+                if not r.superseded or (not origin_request and f.payload.get('stage') == 'cleanup')]
 
     def claimable(
         self, connection: UUID, player: str, conversation: str, origin_request: str = ''
@@ -510,9 +559,8 @@ class ScriptRegistry:
         ``origin_request`` 只取某个原发布请求的故障：主动诊断合并同一批错误。
         """
 
-        return [f for r in self.records_for(connection, player, conversation)
-                if not origin_request or r.request == origin_request
-                for f in r.errors.values() if f.available()]
+        return [f for f in self.pending_for(connection, player, conversation, origin_request)
+                if f.available()]
 
     def diagnosis_due(self, connection: UUID, player: str, conversation: str) -> bool:
         return any(not r.diagnosis_used and any(f.available() for f in r.errors.values())
@@ -570,7 +618,9 @@ class ScriptInbox:
     def still_owned(self) -> bool:
         if self.allowed and not self.allowed():
             return False
-        current = self.registry.pending_for(self.connection, self.player, self.conversation)
+        current = self.registry.pending_for(
+            self.connection, self.player, self.conversation, self.origin_request,
+        )
         return all(any(fault is item for item in current) for fault in self.selected)
 
     def select(self, *, available: int | None = None) -> str:

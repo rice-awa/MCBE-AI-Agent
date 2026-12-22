@@ -245,11 +245,11 @@ class V2DynamicCodeGateway:
 
     async def reconcile_faults(self, connection_id: UUID, world_id: str | None, player_name: str,
                                conversation_id: str) -> None:
-        """Resume and natural/list reads: reconcile scoped publications, never poll."""
+        """恢复和自然轮次核对活跃实例，并为原会话补查退订后的解绑故障。"""
         if not world_id or not self._config.enabled or not is_admin(self._settings, player_name):
             return
         self.scripts.bind(connection_id, world_id)
-        await self._reconcile(connection_id, player_name, conversation_id)
+        await self._reconcile(connection_id, player_name, conversation_id, include_cleanup=True)
 
     def disconnect(self, connection_id: UUID) -> None:
         self.scripts.disconnect(connection_id)
@@ -260,15 +260,20 @@ class V2DynamicCodeGateway:
                 self._checking_events.pop(key, None)
                 task.cancel()
 
-    async def _reconcile(self, connection_id: UUID, player_name: str, conversation_id: str) -> None:
+    async def _reconcile(
+        self, connection_id: UUID, player_name: str, conversation_id: str, *,
+        include_cleanup: bool = False,
+    ) -> None:
         records = self.scripts.records_for(connection_id, player_name, conversation_id)
-        if not records:
+        if not records and not include_cleanup:
             return
         # 即使重连复用连接标识和世界，断线前的普通补查也不能写回账本。
         scope = self._reconcile_scopes.setdefault(connection_id, object())
+        world = self.scripts.world(connection_id)
 
         def valid() -> bool:
-            return self._reconcile_scopes.get(connection_id) is scope
+            return (self._reconcile_scopes.get(connection_id) is scope
+                    and self.scripts.world(connection_id) == world)
 
         # 不为每拍轮询；在相关轮次或显式查看时做有界只读核对。
         try:
@@ -277,7 +282,18 @@ class V2DynamicCodeGateway:
                     if not valid():
                         return
                     await asyncio.gather(*(
-                        self._recover(connection_id, r, still_current=valid) for r in records[i:i+4]
+                        self._recover(connection_id, r, still_current=valid)
+                        for r in records[i:i+4] if not r.superseded
+                    ))
+                if include_cleanup and valid() and (
+                    self._private_access is None
+                    or self._can_read_private(connection_id, player_name, conversation_id)
+                ):
+                    cleanup = self.scripts.take_cleanup_reads(
+                        connection_id, player_name, conversation_id, limit=4,
+                    )
+                    await asyncio.gather(*(
+                        self._recover(connection_id, r, still_current=valid) for r in cleanup
                     ))
         except TimeoutError:
             logger.warning("script_recovery_timeout", connection_id=str(connection_id))

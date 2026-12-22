@@ -199,6 +199,10 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 通过 `dynamic_receipts.interpret` 解释 SDK 异常和 Addon 信封，核实发布关联后再写审计。
 `ScriptRegistry` 负责将回执归到具体发布并处理定向补查、换版和停用。
 同名旧停用回执只按原世界、目标和 `stopped_execution_id` 核销，不能按部署名清掉新版。
+退订后，`records_for` 仍只返回活动记录。原对话恢复或新一轮开始时，可按原执行 ID 补查
+`eval_registry`：每批最多 4 条退订记录，每个实例最多查 2 次，显式列表不消耗次数。
+只接收与终态实例匹配的 `stage=cleanup`，保留 `attempts`。普通旧故障、其他玩家或对话均不可见；
+收到清理错误不恢复实例、不唤醒主动诊断。回归须模拟先退订、丢失通知、补查时仍在重试、再读到错误。
 未决操作先查证，不能用新的成功回执替它确认。验证见 `test_dynamic_js_gateway.py`、
 `test_script_feedback.py` 和 `test_script_replay.py`。
 
