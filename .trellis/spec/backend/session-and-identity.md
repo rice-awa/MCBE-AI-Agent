@@ -56,6 +56,20 @@ usage 只出现在完成帧。
 状态，前者若在回退分支读取连接状态，就会得到后者的身份。缺少显式 `player_name` 时，
 应拒绝请求或使用非业务性默认值，而不是连接级状态。
 
+## 玩家轮次交接
+
+`AgentApplication.submit(..., provider_name=...)` 按实例名（省略时为默认实例）选择当前玩家的
+消息去向。不能仅凭存在 `SteerInbox` 就向正在运行的模型注入新问题。
+
+| 场景 | 预期行为 |
+|---|---|
+| `steer`、同实例、仍接受补充 | 返回 `STEERED`，沿用当前 `response_id` |
+| 切换实例或已进入收尾 | 独立排队，按提交时的实例执行；未送达的补充仍占容量，满额返回 `BUSY` |
+| A 结束时 B 尚未送达，随后提交 C | B 在 C 前由原实例续跑；`#stop` 和断线则丢弃未送达消息 |
+
+在 `tests/test_agent_minimal.py` 中分别暂停终态发送和游戏清理，核对模型请求的顺序、实例及次数。
+不能只检查任务创建顺序：等待玩家锁的顺序才决定实际执行顺序。
+
 ## 会话生命周期与 JSONL
 
 - 路径：`<storage.conversations_dir>/<safe_player>/<safe_conversation_id>.jsonl`。

@@ -19,8 +19,11 @@ from test_agent_minimal import (
 )
 from test_dynamic_js_gateway import FakeBridge, _audit, _gateway
 
+from services.agent.agent_core import RunOutcome
 from services.agent.application import AgentApplication
 from services.agent.contracts import (
+    DynamicCodeBinding,
+    DynamicCodeOutcome,
     PlayerSnapshotOutcome,
     SnapshotBinding,
     SnapshotStatus,
@@ -31,6 +34,58 @@ from services.agent.progress import ProgressRun
 from services.gateway.agent_gateway import V2SnapshotGateway
 from services.gateway.delivery import TextDelivery
 from services.gateway.events import ConnectionEventBus
+
+
+@pytest.mark.parametrize("case", ["done", "in_progress", "unknown"])
+async def test_handoff_before_game_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    cid = uuid4()
+    seen: list[dict[str, object]] = []
+
+    class Snapshots(SnapshotBinding):
+        async def world_identity(self, connection_id: Any) -> str:
+            return str(uuid4())
+
+    class SlowCleanup(DynamicCodeBinding):
+        async def cleanup(self, player_name: str, request_id: str) -> DynamicCodeOutcome:
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+            return await super().cleanup(player_name, request_id)
+
+    async def run(agent: Any, *, deps: Any, prompt: str, **kwargs: Any) -> RunOutcome:
+        progress = deps.progress
+        if prompt == "第一轮":
+            lease = await deps.workspace_lock.acquire("Alice", request_id=deps.request_id)
+            deps.workspace_lease_token = lease.state.lease_token
+            status = "in_progress" if case == "in_progress" else "done"
+            assert (await progress.update(0, [{"id": "1", "title": "建场", "status": status}]))["ok"]
+            if case == "unknown":
+                assert (await progress.record({"id": "op", "state": "unknown"}))["ok"]
+        else:
+            assert not (await deps.workspace_lock.status()).held
+            seen.append(await progress.read())
+        return RunOutcome(success=True, text="ok")
+
+    monkeypatch.setattr("services.agent.application.run_agent", run)
+    settings = _settings(tmp_path, workspace={"enabled": True, "root_dir": str(tmp_path / "ws")})
+    settings.auth.admins = ["Alice"]
+    app = AgentApplication(
+        settings, Snapshots(), dynamic_code=SlowCleanup(), model_factory=_model_factory(run),
+    )
+    sink = Collector()
+    try:
+        app.submit(connection_id=cid, player_name="Alice", conversation_id=None, text="第一轮", sink=sink)
+        await asyncio.wait_for(entered.wait(), 5)
+        app.submit(connection_id=cid, player_name="Alice", conversation_id=None, text="第二轮", sink=sink)
+        await sink.wait_terminal(2, timeout=1)
+        assert all(isinstance(event, RunCompleted) for event in sink.terminals())
+        assert seen[0]["goal"] == ("第二轮" if case == "done" else "第一轮")
+        assert bool(seen[0]["steps"]) == (case != "done")
+        assert bool(seen[0]["unresolved"]) == (case == "unknown")
+    finally:
+        release.set()
+        await app.shutdown()
 
 
 async def test_steered_panel_done_matches_history(tmp_path: Path) -> None:

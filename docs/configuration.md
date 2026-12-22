@@ -79,7 +79,7 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 | `agent.compaction.summary_max_tokens` | 摘要正文 token 上限 | `1200` |
 | `agent.compaction.timeout_seconds` | 摘要调用超时（秒） | `30.0` |
 | `agent.compaction.provider` | 摘要使用的 provider 实例；`null` = 本轮实例 | `null` |
-| `agent.mid_turn.mode` | 回合中途消息语义：`steer` 注入当前 run，`queue` 排在当前轮之后 | `steer` |
+| `agent.mid_turn.mode` | `steer` 将同一模型实例的补充注入当前轮；切换实例后的新问题独立排队。`queue` 始终独立排队 | `steer` |
 | `agent.mid_turn.notify_in_game` | steer 受理时发一条灰色 tellraw 提示 | `true` |
 | `agent.context_output_reserve_tokens` | 为输出预留的 token；实际取 `min(该值, context_window // 4)` | `16384` |
 | `agent.request_limit` / `agent.tool_calls_limit` | 每轮模型请求 / 工具调用上限，分别计数 | `300` / `1000` |

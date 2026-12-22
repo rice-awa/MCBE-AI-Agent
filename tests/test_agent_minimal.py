@@ -33,7 +33,7 @@ from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 
 from config.settings import Settings
-from services.agent.agent_core import _tool_args_detail
+from services.agent.agent_core import RunOutcome, _tool_args_detail, run_agent
 from services.agent.application import AgentApplication
 from services.agent.compaction import CompactionOutcome
 from services.agent.context import (
@@ -42,6 +42,8 @@ from services.agent.context import (
     trim_history,
 )
 from services.agent.contracts import (
+    DynamicCodeBinding,
+    DynamicCodeOutcome,
     PlayerSnapshotOutcome,
     SnapshotBinding,
     SnapshotStatus,
@@ -1758,6 +1760,7 @@ async def test_steer_mode_injects_second_message_into_active_run(
         player_name="Alice",
         conversation_id=None,
         text="STEER: 改用另一扇门",
+        provider_name="main",
         sink=steer_sink,
     )
     assert second.accepted is True
@@ -1901,8 +1904,9 @@ async def test_steer_capacity_returns_busy(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [False, True])
 async def test_stop_discards_pending_steer_without_new_turn(
-    tmp_path: Path,
+    tmp_path: Path, disconnect: bool,
 ) -> None:
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -1946,11 +1950,14 @@ async def test_stop_discards_pending_steer_without_new_turn(
     )
     assert steered.reason == "STEERED"
 
-    assert app.request_stop(connection_id, "Alice") is True
-    await collector.wait_terminal(1)
-    terminal = collector.terminals()[0]
-    assert isinstance(terminal, RunFailed)
-    assert terminal.code == "CANCELLED"
+    if disconnect:
+        await app.cancel_connection(connection_id)
+    else:
+        assert app.request_stop(connection_id, "Alice") is True
+        await collector.wait_terminal(1)
+        terminal = collector.terminals()[0]
+        assert isinstance(terminal, RunFailed)
+        assert terminal.code == "CANCELLED"
 
     await _wait_until(lambda: not app._steer_inboxes)
     await asyncio.sleep(0.05)
@@ -1962,47 +1969,290 @@ async def test_stop_discards_pending_steer_without_new_turn(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("buffered", [False, True])
+async def test_stop_then_immediate_same_provider_submit(tmp_path: Path, buffered: bool) -> None:
+    streaming, release = asyncio.Event(), asyncio.Event()
+    requests: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        requests.append([t for t in _user_texts(messages) if not t.startswith("<system>")][-1])
+        if requests == ["A"]:
+            yield "partial"
+            streaming.set()
+            await release.wait()
+        yield "ok"
+
+    app = AgentApplication(
+        _settings(tmp_path, max_pending_per_player=2), FakeSnapshotGateway(),
+        model_factory=_model_factory(stream),
+    )
+    connection, original, follow_up = uuid4(), Collector(), Collector()
+    try:
+        app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
+                   text="A", sink=original)
+        await asyncio.wait_for(streaming.wait(), 5)
+        if buffered:
+            assert app.submit(
+                connection_id=connection, player_name="Alice", conversation_id=None,
+                text="B", sink=Collector(),
+            ).reason == "STEERED"
+        assert app.request_stop(connection, "Alice")
+        result = app.submit(
+            connection_id=connection, player_name="Alice", conversation_id=None,
+            text="E", provider_name="main", sink=follow_up,
+        )
+        assert result.reason == "ACCEPTED"
+        await original.wait_terminal(1)
+        await follow_up.wait_terminal(1)
+        assert original.terminals()[0].code == "CANCELLED"
+        assert isinstance(follow_up.terminals()[0], RunCompleted)
+        assert follow_up.terminals()[0].response_id == result.response_id
+        assert requests == ["A", "E"]
+    finally:
+        release.set()
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [False, True])
+async def test_queued_provider_order_after_steer_consumed(tmp_path: Path, stop: bool) -> None:
+    first, consumed = asyncio.Event(), asyncio.Event()
+    proceed, release = asyncio.Event(), asyncio.Event()
+    requests: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        prompt = [t for t in _user_texts(messages) if not t.startswith("<system>")][-1]
+        requests.append(prompt)
+        if prompt == "A":
+            first.set()
+            await proceed.wait()
+        elif prompt == "B":
+            consumed.set()
+            await release.wait()
+        yield "ok"
+
+    settings = _settings(tmp_path)
+    settings.providers.instances["other"] = settings.provider().model_copy()
+    app = AgentApplication(settings, FakeSnapshotGateway(), model_factory=_model_factory(stream))
+    connection, sink = uuid4(), Collector()
+
+    def submit(text: str, provider: str = "main") -> str:
+        return app.submit(
+            connection_id=connection, player_name="Alice", conversation_id=None,
+            text=text, provider_name=provider, sink=sink,
+        ).reason
+
+    try:
+        assert submit("A") == "ACCEPTED"
+        await asyncio.wait_for(first.wait(), 5)
+        assert submit("B") == "STEERED"
+        assert submit("C", "other") == "ACCEPTED"
+        proceed.set()
+        await asyncio.wait_for(consumed.wait(), 5)
+        assert submit("D", "other") == "ACCEPTED"
+        if stop:
+            assert app.request_stop(connection, "Alice")
+        release.set()
+        if stop:
+            follow_up = Collector()
+            assert app.submit(
+                connection_id=connection, player_name="Alice", conversation_id=None,
+                text="E", provider_name="other", sink=follow_up,
+            ).accepted
+            await follow_up.wait_terminal(1)
+        else:
+            await sink.wait_terminal(3)
+        assert requests == (["A", "B", "E"] if stop else ["A", "B", "C", "D"])
+    finally:
+        proceed.set()
+        release.set()
+        await asyncio.wait_for(app.shutdown(), 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("window", ["running", "terminal", "append"])
+@pytest.mark.parametrize("capacity", [2, 3])
+async def test_residual_steer_precedes_later_submit(
+    tmp_path: Path, window: str, capacity: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = uuid4()
+    entered, release = asyncio.Event(), asyncio.Event()
+    requests: list[str] = []
+    submissions: list[str] = []
+
+    class FirstSink(Collector):
+        async def __call__(self, event: Any) -> None:
+            if window == "terminal" and isinstance(event, RunFailed):
+                entered.set()
+                await release.wait()
+            await super().__call__(event)
+
+    async def run(agent: Any, *, prompt: str, **kwargs: Any) -> RunOutcome:
+        requests.append(prompt)
+        if prompt == "A":
+            result = app.submit(
+                connection_id=connection, player_name="Alice", conversation_id=None,
+                text="B", provider_name="main", sink=Collector(),
+            )
+            submissions.append(result.reason)
+            if window == "running":
+                entered.set()
+                await release.wait()
+                raise RuntimeError("offline failure")
+            if window == "terminal":
+                return RunOutcome.failed("LLM_ERROR", "offline failure")
+        return RunOutcome(success=True, text="ok")
+
+    monkeypatch.setattr("services.agent.application.run_agent", run)
+    if window == "append":
+        loop = asyncio.get_running_loop()
+        append = ConversationStore.append_turn
+
+        def blocking_append(store: ConversationStore, *args: Any, **kwargs: Any) -> None:
+            if kwargs["user"] == "A":
+                loop.call_soon_threadsafe(entered.set)
+                asyncio.run_coroutine_threadsafe(release.wait(), loop).result(5)
+            append(store, *args, **kwargs)
+
+        monkeypatch.setattr(ConversationStore, "append_turn", blocking_append)
+
+    settings = _settings(tmp_path, max_pending_per_player=capacity)
+    # 同模型的两个命名实例也必须隔离。
+    settings.providers.instances["other"] = settings.provider().model_copy()
+    app = AgentApplication(
+        settings, FakeSnapshotGateway(),
+        model_factory=lambda config: FunctionModel(lambda *_: ModelResponse(parts=[TextPart("ok")])),
+    )
+    first, later = FirstSink(), Collector()
+    try:
+        app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
+                   text="A", sink=first)
+        await asyncio.wait_for(entered.wait(), 5)
+        assert submissions == ["STEERED"]
+        result = app.submit(
+            connection_id=connection, player_name="Alice", conversation_id=None,
+            text="C", provider_name="other" if window == "running" else None, sink=later,
+        )
+        assert result.reason == ("BUSY" if capacity == 2 else "ACCEPTED")
+        release.set()
+        await first.wait_terminal(2)
+        if capacity == 3:
+            await later.wait_terminal(1)
+            assert later.terminals()[0].response_id == result.response_id
+        assert requests == (["A", "B"] if capacity == 2 else ["A", "B", "C"])
+    finally:
+        release.set()
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [False, True], ids=["switch-provider", "stop"])
+async def test_residual_steer_during_slow_cleanup(tmp_path: Path, stop: bool) -> None:
+    cleanup_started, release = asyncio.Event(), asyncio.Event()
+    resumed, continue_run = asyncio.Event(), asyncio.Event()
+    requests: list[tuple[str, list[str]]] = []
+    submissions: list[str] = []
+    connection = uuid4()
+    sink = Collector()
+
+    class SlowCleanup(DynamicCodeBinding):
+        async def cleanup(self, player_name: str, request_id: str) -> DynamicCodeOutcome:
+            if not cleanup_started.is_set():
+                cleanup_started.set()
+                await release.wait()
+            return await super().cleanup(player_name, request_id)
+
+    def factory(config: Any) -> FunctionModel:
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            texts = [t for t in _user_texts(messages) if not t.startswith("<system>")]
+            requests.append((config.model, texts))
+            if texts == ["first"]:
+                result = app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
+                                    text="pending", provider_name="other", sink=sink)
+                submissions.append(result.reason)
+                raise RuntimeError("offline failure")
+            if texts == ["pending"] and not stop:
+                resumed.set()
+                await continue_run.wait()
+            yield "ok"
+
+        return FunctionModel(stream_function=stream, model_name=config.model)
+
+    settings = _settings(tmp_path)
+    settings.providers.instances["other"] = settings.provider().model_copy(update={"model": "other-model"})
+    app = AgentApplication(settings, FakeSnapshotGateway(), dynamic_code=SlowCleanup(), model_factory=factory)
+    try:
+        app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
+                   text="first", provider_name="other", sink=sink)
+        await asyncio.wait_for(cleanup_started.wait(), 5)
+        assert submissions == ["STEERED"]
+        assert isinstance(sink.terminals()[0], RunFailed)
+        if not stop:
+            await asyncio.wait_for(resumed.wait(), 1)
+        second = app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
+                            text="second", sink=Collector())
+        assert second.reason == "ACCEPTED"
+        if stop:
+            assert app.request_stop(connection, "Alice")
+        else:
+            continue_run.set()
+            await _wait_until(lambda: any(model == "test-model" for model, _ in requests), timeout=1)
+        release.set()
+        await _wait_until(lambda: not app._tasks)
+        expected = [("other-model", ["first"])]
+        if not stop:
+            expected.extend([("other-model", ["pending"]), ("test-model", ["pending", "second"])])
+        assert requests == expected
+    finally:
+        release.set()
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
 async def test_residual_steer_is_requeued_after_completion(
-    tmp_path: Path,
+    tmp_path: Path, fail: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     requests: list[str] = []
 
     async def stream(
         messages: list[ModelMessage], info: AgentInfo
     ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
-        requests.append(_last_user_text(messages))
+        texts = _user_texts(messages)
+        requests.append(next(text for text in reversed(texts) if not text.startswith("<system>")))
+        if fail and len(requests) == 1:
+            raise RuntimeError("offline failure")
         yield "ok"
 
+    async def run_with_residual(*args: Any, **kwargs: Any) -> RunOutcome:
+        outcome = await run_agent(*args, **kwargs)
+        if kwargs["prompt"] == "第一轮":
+            # 最后一次模型请求已结束，尚未交还应用层；补充不可能再被本轮取走。
+            result = app.submit(
+                connection_id=connection_id, player_name="Alice", conversation_id=None,
+                text="残留的中途消息", provider_name="other", sink=Collector(),
+            )
+            submissions.append(result.reason)
+        return outcome
+
+    submissions: list[str] = []
+    monkeypatch.setattr("services.agent.application.run_agent", run_with_residual)
+    models: list[str] = []
+
+    def factory(config: Any) -> FunctionModel:
+        models.append(config.model)
+        return _model_factory(stream)(config)
+
     settings = _settings(tmp_path)
-    app = AgentApplication(
-        settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
-    )
+    settings.providers.instances["other"] = settings.provider().model_copy(update={"model": "other-model"})
+    app = AgentApplication(settings, FakeSnapshotGateway(), model_factory=factory)
     connection_id = uuid4()
-    player_key = (connection_id, "Alice")
 
     class ResidualSink(Collector):
-        """在 RunCompleted 时模拟「收尾窗口里又到达一条消息」。"""
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.inbox: Any = None
-            self.reset_calls = 0
-            self.pushed = False
+        reset_calls = 0
 
         def reset(self) -> None:
             self.reset_calls += 1
-
-        async def __call__(self, event: Any) -> None:
-            if self.inbox is None:
-                self.inbox = app._steer_inboxes.get(player_key)
-            await super().__call__(event)
-            if (
-                isinstance(event, RunCompleted)
-                and self.inbox is not None
-                and not self.pushed
-            ):
-                self.pushed = True
-                self.inbox.push("残留的中途消息")
 
     sink = ResidualSink()
     app.submit(
@@ -2010,21 +2260,22 @@ async def test_residual_steer_is_requeued_after_completion(
         player_name="Alice",
         conversation_id=None,
         text="第一轮",
+        provider_name="other",
         sink=sink,
     )
     await sink.wait_terminal(2)
 
+    assert submissions == ["STEERED"]
     assert requests == ["第一轮", "残留的中途消息"]
-    assert sink.reset_calls >= 1
+    assert models == ["other-model", "other-model"]
+    assert sink.reset_calls == 1
     store = ConversationStore(settings.storage.conversations_dir)
     entries = store.list("Alice")
     assert len(entries) == 1
-    assert entries[0]["message_count"] == 2
+    assert entries[0]["message_count"] == (1 if fail else 2)
     conversation = str(entries[0]["conversation_id"])
-    assert _user_texts(store.load("Alice", conversation)) == [
-        "第一轮",
-        "残留的中途消息",
-    ]
+    expected = ["残留的中途消息"] if fail else ["第一轮", "残留的中途消息"]
+    assert _user_texts(store.load("Alice", conversation)) == expected
     assert app._steer_inboxes == {}
     await app.shutdown()
 
