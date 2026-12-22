@@ -136,13 +136,16 @@ def test_usage_filter_time_zone_and_validation(audit_server) -> None:
     assert usage["input_tokens"] == 130
     assert usage["output_tokens"] == 19
     assert usage["reasoning_tokens"] is None and usage["cost"] is None
+    missing = {"cache_read_tokens": None, "cache_write_tokens": None}
     assert usage["series"] == [
-        {"time": -1800, "input_tokens": 100, "output_tokens": 9},
-        {"time": 1800, "input_tokens": 30, "output_tokens": 10},
+        {**missing, "time": -1800, "input_tokens": 100, "output_tokens": 9},
+        {**missing, "time": 1800, "input_tokens": 30, "output_tokens": 10},
     ]
     assert usage["filters"] == {"players": ["Alex", "Steve"], "models": ["other", "test-model"]}
-    assert usage["models"] == [{"name": "test-model", "input_tokens": 130, "output_tokens": 19}]
-    assert usage["players"] == [{"name": "Steve", "input_tokens": 130, "output_tokens": 19}]
+    assert usage["models"] == [
+        {**missing, "name": "test-model", "input_tokens": 130, "output_tokens": 19}
+    ]
+    assert usage["players"] == [{**missing, "name": "Steve", "input_tokens": 130, "output_tokens": 19}]
     assert [row["conversation"] for row in usage["sessions"]] == ["conv-1", "(default)"]
 
     _, empty = _get_json(f"{base}/api/usage?start=5401")
