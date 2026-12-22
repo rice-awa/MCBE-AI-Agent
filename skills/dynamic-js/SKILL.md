@@ -60,7 +60,11 @@ when_to_use: 管理员需要一段短小、当前世界即时执行的 JavaScrip
 硬约束：
 
 - 禁止 `import` / `export`、`eval` / `Function`、`globalThis`、`process`、`require`、
-  裸 `runCommand`、`while`、`do` 与 C 风格 `for`。
+  裸 `runCommand`、`while`、`do`。
+- 计数循环用 `for(let i=0;i<8;i++){...}`：十进制安全整数边界，`<`/`<=` 配 `++` 或 `+=1`，
+  `>`/`>=` 配 `--` 或 `-=1`。体内不改写任何层计数器，不套在未知次数的迭代里。
+  各层循环体累计最多 256 次（16 × 13 计 16 + 208），更多用 `ctx.batch`。
+- 简单执行完成返回 `status=completed`；完整对象、数组见 `value`。登记后仍需核对运行状态。
 - 同步有限重复用 `ctx.repeat(n, fn)`（`n` 最多 256），延时用 `ctx.after(ticks, fn)`；
   `for (const x of ...)` 允许。
 - 结果 `value_preview` 最多 2048 B、整条结果最多 4096 B；日志最多 20 条 × 200 字符；

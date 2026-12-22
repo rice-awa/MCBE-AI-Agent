@@ -218,3 +218,46 @@ def test_public_list_prefix_survives_replay(tool: str, data: dict[str, Any]) -> 
     assert live["data"] == list_history(tool, receipt)["data"]
     failed = DynamicCodeOutcome(DynamicCodeStatus.FAILED, message="查询失败").as_tool_result()
     assert model_result(tool, failed)["message"] == "查询失败"
+
+
+@pytest.mark.parametrize('tool', ['execute_js', 'run_workspace'])
+@pytest.mark.parametrize(('kind', 'preview', 'truncated', 'decode'), [
+    ('array', '[false,0,null,{},[]]', False, True),
+    ('object', '{"execution_id":0,"queue_ms":null,"ok":false}', False, True),
+    ('array', '[]', True, False), ('string', '{}', False, False),
+    ('object', '[]', False, False), ('array', '[1,', False, False),
+    ('object', '{"a":1,"a":2}', False, False), ('array', '[NaN]', False, False),
+    ('array', '[1.234567890123456789]', False, False),
+])
+def test_preview_conversion(tool, kind, preview, truncated, decode):
+    raw = {'value_type': kind, 'value_preview': preview, 'status': 'cancelled',
+           'execution_phase': 'running', 'side_effects': 'possible', 'reason': 'CANCELLED',
+           'data': {'truncated': truncated, 'execution_id': 'a'}}
+    view = model_result(tool, raw)
+    assert view == model_result(tool, view)
+    assert view['status'] == 'cancelled' and view['data'] == raw['data']
+    if decode:
+        assert view['value'] == json.loads(preview)
+        assert 'value_preview' not in view and 'value_type' not in view
+    else:
+        assert view == raw
+
+
+def test_warning_locations_and_distinct_truncations_survive_reprojection():
+    warnings = [{'message': 'same', 'line': line} for line in (1, 2)]
+    raw = {'preflight_status': 'succeeded', 'truncated': True, 'diagnostics': warnings,
+           'data': {'truncated': True, 'diagnostics': warnings}}
+    view = model_result('run_workspace', raw)
+    assert view == model_result('run_workspace', view)
+    assert view == {'truncated': True, 'diagnostics': warnings, 'data': {'truncated': True}}
+
+
+def test_preview_depth_and_workspace_diagnostic_truncation():
+    preview = '[' * 300 + '0' + ']' * 300
+    deep = {'value_type': 'array', 'value_preview': preview}
+    assert model_result('execute_js', deep) == deep
+    checked = {'value_type': 'object', 'value_preview': '{"qty":0}', 'truncated': True,
+               'preflight_status': 'succeeded', 'data': {'truncated': False}}
+    assert model_result('run_workspace', checked) == {
+        'truncated': True, 'data': {'truncated': False}, 'value': {'qty': 0},
+    }

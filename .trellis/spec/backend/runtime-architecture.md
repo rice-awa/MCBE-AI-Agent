@@ -124,8 +124,9 @@ WebSocket 服务。
 `get_inventory_snapshot`、`find_entities` 与 `run_world_command` 由
 `V2WorldGateway` 调用；其中服务端命令走 `ConnectionState.command_client`，Addon
 命令走 `server.v2.request("run_world_command", ...)`。结果必须区分
-`ok` / `unavailable` / `not_executed` / `failed` / `unknown` 等状态，并原样交给模型，
-不要预格式化成聊天文本。
+`ok` / `unavailable` / `not_executed` / `failed` / `unknown` 等状态。`RunBudget` 仅在模型请求副本中精简：
+世界查询以 `status` 为准；命令的普通成功/失败用 `ok`，其他状态保留原值，始终保留
+已有的 `executor`、`command`、零计数与不同的输出。不从调用参数补造旧回执。
 
 命令策略在宿主工具层执行：`services/agent/command_policy.py` 读取
 `agent.command_denylist`，命中时不发送请求。SDK 与 Addon 不做命令过滤。
@@ -208,6 +209,12 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 `test_script_feedback.py` 和 `test_script_replay.py`。
 
 ### 工作区准入与脚本回执
+
+- Host `dynamic_js/loops.py` 和 Addon `eval/loops.ts` 对最终代码独立判断。每层计数循环体的
+  进入次数乘以外层倍率再求和（16 × 13 计 224），上限 256。规则、分词器改动必须扩展
+  `tests/fixtures/dynamic_js_guards.json` 并用两端运行；不能靠超时停止同步循环。
+- 仅完整、类型匹配且无损的对象或数组预览可转 `value`，不递归清洗业务字段。登记不是完成；
+  超时保留 `data.execution_id`，工作区预检和运行截断分开。见 `tests/test_model_receipts.py`。
 
 - `WorkspaceCode.checked(code, rules)` 仅在编译器对同一字符串、同一份未变预检报告和等值
   不可变规则完成准入时成立。只检查字符串子类或 `typecheck_status` 会把伪造的结果当作证明。

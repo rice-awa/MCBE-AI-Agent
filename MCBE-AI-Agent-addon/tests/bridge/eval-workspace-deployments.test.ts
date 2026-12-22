@@ -56,6 +56,12 @@ async function until(check: () => boolean, attempts = 200): Promise<void> {
 const LOOP_CODE = 'ctx.every("loop", 40, () => { world.setDynamicProperty("ticks", String(Number(world.getDynamicProperty("ticks") ?? "0") + 1)); });';
 
 describe("workspace world deployments", () => {
+  it("checks counted loops before running persistent code", async () => {
+    const code = 'world.setDynamicProperty("ran", true); for(let i=0;i<257;i++){}';
+    await expect(deployWorkspaceDeployment({deployment_id:"over",code})).resolves.toMatchObject({reason:"GUARD_REJECTED"});
+    expect(values.has("ran")).toBe(false);
+  });
+
   it("attests the stored execution on workspace disable and delete", async () => {
     const input = { deployment_id: "project", player: "Admin", execution_id: "old", code: LOOP_CODE };
     expect(await deployWorkspaceDeployment(input)).toMatchObject({ ok: true });

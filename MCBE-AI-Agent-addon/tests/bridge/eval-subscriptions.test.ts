@@ -80,6 +80,12 @@ describe("eval subscriptions", () => {
     markWorldReady();
   });
 
+  it("checks counted loops before registering handlers", async () => {
+    const harness = makeHarness();
+    await expect(subscribe(harness, "scan", "for(let i=0;i<256;i++){}" )).resolves.toMatchObject({ok:true});
+    await expect(subscribe(harness, "over", "for(let i=0;i<257;i++){}" )).resolves.toMatchObject({reason:"GUARD_REJECTED"});
+  });
+
   it("registers a handler and reports hits without leaking code", async () => {
     const harness = makeHarness();
     await expect(subscribe(harness, "k1")).resolves.toMatchObject({

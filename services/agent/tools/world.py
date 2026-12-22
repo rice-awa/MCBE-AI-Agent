@@ -29,7 +29,7 @@ def _failed(player_name: str, message: str) -> WorldQueryOutcome:
 async def get_player_snapshot(ctx: RunContext[AgentDeps]) -> dict[str, object]:
     """获取当前玩家本人的 Minecraft 世界快照（位置、维度、生命值、游戏模式等）。
 
-    只在回答依赖玩家当前世界状态时调用。工具结果会给出 status、target、message
+    只在回答依赖玩家当前世界状态时调用。工具结果会给出 status、target、可选的 message
     与可选的 data；status 不是 ok 时必须如实说明，不要猜测缺失的数据。
     """
 

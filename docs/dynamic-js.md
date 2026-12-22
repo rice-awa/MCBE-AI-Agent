@@ -109,6 +109,7 @@
 
 [Agent](../services/agent/tools/dynamic_js.py) → [Gateway](../services/gateway/dynamic_code.py) → [Addon](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/)
 
+- **同步升级 Host 和 Addon** 后，可用 `for(let i=0;i<8;i++){...}` 做小范围扫描。起止值必须是十进制安全整数字面量；`<`、`<=` 配 `++` 或 `+= 1`，`>`、`>=` 配 `--` 或 `-= 1`，最后一次更新也不能越界。体内不能改写本层或外层计数器，不要套在次数不明的迭代中。每段脚本累计最多进入 256 次计数循环体，顺序相加、嵌套逐层计入：16 × 13 计 224，16 × 16 计 272，会在执行前拒绝。大规模作业用 `ctx.batch`。
 - 宿主检查开关、管理员和代码规则，经 MCBEWS/2 发送到 Addon。一次执行可以读取当前玩家和维度；订阅使用事件对象 `__ev`，接受 `world.beforeEvents.*`、`world.afterEvents.*` 或 `system.afterEvents.*`（不支持 `system.beforeEvents.*`）。`beforeEvents` 可同步设置 `__ev.cancel = true` 取消事件，改世界需经 `system.run` 延后到可写阶段。个人订阅按触发玩家过滤，世界部署需要自行限定影响范围。
 - `world.beforeEvents.itemUse` 从 `__ev.source` 取玩家；临时订阅和持久事件回调不注入 `@minecraft/server-ui`。订阅默认上限 32 个，满额时拒绝新键，同键仍可替换。
 - 默认单段代码上限 16 KiB。入口默认限时 3 秒，网关最多等 15 秒接收桥接回执。同步代码阻塞时无法保证强制停止。

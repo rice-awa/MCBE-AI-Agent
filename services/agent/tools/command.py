@@ -27,6 +27,7 @@ async def run_command(
         executor: ``server``（默认）通过原生 commandRequest 在服务端执行；
             ``addon`` 通过附加包以当前玩家为上下文执行。
 
+    回执保留 executor、command；看 ok 或具体 status，失败原因见 error。unknown 先核实再重试。
     ``server`` 没有玩家上下文，``@s``、``~`` 这类选择器不会指向提问的玩家；
     需要玩家上下文时使用 ``addon``。命令被宿主策略拒绝时不会发送到游戏。
     """
@@ -37,7 +38,7 @@ async def run_command(
     if not text:
         return CommandOutcome(
             status=CommandStatus.NOT_EXECUTED,
-            executor=CommandExecutor.SERVER,
+            executor=CommandExecutor.ADDON if executor == "addon" else CommandExecutor.SERVER,
             command="",
             message="命令不能为空。",
         ).as_tool_result()

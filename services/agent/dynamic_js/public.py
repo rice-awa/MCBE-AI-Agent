@@ -1,6 +1,8 @@
 """脚本工具的模型视图与跨会话列表历史。"""
 from __future__ import annotations
 
+import json
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -15,6 +17,76 @@ SCHEDULE_FIELDS = ("deployment_id", "owner", "key", "kind", "status", "last_succ
 
 def public(row: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
     return {k: row[k] for k in fields if k in row and not isinstance(row[k], (dict, list))}
+
+
+_TIMINGS = ("round_trip_ms", "queue_ms", "execution_ms", "transport_estimate_ms")
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+
+def _exact_float(text: str) -> float:
+    number = float(text)
+    if Decimal(text) != Decimal(str(number)):
+        raise ValueError("precision loss")
+    return number
+
+
+def _fits_model_depth(value: Any, remaining: int = 128) -> bool:
+    # 留出请求、消息和工具回执外壳的序列化深度；超深预览保留为原字符串。
+    if not isinstance(value, (dict, list)):
+        return True
+    items = value.values() if isinstance(value, dict) else value
+    return remaining > 0 and all(_fits_model_depth(item, remaining - 1) for item in items)
+
+
+def _decode_preview(result: dict[str, Any]) -> None:
+    preview = result.get("value_preview")
+    kind = result.get("value_type")
+    if not isinstance(preview, str) or kind not in ("array", "object") or "value" in result:
+        return
+    try:
+        value = json.loads(preview, object_pairs_hook=_unique_object, parse_float=_exact_float)
+        # 排除非有限数、孤立代理项等无法原样交给模型的值。
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
+    except (ValueError, RecursionError, OverflowError, InvalidOperation):
+        return
+    if isinstance(value, list if kind == "array" else dict) and _fits_model_depth(value):
+        result["value"] = value
+        del result["value_type"], result["value_preview"]
+
+
+def _execution_view(tool: str, result: dict[str, Any], data: dict[str, Any]) -> None:
+    # 工作区顶层 truncated 只描述预检诊断，不描述脚本返回值。
+    if not data.get("truncated") and (tool == "run_workspace" or not result.get("truncated")):
+        _decode_preview(result)
+    if result.get("status") != "executed" or result.get("ok") is not True:
+        return
+    for row in (result, data):
+        for key in _TIMINGS:
+            row.pop(key, None)
+    if result.get("execution_phase") != "completed" or result.get("side_effects") not in ("possible", "none"):
+        return
+    signals = (
+        "reason", "runtime", "schedules", "scheduled_count", "deployment_id", "instance_id",
+        "active_tasks", "listeners", "persistent", "truncated", "diagnostics", "error",
+        "partial", "active", "task_id", "progress",
+    )
+    for row in (result, data):
+        if row.get("business_ok") is False or any(row.get(key) for key in signals):
+            return
+    if data.get("status") or data.get("ok") is False:
+        return
+    if "execution_id" in data and result.get("execution_id", data["execution_id"]) != data["execution_id"]:
+        return
+    result["status"] = "completed"
+    for key in ("execution_phase", "side_effects", "ok", "execution_id"):
+        result.pop(key, None)
+    data.pop("execution_id", None)
 
 
 def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
@@ -41,6 +113,9 @@ def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
             result.pop("truncated", None)
 
     data = result.get("data")
+    if tool in ("execute_js", "run_workspace") and (data is None or isinstance(data, dict)):
+        data = data.copy() if isinstance(data, dict) else {}
+        _execution_view(tool, result, data)
     if isinstance(data, dict):
         if tool in LIST_TOOLS and result.get("ok") is True and result.get("status") == "executed":
             # 公开列表按历史白名单排序；私有实例、故障等只保留在当前轮。
@@ -51,19 +126,19 @@ def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
             if history.get("data") == data:
                 return history
         # execute_js 回放用 data.execution_id 关联取消请求，只去掉同值的顶层副本。
-        if tool == "execute_js" and "execution_id" in data and result.get("execution_id") == data["execution_id"]:
+        if tool in ("execute_js", "run_workspace") and "execution_id" in data and result.get("execution_id") == data["execution_id"]:
             result.pop("execution_id", None)
         # 列表的截断标记与总数一起保留，和跨轮历史使用相同路径。
         if tool == "list_js_subscriptions" and "truncated" in data:
             result.pop("truncated", None)
         details = {k: v for k, v in data.items() if k not in result or result[k] != v}
         # 工作区顶层标记属于预检诊断，data 中的同名标记属于游戏回执。
-        if tool == "run_workspace" and data.get("truncated") is True and receipt.get("preflight_status") == "succeeded":
+        if tool == "run_workspace" and data.get("truncated") is True:
             details["truncated"] = True
         if details:
             result["data"] = details
         else:
-            result.pop("data")
+            result.pop("data", None)
     return result
 
 

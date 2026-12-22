@@ -10,9 +10,7 @@ regular expression over the source would reject harmless text such as
 ``while`` / ``do`` are rejected only in statement position: a property access
 (``obj.while``) and an object-literal key (``{ do: 1 }``) are allowed, where a
 key means the keyword is immediately followed by ``:`` and preceded by ``{`` or
-``,``.  ``for`` is rejected unless the parenthesised header contains a top-level
-``of`` / ``in``, which keeps ``for (const x of xs)`` while rejecting ``for (;;)``
-and ``for (let i = 0; ...)``.
+``,``.  Counted loops are checked separately against a static budget.
 """
 
 from __future__ import annotations
@@ -22,6 +20,9 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .loops import loop_error
+
+_OPERATOR = re.compile(r">>>=|<<=|>>=|\*\*=|&&=|\|\|=|\?\?=|===?|!==?|=>|\+\+|--|[<>+*/%&|^-]=")
 _GUARD_REJECTED = "GUARD_REJECTED"
 _BEFORE_EVENTS_UNSUPPORTED = "BEFORE_EVENTS_UNSUPPORTED"
 _UNKNOWN_SIGNAL = "UNKNOWN_SIGNAL"
@@ -30,7 +31,7 @@ _UNKNOWN_SIGNAL = "UNKNOWN_SIGNAL"
 #: remaining literal as plain text.  Bounds recursion on hostile input.
 _MAX_TEMPLATE_DEPTH = 64
 
-_IDENT_RE = re.compile(r"[A-Za-z_$\u0080-\U0010ffff][\w$\u0080-\U0010ffff]*")
+_IDENT_RE = re.compile(r"(?:[A-Za-z_$]|[^\x00-\x7f\s\ufeff])(?:[A-Za-z_$0-9]|[^\x00-\x7f\s\ufeff])*")
 _NUMBER_RE = re.compile(
     r"(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)"
 )
@@ -38,10 +39,12 @@ _NUMBER_RE = re.compile(
 # ``/`` starts a regex literal after any punctuator except a closing bracket,
 # matching the Addon tokenizer.  A plain whitelist diverges on inputs such as
 # ``value / /while/.test(text)`` where the second slash opens a regex.
-_REGEX_PREV_FORBIDDEN_PUNCT = frozenset({")", "]", "}"})
+_REGEX_PREV_FORBIDDEN_PUNCT = frozenset({")", "]", "}", "++", "--"})
 _REGEX_PREV_KEYWORDS = frozenset(
     {
         "await",
+        "of",
+        "yield",
         "case",
         "delete",
         "do",
@@ -49,11 +52,10 @@ _REGEX_PREV_KEYWORDS = frozenset(
         "in",
         "instanceof",
         "new",
-        "of",
         "return",
+        "throw",
         "typeof",
         "void",
-        "yield",
     }
 )
 
@@ -157,13 +159,6 @@ def check_code(code: str, rules: GuardRules) -> GuardViolation | None:
     for index, token in enumerate(tokens):
         if token.kind != "ident":
             continue
-        if token.value == "for" and rules.c_style_for:
-            if not _for_header_allows(tokens, index):
-                return GuardViolation(
-                    reason=_GUARD_REJECTED,
-                    detail="禁止 C 风格 for 循环；请使用 for (const x of ...) 或 ctx.repeat",
-                )
-            continue
         if token.value not in rules.banned_keywords:
             continue
         if _is_member_or_key(tokens, index):
@@ -173,6 +168,8 @@ def check_code(code: str, rules: GuardRules) -> GuardViolation | None:
             detail=f"禁止的关键字：{token.value}",
         )
 
+    if rules.c_style_for and (error := loop_error([t.value for t in tokens], code)):
+        return GuardViolation(_GUARD_REJECTED, error)
     return None
 
 
@@ -228,7 +225,7 @@ def check_subscription(
 
 
 def tokenize(code: str) -> tuple[_Token, ...]:
-    """Tokenize ``code`` into identifiers, numbers and one-char punctuators."""
+    """Tokenize ``code`` into identifiers, numbers and punctuators."""
 
     tokens, _ = _scan(code, 0, stop_on_brace=False, depth=0)
     return tuple(tokens)
@@ -244,12 +241,14 @@ def _scan(
     tokens: list[_Token] = []
     index = start
     brace_depth = 0
+    control_parens: list[bool] = []
+    after_control = False
     length = len(code)
 
     while index < length:
         char = code[index]
 
-        if char.isspace():
+        if char.isspace() or char == "\ufeff":
             index += 1
             continue
 
@@ -257,8 +256,8 @@ def _scan(
             return tokens, index + 1
 
         if char == "/" and index + 1 < length and code[index + 1] == "/":
-            newline = code.find("\n", index + 2)
-            index = length if newline < 0 else newline + 1
+            newline = re.search(r"[\n\r\u2028\u2029]", code[index + 2:])
+            index = length if newline is None else index + 2 + newline.end()
             continue
 
         if char == "/" and index + 1 < length and code[index + 1] == "*":
@@ -267,23 +266,40 @@ def _scan(
             continue
 
         if char in {"'", '"'}:
+            tokens.append(_Token("literal", ""))
             index = _skip_string(code, index)
             continue
 
         if char == "`":
             nested, index = _skip_template(code, index, depth)
             tokens.extend(nested)
+            tokens.append(_Token("literal", ""))
             continue
 
         if char == "/":
             previous = tokens[-1] if tokens else None
-            if _regex_allowed(previous):
+            # obj.return / expr / n 是除法，不能跳过中间的表达式。
+            member = len(tokens) > 1 and tokens[-2].value == "."
+            # if (...) /re/ 是语句，而 (i+1)/2 是除法。块尾和上下文关键字
+            # 仍可能有歧义，不能以这样的 token 流证明计数循环安全。
+            control = previous is not None and previous.value == ")" and after_control
+            if previous and previous.value in ("}", "of", "await", "yield") and not member:
+                tokens.append(_Token("literal", "<ambiguous-slash>"))
+            if control or (_regex_allowed(previous) and not member):
                 end = _regex_end(code, index)
                 if end is not None:
+                    tokens.append(_Token("literal", ""))
                     index = end
                     continue
-            tokens.append(_Token("punct", "/"))
-            index += 1
+        if char == "(":
+            control_parens.append(bool(tokens) and tokens[-1].value in ("if", "while", "for", "with")
+                                  and (len(tokens) < 2 or tokens[-2].value != "."))
+        elif char == ")":
+            after_control = control_parens.pop() if control_parens else False
+        operator = _OPERATOR.match(code, index)
+        if operator:
+            tokens.append(_Token("punct", operator.group()))
+            index = operator.end()
             continue
 
         if char == "{":
@@ -345,7 +361,7 @@ def _skip_template(code: str, start: int, depth: int) -> tuple[list[_Token], int
             return tokens, index + 1
         if char == "$" and index + 1 < len(code) and code[index + 1] == "{":
             if depth >= _MAX_TEMPLATE_DEPTH:
-                return tokens, len(code)
+                return [_Token("punct", "\\")], len(code)
             nested, index = _scan(
                 code, index + 2, stop_on_brace=True, depth=depth + 1
             )
@@ -405,36 +421,6 @@ def _is_member_or_key(tokens: tuple[_Token, ...], index: int) -> bool:
         and following.kind == "punct"
         and following.value == ":"
     )
-
-
-def _for_header_allows(tokens: tuple[_Token, ...], index: int) -> bool:
-    position = index + 1
-    while (
-        position < len(tokens)
-        and tokens[position].kind == "ident"
-        and tokens[position].value == "await"
-    ):
-        position += 1
-    if (
-        position >= len(tokens)
-        or tokens[position].kind != "punct"
-        or tokens[position].value != "("
-    ):
-        return False
-
-    depth = 0
-    for token in tokens[position + 1 :]:
-        if token.kind != "punct":
-            if depth == 0 and token.kind == "ident" and token.value in {"of", "in"}:
-                return True
-            continue
-        if token.value in {"(", "[", "{"}:
-            depth += 1
-        elif token.value in {")", "]", "}"}:
-            if depth == 0:
-                return False
-            depth -= 1
-    return False
 
 
 __all__ = [
