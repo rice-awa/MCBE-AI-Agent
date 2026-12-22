@@ -203,13 +203,14 @@ async def test_oversized_code_is_rejected_without_a_request(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_guard_rejection_never_reaches_the_bridge(tmp_path: Path) -> None:
+@pytest.mark.parametrize("code", ["while (true) {}", "for(let i=0;i<257;i++){}"])
+async def test_guard_rejection_never_reaches_the_bridge(tmp_path: Path, code: str) -> None:
     bridge = FakeBridge()
     audit_path = tmp_path / "dynamic_js_audit.jsonl"
     gateway = _gateway(bridge, tmp_path)
 
     outcome = await gateway.execute(
-        uuid4(), "Admin", code="while (true) {}", mode="function"
+        uuid4(), "Admin", code=code, mode="function"
     )
 
     assert outcome.status is DynamicCodeStatus.REJECTED

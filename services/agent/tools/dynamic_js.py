@@ -46,15 +46,18 @@ async def execute_js(
         code: 函数体代码。可用 ``world`` / ``system`` / ``ItemStack`` 等
             ``@minecraft/server`` 导出、``player``、``dimension`` 与 ``ctx``。
             用 ``return`` 返回结果，可 ``await``；不支持 ``import`` / ``export``、
-            ``eval`` / ``Function``、``while`` / ``do`` 与 C 风格 ``for``。有限同步重复可用
+            ``eval`` / ``Function``、``while`` / ``do``。计数循环如 ``for(let i=0;i<8;i++){}``，
+            限十进制安全整数边界、同一 let 计数器逐次加减 1，体内不改计数器，
+            各层循环体累计最多进入 256 次。也可用
             ``for...of`` / ``ctx.repeat(n, fn)``；延时、周期和分批分别用
             ``ctx.after`` / ``ctx.every`` / ``ctx.batch``。
         mode: ``function``（默认，支持 return / await）或 ``expr``（表达式求值）。
         deployment_id: 需要让本次创建的受管调度跨轮运行时使用稳定 ID；省略时调度只在本轮有效。
             诊断不传 ID。用 list_js_subscriptions 查看调度的最近成功 tick。
 
-    结果包含 ``status``、``value_preview``、可选 ``logs`` / ``frames`` 与失败
-    ``message``；``status`` 不是 ``executed`` 时不要声称执行成功。
+    简单执行完成返回 ``status=completed``；完整对象或数组见 ``value``，其他见
+    ``value_preview``。``executed`` 要结合 ``execution_phase`` 判断，登记不等于完成。
+    失败看 ``reason``、``message`` 和可选 ``logs`` / ``frames``。
     """
 
     if not code.strip():

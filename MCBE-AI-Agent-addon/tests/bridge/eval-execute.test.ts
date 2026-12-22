@@ -68,6 +68,12 @@ describe("eval_execute", () => {
     vi.restoreAllMocks();
   });
 
+  it("counts 208 samples and rejects 272 expanded entries before execution", async () => {
+    const code = `let n=0; for(let dy=-3;dy<=12;dy+=1){for(let dx=-6;dx<=6;dx+=1){n++}} return n;`;
+    await expect(handleEvalExecute({code}, makeContext())).resolves.toMatchObject({ok:true,value_preview:"208"});
+    await expect(handleEvalExecute({code:code.replace("dx<=6","dx<=9")}, makeContext())).resolves.toMatchObject({reason:"GUARD_REJECTED"});
+  });
+
   it("keeps a listener-only workspace alive until a matching player starts and restarts a game", async () => {
     vi.useFakeTimers();
     const result = await handleEvalExecute({

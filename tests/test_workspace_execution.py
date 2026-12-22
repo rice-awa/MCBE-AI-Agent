@@ -104,7 +104,7 @@ async def test_real_snapshot_through_both_guards(
     )
     (src / "lib.ts").write_text(
         'import { world as game, } from "@minecraft/server";'
-        'export function send(text: string) { game.sendMessage(text); }', encoding="utf-8",
+        'export function send(text: string) { for(let i=0;i<1;i+=1){ game.sendMessage(text); } }', encoding="utf-8",
     )
     execute = ctx.deps.dynamic_js.execute
     checked = await run_workspace(ctx, check_only=True)
@@ -119,6 +119,7 @@ async def test_real_snapshot_through_both_guards(
     args = execute.await_args.kwargs
     assert args["turn_id"] == "turn-a" and args["deployment_id"] == "match"
     code = args["code"]
+    assert "for (let" in code
     assert checked["code_bytes"] == len(code.encode("utf-8"))
     module = ADDON / "scripts/bridge/capabilities/eval"
     for name in ("guards", "runtime"):
@@ -151,6 +152,7 @@ async def test_real_snapshot_through_both_guards(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("source", "reason"), [
     ("globalThis.value = 1;", "GUARD_REJECTED"),
+    ("for(let i=0;i<257;i++){console.log(i)}", "GUARD_REJECTED"),
     ("const broken: = ;", "COMPILE_FAILED"),
     ("console.log('" + "x" * 16384 + "');", "SIZE_EXCEEDED"),
 ])
