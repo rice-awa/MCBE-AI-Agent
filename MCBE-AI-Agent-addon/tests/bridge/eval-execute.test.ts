@@ -348,6 +348,17 @@ describe("eval_execute", () => {
     expect(utf8ByteLength(result.value_preview as string)).toBeLessThanOrEqual(2048);
   });
 
+  it("preserves truncation when a long CJK preview and logs exceed the wire budget", async () => {
+    const result = await handleEvalExecute(
+      { code: 'ctx.repeat(20, () => ctx.log("日志".repeat(100))); return "球".repeat(2000);' },
+      makeContext()
+    );
+    expect(result).toMatchObject({ ok: true, truncated: true });
+    expect(result.value_preview).toContain("球");
+    expect(result.logs).toBeUndefined();
+    expect(utf8ByteLength(JSON.stringify(result))).toBeLessThanOrEqual(4096);
+  });
+
   it("drops optional detail when the whole result exceeds the wire budget", async () => {
     const result = await handleEvalExecute(
       {
@@ -358,6 +369,7 @@ describe("eval_execute", () => {
 
     expect(result.ok).toBe(true);
     expect(result.logs).toBeUndefined();
+    expect(result.truncated).toBe(true);
     expect(result.value_preview).toBe(JSON.stringify("y".repeat(2000)));
     expect(utf8ByteLength(JSON.stringify(result))).toBeLessThanOrEqual(4096);
     expect(() => encode({ v: "MCBEWS/2", kind: "response", id: "p.test.1", result })).not.toThrow();

@@ -200,11 +200,20 @@ class V2DynamicCodeGateway:
         if request and (target == "temporary" or params.get("temporary") is True):
             # 下发后的取消或超时仍可能留下本轮资源。
             self._temporary_requests[(player_name, request)] = connection_id
-        return await self._call(
+        result, outcome = await self._call(
             connection_id, player_name, params=params, code=code, mode=mode, grants=grants,
             execution_id=execution if target in ("temporary", "schedule") else "",
             publication=record, method=method, kind=kind, audit=kind != "execute", report=report,
         )
+
+        # 工作区由 run_workspace 合并预检报告。短脚本的 truncated 留给游戏回执。
+        if source_map is None and checked.get("diagnostics"):
+            outcome = replace(
+                outcome,
+                data={**(outcome.data or {}), "diagnostics": checked["diagnostics"]},
+                message=outcome.message + ("预检诊断已截断。" if checked.get("truncated") else ""),
+            )
+        return result, outcome
 
     async def _recover(self, connection_id: UUID, record: Publication, *,
                        checking: list[dict[str, Any]] | None = None,
@@ -478,15 +487,17 @@ class V2DynamicCodeGateway:
         schedules = receipt.get("schedules")
         schedule_count = _integer(receipt.get("scheduled_count"))
         if result is not None and result.get("business_ok") is False:
-            outcome = DynamicCodeOutcome(
-                status=DynamicCodeStatus.FAILED, reason="BUSINESS_FAILED",
-                message="脚本已执行，但业务返回失败；请核实可能已生效的改动。",
+            outcome = replace(
+                outcome, status=DynamicCodeStatus.FAILED, reason="BUSINESS_FAILED",
+                message=outcome.message + "脚本已执行，但业务返回失败；请核实可能已生效的改动。",
                 execution_phase="completed", side_effects="possible",
                 value_preview=_string(result.get("value_preview")),
                 logs=_string_tuple(result.get("logs")),
             )
             result = None
         details = dict(outcome.data or {})
+        if receipt.get("truncated") is True:
+            details["truncated"] = True
         details.update(timing)
         details["execution_id"] = execution_id
         if deployment_id:
@@ -590,6 +601,7 @@ class V2DynamicCodeGateway:
             return outcome
 
         data: dict[str, object] = {
+            **(outcome.data or {}),
             "key": _string(result.get("key")) or key,
             "signal": _string(result.get("signal")) or signal,
             "active": result.get("active") is not False,
@@ -602,7 +614,7 @@ class V2DynamicCodeGateway:
             data.update(lifetime="turn", temporary=True, expires_at="turn_end")
         return DynamicCodeOutcome(
             status=DynamicCodeStatus.EXECUTED,
-            message=("仅本轮有效，轮次结束自动清理；回复后仍需触发请用 put_js_deployment。" if temporary else ""),
+            message=outcome.message + ("仅本轮有效，轮次结束自动清理；回复后仍需触发请用 put_js_deployment。" if temporary else ""),
             value_preview=_string(data.get("key")),
             value_type="subscription",
             data=data,
@@ -696,7 +708,8 @@ class V2DynamicCodeGateway:
             grants=grants,
         )
         if result is not None:
-            outcome = self._deployment_outcome(result, "deployment_put", kind=kind)
+            deployed = self._deployment_outcome({**result, **(outcome.data or {})}, "deployment_put", kind=kind)
+            outcome = replace(deployed, message=outcome.message + deployed.message)
         if kind == "workspace" and params.get("execution_id"):
             execution = _string(params["execution_id"])
             return replace(outcome, data={**(outcome.data or {}), "execution_id": execution})

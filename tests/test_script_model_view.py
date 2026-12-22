@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from test_dynamic_js_gateway import FakeBridge, _gateway
 
 from config.settings import Settings
 from services.agent.agent_core import build_agent, run_agent
@@ -27,6 +28,60 @@ from services.agent.wiki import UnavailableWikiGateway
 from services.agent.workspace import WorkspaceCompileResult
 from services.agent.workspace_lock import WorkspaceLock
 from services.agent.workspace_maps import SourceMap, WorkspaceCode
+
+
+async def test_short_script_feedback_reaches_model(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+    calls: list[tuple[str, dict[str, str]]] = [
+        ("execute_js", {}),
+        ("subscribe_js", {"key": "test", "signal": "world.afterEvents.itemUse",
+                          "code": "try {} catch {}\n" * 21}),
+        ("put_js_deployment", {"deployment_id": "test", "signal": "world.afterEvents.itemUse",
+                               "purpose": "gameplay"}),
+        ("execute_js", {"code": "try {} catch {} return {ok:false};"}),
+    ]
+
+    async def respond(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_execute":
+            return {"result": {"ok": True, "business_ok": "false" not in params["code"],
+                               "value_preview": "球" * 680, "truncated": True}}
+        return {"result": {"ok": True, "active": True, "status": "ready"}}
+
+    bridge.handler = respond
+    settings = Settings.model_validate({"agent": {"dynamic_js": {"enabled": True}}})
+    agent = build_agent(settings, instructions="测试", tools=ToolManager.from_settings(settings.agent))
+    deps = AgentDeps(connection_id=uuid4(), player_name="Admin", snapshots=SnapshotBinding(),
+                     world=WorldBinding(), wiki=UnavailableWikiGateway(), is_admin=True,
+                     dynamic_js=_gateway(bridge, tmp_path), request_id="test")
+    seen: list[Any] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[Any]:
+        seen[:] = [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+        if len(seen) == len(calls):
+            yield "ok"
+            return
+        name, args = calls[len(seen)]
+        code = 'try { ctx.log(1); } catch {}'
+        yield {0: DeltaToolCall(name, json.dumps({"code": code, **args}), tool_call_id=str(len(seen)))}
+
+    outcome = await run_agent(agent, model=FunctionModel(stream_function=stream), model_settings=None,
+                              prompt="测试", history=[], deps=deps, settings=settings, sink=None)
+    assert outcome.success, outcome
+    assert [item["ok"] for item in seen] == [True, True, True, False], seen
+    assert seen[-1]["reason"] == "BUSINESS_FAILED"
+    for item in seen:
+        assert item["diagnostics"][0]["code"] == "SWALLOWED_ERROR"
+        assert item["diagnostics"][0]["severity"] == "warning"
+    assert seen[0]["truncated"] and seen[-1]["truncated"]
+    assert "预检诊断已截断" in seen[1]["message"] and not seen[1].get("truncated")
+
+
+def test_workspace_result_and_diagnostic_truncation_are_independent() -> None:
+    result = model_result("run_workspace", {
+        "preflight_status": "succeeded", "truncated": True, "diagnostics": [{"line": 1}],
+        "data": {"truncated": True},
+    })
+    assert result["truncated"] and result["data"]["truncated"]
 
 
 @pytest.mark.parametrize("compact", [True, False])

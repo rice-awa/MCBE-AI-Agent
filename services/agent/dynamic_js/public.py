@@ -57,6 +57,9 @@ def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
         if tool == "list_js_subscriptions" and "truncated" in data:
             result.pop("truncated", None)
         details = {k: v for k, v in data.items() if k not in result or result[k] != v}
+        # 工作区顶层标记属于预检诊断，data 中的同名标记属于游戏回执。
+        if tool == "run_workspace" and data.get("truncated") is True and receipt.get("preflight_status") == "succeeded":
+            details["truncated"] = True
         if details:
             result["data"] = details
         else:
