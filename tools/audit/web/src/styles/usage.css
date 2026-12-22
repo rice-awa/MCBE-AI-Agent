@@ -52,6 +52,17 @@
   color: var(--text-2);
 }
 
+.usage-cache {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 24px;
+  margin-top: 16px;
+  color: var(--text-2);
+}
+.usage-cache b { margin-left: 6px; color: var(--text); }
+.usage-cache > :last-child { font-size: 12px; margin-left: auto; }
+
 .usage-metrics i {
   display: inline-block;
   width: 9px;
@@ -175,7 +186,7 @@
 .usage b { text-align: right; font: 600 13px var(--mono); }
 .usage-row {
   width: 100%;
-  grid-template-columns: minmax(0, 1fr) repeat(3, 16%);
+  grid-template-columns: minmax(0, 1fr) repeat(5, 12%);
   padding: 11px 8px;
   margin: 0;
   text-align: right;
@@ -188,14 +199,17 @@ button.usage-row:hover { background: var(--brand-soft); }
 
 @media (max-width: 760px) {
   .usage-page { padding: 16px 12px; gap: 12px; }
-  .usage h1 { width: 100%; }
+  .usage h1 { width: 100%; font-size: 18px; text-wrap: balance; }
   .usage-card { padding: 16px 14px; }
   .usage select { min-width: 0; flex: 1; padding-inline: 4px; }
   .usage-ranks { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .usage-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .usage-metrics strong, .usage-metrics div:first-child strong { font-size: 22px; line-height: 28px; }
-  .usage-row { grid-template-columns: 1fr 18% 18% 24%; padding-inline: 0; gap: 4px; }
-  .usage-detail { min-height: 52px; }
+  .usage-row { grid-template-columns: repeat(5, minmax(0, 1fr)); padding-inline: 0; gap: 3px; font-size: 12px; }
+  .usage-row > :first-child { grid-column: 1 / -1; margin-bottom: 4px; }
+  .usage-row b { font-size: 12px; }
+  .usage-cache > :last-child { margin-left: 0; }
+  .usage-detail { min-height: 72px; }
   .usage-chart { font-size: 11px; }
   .usage-tick { font-size: 10px; }
 }

@@ -483,6 +483,8 @@ function ResponseTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTur
         input_tokens: step.tokens.in,
         output_tokens: step.tokens.out,
         reasoning_tokens: step.tokens.reasoning,
+        cache_read_tokens: step.tokens.cache_read_tokens,
+        cache_write_tokens: step.tokens.cache_write_tokens,
       }
     : null;
   // span 没有 gen_ai.output.messages 时不编一份顶着这个标题：要么明确说没有，

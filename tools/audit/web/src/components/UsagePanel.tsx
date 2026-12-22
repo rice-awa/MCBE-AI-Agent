@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { api, type Ranking, type TokenPair, type UsageResponse } from "../api";
 import { fmtTokens } from "../format";
 import { useMediaQuery } from "../hooks/useMediaQuery";
-import { sessionStats } from "../stats";
+import { sessionStats, turnStats } from "../stats";
 import type { LoadStatus } from "../store";
 import type { TrajectoryTurn } from "../types";
 import { timeline, total, windowFor, type Bucket, type Point } from "../usage";
@@ -19,8 +19,10 @@ interface Props {
 }
 
 const exact = (n: number) => n.toLocaleString("zh-CN");
+const reported = (value?: number | null) => value == null ? "未报告" : exact(value);
 const breakdown = (row: TokenPair) =>
-  "输入 " + exact(row.input_tokens) + " · 输出 " + exact(row.output_tokens) + " · 合计 " + exact(total(row));
+  "输入 " + exact(row.input_tokens) + " · 输出 " + exact(row.output_tokens) + " · 合计 " + exact(total(row)) +
+  " · 缓存读取 " + reported(row.cache_read_tokens) + " · 缓存写入 " + reported(row.cache_write_tokens);
 
 function Overview({ data }: { data: TokenPair & Pick<UsageResponse, "reasoning_tokens" | "cost"> }) {
   const sum = total(data);
@@ -34,6 +36,11 @@ function Overview({ data }: { data: TokenPair & Pick<UsageResponse, "reasoning_t
       {data.cost != null && <div>已报告费用<strong title={"$" + data.cost}>{"$" + data.cost.toFixed(5)}</strong></div>}
     </div>
     {sum > 0 && <Meter row={data} max={sum} />}
+    <div className="usage-cache">
+      <span>缓存读取 <b>{reported(data.cache_read_tokens)}</b></span>
+      <span>缓存写入 <b>{reported(data.cache_write_tokens)}</b></span>
+      <span>仅统计已报告的 token，已含在输入中</span>
+    </div>
   </section>;
 }
 
@@ -106,11 +113,12 @@ function UsageRows({ title, column, rows, onOpen }: {
 }) {
   return <section className="usage-card">
     <h2>{title}</h2>
-    <div className="usage-row"><span>{column}</span><span>输入</span><span>输出</span><span>总量</span></div>
+    <div className="usage-row"><span>{column}</span><span>输入</span><span>输出</span><span>缓存读取</span><span>缓存写入</span><span>总量</span></div>
     {rows.map((row, i) => <button key={row.key} className="usage-row"
       onClick={() => onOpen(i)} title={breakdown(row)}>
       <span>{row.name}</span>
       <span>{fmtTokens(row.input_tokens)}</span><span>{fmtTokens(row.output_tokens)}</span>
+      <span>{fmtTokens(row.cache_read_tokens)}</span><span>{fmtTokens(row.cache_write_tokens)}</span>
       <b>{fmtTokens(total(row))} ↗</b>
     </button>)}
     {!rows.length && <div className="usage-empty">暂无记录</div>}
@@ -123,6 +131,7 @@ function SessionUsage({ turns, status, target, onGlobal, onReturn, onOpen }: Pro
   const openTurn = (i: number) => onOpen(target.player, target.conversation, turns[i].request_id);
   const points = turns.map((turn, i) => ({
     input_tokens: turn.input_tokens, output_tokens: turn.output_tokens,
+    ...turnStats(turn).cache,
     key: turn.request_id,
     name: "#" + (i + 1) + "　" + (turn.steps.find(step => step.kind === "user")?.text ?? ""),
     label: "#" + (i + 1), detail: "第 " + (i + 1) + " 轮",
@@ -135,7 +144,7 @@ function SessionUsage({ turns, status, target, onGlobal, onReturn, onOpen }: Pro
     </header>
     {status !== "ready" ? <div className="usage-empty">{status === "error" ? "轨迹载入失败" : "正在载入轨迹…"}</div> : <>
       <Overview data={{ input_tokens: stats.inputTokens, output_tokens: stats.outputTokens,
-        reasoning_tokens: stats.reasoningTokens, cost: stats.cost }} />
+        ...stats.cache, reasoning_tokens: stats.reasoningTokens, cost: stats.cost }} />
       <Trend points={points} onTurn={openTurn} />
       <UsageRows title="轮次明细" column="轮次 / 提问" rows={points} onOpen={openTurn} />
     </>}
