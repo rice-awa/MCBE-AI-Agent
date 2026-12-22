@@ -74,6 +74,25 @@ def test_dynamic_entry_bindings_and_known_literal_members() -> None:
     assert results['26-event'].get('reason') is None
 
 
+def test_skill_event_examples() -> None:
+    skill = (ROOT / "skills/dynamic-js/SKILL.md").read_text("utf-8")
+    actor = skill.split("`beforeEvents.itemUse`", 1)[1].split("`", 2)[1]
+    requests: list[dict[str, object]] = [
+        {"id": "item", "kind": "js", "mode": "function", "grants": [],
+         "signal": "world.beforeEvents.itemUse",
+         "code": f'if ({actor}.name === "OWNER_NAME" && __ev.itemStack) __ev.cancel = true;'},
+    ]
+    for signal in ("world.beforeEvents.playerBreakBlock", "system.afterEvents.scriptEventReceive"):
+        example = skill.split(f"`{signal}`", 1)[1].split("```js\n", 1)[1].split("```", 1)[0]
+        requests.append({"id": signal, "kind": "js", "mode": "function", "grants": [],
+                         "signal": signal, "code": example})
+    results = inspect(requests)
+    assert [result["id"] for result in results] == [request["id"] for request in requests]
+    for result in results:
+        assert not result.get("reason"), result["diagnostics"]
+    assert skill.count("`world.beforeEvents.playerBreakBlock`") == 1
+
+
 def test_before_events_signal_validation_and_field_inference() -> None:
     requests = [
         {

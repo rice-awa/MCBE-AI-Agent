@@ -505,6 +505,11 @@ class V2DynamicCodeGateway:
                 outcome = replace(outcome, execution_phase="unknown", side_effects="possible")
             outcome = replace(outcome, data=details)
         else:
+            message = outcome.message
+            if deployment_id and not active_runtime:
+                message += "入口已完成，未登记新调度，未替换同名旧版。"
+            elif deployment_id and isinstance(runtime, dict) and runtime.get("state") == "waiting_event":
+                message += "仅登记了监听器，请查 list_js_subscriptions 的 instances，再触发目标事件验证。"
             outcome = DynamicCodeOutcome(
                 status=outcome.status,
                 value_preview=_string(result.get("value_preview")),
@@ -512,8 +517,8 @@ class V2DynamicCodeGateway:
                 logs=_string_tuple(result.get("logs")),
                 frames=_string_tuple(result.get("frames")),
                 reason=_string(result.get("reason")),
-                execution_phase=("registered" if details.get("schedules") or schedule_count > 0 or active_runtime
-                                 else _string(result.get("phase")) or "completed"),
+                execution_phase="registered" if active_runtime else "completed",
+                message=message,
                 data=details,
                 side_effects=_string(result.get("side_effects")) or "possible",
             )

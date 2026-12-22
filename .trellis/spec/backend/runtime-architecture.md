@@ -231,7 +231,9 @@ Addon 的 `MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/scheduler.ts` �
   成"正在运行"。
 - 每个 owner 最多 16 个定时器、全局最多 64 个；`ctx.after` 用内部序号，不占用稳定 key。
   违反：无界注册会把 tick 预算拖垮。
-- `schedules` 中的 `scheduled` 只表示已排程；`last_success_tick` / `completed` / `total` /
+- `eval_execute` 仅凭本次关联的活动 `runtime` 确认新登记。只有历史 `schedules` 或
+  `scheduled_count` 时不得宣称替换成功；仅监听器的实例查 `instances` 中的 `waiting_event`。
+  `schedules` 中的 `scheduled` 只表示已排程；`last_success_tick` / `completed` / `total` /
   `error` 才是运行证据，宿主与模型都必须把注册回执与效果验证分开。
 - 未传 `deployment_id` 的临时作业在本轮结束时清理。当前 `host.events` 关闭或重绑时，
   Addon 也会取消临时作业与临时订阅，拒绝旧连接尚未完成的临时注册。传了

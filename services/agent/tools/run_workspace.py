@@ -263,9 +263,9 @@ async def run_workspace(
         result["target"] = "schedule"
         result["deployment_id"] = normalized_id
         if outcome.execution_phase == "registered" and result["ok"]:
-            note = "已登记为本人跨轮 schedule；请用 list_js_subscriptions 核对实例和首拍。"
+            note = "已登记为本人跨轮 schedule；请用 list_js_subscriptions 核对，周期任务还需确认首拍。"
         elif result["ok"]:
-            note = "入口已完成，未确认有新的调度资源。"
+            note = ""  # 网关已说明入口完成、未替换旧版。
         else:
             note = "跨轮调度未确认；请用 list_js_subscriptions 核对，不要直接重放。"
         result["message"] = f"{outcome.message} {note}它不是世界持久部署。".strip()

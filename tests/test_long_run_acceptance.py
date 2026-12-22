@@ -100,7 +100,9 @@ async def test_player_execution_notices(tmp_path: Path, case: str, notice: str) 
             "ok": case != "partial", "business_ok": case != "business",
             "phase": "running" if case == "partial" else "completed",
             "side_effects": "partial" if case == "partial" else "possible",
-            "scheduled_count": int(case == "success"),
+            **({"runtime": {"target": "schedule", "deployment_id": "pong", "instance_id": "ball",
+                            "execution_id": params["execution_id"], "state": "running"}}
+               if case == "success" else {}),
         }}
 
     async def stream(messages: Any, info: Any) -> AsyncIterator[Any]:

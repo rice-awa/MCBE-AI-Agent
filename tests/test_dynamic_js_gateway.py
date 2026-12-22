@@ -1965,6 +1965,37 @@ async def test_pending_recovery_does_not_silence_other_player(tmp_path):
     assert gateway.receive_runtime_error(cid,packets["Bob"])
     assert len(wake) == 2 and len(bridge.calls) == 1
 
+@pytest.mark.parametrize("case", ["stopped", "count", "loop", "listener"])
+async def test_registration_requires_current_runtime(tmp_path: Path, case: str) -> None:
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    cid = uuid4()
+    previous = gateway.scripts.begin(cid, "Admin", "first", "schedule", "ball", "old")
+    assert previous is not None
+    runtime = {"target": "schedule", "deployment_id": "ball", "state": "running"}
+    assert gateway.scripts.confirm(previous, {**runtime, "execution_id": "old", "instance_id": "a"})
+    registered = case in ("loop", "listener")
+
+    async def respond(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        receipt: dict[str, Any] = {"ok": True, "phase": "completed"}
+        if registered:
+            receipt["runtime"] = {**runtime, "execution_id": params["execution_id"],
+                                  "instance_id": "b", "state": "waiting_event" if case == "listener" else "running"}
+        if case == "count":
+            receipt["scheduled_count"] = 1
+        elif case != "listener":
+            receipt["schedules"] = [{"key": "ball", "status": "scheduled" if registered else "stopped"}]
+        return {"result": receipt}
+
+    bridge.handler = respond
+    result = await gateway.execute(cid, "Admin", mode="function", code="return 1;", deployment_id="ball")
+    assert result.execution_phase == ("registered" if registered else "completed")
+    assert previous.superseded is registered
+    assert ("instances" in result.message) is (case == "listener")
+    if not registered:
+        assert "未替换" in result.message
+
+
 @pytest.mark.parametrize("target", ["schedule", "temporary"])
 async def test_explicitly_foreign_runtime_is_not_a_registration(tmp_path, target):
     bridge = FakeBridge()
