@@ -29,10 +29,11 @@
 
 ## 开发规范（Git 工作流）
 
-- 日常改动从最新 `dev` 拉主题分支：`git fetch origin && git switch -c <type>/<name> origin/dev`。
+- 独立的文档小修小改（如改错字、补充说明）和 Trellis 任务文档归档，先同步 `dev`，再直接在 `dev` 上提交，不新建分支、不走 PR。
+- 其他日常改动从最新 `dev` 拉主题分支：`git fetch origin && git switch -c <type>/<name> origin/dev`。
 - 自测后开 PR 到 `dev`：写清动机、改动和验证结果，相关测试、文档一起提交，CI 通过后合并；
   默认保留分支拓扑（merge commit）。用户可感知的变化记到 `CHANGELOG.md` 的 `Unreleased`。
-- 错字等低风险小改可在确认已同步后直提 `dev`；功能与修复分支不要直接合入 `master`。
+- 功能与修复分支不要直接合入 `master`。
 - `master` 是稳定线：发版走 `dev → master` PR；若紧急修复先合入 `master`，要合回 `dev`。
 
 ### 分支命名
@@ -87,7 +88,7 @@ pytest                                 # 运行离线测试
 ## Git 与工作树
 
 - 不要提交或覆盖用户未明确要求处理的改动。
-- 小改动直达 `dev` 时，先执行 `git switch dev && git pull --ff-only origin dev`；较大功能或修复优先使用已被忽略的 `.worktrees/` 隔离开发。
+- 文档小改或任务归档直提 `dev` 时，先执行 `git switch dev && git pull --ff-only origin dev`；较大功能或修复优先使用已被忽略的 `.worktrees/` 隔离开发。
 - 使用 worktree 时，分支仍按上文命名并从最新 `dev` 拉出；提交、合并或移除 worktree 前先检查 `git status --short` 和 `git worktree list`。
 - **新建 worktree 默认复用主工作树的依赖，不要重复安装。** 在新工作树中直接调用主工作树的
   `.venv/bin/python -m pytest`；Addon、`services/agent/preflight` 和 `tools/audit/web` 按需将各自的
