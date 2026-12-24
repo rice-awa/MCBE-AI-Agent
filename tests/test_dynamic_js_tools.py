@@ -7,7 +7,9 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
-from pydantic_ai import Tool
+from pydantic_ai import Agent, Tool
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from config.settings import AgentConfig
 from services.agent.contracts import (
@@ -108,14 +110,14 @@ class FakeDynamicCode:
         self, connection_id: UUID, player_name: str, *, deployment_id: str,
         target: DeploymentTarget = "world",
     ) -> DynamicCodeOutcome:
-        self.calls.append(("disable", {"target": target, "player": player_name}))
+        self.calls.append(("disable", {"target": target, "player": player_name, "deployment_id": deployment_id}))
         return self.outcome
 
     async def delete_deployment(
         self, connection_id: UUID, player_name: str, *, deployment_id: str,
         target: DeploymentTarget = "world",
     ) -> DynamicCodeOutcome:
-        self.calls.append(("delete", {"target": target, "player": player_name}))
+        self.calls.append(("delete", {"target": target, "player": player_name, "deployment_id": deployment_id}))
         return self.outcome
 
     async def unsubscribe(
@@ -178,6 +180,8 @@ def make_ctx(gateway: FakeDynamicCode) -> SimpleNamespace:
 async def test_only_explicit_gameplay_can_persist_event_recording() -> None:
     schema = Tool(put_js_deployment).function_schema.json_schema
     assert "purpose" in schema["required"]
+    description = schema["properties"]["deployment_id"]["description"]
+    assert "[A-Za-z0-9_-]{1,128}" in description and "fireworks-1" in description
     gateway = FakeDynamicCode(DynamicCodeOutcome(status=DynamicCodeStatus.EXECUTED))
     ctx = make_ctx(gateway)
     code = 'world.setDynamicProperty("last", system.currentTick);'
@@ -203,7 +207,7 @@ def test_execute_schema_has_no_identity_or_grant_parameters() -> None:
     assert schema["properties"]["mode"]["default"] == "function"
 
 
-async def test_deployment_stop_requires_explicit_schedule_target() -> None:
+async def test_python_deployment_stop_defaults_to_world() -> None:
     gateway = FakeDynamicCode()
     ctx = make_ctx(gateway)
     binding = DynamicCodeBinding()
@@ -215,8 +219,43 @@ async def test_deployment_stop_requires_explicit_schedule_target() -> None:
         await tool(ctx, "ball")
         await tool(ctx, "ball", target="schedule")
         assert [params for _, params in gateway.calls[-2:]] == [
-            {"target": "world", "player": "Alex"}, {"target": "schedule", "player": "Alex"}
+            {"target": target, "player": "Alex", "deployment_id": "ball"}
+            for target in ("world", "schedule")
         ]
+
+
+@pytest.mark.parametrize("action", ["disable", "delete"])
+@pytest.mark.parametrize("target", [None, "schedule", "world"])
+async def test_model_must_choose_deployment_target(action: str, target: str | None) -> None:
+    name = f"{action}_js_deployment"
+    manager = _manager(dynamic_js={"enabled": True}, enabled_tools=[name])
+    gateway = FakeDynamicCode()
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            (tool,) = info.function_tools
+            schema = tool.parameters_json_schema
+            assert "target" in schema["required"]
+            assert "default" not in schema["properties"]["target"]
+            assert set(schema["properties"]["target"]["enum"]) == {"schedule", "world"}
+            args = {"deployment_id": "ball"}
+            if target is not None:
+                args["target"] = target
+            return ModelResponse(parts=[ToolCallPart(name, args)])
+        part = messages[-1].parts[0]
+        assert part.part_kind == "tool-return"
+        if target is None:
+            assert part.outcome != "success" and "target" in str(part.content)
+        else:
+            assert part.outcome == "success"
+        return ModelResponse(parts=[TextPart("ok")])
+
+    agent = Agent(FunctionModel(model), deps_type=AgentDeps, tools=manager.functions())
+    await agent.run("ball", deps=make_ctx(gateway).deps)
+    if target is None:
+        assert gateway.calls == []
+    else:
+        assert gateway.calls == [(action, {"target": target, "player": "Alex", "deployment_id": "ball"})]
 
 
 def test_subscription_schemas_have_no_owner_parameter() -> None:

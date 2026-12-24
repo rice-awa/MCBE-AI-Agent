@@ -83,7 +83,7 @@ ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。
 
 完整多文件 TypeScript 工程要离线持久化时，用 `run_workspace(lifecycle="persistent", deployment_id="…")`
 （见 `script-workspace` Skill）；它保存到世界，加载就绪后无需 Host 即可恢复，列表里 `kind="workspace"`。
-事件部署与工作区工程在世界存储中共享 ID 空间，同名会拒绝。`list_js_deployments` 区分
+事件部署与工作区工程共用世界 ID，不能互相覆盖。ID 用 1–128 个 ASCII 字母、数字、下划线或连字符，如 `fireworks-1`。`list_js_deployments` 区分
 `kind="event"` 与 `kind="workspace"`，记录版本、运行实例、监听数、活动任务和最近成功刻。
 
 周期用 `ctx.every(key, ticks, step)`；一次延迟用 `ctx.after(ticks, step)`；施工用
@@ -95,7 +95,7 @@ ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。
 
 订阅事件中只在目标玩家与物品都匹配后启动循环；同一部署内用固定循环 key，开局前 `ctx.stop(key)` 再 `ctx.every(key, ...)` 可重开且不叠加。局末只停循环，保留事件订阅以便下一局。外部停止玩家调度用
 `disable_js_deployment(deployment_id="pong-main", target="schedule")`。
-停用或删除时省略 `target` 表示世界持久部署（事件或工作区工程）；找不到调度时不要切换目标重试。
+停用和删除都必须指定 `target`：本人调度用 `schedule`，世界事件或持久工程用 `world`。已知来源就直接操作；确实分不清时先问玩家，不要切换目标重试。
 
 ### 测试与诊断
 

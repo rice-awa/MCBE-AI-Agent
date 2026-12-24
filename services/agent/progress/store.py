@@ -24,9 +24,10 @@ _SENSITIVE = re.compile(
 )
 
 
-def summary(value: str, limit: int = 256) -> str:
+def summary(value: str, limit: int = 256, *, preserve_spacing: bool = False) -> str:
     text = _SENSITIVE.split(value, maxsplit=1)[0]
-    return " ".join(text.split())[:limit].replace("<", "＜").replace(">", "＞")
+    text = text.strip() if preserve_spacing else " ".join(text.split())
+    return text[:limit].replace("<", "＜").replace(">", "＞")
 
 
 def error(message: str) -> dict[str, object]:
@@ -48,7 +49,7 @@ class Task:
 
     def view(self) -> dict[str, object]:
         def public(op: dict[str, str]) -> dict[str, str]:
-            return {k: v for k, v in op.items() if k != "signature"}
+            return {k: v for k, v in op.items() if k not in ("signature", "exact_schedule")}
 
         return {
             "ok": True, "task_id": self.id, "goal": self.goal, "revision": self.revision,

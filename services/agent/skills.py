@@ -10,10 +10,13 @@ Skill 目录随仓库发布，路径锚定在仓库根目录而不是进程 cwd�
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.skills import SkillCatalog, SkillDefinition, Skills
+
+from services.agent.tools.manager import DYNAMIC_JS_TOOL_NAMES
 
 #: ``services/agent/skills.py`` → 仓库根目录。
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -72,10 +75,7 @@ def model_skills(catalog: SkillCatalog) -> dict[str, str]:
 
 
 _SKILL_ENTRY_POINTS = {
-    "dynamic-js": {
-        "execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions",
-        "put_js_deployment", "list_js_deployments", "disable_js_deployment", "delete_js_deployment",
-    },
+    "dynamic-js": DYNAMIC_JS_TOOL_NAMES,
     "script-workspace": {"workspace_lock", "workspace_unlock", "workspace_status", "run_workspace"},
     "addon-export": {"export_workspace"},
 }
@@ -109,15 +109,16 @@ def skill_catalog_text(
 
     if available_tools is None:
         return ""
-    allowed_names = set(
-        available_model_skills(
-            catalog, available_tools=available_tools, is_admin=is_admin
-        )
-    )
+    skills = available_model_skills(catalog, available_tools=available_tools, is_admin=is_admin)
+    return render_skill_catalog(catalog, skills)
+
+
+def render_skill_catalog(catalog: SkillCatalog, skills: Mapping[str, str]) -> str:
+    """目录只列出本轮传给 read_skill 的指南。"""
     entries = [
         f"- {skill.name}：{_catalog_summary(skill)}"
         for skill in catalog.skills
-        if skill.model_invocable and skill.name in allowed_names
+        if skill.model_invocable and skill.name in skills
     ]
     if not entries:
         return ""
@@ -139,5 +140,6 @@ __all__ = [
     "available_model_skills",
     "load_skill_catalog",
     "model_skills",
+    "render_skill_catalog",
     "skill_catalog_text",
 ]

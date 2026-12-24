@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -673,7 +674,30 @@ async def test_only_full_world_disable_explains_running_tasks(
         assert "仍在运行" not in str(result["message"])
 
 
-@pytest.mark.parametrize("key", ["计时", "计 时", "时" * 128])
+@pytest.mark.parametrize(("kind", "mode"), [("event", "deployment"), ("workspace", "function")])
+async def test_invalid_world_id_rejected_before_typecheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, mode: str,
+) -> None:
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    check = AsyncMock(return_value={"typecheck_status": "passed"})
+    monkeypatch.setattr(dynamic_code, "check_js", check)
+    cid = uuid4()
+    outcome = await gateway.put_deployment(
+        cid, "Admin", deployment_id="烟花", signal="world.afterEvents.itemUse", code="return;", kind=kind,
+    )
+    assert outcome.status is DynamicCodeStatus.REJECTED
+    assert outcome.reason == "INVALID_DEPLOYMENT_ID" and "fireworks-1" in outcome.message
+    check.assert_not_called()
+    assert bridge.calls == []
+    [entry] = _audit(tmp_path / "dynamic_js_audit.jsonl")
+    assert entry["kind"] == "reject" and entry["ok"] is False
+    assert entry["reason"] == outcome.reason and entry["mode"] == mode
+    assert entry["player"] == "Admin" and entry["connection_id"] == str(cid)
+    assert "return;" not in str(entry)
+
+
+@pytest.mark.parametrize("key", ["烟花", "计 时", "时" * 128])
 async def test_schedule_id_matches_registration_list_and_stop(tmp_path: Path, key: str) -> None:
     bridge = FakeBridge()
     gateway = _gateway(bridge, tmp_path)

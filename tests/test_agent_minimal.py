@@ -53,6 +53,7 @@ from services.agent.events import Notice, RunCompleted, RunFailed, ToolStatus
 from services.agent.history import ConversationStore
 from services.agent.providers import ModelRegistry
 from services.agent.reminders import Reminder, build_reminder_text
+from services.agent.tools.manager import DYNAMIC_JS_TOOL_NAMES
 from services.agent.workspace_lock import WorkspaceLock
 
 SNAPSHOT_DATA = {"position": "100, 64, 200", "dimension": "主世界", "health": 20}
@@ -435,7 +436,7 @@ async def test_same_player_is_serial_other_players_parallel(tmp_path: Path) -> N
 # 工具注册
 # ---------------------------------------------------------------------------
 
-TOOL_ORDER = [
+DEFAULT_TOOL_ORDER = [
     "get_player_snapshot",
     "get_look_block",
     "get_inventory_snapshot",
@@ -443,20 +444,8 @@ TOOL_ORDER = [
     "run_command",
     "wiki_search",
     "wiki_get_page",
-    "read_skill",
     "todo",
-    "execute_js",
-    "subscribe_js",
-    "unsubscribe_js",
-    "list_js_subscriptions",
-    "workspace_lock",
-    "workspace_unlock",
-    "workspace_status",
 ]
-# ``agent.dynamic_js.enabled`` / ``agent.workspace.enabled`` default to false, so
-# these tools are registered but never offered to the model.
-DEFAULT_TOOL_ORDER = TOOL_ORDER[:9]
-DYNAMIC_JS_TOOLS = TOOL_ORDER[9:13]
 
 
 async def _run_once(
@@ -499,7 +488,7 @@ async def test_default_config_offers_every_tool_in_order(tmp_path: Path) -> None
     assert offered == DEFAULT_TOOL_ORDER
     assert instructions is not None
     assert "本次未启用以下工具" in instructions
-    for name in DYNAMIC_JS_TOOLS:
+    for name in DYNAMIC_JS_TOOL_NAMES:
         assert name in instructions
 
 

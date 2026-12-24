@@ -51,8 +51,6 @@ FILE_TOOL_NAMES = {
     "file_info",
 }
 LOCK_TOOL_NAMES = {"workspace_lock", "workspace_unlock", "workspace_status"}
-# 按需加载 Skill 正文的常开工具。
-SKILL_TOOL_NAMES = {"read_skill"}
 BASE_TOOL_NAMES = [
     "get_player_snapshot",
     "get_look_block",
@@ -218,7 +216,7 @@ async def test_disabled_workspace_offers_no_tools_and_creates_no_directory(
     app, driver = await _run(tmp_path, [], admin=True, workspace=False)
 
     assert app._workspaces is None
-    assert set(driver.offered[0]) == set(BASE_TOOL_NAMES) | SKILL_TOOL_NAMES
+    assert set(driver.offered[0]) == set(BASE_TOOL_NAMES)
     assert not (tmp_path / "ws").exists()
     await app.shutdown()
 
@@ -229,7 +227,7 @@ async def test_admin_sees_harness_file_tools_and_lock_tools(tmp_path: Path) -> N
 
     offered = set(driver.offered[0])
     assert offered == (
-        set(BASE_TOOL_NAMES) | FILE_TOOL_NAMES | LOCK_TOOL_NAMES | SKILL_TOOL_NAMES
+        set(BASE_TOOL_NAMES) | FILE_TOOL_NAMES | LOCK_TOOL_NAMES | {"read_skill"}
     )
     assert str(tmp_path / "ws" / WORLD_ID) in driver.instructions[0]
     assert (tmp_path / "ws").is_dir()
@@ -240,7 +238,7 @@ async def test_admin_sees_harness_file_tools_and_lock_tools(tmp_path: Path) -> N
 async def test_non_admin_sees_no_workspace_tools(tmp_path: Path) -> None:
     app, driver = await _run(tmp_path, [], admin=False)
 
-    assert set(driver.offered[0]) == set(BASE_TOOL_NAMES) | SKILL_TOOL_NAMES
+    assert set(driver.offered[0]) == set(BASE_TOOL_NAMES)
     # 文件工具隐藏时也不泄露工作区绝对路径。
     assert str(tmp_path / "ws") not in driver.instructions[0]
     assert app._workspaces is not None

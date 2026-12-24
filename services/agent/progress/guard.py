@@ -15,7 +15,11 @@ from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from services.agent.progress.store import ProgressRun, ScriptDispatch, summary
 from services.agent.tool_feedback import ToolTiming
 from services.agent.tools.deps import AgentDeps
-from services.agent.tools.run_workspace import artifact_version, prepare_workspace
+from services.agent.tools.run_workspace import (
+    artifact_version,
+    prepare_workspace,
+    validate_workspace_run,
+)
 
 _FILES = {"write_file", "edit_file", "create_directory"}
 _READS = {
@@ -33,10 +37,17 @@ _FILE_VERSION = re.compile(r"\[hash:([a-fA-F0-9]+)\]$")
 
 
 def _intent(name: str, args: dict[str, Any]) -> dict[str, str]:
-    target = args.get("path") or args.get("deployment_id") or args.get("subscription_id")
+    deployment_id = str(args.get("deployment_id") or "").strip()
+    if name in ("subscribe_js", "unsubscribe_js"):
+        target = summary(str(args.get("key") or ""), preserve_spacing=True)
+    elif name in ("disable_js_deployment", "delete_js_deployment"):
+        target = summary(f"{args.get('target', 'world')}/{deployment_id}", preserve_spacing=True)
+    elif deployment_id:
+        target = summary(deployment_id, preserve_spacing=True)
+    else:
+        target = summary(str(args.get("path") or ""))
     return {
-        "id": uuid4().hex, "tool": name, "state": "unknown",
-        "target": summary(str(target or "")),
+        "id": uuid4().hex, "tool": name, "state": "unknown", "target": target,
         "signature": "",  # progress_v1 的旧读者按键取值，操作关联仅用 id。
     }
 
@@ -81,14 +92,34 @@ def _receipt(intent: dict[str, str], result: Any) -> dict[str, str]:
     return op
 
 
+async def _notify_execution(
+    deps: AgentDeps, receipt: dict[str, str], timing: ToolTiming | None,
+) -> None:
+    if receipt["tool"] not in _WORLD or deps.notify_execution is None:
+        return
+    notify = deps.notify_execution
+    state = receipt["state"]
+    if receipt.get("reason") == "BUSINESS_FAILED":
+        await notify("business")
+    elif state in ("partial", "unknown"):
+        await notify(state)
+    elif state in ("not_sent", "failed"):
+        await notify("failed")
+    elif receipt.get("execution_phase") == "registered":
+        await notify("scheduled")
+    if timing:
+        timing.mark("notify")
+
+
 async def _observe(run: ProgressRun, result: dict[str, Any]) -> None:
     data = result.get("data")
     schedules = data.get("schedules") if isinstance(data, dict) else None
     if not isinstance(schedules, list):
         return
     for op in run.task.pending():
-        if not op.get("target") or not op.get("turn_id") or op["tool"] not in (
-            "execute_js", "run_workspace",
+        if (
+            op.get("exact_schedule") != "1" or not op.get("target") or not op.get("turn_id")
+            or op["tool"] not in ("execute_js", "run_workspace")
         ):
             continue
         for entry in schedules:
@@ -152,7 +183,21 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
         intent = _intent(name, tool_args)
         intent["turn_id"] = ctx.deps.request_id
         code = None
-        if name == "run_workspace":
+        schedule_id = None
+        if name == "execute_js":
+            schedule_id = str(tool_args.get("deployment_id") or "").strip()
+        elif name == "run_workspace":
+            validated = validate_workspace_run(
+                ctx, tool_args.get("lifecycle"), tool_args.get("deployment_id"),
+            )
+            if isinstance(validated, dict):
+                receipt = _receipt(intent, validated)
+                await run.try_record(receipt, "preflight")
+                await _notify_execution(ctx.deps, receipt, timing)
+                return validated
+            lifecycle, deployment_id = validated
+            if lifecycle == "schedule":
+                schedule_id = deployment_id
             prepared = await prepare_workspace(ctx)
             if timing:
                 timing.mark("preflight")
@@ -162,6 +207,9 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
             code = prepared
             intent["compile_hash"] = artifact_version(code)
         if name in ("execute_js", "run_workspace"):
+            # 旧摘要可能折叠空格或经过脱敏；仅标记无损的个人调度目标。
+            if schedule_id and intent["target"] == schedule_id:
+                intent["exact_schedule"] = "1"
             intent["execution_id"] = intent["id"]
             run.dispatch = ScriptDispatch(intent["id"], code)
         await run.try_record(intent, "intent")
@@ -179,19 +227,7 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
         await run.try_record(receipt, "receipt")
         if timing:
             timing.mark("receipt")
-        notify = ctx.deps.notify_execution if name in _WORLD else None
-        state = receipt["state"]
-        if notify:
-            if receipt.get("reason") == "BUSINESS_FAILED":
-                await notify("business")
-            elif state in ("partial", "unknown"):
-                await notify(state)
-            elif state in ("not_sent", "failed"):
-                await notify("failed")
-            elif receipt.get("execution_phase") == "registered":
-                await notify("scheduled")
-            if timing:
-                timing.mark("notify")
+        await _notify_execution(ctx.deps, receipt, timing)
         return result
 
 

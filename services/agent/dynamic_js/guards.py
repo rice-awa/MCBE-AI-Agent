@@ -22,6 +22,8 @@ from pathlib import Path
 
 from .loops import loop_error
 
+WORLD_DEPLOYMENT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
 _OPERATOR = re.compile(r">>>=|<<=|>>=|\*\*=|&&=|\|\|=|\?\?=|===?|!==?|=>|\+\+|--|[<>+*/%&|^-]=")
 _GUARD_REJECTED = "GUARD_REJECTED"
 _BEFORE_EVENTS_UNSUPPORTED = "BEFORE_EVENTS_UNSUPPORTED"
@@ -424,6 +426,7 @@ def _is_member_or_key(tokens: tuple[_Token, ...], index: int) -> bool:
 
 
 __all__ = [
+    "WORLD_DEPLOYMENT_ID",
     "GuardRules",
     "GuardRulesError",
     "GuardViolation",

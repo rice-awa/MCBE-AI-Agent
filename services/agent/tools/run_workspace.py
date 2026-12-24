@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from typing import Literal
 from uuid import uuid4
 
 from pydantic_ai import RunContext
 
 from services.agent.contracts import DynamicCodeOutcome, DynamicCodeStatus
+from services.agent.dynamic_js.guards import WORLD_DEPLOYMENT_ID
 from services.agent.tools.deps import AgentDeps
 from services.agent.workspace_maps import WorkspaceCode
 
-_DEPLOYMENT_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _LIFECYCLES = frozenset({"temporary", "schedule", "persistent"})
 
 
@@ -96,7 +95,7 @@ def _normalize_lifecycle(
     if deployment_id is not None and not normalized_id:
         return None, None, "INVALID_DEPLOYMENT_ID"
     if normalized_id is not None and (len(normalized_id) > 128 or (
-        lifecycle == "persistent" and not _DEPLOYMENT_ID.fullmatch(normalized_id)
+        lifecycle == "persistent" and not WORLD_DEPLOYMENT_ID.fullmatch(normalized_id)
     )):
         return None, None, "INVALID_DEPLOYMENT_ID"
     if lifecycle is None:
@@ -108,6 +107,30 @@ def _normalize_lifecycle(
     if effective in {"schedule", "persistent"} and normalized_id is None:
         return None, None, "DEPLOYMENT_ID_REQUIRED" if effective == "persistent" else "INVALID_PARAMS"
     return effective, normalized_id, None
+
+
+def validate_workspace_run(
+    ctx: RunContext[AgentDeps], lifecycle: str | None, deployment_id: str | None,
+) -> tuple[str, str | None] | dict[str, object]:
+    """编译前校验生命周期与持久化权限，返回规范化参数或拒绝回执。"""
+
+    effective, normalized_id, error = _normalize_lifecycle(lifecycle, deployment_id)
+    if error is not None:
+        return _rejected(
+            error,
+            "生命周期参数不合法：temporary 不能带 deployment_id；"
+            "schedule/persistent 必须带 1–128 字符的 deployment_id；仅 persistent 限 ASCII 字母、数字、下划线和连字符，例如 fireworks-1。",
+            lifecycle,
+        )
+    if effective == "persistent" and getattr(ctx.deps, "workspace_persist_allowed", None) is False:
+        return _rejected(
+            "PERSISTENCE_DISABLED",
+            "持久部署能力未启用（put_js_deployment 工具被禁用），不能保存工作区工程到世界。",
+            effective,
+        )
+
+    assert effective is not None
+    return effective, normalized_id
 
 
 def _deployment_counts(data: dict[str, object], runtime: object) -> dict[str, object]:
@@ -189,21 +212,10 @@ async def run_workspace(
     执行或部署回执不代表已验证游戏效果。
     """
 
-    effective, normalized_id, error = _normalize_lifecycle(lifecycle, deployment_id)
-    if error is not None:
-        return _rejected(
-            error,
-            "生命周期参数不合法：temporary 不能带 deployment_id；"
-            "schedule/persistent 必须带 1–128 字符的 deployment_id；仅 persistent 限 ASCII 字母、数字、下划线和连字符。",
-            lifecycle,
-        )
-    if effective == "persistent" and getattr(ctx.deps, "workspace_persist_allowed", None) is False:
-        return _rejected(
-            "PERSISTENCE_DISABLED",
-            "持久部署能力未启用（put_js_deployment 工具被禁用），不能保存工作区工程到世界。",
-            effective,
-        )
-
+    validated = validate_workspace_run(ctx, lifecycle, deployment_id)
+    if isinstance(validated, dict):
+        return validated
+    effective, normalized_id = validated
     run = ctx.deps.progress
     code = run.workspace_code if run and not check_only else None
     if not isinstance(code, WorkspaceCode):
