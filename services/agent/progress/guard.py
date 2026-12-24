@@ -92,6 +92,25 @@ def _receipt(intent: dict[str, str], result: Any) -> dict[str, str]:
     return op
 
 
+async def _notify_execution(
+    deps: AgentDeps, receipt: dict[str, str], timing: ToolTiming | None,
+) -> None:
+    if receipt["tool"] not in _WORLD or deps.notify_execution is None:
+        return
+    notify = deps.notify_execution
+    state = receipt["state"]
+    if receipt.get("reason") == "BUSINESS_FAILED":
+        await notify("business")
+    elif state in ("partial", "unknown"):
+        await notify(state)
+    elif state in ("not_sent", "failed"):
+        await notify("failed")
+    elif receipt.get("execution_phase") == "registered":
+        await notify("scheduled")
+    if timing:
+        timing.mark("notify")
+
+
 async def _observe(run: ProgressRun, result: dict[str, Any]) -> None:
     data = result.get("data")
     schedules = data.get("schedules") if isinstance(data, dict) else None
@@ -172,7 +191,9 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
                 ctx, tool_args.get("lifecycle"), tool_args.get("deployment_id"),
             )
             if isinstance(validated, dict):
-                await run.try_record(_receipt(intent, validated), "preflight")
+                receipt = _receipt(intent, validated)
+                await run.try_record(receipt, "preflight")
+                await _notify_execution(ctx.deps, receipt, timing)
                 return validated
             lifecycle, deployment_id = validated
             if lifecycle == "schedule":
@@ -206,19 +227,7 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
         await run.try_record(receipt, "receipt")
         if timing:
             timing.mark("receipt")
-        notify = ctx.deps.notify_execution if name in _WORLD else None
-        state = receipt["state"]
-        if notify:
-            if receipt.get("reason") == "BUSINESS_FAILED":
-                await notify("business")
-            elif state in ("partial", "unknown"):
-                await notify(state)
-            elif state in ("not_sent", "failed"):
-                await notify("failed")
-            elif receipt.get("execution_phase") == "registered":
-                await notify("scheduled")
-            if timing:
-                timing.mark("notify")
+        await _notify_execution(ctx.deps, receipt, timing)
         return result
 
 

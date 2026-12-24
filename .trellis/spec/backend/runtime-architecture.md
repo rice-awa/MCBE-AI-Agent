@@ -207,7 +207,9 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 | `run_workspace(lifecycle="persistent")` 缺 ID | `DEPLOYMENT_ID_REQUIRED` |
 | 持久工程 ID 合法但禁用 `put_js_deployment` | `PERSISTENCE_DISABLED` |
 
-验证见 `test_dynamic_js_gateway.py`、`test_workspace_execution.py` 和 `test_progress.py`。经过 `ProgressGuard` 时也必须先校验，再预检一次；正常执行使用同一份产物。订阅和退订记录 `key`，停用和删除记录作用域与 ID。核对个人调度回执时只去除 ID 首尾空白，不能用展示摘要把 `a  b` 认成 `a b`。只有无损记录的个人调度才写内部标志 `exact_schedule="1"`。脱敏改变过 ID 的记录和缺少标志的旧摘要都不能证明原 ID，查询列表后仍为 `unknown`。
+验证见 `test_dynamic_js_gateway.py`、`test_workspace_execution.py` 和 `test_progress.py`。经过 `ProgressGuard` 时也必须先校验，再预检一次；正常执行使用同一份产物。网关对非法世界 ID 写一条 `reject` 审计；工作区参数校验提前返回时仍记录 `not_sent` 并调用 `notify_execution("failed")`，沿用每轮去重。
+
+订阅和退订记录 `key`，停用和删除记录作用域与 ID。核对个人调度回执时只去除 ID 首尾空白，不能用展示摘要把 `a  b` 认成 `a b`。只有无损记录的个人调度才写内部标志 `exact_schedule="1"`。脱敏改变过 ID 的记录和缺少标志的旧摘要都不能证明原 ID，查询列表后仍为 `unknown`。
 
 ### 传输、终态与发布关联
 

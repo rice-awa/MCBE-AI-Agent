@@ -491,6 +491,7 @@ async def test_guard_rejects_before_workspace_compilation(
     compile_target = AsyncMock(side_effect=AssertionError("unexpected compilation"))
     ctx.deps.workspace_runtime = SimpleNamespace(compile_execution_target=compile_target)
     ctx.deps.workspace_persist_allowed = allowed
+    ctx.deps.notify_execution = AsyncMock()
     ctx.deps.progress = await ProgressStore(tmp_path / "progress.db").bind(
         world_id="one", player_name="Alice", conversation_id="c", is_admin=True, prompt="部署",
     )
@@ -503,6 +504,7 @@ async def test_guard_rejects_before_workspace_compilation(
     assert ctx.deps.progress.task.operations[-1]["state"] == "not_sent"
     compile_target.assert_not_called()
     dispatch.assert_not_called()
+    ctx.deps.notify_execution.assert_awaited_once_with("failed")
 
 
 @pytest.mark.asyncio

@@ -700,7 +700,12 @@ class V2DynamicCodeGateway:
             violation = check_subscription_signal(signal)
             if violation is not None:
                 return self._violation_outcome(violation)
+        mode = "function" if kind == "workspace" else "deployment"
         if not WORLD_DEPLOYMENT_ID.fullmatch(deployment_id):
+            await self._audit_rejection(
+                connection_id, player_name, code=code, mode=mode,
+                grants=grants, reason="INVALID_DEPLOYMENT_ID",
+            )
             return DynamicCodeOutcome(
                 status=DynamicCodeStatus.REJECTED,
                 reason="INVALID_DEPLOYMENT_ID",
@@ -721,7 +726,7 @@ class V2DynamicCodeGateway:
             execution_id=execution_id, params=params,
             kind="deployment_put",
             code=code,
-            mode="function" if kind == "workspace" else "deployment",
+            mode=mode,
             grants=grants,
         )
         if result is not None:
