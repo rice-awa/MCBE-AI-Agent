@@ -1,6 +1,6 @@
 # T12 · 双玩家、离线重载与独立双包交付验收：执行与验证
 
-**前置**：[工作区写锁、构建与导出](../12-19-workspace-export/prd.md)、[脚本执行、停用与回执](../12-19-script-lifecycle/prd.md)、[个人订阅、查询与工具提示](../12-19-script-subscriptions/prd.md)、[Gateway 与进度层职责重构](../12-19-script-boundaries/prd.md)。可先准备夹具，待相关接口及行为确定后串联验证。
+**前置**：[工作区写锁、构建与导出](../archive/2026-12/12-19-workspace-export/prd.md)、[脚本执行、停用与回执](../archive/2026-12/12-19-script-lifecycle/prd.md)、[个人订阅、查询与工具提示](../archive/2026-12/12-19-script-subscriptions/prd.md)、[Gateway 与进度层职责重构](../archive/2026-12/12-19-script-boundaries/prd.md)。可先准备夹具，待相关接口及行为确定后串联验证。
 
 ## 批次清单
 

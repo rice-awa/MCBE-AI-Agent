@@ -2,7 +2,7 @@
 
 ## 第一批：P1
 
-- [x] R1：扩展[独立构建测试](../../../tests/test_export_inputs.py#L44)，沿用临时目录和 Addon 工具链。先复现类型检查失败，再对齐生成配置；移走原目录后核对完整构建与两种产物。
+- [x] R1：扩展[独立构建测试](../../../../../tests/test_export_inputs.py#L44)，沿用临时目录和 Addon 工具链。先复现类型检查失败，再对齐生成配置；移走原目录后核对完整构建与两种产物。
 - [x] R2：用旧存档边界样例在 Addon 核实停用写入失败、原记录和任务仍在。用同一份含字符串 `error` 的信封经 FakeBridge 调用实际工具，先复现通用提示，再验证专用提示与同码发布的对照。
 
 ## 第二批：P2
@@ -13,7 +13,7 @@
 - [x] S1：在 `tests/test_export_failures.py` 分别让快照进入和退出失败，增加已有失败结果的对照；调整异常边界，检查真实路径、警告和租约。
 - [x] S2：扩展 `tests/test_dynamic_js_gateway.py` 的重复取消场景。把实际工具结果送入进度记录，核对状态、原因、审计及每次调用的桥请求数，再验证未授权和成功路径。
 
-附带（非阻塞）：去掉 [execute_js 静态推荐](../../../services/agent/tools/dynamic_js.py#L42)，用禁用 `read_skill` 的真实工具描述核对，保留启用时的 Skill 测试。
+附带（非阻塞）：去掉 [execute_js 静态推荐](../../../../../services/agent/tools/dynamic_js.py#L42)，用禁用 `read_skill` 的真实工具描述核对，保留启用时的 Skill 测试。
 
 ## 回归检查
 
@@ -25,7 +25,7 @@
 (cd MCBE-AI-Agent-addon && pnpm exec vitest run tests/bridge/eval-*.test.ts tests/bridge/script-replay.test.ts && pnpm build)
 ```
 
-- [x] 按编号记录回归结果，更新受影响的说明与 `CHANGELOG.md` 的 `Unreleased`。缺工具链导致独立构建跳过时，R1 保持未验收。双玩家与世界重载等实机结果沿用 [T12](../12-19-script-world-acceptance/evidence.md) 记录。
+- [x] 按编号记录回归结果，更新受影响的说明与 `CHANGELOG.md` 的 `Unreleased`。缺工具链导致独立构建跳过时，R1 保持未验收。双玩家与世界重载等实机结果沿用 [T12](../../../12-19-script-world-acceptance/evidence.md) 记录。
 
 ## 2026-12-20 回归结果
 
