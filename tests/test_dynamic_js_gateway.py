@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -673,7 +674,23 @@ async def test_only_full_world_disable_explains_running_tasks(
         assert "仍在运行" not in str(result["message"])
 
 
-@pytest.mark.parametrize("key", ["计时", "计 时", "时" * 128])
+async def test_invalid_world_id_rejected_before_typecheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path)
+    check = AsyncMock(return_value={"typecheck_status": "passed"})
+    monkeypatch.setattr(dynamic_code, "check_js", check)
+    outcome = await gateway.put_deployment(
+        uuid4(), "Admin", deployment_id="烟花", signal="world.afterEvents.itemUse", code="return;",
+    )
+    assert outcome.status is DynamicCodeStatus.REJECTED
+    assert outcome.reason == "INVALID_DEPLOYMENT_ID" and "fireworks-1" in outcome.message
+    check.assert_not_called()
+    assert bridge.calls == []
+
+
+@pytest.mark.parametrize("key", ["烟花", "计 时", "时" * 128])
 async def test_schedule_id_matches_registration_list_and_stop(tmp_path: Path, key: str) -> None:
     bridge = FakeBridge()
     gateway = _gateway(bridge, tmp_path)

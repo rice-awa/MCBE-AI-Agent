@@ -79,8 +79,7 @@ from services.agent.skills import (
     available_model_skills,
     build_skills,
     load_skill_catalog,
-    model_skills,
-    skill_catalog_text,
+    render_skill_catalog,
 )
 from services.agent.steering import SteerInbox
 from services.agent.tools import TOOL_REGISTRY, AgentDeps, ToolManager
@@ -182,8 +181,6 @@ class AgentApplication:
         # bounded, redacted lifecycle events below describe this extra request.
         self._diagnosis_agent.instrument = False
         self._skill_names: tuple[str, ...] = ()
-        # 已渲染的 Skill 正文，由 read_skill 按需返回；start() 之前为空。
-        self._skills: dict[str, str] = {}
         self._skill_catalog: SkillCatalog | None = None
 
         self._locks: dict[PlayerKey, asyncio.Lock] = {}
@@ -230,7 +227,6 @@ class AgentApplication:
         catalog = await load_skill_catalog(skills)
         self._skill_names = tuple(skill.name for skill in catalog.skills)
         self._skill_catalog = catalog
-        self._skills = model_skills(catalog)
         self._instructions = self._base_instructions
         self._mcp = await start_mcp(
             self._settings.agent.mcp,
@@ -591,9 +587,7 @@ class AgentApplication:
                 )
                 # 目录随权限和工具集变化，但同一轮的每次模型请求都应看到相同的目录。
                 catalog_text = (
-                    skill_catalog_text(
-                        self._skill_catalog, available_tools=available_tools, is_admin=run_is_admin,
-                    )
+                    render_skill_catalog(self._skill_catalog, run_skills)
                     if self._skill_catalog is not None and run_skills
                     else ""
                 )

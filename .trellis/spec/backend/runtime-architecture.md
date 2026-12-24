@@ -195,6 +195,20 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 `HostBusiness` 内复用认证、管理员判定、denylist 与 `WorldGateway`。接收端也必须检查
 `dynamic_js.enabled` 与 `allow_commands`；任一关闭都返回 `DISABLED`，不得调用世界。
 
+### 模型工具与执行权限
+
+`ToolManager` 决定配置上限。每轮按当前 `player_name` 的管理员权限过滤动态 JS 工具，按同一轮的可读正文生成 Skill 目录；无正文则隐藏 `read_skill`。不要修改共享 Agent 的工具列表，也不要用可见性代替 Gateway 鉴权和拒绝审计。用 `test_agent_prompts.py` 的 `FunctionModel` 查看实际请求：默认名单且关闭工作区与 MCP 时，开启动态 JS 后管理员看到 17 个工具、普通玩家 8 个；撤权或关闭动态 JS 后仅 8 个。
+
+模型调用 `disable_js_deployment(deployment_id, target)` 和 `delete_js_deployment(deployment_id, target)` 必须传 `schedule`（本人）或 `world`（世界事件或持久工程）。只有 Python 直调保留 `target="world"` 默认值。`test_dynamic_js_tools.py` 须同时验证模型漏参零下发和显式作用域只下发一次，不能只检查描述或 schema。
+
+| 输入 | 必须发生在编译和下发之前的判断 |
+| --- | --- |
+| 世界事件或持久工程 ID | `[A-Za-z0-9_-]{1,128}`；`fireworks-1` 合法，`烟花` 返回 `INVALID_DEPLOYMENT_ID`。本人调度仍允许 `烟花` |
+| `run_workspace(lifecycle="persistent")` 缺 ID | `DEPLOYMENT_ID_REQUIRED` |
+| 持久工程 ID 合法但禁用 `put_js_deployment` | `PERSISTENCE_DISABLED` |
+
+验证见 `test_dynamic_js_gateway.py`、`test_workspace_execution.py` 和 `test_progress.py`。经过 `ProgressGuard` 时也必须先校验，再预检一次；正常执行使用同一份产物。订阅和退订记录 `key`，停用和删除记录作用域与 ID。核对个人调度回执时只去除 ID 首尾空白，不能用展示摘要把 `a  b` 认成 `a b`。只有无损记录的个人调度才写内部标志 `exact_schedule="1"`。脱敏改变过 ID 的记录和缺少标志的旧摘要都不能证明原 ID，查询列表后仍为 `unknown`。
+
 ### 传输、终态与发布关联
 
 `DynamicCodeTransport.request` 负责一次 RPC、截止时间、原始回执和取消观察。Gateway
@@ -250,8 +264,7 @@ Addon 的 `MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/scheduler.ts` �
 - 未传 `deployment_id` 的临时作业在本轮结束时清理。当前 `host.events` 关闭或重绑时，
   Addon 也会取消临时作业与临时订阅，拒绝旧连接尚未完成的临时注册。传了
   `deployment_id` 的正式部署经 `publishTimers` 登记，请求结束后继续运行，
-  `disable_js_deployment` 和 `delete_js_deployment` 必须指定 `target="schedule"` 才操作玩家调度。
-  缺省的 `world` 仅操作世界持久事件部署；重试不得切换目标。`publishTimers` 在有新排程时先 `stopDeployment` 同玩家
+  停用本人调度须指定 `target="schedule"`；重试不得切换目标。`publishTimers` 在有新排程时先 `stopDeployment` 同玩家
   同 ID 的旧登记，因此"新版本就绪再替换、失败保留旧版"成立；没有排程的版本不触发替换。
   工作区导出包用原生 `system` 实现同一套语义，不依赖宿主注入。
 

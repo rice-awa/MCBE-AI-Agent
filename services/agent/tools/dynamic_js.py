@@ -1,6 +1,6 @@
 """管理员动态 JS 工具。
 
-四个工具只通过 ``AgentDeps.dynamic_js`` 调用宿主能力；玩家身份来自
+工具只通过 ``AgentDeps.dynamic_js`` 调用宿主能力；玩家身份来自
 ``AgentDeps``，模型参数里没有可自由选择的玩家名。执行与订阅的准入、开关、
 管理员校验、guards 和审计都在 ``services/gateway/dynamic_code.py`` 完成。
 """
@@ -182,7 +182,7 @@ async def put_js_deployment(
     核对原部署的触发和失败记录。物品使用用 itemUse，不能把任意右键当成成功交互。
 
     Args:
-        deployment_id: 调用方提供的稳定部署 ID，同 ID 更新原部署。
+        deployment_id: 世界部署 ID，须匹配 ``[A-Za-z0-9_-]{1,128}``，例如 ``fireworks-1``。同 ID 更新原部署。
         signal: ``world.beforeEvents.*``、``world.afterEvents.*`` 或
             ``system.afterEvents.*``；不支持 ``system.beforeEvents.*``。
         code: 世界就绪时恢复监听，事件到来才执行函数体。持久部署不会自动过滤玩家；

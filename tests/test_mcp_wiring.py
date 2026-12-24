@@ -27,9 +27,10 @@ from services.agent.mcp import (
     start_mcp,
 )
 from services.agent.skills import (
+    available_model_skills,
     build_skills,
     load_skill_catalog,
-    skill_catalog_text,
+    render_skill_catalog,
 )
 from services.agent.tools import AgentDeps, ToolManager
 from services.agent.wiki import UnavailableWikiGateway
@@ -381,23 +382,16 @@ async def test_build_agent_offers_read_skill_and_catalog_only(tmp_path: Path) ->
     settings = _settings(tmp_path)
     captured: dict[str, Any] = {}
     catalog = await load_skill_catalog(build_skills())
-    available_tools = {
-        "read_skill",
-        "execute_js",
-        "subscribe_js",
-        "unsubscribe_js",
-        "list_js_subscriptions",
-    }
-    instructions = f"base\n\n{skill_catalog_text(catalog, available_tools=available_tools, is_admin=True)}"
-
-    agent = build_agent(
-        settings,
-        instructions=instructions,
-        tools=ToolManager.from_settings(settings.agent),
+    settings.agent.dynamic_js.enabled = True
+    tools = ToolManager.from_settings(settings.agent)
+    deps = _deps()
+    deps.is_admin = True
+    deps.skills = available_model_skills(
+        catalog, available_tools={tool.name for tool in tools.enabled}, is_admin=deps.is_admin,
     )
-    result = await agent.run(
-        "hi", model=_function_model(captured), deps=_deps()
-    )
+    instructions = f"base\n\n{render_skill_catalog(catalog, deps.skills)}"
+    agent = build_agent(settings, instructions=instructions, tools=tools)
+    result = await agent.run("hi", model=_function_model(captured), deps=deps)
 
     assert result.output == "ok"
     assert "read_skill" in captured["tools"]

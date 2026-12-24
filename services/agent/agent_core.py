@@ -28,9 +28,10 @@ from pydantic_ai import (
     TextPartDelta,
     ThinkingPart,
     ThinkingPartDelta,
+    ToolDefinition,
     UsageLimits,
 )
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, PrepareTools
 from pydantic_ai.exceptions import (
     AgentRunError,
     ModelHTTPError,
@@ -69,6 +70,7 @@ from services.agent.reminders import (
 from services.agent.steering import SteeringCapability
 from services.agent.tool_feedback import ToolTiming, result_failed
 from services.agent.tools import AgentDeps, ToolManager
+from services.agent.tools.manager import DYNAMIC_JS_TOOL_NAMES
 
 logger = get_logger(__name__)
 
@@ -218,6 +220,17 @@ class ScriptFeedbackCapability(AbstractCapability[AgentDeps]):
         return response
 
 
+async def _visible_tools(
+    ctx: RunContext[AgentDeps], tools: list[ToolDefinition],
+) -> list[ToolDefinition]:
+    """按当轮身份和可读指南过滤，不改动玩家间共享的工具定义。"""
+    return [
+        tool for tool in tools
+        if (ctx.deps.is_admin or tool.name not in DYNAMIC_JS_TOOL_NAMES)
+        and (tool.name != "read_skill" or (ctx.deps.is_admin and ctx.deps.skills))
+    ]
+
+
 def build_agent(
     settings: Settings,
     *,
@@ -243,6 +256,7 @@ def build_agent(
         retries=settings.agent.agent_retries,
         capabilities=[
             SteeringCapability(),
+            PrepareTools(_visible_tools),
             *(capabilities or ()),
         ],
     )

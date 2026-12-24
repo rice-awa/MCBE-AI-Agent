@@ -45,14 +45,14 @@ ctx.batch("floor", blocks, (block) => place(block));
 `ctx.status("floor")` 查看进度，`ctx.stop("ball")` 停指定循环。单次延迟和周期的单位是游戏刻。
 正式游戏用 `run_workspace` 传稳定 `deployment_id`，成功注册后整体替换该部署；事件触发后再启动受管循环，局末停止循环但保留监听，以允许下一局重开。临时任务随整轮清理。
 这只属于本人跨轮 schedule，不是世界持久工程，`#stop` 和 Host 断线都不会自动停掉已登记的个人调度，世界重载后不恢复。用 `list_js_subscriptions` 查 `schedules` 的最近成功 tick；仅登记监听器时查 `instances` 的 `waiting_event` 和监听数，再触发目标事件验证。
-停用该调度用 `disable_js_deployment` 并显式指定 `target="schedule"`；默认目标是世界持久部署。
+停用该调度用 `disable_js_deployment` 并显式指定 `target="schedule"`。
 没有留下受管资源时，`completed` 仅表示入口完成，未替换同名旧调度。旧调度 ID（如 `球场.v1`）继续有效。注册成功不代表游戏已可玩。
 
 ## 世界持久工程
 
 只有玩家明确要求“部署到世界，离线/重开世界也能运行”时，才用
 `run_workspace(lifecycle="persistent", deployment_id="<稳定 ID>")`。省略 `lifecycle` 不保存部署记录，但入口仍可能改变世界；
-`persistent` 必须有 1-128 位字母、数字、下划线或连字符的稳定 ID。持久写入沿用 `put_js_deployment` 的工具开关，被禁用时会拒绝。
+`persistent` 必须提供稳定 ID，只能用 1–128 个 ASCII 字母、数字、下划线或连字符。持久写入沿用 `put_js_deployment` 的工具开关，被禁用时会拒绝。
 
 - 保存的是通过工作区预检的同一份编译产物，支持多文件导入、顶层 `ctx.every` / `ctx.after` / `ctx.batch`
   和事件触发后再启动循环。世界加载就绪后无需 Host、工作区磁盘或玩家即可恢复。
@@ -63,8 +63,8 @@ ctx.batch("floor", blocks, (block) => place(block));
   `listeners`、`active_tasks` 和 `last_success_tick`。回执中的 `persistent=true` 只表示本次保存已确认，
   `restore_on_reload` 只表示已安排恢复；两者都不证明首拍、事件触发或实际效果。
 - 入口失败仍可能已保存新版本或部分改动世界；`side_effects="possible"` 或回执 `unknown` 时先用原 `deployment_id` 和版本核对列表，不要换 ID 或盲目重放。恢复后的实例异常
-  沿用原发布账本与版本进入诊断；停用或删除用 `disable_js_deployment` / `delete_js_deployment` 的默认
-  `target="world"`，停用和删除后重载不会复活。
+  沿用原发布账本与版本进入诊断；用 `disable_js_deployment` 或 `delete_js_deployment` 时必须指定
+  `target="world"`。停用或删除成功后，重载不会恢复该工程。
 
 最小多文件示例（`src/main.ts` 与 `src/tick.ts`）：
 

@@ -479,6 +479,32 @@ async def test_default_schedule_and_temporary_receipts_do_not_claim_persistence(
     fake.put_workspace_deployment.assert_not_awaited()
 
 
+@pytest.mark.parametrize(("key", "allowed", "reason"), [
+    (None, True, "DEPLOYMENT_ID_REQUIRED"),
+    ("烟花", True, "INVALID_DEPLOYMENT_ID"),
+    ("fireworks-1", False, "PERSISTENCE_DISABLED"),
+])
+async def test_guard_rejects_before_workspace_compilation(
+    tmp_path: Path, key: str | None, allowed: bool, reason: str,
+) -> None:
+    ctx = _context(tmp_path / "ws")
+    compile_target = AsyncMock(side_effect=AssertionError("unexpected compilation"))
+    ctx.deps.workspace_runtime = SimpleNamespace(compile_execution_target=compile_target)
+    ctx.deps.workspace_persist_allowed = allowed
+    ctx.deps.progress = await ProgressStore(tmp_path / "progress.db").bind(
+        world_id="one", player_name="Alice", conversation_id="c", is_admin=True, prompt="部署",
+    )
+    dispatch = AsyncMock()
+    guard = ProgressGuard(wrapped=cast(Any, SimpleNamespace(call_tool=dispatch)))
+    args = {"lifecycle": "persistent", "deployment_id": key}
+    result = await guard.call_tool("run_workspace", args, ctx, cast(Any, None))
+    assert result["reason"] == reason
+    assert result["compile_status"] == result["run_status"] == "not_started"
+    assert ctx.deps.progress.task.operations[-1]["state"] == "not_sent"
+    compile_target.assert_not_called()
+    dispatch.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_persistent_workspace_runs_through_progress_guard(
     tmp_path: Path, binary: Path,

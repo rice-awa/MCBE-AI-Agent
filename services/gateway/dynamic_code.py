@@ -35,6 +35,7 @@ from services.agent.contracts import (
     DynamicCodeStatus,
 )
 from services.agent.dynamic_js.guards import (
+    WORLD_DEPLOYMENT_ID,
     GuardRules,
     GuardViolation,
     check_code,
@@ -699,11 +700,11 @@ class V2DynamicCodeGateway:
             violation = check_subscription_signal(signal)
             if violation is not None:
                 return self._violation_outcome(violation)
-        if not deployment_id or len(deployment_id) > 128:
+        if not WORLD_DEPLOYMENT_ID.fullmatch(deployment_id):
             return DynamicCodeOutcome(
                 status=DynamicCodeStatus.REJECTED,
                 reason="INVALID_DEPLOYMENT_ID",
-                message="deployment_id 必须是 1 到 128 个字符。",
+                message="世界部署 ID 仅允许 1–128 个 ASCII 字母、数字、下划线或连字符，例如 fireworks-1。",
             )
         params: dict[str, object] = {
             "deployment_id": deployment_id,

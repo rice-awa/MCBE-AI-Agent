@@ -214,6 +214,52 @@ async def test_thinking_is_emitted_only_when_enabled(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("dynamic_js", [True, False])
+async def test_chat_tools_follow_player_and_revocation(tmp_path: Path, dynamic_js: bool) -> None:
+    settings = _settings(tmp_path)
+    settings.auth.admins = ["Alice"]
+    settings.agent.mcp.enabled = False
+    settings.agent.workspace.enabled = False
+    settings.agent.dynamic_js.enabled = dynamic_js
+    base = {
+        "get_player_snapshot", "get_look_block", "get_inventory_snapshot", "find_entities",
+        "run_command", "wiki_search", "wiki_get_page", "todo",
+    }
+    extra = {
+        "read_skill", "execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions",
+        "put_js_deployment", "list_js_deployments", "disable_js_deployment", "delete_js_deployment",
+    }
+    seen: list[tuple[list[str], str]] = []
+
+    async def stream(messages: Any, info: Any) -> Any:
+        seen.append(([tool.name for tool in info.function_tools], info.instructions or ""))
+        yield "你好"
+
+    app = AgentApplication(
+        settings, _Snapshots(), model_factory=lambda _: FunctionModel(stream_function=stream)
+    )
+    connection_id = uuid4()
+    await app.start()
+    try:
+        for player, admin in [("Alice", True), ("Bob", False), ("Alice", False)]:
+            if player == "Alice" and not admin:
+                settings.auth.admins = []
+            collector = _Collector()
+            app.submit(
+                connection_id=connection_id, player_name=player, conversation_id=None,
+                text="你好", sink=collector,
+            )
+            await asyncio.wait_for(collector.done.wait(), timeout=5)
+            assert isinstance(collector.events[-1], RunCompleted)
+            tools, prompt = seen.pop()
+            has_js = admin and dynamic_js
+            assert len(tools) == (17 if has_js else 8)
+            assert set(tools) == (base | extra if has_js else base)
+            assert ("- dynamic-js：" in prompt) == has_js
+    finally:
+        await app.shutdown()
+
+
 @pytest.mark.parametrize(
     ("enabled", "disabled", "skill", "bound"),
     [
@@ -311,10 +357,10 @@ async def test_skill_access_tracks_offered_tools_and_revocation(
                 assert prompt.count("可用 Skill（") == 1
             else:
                 assert "可用 Skill（" not in prompt
-                if "read_skill" in offered:
-                    assert result["reason"] == "UNKNOWN_SKILL" and result["available"] == []
-                else:
-                    assert "用 read_skill" not in prompt
+                assert "read_skill" not in offered
+                assert "用 read_skill" not in prompt
+            if not admin:
+                assert "execute_js" not in offered
             if not admin and skill:
                 assert history[0]["instructions"] == "历史指南已省略。"
     finally:
