@@ -1,6 +1,6 @@
 # 脚本执行、停用与回执
 
-[父任务](../12-19-script-workspace-repair/prd.md) · [审查依据](../../../docs/dev/review/dynamic-js-workspace-review-20261219.md) · 前置：无
+[父任务](../../../12-19-script-workspace-repair/prd.md) · [审查依据](../../../../../docs/dev/review/dynamic-js-workspace-review-20261219.md) · 前置：无
 
 满额时仍能停用部署，执行结束后释放占用，迟到回执只影响原实例。
 
@@ -31,4 +31,4 @@
 - [x] 旧实例确实结束；删除后同 ID 重新从低版本开始、跨世界同名、不同玩家 schedule 都不会误伤。
 - [x] 拒绝、超时、UNKNOWN 不假报成功；旧候选复活、乱序补查和撤权用例仍通过。
 
-以上各项以可重复的离线证据验收。客户端行为由 [双玩家实机、重载与独立双包验收](../12-19-script-world-acceptance/prd.md) 确认。
+以上各项以可重复的离线证据验收。客户端行为由 [双玩家实机、重载与独立双包验收](../../../12-19-script-world-acceptance/prd.md) 确认。

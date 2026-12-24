@@ -1,6 +1,6 @@
 # 个人订阅、查询与工具提示
 
-[父任务](../12-19-script-workspace-repair/prd.md) · [审查依据](../../../docs/dev/review/dynamic-js-workspace-review-20261219.md) · 前置：[脚本生命周期中的 T04 停用回执](../12-19-script-lifecycle/prd.md)
+[父任务](../../../12-19-script-workspace-repair/prd.md) · [审查依据](../../../../../docs/dev/review/dynamic-js-workspace-review-20261219.md) · 前置：[脚本生命周期中的 T04 停用回执](../12-19-script-lifecycle/prd.md)
 
 按玩家隔离事件，让模型区分列表截断与真实空结果，只提示当前可用的工具。
 
@@ -30,4 +30,4 @@ P2 · §3 Skill 目录与公共接口。read_skill 分别配 execute_js、run_wo
 - [x] Skill 不再要求模型调用 eval_registry 或工作区 ctx.cmd；按目标选择 list_js_subscriptions 或 list_js_deployments，截断时不鼓励盲目重放。
 - [x] 仅允许状态查询、仅允许导出或禁止持久化时，不新增模型工具或绕过原开关。
 
-以上各项以可重复的离线证据验收。客户端行为由 [双玩家实机、重载与独立双包验收](../12-19-script-world-acceptance/prd.md) 确认。
+以上各项以可重复的离线证据验收。客户端行为由 [双玩家实机、重载与独立双包验收](../../../12-19-script-world-acceptance/prd.md) 确认。

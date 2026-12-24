@@ -22,7 +22,7 @@
 
 安装 2.8.0、声明 ^2.6.0 时原导出取 2.6.0；现在双模式 manifest 与开发包 dependencies 均取安装值，非法值回落声明。编译器准备失败不再重查原配置。取消时原编译器 returncode 仍为 None；现与超时共用终止和等待，取消原样抛出，快照复制中取消也等待线程退出再清理。
 
-复现：在仓库根目录运行 `PYTHONPATH=.:tests python .trellis/tasks/12-19-workspace-export/bench.py`（基线使用同一脚本）。Linux 7.0.0-48-generic x86_64，Python 3.14.4，esbuild 0.27.7。1 或 20 个目录，各 25 个约 1 KiB 的 TS 模块和一个只引用 x0 的入口；预热一次，逐轮修改 x0，记录 10 次中位数，单位毫秒。并发聊天为提交至 FunctionModel 终态；快照计至可读，不含清理。共享机器负载有波动。
+复现：在仓库根目录运行 `PYTHONPATH=.:tests python .trellis/tasks/archive/2026-12/12-19-workspace-export/bench.py`（基线使用同一脚本）。Linux 7.0.0-48-generic x86_64，Python 3.14.4，esbuild 0.27.7。1 或 20 个目录，各 25 个约 1 KiB 的 TS 模块和一个只引用 x0 的入口；预热一次，逐轮修改 x0，记录 10 次中位数，单位毫秒。并发聊天为提交至 FunctionModel 终态；快照计至可读，不含清理。共享机器负载有波动。
 
 | 工程 / 版本 | 快照 | 预检 | 冷编译 | 命中 | 并发聊天 |
 |---|---:|---:|---:|---:|---:|

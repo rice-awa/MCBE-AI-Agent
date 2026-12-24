@@ -10,10 +10,10 @@ T01–T12 是原审查项的追踪编号。具体反例、报告章节和验收�
 
 | 子任务 | 优先级 | 审查项 | 前置 |
 | --- | --- | --- | --- |
-| [工作区写锁、构建与导出](../12-19-workspace-export/prd.md) | P1 | T01、T05、T06、T09 | 无 |
-| [脚本执行、停用与回执](../12-19-script-lifecycle/prd.md) | P1 | T02、T03、T04 | 无 |
-| [个人订阅、查询与工具提示](../12-19-script-subscriptions/prd.md) | P2 | T07、T08、T10 | 脚本停用回执（T04） |
-| [Gateway 与进度层职责重构](../12-19-script-boundaries/prd.md) | P3 | T11 | 前三项修复 |
+| [工作区写锁、构建与导出](../archive/2026-12/12-19-workspace-export/prd.md) | P1 | T01、T05、T06、T09 | 无 |
+| [脚本执行、停用与回执](../archive/2026-12/12-19-script-lifecycle/prd.md) | P1 | T02、T03、T04 | 无 |
+| [个人订阅、查询与工具提示](../archive/2026-12/12-19-script-subscriptions/prd.md) | P2 | T07、T08、T10 | 脚本停用回执（T04） |
+| [Gateway 与进度层职责重构](../archive/2026-12/12-19-script-boundaries/prd.md) | P3 | T11 | 前三项修复 |
 | [双玩家实机、重载与独立双包验收](../12-19-script-world-acceptance/prd.md) | P1 | T12 | 前三项修复及职责重构 |
 
 ## 跨任务验收（Acceptance Criteria）

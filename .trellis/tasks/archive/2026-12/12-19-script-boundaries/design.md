@@ -2,10 +2,10 @@
 
 ## 基线入口（b5df508）
 
-- [services/gateway/dynamic_code.py:207,900](../../../services/gateway/dynamic_code.py#L207)
-- [services/agent/script_feedback.py:282](../../../services/agent/script_feedback.py#L282)
-- [services/agent/progress/guard.py:145](../../../services/agent/progress/guard.py#L145)
-- [services/agent/tools/run_workspace.py:208](../../../services/agent/tools/run_workspace.py#L208)
+- [services/gateway/dynamic_code.py:207,900](../../../../../services/gateway/dynamic_code.py#L207)
+- [services/agent/script_feedback.py:282](../../../../../services/agent/script_feedback.py#L282)
+- [services/agent/progress/guard.py:145](../../../../../services/agent/progress/guard.py#L145)
+- [services/agent/tools/run_workspace.py:208](../../../../../services/agent/tools/run_workspace.py#L208)
 
 ## 处理原则与约束
 
@@ -16,4 +16,4 @@
 
 按职责逐块回退组织改动，不撤销前序已验证的行为修复。
 
-遵循[父任务的跨层约定](../12-19-script-workspace-repair/design.md)。若实际入口已变化，按函数职责重新定位，保留基线证据。
+遵循[父任务的跨层约定](../../../12-19-script-workspace-repair/design.md)。若实际入口已变化，按函数职责重新定位，保留基线证据。

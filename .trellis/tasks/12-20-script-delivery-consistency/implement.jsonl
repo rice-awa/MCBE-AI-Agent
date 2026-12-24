@@ -5,4 +5,4 @@
 {"file": ".trellis/spec/addon/state-testing-and-build.md", "reason": "R1–R3：核对 Addon 构建、事件回调和存储边界的验证方式"}
 {"file": ".trellis/tasks/12-20-script-delivery-consistency/design.md", "reason": "输入选择、缓存退役与回执语义"}
 {"file": ".trellis/tasks/12-20-script-delivery-consistency/evidence.md", "reason": "三目标对照和现场取证要求"}
-{"file": ".trellis/tasks/12-19-workspace-export/evidence.md", "reason": "性能样本与旧契约"}
+{"file": ".trellis/tasks/archive/2026-12/12-19-workspace-export/evidence.md", "reason": "性能样本与旧契约"}

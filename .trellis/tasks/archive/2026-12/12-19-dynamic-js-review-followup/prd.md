@@ -2,7 +2,7 @@
 
 让管理员拿到能独立构建的工程，知道哪次操作已经生效，并在下一轮仍能判断自己的调度是否存在。
 
-依据：[PR #52 合并后复审](../../../docs/dev/review/dynamic-js-f292dd6-review.md)（`dev` / `f292dd6`）。本轮跟进 2 项 P1、5 项 P2。报告中的 539 项 Python 和 184 项 Addon 测试是修复前基线，未覆盖这七个反例。
+依据：[PR #52 合并后复审](../../../../../docs/dev/review/dynamic-js-f292dd6-review.md)（`dev` / `f292dd6`）。本轮跟进 2 项 P1、5 项 P2。报告中的 539 项 Python 和 184 项 Addon 测试是修复前基线，未覆盖这七个反例。
 
 ## 验收条件（Acceptance Criteria）
 
@@ -21,6 +21,6 @@
 
 ## 范围
 
-沿用[上一轮修复](../12-19-script-workspace-repair/prd.md)的权限、存档与回执约束。随 R5 去掉 `execute_js` 对 `read_skill` 的静态推荐，文案不阻塞验收。人工错包、账本扩容、审计缺省值重构不在本轮范围。
+沿用[上一轮修复](../../../12-19-script-workspace-repair/prd.md)的权限、存档与回执约束。随 R5 去掉 `execute_js` 对 `read_skill` 的静态推荐，文案不阻塞验收。人工错包、账本扩容、审计缺省值重构不在本轮范围。
 
-双玩家、世界重载、独立包导入与发布 smoke **未实机验证**，沿用 [T12 验收表](../12-19-script-world-acceptance/evidence.md)，需授权的备份测试世界和两名玩家。
+双玩家、世界重载、独立包导入与发布 smoke **未实机验证**，沿用 [T12 验收表](../../../12-19-script-world-acceptance/evidence.md)，需授权的备份测试世界和两名玩家。
