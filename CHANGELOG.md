@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+- WebSocket 压测工具新增 `probe`，可固定 JSON 包长，逐字节测试原生 `tellraw` 与 `scriptevent` 的完整命令长度。
+
 - **升级前请[迁移命令配置](docs/configuration.md#迁移游戏内命令)**：备份后删除 `minecraft.command_tree`、`minecraft.chat_mentions` 和残留的 `minecraft.commands`，否则服务无法启动。同步更新 Host、Addon 和脚本。旧别名与文字 `clear` 失效，`AI 对话 list` 现在会把「对话 list」发给模型。
 - 用 `#login` 登录，`#help` 查看本人可用的命令。新增五个简写：`#new`、`#list`、`#resume 2`、`#models`、`#use main`。所有已登录玩家仍可切换模型，广播仅管理员可用且必须明确写 `#broadcast global …`。
 - 默认欢迎语和游戏面板会提示如何登录。帮助优先展示简写，并提醒新建或切换对话会取消未完成的请求。全服广播开启时，移出名单也会提示该玩家的问答仍会广播。
