@@ -158,16 +158,18 @@ def test_wait_reply_filters_connection_and_counts_chunks(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     raw = tmp_path / "websocket.log"
     events = [
-        ("2026-12-06T00:00:01.000000Z", "A", "a1"),
-        ("2026-12-06T00:00:01.500000Z", "B", "b1"),
-        ("2026-12-06T00:00:02.000000Z", "A", "a2"),
+        ("2026-12-06T00:00:00.500000Z", "A", "command", "command_reply"),
+        ("2026-12-06T00:00:01.000000Z", "A", "a1", "agent"),
+        ("2026-12-06T00:00:01.500000Z", "B", "b1", "agent"),
+        ("2026-12-06T00:00:02.000000Z", "A", "a2", "agent_chunked"),
     ]
     with raw.open("w", encoding="utf-8") as handle:
-        for timestamp, conn, text in events:
+        for timestamp, conn, text, source in events:
             handle.write(json.dumps({
                 "timestamp": timestamp,
                 "event": "websocket_response_sent",
                 "command_type": "tellraw",
+                "source": source,
                 "connection_id": conn,
                 "command_line": f"tellraw p {text}",
             }, ensure_ascii=False) + "\n")
@@ -179,5 +181,6 @@ def test_wait_reply_filters_connection_and_counts_chunks(
     assert reply is not None
     first_ts, last_ts, text, chunks = reply
     assert chunks == 2
+    assert "command" not in text
     assert last_ts > first_ts
     assert "a1" in text and "a2" in text and "b1" not in text

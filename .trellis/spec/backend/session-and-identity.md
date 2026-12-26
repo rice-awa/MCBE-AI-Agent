@@ -28,10 +28,10 @@ Session 与工具调用的业务 `player_name`、`conversation_id` 必须来自�
 - `HostSessionStore` / `ConnectionRuntime` 管理每玩家运行时：`authenticated`、
   `current_provider`、`active_conversation_id`。认证是**玩家级**而不是连接级；同一连接
   下 Alice 登录不影响 Bob。不要把这些值挂在连接本身。
-- `#登录 <密码>` 成功后为该玩家签发绑定 `player_name` 的 JWT，并写入
+- `#login <密码>` 成功后为该玩家签发绑定 `player_name` 的 JWT，并写入
   `storage.tokens_file`（格式 `{"version": 2, "players": {...}}`）。每条入站消息先经
   `ensure_authenticated` 恢复：`dev_mode` 直接通过；有效 token 自动认证并滑动续期；
-  旧 `uuid → token` 列表格式视为不存在，不迁移。已登录时 `#登录` 只提示无需重复登录；
+  旧 `uuid → token` 列表格式视为不存在，不迁移。已登录时 `#login` 只提示无需重复登录；
   在线期间连接钩子的后台任务在 token 临期时换发，保证重连仍可自动恢复。
 - 每个玩家的对话数字 ID 从 1 开始、单调递增、不复用，持久化在会话 JSONL 头。
 

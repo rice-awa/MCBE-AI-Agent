@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config.logging import setup_logging
 from config.settings import LoggingConfig, LoggingFilesConfig, Settings
 
-_NAMED_LOGGERS = ("websocket.raw", "llm.raw", "mcbe_ws_sdk.diagnostics")
+_NAMED_LOGGERS = ("websocket.raw", "llm.raw", "mcbe_ws_sdk.diagnostics", "websockets.server")
 
 
 def _all_file_handlers() -> list[TimedRotatingFileHandler]:
@@ -79,6 +79,24 @@ def test_setup_logging_uses_configured_log_dir(tmp_path: Path) -> None:
     assert (tmp_path / "app.log").exists()
     assert (tmp_path / "websocket.log").exists()
     assert (tmp_path / "llm.log").exists()
+
+
+def test_debug_logs_exclude_login_frames_and_exception_arguments(tmp_path: Path) -> None:
+    setup_logging(_settings(tmp_path, level="DEBUG"))
+    logging.getLogger("websockets.server").debug("< %s", "truncated-frame-content")
+    logger = structlog.get_logger("websocket.raw")
+    usage = 'tellraw Alice {"rawtext":[{"text":"#login <password>"}]}'
+    logger.info("websocket_response_sent", command_line=usage)
+    try:
+        raise ValueError("bad input: #登录 abc@ai hidden-tail")
+    except ValueError:
+        logger.exception("bad_message", detail="＠ai ＃LOGIN abc@ai hidden-tail")
+    for name in ("app.log", "websocket.log"):
+        text = (tmp_path / name).read_text(encoding="utf-8")
+        assert "bad_message" in text and "[REDACTED]" in text
+        assert "truncated-frame-content" not in text
+        assert "abc@ai" not in text and "hidden-tail" not in text
+        assert "#login <password>" in text
 
 
 def test_setup_logging_uses_configured_file_names(tmp_path: Path) -> None:

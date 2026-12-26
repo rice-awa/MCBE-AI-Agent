@@ -50,11 +50,12 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | 路径 | 职责 |
 |------|------|
 | `cli.py` | 应用入口；组装 `HostGatewayServer` + `AgentApplication` |
-| `config/settings.py` | `config.json` 加载、`command_tree` / `chat_mentions`、provider 实例、Agent/流控/存储/Logfire 配置 |
+| `config/settings.py` | `config.json` 加载、provider 实例、Agent/流控/存储/Logfire 配置 |
 | `config/observability.py` | Logfire 初始化、审计接入与 instrumentation（Pydantic AI / httpx / 日志） |
 | `core/session.py` | 连接 / 玩家运行时标识；认证与 active 会话挂在玩家上 |
 | `services/gateway/` | MCBEWS/2 适配：server / hook / business / delivery / auth / session store |
-| `services/gateway/settings_map.py` | `compile_command_tree`：把层级命令树编译成 SDK `CommandRegistry` 的扁平表 |
+| `services/gateway/settings_map.py` | 将服务配置映射到 SDK 设置 |
+| `services/gateway/commands/` | 内置命令清单、SDK 首词注册、参数解析、访问条件与帮助用法 |
 | `services/gateway/command_handlers.py` | 游戏内命令动作、帮助输出、会话、模型切换与广播管理 |
 | `services/gateway/broadcast.py` | 广播策略持久化、`BroadcastSink` 包装器与管理员判定 |
 | `services/agent/` | Model registry、摘要式压缩 / 上下文裁剪、Agent 内核、AgentApplication |
@@ -76,36 +77,22 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | `docs/` | 使用与部署指南（Termux、审计平台） |
 | `docs/dev/` | 开发文档：开发指南、工具迁移、评审记录、冒烟提示词 |
 
-## 聊天触发与命令树
+## 聊天触发与命令分发
 
-游戏内命令由 `settings.minecraft.command_tree` 驱动，而不是旧的扁平 `commands` 字典：
+[游戏内命令](../commands.md)由 [Gateway 命令清单](../../services/gateway/commands/) 定义，随 Host 发布。
+启动时从完整路径与五个简写生成 SDK `CommandRegistry` 的 12 个整词入口。
+例如 `#resume 2` 和 `#session resume 2` 直接指向同一动作，不把简写重新拼成消息。
 
-- 节点 key 是稳定 ID，不参与匹配；匹配只使用 `aliases`。
-- 节点可以带 `type`（动作叶）、`children`（命名空间），或两者都有。
-- `config/settings.py` 的 `SUPPORTED_COMMAND_TYPES` 是支持白名单；不在白名单的节点会在
-  编译期告警并跳过。
-- [`services/gateway/settings_map.py`](../../services/gateway/settings_map.py) 的
-  `compile_command_tree` 递归展开 `根别名 × 子别名 × …`，按深度和 token 长度从深到长排序
-  后写入扁平表；重复前缀会让启动失败，避免静默覆盖。
-- 排序是硬约束：SDK `CommandRegistry` 按插入顺序返回第一个命中，`AI 对话` 必须排在
-  `AI 对话 new` 之后，否则子命令永远无法命中。
+`READY_V2` 后过滤外部发送者，以连接 ID 和 `event.sender` 确定玩家，每条消息只走一个分支：
 
-`HostConnectionHook._dispatch` 的分发顺序：
+1. 先隔离登录凭据。只有 `#login` 免认证，密码原文可以含 `@ai`。旧登录词和误加提及的登录输入不执行、不交给模型；错误提示、日志与审计不得带入口令。
+2. 再识别任意位置的 `@ai` 或 `＠ai`（大小写不敏感）。去掉首个提及，再剥离开头独立的 `AI`，剩余正文只用于聊天，不再解释为命令。
+3. 无提及时按首词、固定子词和参数解析。独立的 `AI` 后都是正文；命令参数有误只提示用法。普通聊天只尝试恢复登录。
+4. 登录以外共用 `ensure_authenticated`，管理员判定复用 `is_admin`。帮助按访问条件过滤，执行时重新检查。通过 Gateway 或 SDK delivery 向本人分片回复。
 
-1. 消息包含 `minecraft.chat_mentions` 中的标记（默认 `@ai` / `＠ai`，大小写不敏感）时，
-   先去标记、再剥离最长聊天前缀，剩余内容作为聊天提交；结果为空时回复用法。
-2. 否则按命令树解析；`login` 是唯一未认证也可执行的动作。
-3. 既无提及也无命令的普通聊天不会触发 Agent，只会执行登录恢复。
-
-`@ai` 优先于命令：`@ai AI 对话 list` 是聊天内容 `对话 list`，不会执行会话命令。
-默认命令面是 `#登录`、`AI`（`聊天` / `对话` 子节点）、`切换模型`、`#stop`、`#广播`、`帮助`。
-
-新增命令时：
-
-1. 在 `config.example.json` 的 `command_tree` 和 `_default_command_tree()` 中同步节点；
-2. 在 `SUPPORTED_COMMAND_TYPES` 中加入新的 `type`；
-3. 在 `HostCommandHandlers.handle_command` 中分派并实现动作；
-4. 补相邻测试（编译、别名、冲突、权限）。
+新增动作时，在 `build_commands` 中登记一次路径、说明、访问条件、处理函数、参数和可选简写。
+参数解析与用法共用 `Arguments`，处理函数只接收校验后的值。不要在配置或处理函数中另设别名。
+补测完整写法与简写的成功、错误和权限，覆盖重复路径、简写冲突与参数歧义的启动失败。
 
 ## 广播
 
@@ -118,7 +105,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   成功记 `broadcast_sent`。
 - `reset()` 转发给内层 `reset`（存在时），并在复用 sink 重排下一轮时停止广播，避免旧提问
   配新回答。
-- 管理命令 `#广播` 用 `is_admin(settings, player_name)` 鉴权；`#广播 玩家 <名字> on` 对已存在
+- 管理命令 `#broadcast global …` 用 `is_admin(settings, player_name)` 鉴权；`#broadcast global player <名字> on` 对已存在
   玩家保持幂等，存储保留管理员输入的原始大小写。
 - **未实机验证**：`tellraw @a` 在真实 MCBE 服务器上的覆盖范围、请求者副本行为与长回答分片
   尚未实机验证。
@@ -129,14 +116,14 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 
 - [`core/session.py`](../../core/session.py) 的 `PlayerRuntime.authenticated` 记录当前连接的
   玩家认证；`ConnectionRuntime` 不再持有 `authenticated`。
-- `#登录 <密码>` 成功后设置 `runtime.authenticated = True`，签发绑定 `sub=player_name`
+- `#login <密码>` 成功后设置 `runtime.authenticated = True`，签发绑定 `sub=player_name`
   的 JWT，并通过 `JWTHandler.remember` 写入 `storage.tokens_file`。
 - token 文件格式是 `{"version": 2, "players": {"<玩家名>": {"token": "...", "updated_at": "..."}}}`；
   旧的 `{uuid, token}` 列表格式会告警并视为空，不做迁移。
 - `ensure_authenticated` 的顺序是：已认证 → `dev_mode` 自动认证 → 该玩家名存在且未过期的
   token（自动认证并滑动续期）→ 要求登录。
 - 每个玩家的第一条消息（命令或聊天）都会走登录恢复，因此重连后不需要重新输入密码。
-- 已登录时 `#登录` 只提示「你已登录，无需重复登录」，不重新签发 token。
+- 已登录时 `#login` 只提示「你已登录，无需重复登录」，不重新签发 token。
 - 玩家在线期间，连接钩子的后台任务按 `jwt_expiration` 自适应周期检查：持久化 token
   剩余寿命不足一半（至少 30 秒）时换发新 token，避免长时间在线后重连被要求重新登录。
 - 新的 `host.*` 业务入口必须调用同一个 `ensure_authenticated`，不要按连接判断认证。
@@ -147,14 +134,14 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 
 - 新连接不继承 `"default"`；`active_conversation_id` 初始为空，玩家第一次交互时才
   `ensure_session` 创建新会话。
-- 会话动作只保留 `list` / `new` / `clear` / `resume` / `history`：
+- 结构化会话请求保留 `list` / `new` / `clear` / `resume` / `history`：
   - `new` 与 `clear` 都创建新的空 active 会话，旧会话保留；
   - `resume <数字>` 按该玩家的数字 ID 切换；
   - `history` 返回当前/指定会话最近若干轮的 user/assistant 文本，供 DDUI 同步。
 - 数字 ID 按玩家独立分配，从 `1` 开始、只增不复用；分配在存储层串行化。
 - 客户端（DDUI）传入的 `conversation_id` 不是聊天归属的权威来源；宿主使用当前 active
-  会话，只有显式 `resume` 才改变它。
-- 会话切换（聊天命令或 DDUI 请求）都会发布 `session.changed`。
+  会话；恢复旧会话须显式 `resume`。
+- 文字命令只提供 `new`、`list` 和 `resume`；DDUI 不经过文字解析器。切换成功只发布一次 `session.changed`，查询和失败不发布。
 
 磁盘格式是每会话一个 JSONL：
 
@@ -220,7 +207,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 - **存储**：不改写、不删除任何已有 `turn` 行；成功后追加一行
   `{"kind":"summary","version":1,"messages":[...],"covered_messages":10,"kept_messages":12,"covered_turns":8,...}`。
   `load()` 应用最后一条 summary 行 = 摘要前缀 + `turn` 消息流中 `covered_messages` 之后的
-  原文（旧行无该字段时回退为末 `kept_messages` 条）；`AI 对话 list` 轮次计数不变。
+  原文（旧行无该字段时回退为末 `kept_messages` 条）；`#list` 轮次计数不变。
   摘要只在成功后写入，失败 / 超时 / 取消不写任何行。
 - **并发写入**：`append_summary` 在存储锁内核对压缩前读取的原始有效历史。若另一连接已更新
   同一会话，丢弃旧摘要，用本轮权限重新处理最新历史，计入提醒和故障预留后按整轮裁剪请求副本。
@@ -275,9 +262,9 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   `上一轮对话因超时(TIMEOUT)中断。` / `上一轮对话失败(<code>)：<message>。`。文案由通道
   统一包进 `<system-reminder>`。
 - **不落盘**：提醒是 `volatile`，不写 `turn` 行、不进入 `messages`，也不计入
-  `AI 对话 list` 的轮次；失败轮次仍不补写成成功历史。
+  `#list` 的轮次；失败轮次仍不补写成成功历史。
 - **保留范围**：只在同连接的玩家运行时内有效。断线重连会重置运行时，提醒随之丢失；
-  跨重连或跨重启不做持久化（需要时另存独立文件，本实现未做）。`AI 对话 new/clear/resume`
+  跨重连或跨重启不做持久化（需要时另存独立文件，本实现未做）。会话切换（`#new`、`#resume` 或面板的等效操作）
   会先 `cancel_player` 并清理运行时，因此切换对话也会丢弃待注入的错误反馈——提醒不跨对话
   继续。
 - **审计**：由通道产生 `step.reminder`，另记 `step.error_feedback`

@@ -2632,14 +2632,17 @@ async def test_session_actions_manage_conversations(tmp_path: Path) -> None:
     assert missing.ok is False
     assert missing.error_code == "MISSING_CONVERSATION_ID"
 
-    not_found = await app.session(
-        connection_id=connection_id,
-        player_name=player,
-        action="resume",
-        conversation_id="99",
-    )
-    assert not_found.ok is False
-    assert not_found.error_code == "NOT_FOUND"
+    for action in ("resume", "history"):
+        not_found = await app.session(
+            connection_id=connection_id,
+            player_name=player,
+            action=action,
+            conversation_id="99",
+        )
+        assert not_found.ok is False
+        assert not_found.error_code == "NOT_FOUND"
+        assert "#list" in (not_found.error_message or "")
+        assert app.active_conversation(connection_id, player) == third_id
     await app.shutdown()
 
 

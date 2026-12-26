@@ -42,6 +42,22 @@ def fault(execution: str = "e1", instance: str = "i1", **extra: Any) -> dict[str
     } | extra
 
 
+@pytest.mark.parametrize("marker", ["#login ", "#LOGIN=", "#登录 ", "#登录：", "#login＝", "＃登录 "])
+def test_fault_summary_hides_login_arguments(marker: str) -> None:
+    registry = ScriptRegistry()
+    connection = uuid4()
+    entry = registry.begin(connection, "Alex", "turn", "schedule", "court", "e1")
+    assert entry is not None
+    registry.confirm(entry, {"target": "schedule", "deployment_id": "court",
+                             "execution_id": "e1", "instance_id": "i1"})
+    error = {"name": "Error", "message": f"失败 @ai {marker}abc@ai tail"}
+    assert registry.receive(connection, fault(error=error))
+    item = registry.pending(connection, "Alex")[0]
+    assert item.payload["message"] == "失败 @ai [REDACTED]"
+    assert "abc@ai" not in item.summary()
+    assert "abc@ai" not in str(item.audit_fields())
+
+
 def test_child_fault_before_receipt_and_foreign_owner() -> None:
     registry = ScriptRegistry()
     connection = uuid4()

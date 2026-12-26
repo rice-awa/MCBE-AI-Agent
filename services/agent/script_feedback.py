@@ -34,7 +34,7 @@ def _identifier(value: object) -> bool:
 def _safe(text: str, limit: int = 180) -> str:
     text = ''.join(c if c.isprintable() else ' ' for c in text[:1024])
     text = re.sub(r'(?i)\b(?:sk-[\w-]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)', '[REDACTED]', text)
-    text = re.sub(r'(?i)(?:#登录|密码|access[_-]?token)\s*[:= ]\s*\S+', '[REDACTED]', text)
+    text = re.sub(r'(?i)(?:密码|access[_-]?token)\s*[:= ]\s*\S+', '[REDACTED]', text)
     return (redact_exception('!'+text, max_length=limit+1) or '')[1:].replace('<', '＜').replace('>', '＞')
 
 

@@ -75,6 +75,7 @@ def make_tellraw_sender(
     flow: FlowControlSettings,
     *,
     target: str,
+    source: str = "agent",
     log_raw: bool = False,
     require_submission: bool = False,
 ) -> TellrawSender:
@@ -90,7 +91,7 @@ def make_tellraw_sender(
             count = await delivery.send_tellraw(
                 text,
                 color=color,
-                source="agent",
+                source=source,
                 target=target,
             )
             if require_submission and not count:

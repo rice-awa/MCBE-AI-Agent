@@ -13,12 +13,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from config.logging import get_logger
+from config.redaction import LOGIN_MARKER
 
 logger = get_logger(__name__)
 _ERRORS = (sqlite3.Error, OSError, ValueError, TypeError)
 _UNAVAILABLE = "任务进度存储不可用。"
 _SENSITIVE = re.compile(
-    r"密码|密钥|凭据|口令|#登录|token\b|password|secret|api[_-]?key|bearer\s|sk-[\w-]+|"
+    rf"密码|密钥|凭据|口令|{LOGIN_MARKER.pattern}|token\b|password|secret|api[_-]?key|bearer\s|sk-[\w-]+|"
     r"eyJ[\w-]+\.[\w-]+\.|\x60{3}|<think>|=>|[{};]|\b(?:import|function|const|let|var|class|def)\s",
     re.I,
 )

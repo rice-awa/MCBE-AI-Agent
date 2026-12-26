@@ -63,10 +63,13 @@ describe("agent console panel", () => {
     expect(player.messages).toContain("MCBE AI Agent: 消息已发送至 AI 服务。");
   });
 
-  it("does not echo the user line when the host rejects the submit", async () => {
+  it.each([
+    ["BUSY", "AI 正忙"],
+    ["UNAUTHORIZED", "请先在聊天框发送 #login <password>"],
+  ])("explains %s without echoing the rejected user line", async (reason, hint) => {
     resetHostClientForTests();
     bind({
-      request: async () => envelope({ ok: true, accepted: false, reason: "BUSY", response_id: null }),
+      request: async () => envelope({ ok: true, accepted: false, reason, response_id: null }),
       stream: async () => ({
         [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
       }),
@@ -80,7 +83,7 @@ describe("agent console panel", () => {
 
     expect(uiState.conversations.default.history).toHaveLength(0);
     expect(uiState.bridgeStatus.getData()).toBe("error");
-    expect(player.messages.join("\n")).toContain("AI 正忙");
+    expect(player.messages.join("\n")).toContain(hint);
     // The text is restored for retry.
     expect(__getLastCustomForm()?.getFieldData("消息内容")).toBe("你好");
   });

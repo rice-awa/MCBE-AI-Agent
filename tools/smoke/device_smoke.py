@@ -194,6 +194,8 @@ def build_config(argv: list[str] | None = None) -> Config:
         evidence = REPO_ROOT / evidence
 
     messages = args.message or ["AI 你好", "@ai 你好"]
+    if any(re.search(r"[#＃](?:login|登录)(?=[\s:=：＝]|$)", message, re.IGNORECASE) for message in messages):
+        parser.error("--message 会写入报告，请在游戏中完成登录，不要传入口令")
     # --in-world 时游戏正在运行，写 level.dat / world_*_packs.json 不安全；
     # 需要更新包时先单独跑 --deploy-only，再重新进入世界。
     skip_deploy = args.skip_deploy or not args.enter_world
@@ -1223,6 +1225,8 @@ def wait_reply(since: str, timeout: float,
         tellraws = [event for event in _events_since(path, since)
                     if event.get("event") == "websocket_response_sent"
                     and event.get("command_type") == "tellraw"
+                    and (event.get("source") in {"agent", "agent_chunked"}
+                         or "请先登录" in (event.get("command_line") or ""))
                     and (connection_id is None
                          or event.get("connection_id") == connection_id)]
         if tellraws:
@@ -1268,7 +1272,7 @@ def run_case(device: Device, game: Game, cfg: Config, case: str) -> dict[str, An
         return out
     first_ts, last_ts, text, chunks = reply
     if "请先登录" in text:
-        out["detail"] = "Host 返回未登录提示；换 --dev Host 或先 #登录"
+        out["detail"] = "Host 返回未登录提示；换 --dev Host 或先在聊天框发送 #login <password>"
         print(f"[FAIL] {case} — {out['detail']}")
         return out
     first_ms = max(0.0, (first_ts - t0) * 1000)

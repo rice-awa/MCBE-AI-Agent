@@ -44,6 +44,17 @@ async def _call(run: ProgressRun, mock: AsyncMock, name: str, **kwargs: Any) -> 
     return await guard.call_tool(name, kwargs, _ctx(run), cast(Any, None))
 
 
+@pytest.mark.parametrize("marker", ["#login ", "#LOGIN=", "#登录 ", "#登录：", "#login＝", "＃登录 "])
+async def test_progress_excludes_login_arguments(tmp_path: Path, marker: str) -> None:
+    path = tmp_path / "p.sqlite"
+    run = await _run(path, f"造桥 {marker}abc@ai tail")
+    assert run.steer(f"改成木桥 @ai {marker}abc@ai tail")
+    restored = await _run(path)
+    assert restored.task.goal == "造桥"
+    assert restored.task.instructions == ["改成木桥 @ai"]
+    assert b"abc@ai" not in path.read_bytes()
+
+
 async def test_revision_conflict_isolation_and_late_result(tmp_path: Path) -> None:
     path = tmp_path / "p.sqlite"
     run = await _run(path)

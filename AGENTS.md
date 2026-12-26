@@ -121,7 +121,7 @@ McbeServer（mcbe-ws-sdk）
       ▼
 HostGatewayServer（services/gateway/）
   ├─ HostBusiness：host.chat.submit / host.session.request / host.events
-  ├─ HostCommandHandlers：游戏内命令（command_tree 编译结果）
+  ├─ HostCommandHandlers：执行 commands/ 声明的游戏内命令
   ├─ HostSessionStore：每玩家运行时（认证 / active 会话 / provider）
   ├─ Auth：ensure_authenticated（命令与 host.* 共用）
   └─ V2SnapshotGateway → server.v2.request("get_player_snapshot")
@@ -137,14 +137,16 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 核心设计：
 
 - **非阻塞钩子**: 钩子内禁止 await LLM 或桥 RTT；一律 `asyncio.create_task`。
-- **聊天触发**: `chat_mentions`（默认 `@ai` / `＠ai`，大小写不敏感）优先于命令树；清洗
-  后剥离最长聊天前缀再提交。没有提及或可识别命令的普通聊天不触发 Agent。
-- **按玩家认证**: `PlayerRuntime.authenticated` 属于玩家而不是连接；`#登录` 签发绑定
+- **聊天触发**: 先隔离登录凭据，再处理任意位置的 `@ai` / `＠ai`（大小写不敏感）。
+  去掉首个提及和开头的整词 `AI` 后只提交聊天，不再次解析命令。无提及时只由整词
+  `AI` 触发聊天；普通消息仍尝试恢复登录。
+- **按玩家认证**: `PlayerRuntime.authenticated` 属于玩家而不是连接；`#login` 签发绑定
   `sub=player_name` 的 JWT，重连后第一条消息自动恢复并滑动续期，在线期间临期由连接
-  钩子的后台任务换发；已登录时 `#登录` 只提示无需重复登录。`dev_mode` 自动认证。
+  钩子的后台任务换发；已登录时 `#login` 只提示无需重复登录。`dev_mode` 自动认证。
   命令与 `host.*` 业务都必须经过 `services/gateway/auth.py` 的 `ensure_authenticated`。
 - **会话生命周期**: 每次新连接 active 会话为空，第一次交互才创建；玩家内数字 ID 从 1
-  独立编号、只增不复用；`new` / `clear` 开新空会话，`resume <数字>` 切回旧会话。
+  独立编号、只增不复用；`#new` 开新空会话，`#resume <数字>` 切回旧会话。
+  DDUI 仍使用结构化的 `new` / `clear` / `resume` 等动作。
 - **会话隔离**: 身份只用 `event.sender` / 显式 `player_name`；认证按
   `(connection_id, player_name)` 归属玩家，历史、锁、上下文按
   `(connection_id, player_name, conversation_id)` 分桶。禁止用 `ConnectionState.player_name` 做业务分支。
@@ -225,7 +227,7 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   历史原样送入模型，不做任何裁剪。
 - 压缩结果以 `{"kind":"summary",...}` 行追加到同一 JSONL，**不改写、不删除**已有 `turn`
   行；`load()` 应用最后一条 summary 行 = 摘要前缀 + `turn` 消息流中 `covered_messages`
-  之后的原文（绝对边界，追加轮次后不会丢尾）。`AI 对话 list` 的轮次计数不变。`agent.compaction.notify_in_game=true` 时，压缩
+  之后的原文（绝对边界，追加轮次后不会丢尾）。`#list` 的轮次计数不变。`agent.compaction.notify_in_game=true` 时，压缩
   开始与失败各发一条灰色 tellraw（不进入答案流）。审计产生
   `step.compaction_started` / `step.compaction_finished` / `step.compaction_failed` 与轨迹
   `compact` 步骤；审计关闭时 no-op。
@@ -302,20 +304,20 @@ OpenAI 兼容协议按模型 ID 选择适配器，不按实例名或 `base_url` 
 
 ## 游戏内命令
 
-[命令清单](docs/commands.md)与别名以 `minecraft.command_tree` 为准。节点 key 是稳定 ID，
-只用 `aliases` 匹配；`type` 必须在 `config/settings.py` 的 `SUPPORTED_COMMAND_TYPES` 中。
-不恢复旧 `AGENT`、连续模式、会话存档动作或扁平 `minecraft.commands`。
+[命令清单](docs/commands.md)由 `services/gateway/commands/` 统一声明。SDK 只匹配整词首词；
+完整路径与简写共用参数、权限、帮助和处理函数。五个简写是 `#new`、`#list`、`#resume`、
+`#models`、`#use`。不要在 handler 中补别名、重新解析参数或从配置加载命令。
+`#login` 是唯一免登录命令。密码中的提及不触发聊天；误贴登录凭据只提示正确用法，
+不回显、不进模型、历史、进度、审计或广播。
 
-`#stop` 的别名带 `#` 前缀：SDK 的命令解析是整词前缀匹配，裸 `stop` / `停止` 会把玩家
-正常聊天里的这两个词当成命令吞掉。`stop` 走 `AgentApplication.request_stop`，与
-`cancel_player` 不同——不递增 generation、不清 active 会话、不等待任务结束，所以被取消的
-轮次仍会向自己的 sink 发终态、文本流能正常收尾。
+`#stop` 走 `AgentApplication.request_stop`，与 `cancel_player` 不同——不递增 generation、
+不清 active 会话、不等待任务结束，所以被取消的轮次仍会向自己的 sink 发终态、文本流能正常收尾。
+裸 `stop` 不触发命令。
 
-`#广播` 同样带 `#` 前缀，是单个命令节点（`type="broadcast"`），子命令在
-`HostCommandHandlers.handle_broadcast` 内解析。管理员 = `dev_mode` 或玩家名在
-`auth.admins` 中（大小写不敏感）。广播只在成功轮次（`RunCompleted`，JSONL 已提交）后以
-`@a` 额外发送提问与回答，best-effort，不影响请求者的回答、历史与终态；判定在 submit 时
-做一次，轮次中途改策略下一轮生效。
+`#broadcast global` 必须显式指定全局范围。帮助和执行均按 `is_admin` 判断：`dev_mode`
+或玩家名在 `auth.admins` 中（大小写不敏感）。广播只在成功轮次（`RunCompleted`，JSONL 已提交）
+后以 `@a` 额外发送提问与回答，best-effort，不影响请求者的回答、历史与终态；
+判定在 submit 时做一次，轮次中途改策略下一轮生效。
 
 ## 配置约定
 
@@ -378,7 +380,7 @@ JSON 路径和变量名。唯一例外是 `providers.<name>.api_key`：整串为
 或缺失时只把该实例的 `api_key` 置为 `None` 并记录到 `providers.missing_api_keys()`，
 `serve` / `info` / `test-provider` 给出警告与提示，不阻塞启动（填好任意一个即用）。
 旧版扁平 provider 配置（`deepseek_api_key` 等）不再接受。旧
-`tokens.json` 的 `{uuid, token}` 列表格式会被忽略，升级后需要重新 `#登录` 一次。
+`tokens.json` 的 `{uuid, token}` 列表格式会被忽略，升级后需要重新 `#login` 一次。
 
 ## 发布与实机验收
 
@@ -390,7 +392,8 @@ JSON 路径和变量名。唯一例外是 `providers.<name>.api_key`：整串为
 3. SDK 单独发布，先验 SDK wheel 和契约；本仓库不会替你打 tag，也不上传 PyPI。涉及游戏行为的发布先做实机验收。
 
 真实 MCBE smoke 必须检查：`READY_V2` 后业务才执行、事件 `sender` 与 ScriptEvent
-source 可信、两名玩家各自的认证与 `AI` / `@ai` 聊天、`AI 对话 list/new/resume <数字>`
+source 可信、两名玩家各自的认证与 `AI` / `@ai` 聊天、`#session` 与 `#model` 的完整命令和五个简写、
+DDUI 会话同步、本人停止、管理员与普通玩家的广播权限
 与每次连接的新空会话、CJK/emoji 与 461 字节预算、长 session 响应单帧或结构化超限错误、
 断线后 pending/task cleanup、旧 Addon/无 Addon 被拒绝。重连后第一条消息应自动恢复登录。
 自动化测试不等于实机通过；未验证项必须如实标注"未实机验证"。
@@ -399,11 +402,11 @@ source 可信、两名玩家各自的认证与 `AI` / `@ai` 聊天、`AI 对话 
 
 ```
 /wsserver <服务器IP>:8080
-#登录 123456
+#login <密码>
 AI 你好
 @ai 你好
-AI 对话 list
-AI 对话 resume 2
+#list
+#resume 2
 ```
 
 <!-- TRELLIS:START -->

@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+- **升级前请[迁移命令配置](docs/configuration.md#迁移游戏内命令)**：备份后删除 `minecraft.command_tree`、`minecraft.chat_mentions` 和残留的 `minecraft.commands`，否则服务无法启动。同步更新 Host、Addon 和脚本。旧别名与文字 `clear` 失效，`AI 对话 list` 现在会把「对话 list」发给模型。
+- 用 `#login` 登录，`#help` 查看本人可用的命令。新增五个简写：`#new`、`#list`、`#resume 2`、`#models`、`#use main`。所有已登录玩家仍可切换模型，广播仅管理员可用且必须明确写 `#broadcast global …`。
 - AI 停用或删除脚本时必须指明是个人调度还是世界部署，避免误停同名玩法。任务进度也会区分两者，保留订阅键和调度名中的连续空格。
 - 普通玩家的 AI 不再收到管理员专用的动态 JS 工具。世界部署 ID 不合法、持久工程缺少 ID 或未启用持久化时，编译前就会提示原因。
 - 模型收到更短的命令、世界查询和脚本回执。命令仍显示通道与原文，完整对象和数组可直接读取。

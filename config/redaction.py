@@ -17,6 +17,15 @@ DEFAULT_BODY_MAX = 2_000
 DEFAULT_EXCEPTION_MAX = 300
 DEFAULT_PARAM_MAX = 120
 
+# 旧拼写也可能出现在误发的登录消息或脚本故障中。密码可能包含空格。
+LOGIN_MARKER = re.compile(r"[#＃](?:login|登录)(?=[\s:=：＝]|$)", re.I)
+
+
+def redact_login(text: str) -> str:
+    match = LOGIN_MARKER.search(text)
+    return text[:match.start()] + "[REDACTED]" if match else text
+
+
 _SENSITIVE_KEYS = frozenset({
     "password",
     "passwd",
@@ -131,6 +140,7 @@ def _redact_exception_value(value: Any, max_length: int) -> Any:
 
 
 def _redact_exception_text(text: str) -> str:
+    text = redact_login(text)
     text = re.sub(
         rf"(?i)(['\"]?(?:{_SENSITIVE_KEY_PATTERN})['\"]?\s*:\s*)"
         r"(['\"])(?:bearer\s+)?[^'\"]*\2",

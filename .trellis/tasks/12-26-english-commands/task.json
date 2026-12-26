@@ -3,7 +3,7 @@
   "name": "english-commands",
   "title": "重构游戏内命令：内置英文命令与五个常用简写",
   "description": "移除可配置命令树，统一英文路由、简写、帮助与现有授权检查；同步配置迁移、Addon 提示和回归验收，节点权限另行实施。",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": null,

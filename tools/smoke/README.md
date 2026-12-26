@@ -9,16 +9,13 @@
 - 一个已安装 Minecraft Bedrock、已登录/可离线进入世界的 Android 模拟器（推荐 API 36 AVD）。
 - 仓库已完成一次初始化：`python cli.py init`，且 `.env` 中有 `WEBSOCKET_PASSWORD` 与至少一个可用 provider 的 key。
 - 测试世界已启用 `MCBE AI Agent` 行为包与资源包（脚本不自动创建世界；可用 `--deploy-mode development` 部署开发包）。
-- `config.json` 建议设置 `logging.enable_ws_raw_log = true`：脚本依赖 websocket 原始日志断言
-  `command_line_bytes`、`text.done`、`text.failed`。未开启时相关检查会 `SKIP`，不会伪造 PASS。
-- `minecraft.command_tree` 使用默认节点（根别名 `AI` / `Assistant`，聊天动作 `聊天` / `chat` /
-  `聊`，会话动作 `对话` / `会话` / `conversation` / `conv`，子命令 `new` / `clear` / `resume` /
-  `list` 及中文别名）；`minecraft.chat_mentions` 默认包含 `@ai` / `＠ai`。自定义别名时需同步
-  调整脚本中的断言字符串。
-- 用于 `flow.text_failed` 时，建议配置一个不可达 provider 实例（如 `broken`，`base_url` 指向
-  `http://127.0.0.1:9`），脚本会切到它触发真实失败路径，再切回 `main`。
-- 旧的 `AGENT *` 命令、保存/恢复/删除、连续模式和上下文开关已删除，脚本不再测试这些入口；
-  它们也不会返回「已移除」提示，因为编译器根本不注册这些前缀。
+- 在隔离测试环境启用 `logging.enable_ws_raw_log = true`，否则无法自动核验命令和聊天回执。
+  日志可能含玩家消息，只用于本地核查，不上传。每次测试只让一名玩家在该连接发言。
+- 使用默认欢迎语、颜色和前缀；配置名为 `main` 的可用模型实例。升级时按[迁移说明](../../docs/commands.md)
+  删除旧入口配置并更换自动化命令，旧的会话前缀会变成聊天正文，可能触发计费。
+- 测试 `flow.text_failed` 还需一个名为 `broken` 的不可达实例（例如 `base_url` 指向
+  `http://127.0.0.1:9`）。脚本切到它后发送一次聊天，再用 `#model use main` 恢复。
+- 真认证测试使用无缓存令牌的隔离玩家和临时口令。测试世界的聊天记录可能显示口令，禁止旁观或录屏。
 
 ## 用法
 
@@ -52,7 +49,7 @@ python tools/smoke/run_smoke.py --keep-server --phase serve,connect
 | `--skip-build` | `SMOKE_SKIP_BUILD=1` | 跳过 Addon 构建/部署 |
 | `--keep-server` | `SMOKE_KEEP_SERVER=1` | 结束后保留 Host 进程 |
 | `--dry-run` | — | 只打印计划 |
-| `--no-dev-mode` | — | 以真实认证模式启动 Host（默认 `--dev`；脚本会验证 `#登录`，重连后的 token 自动恢复需实机人工确认） |
+| `--no-dev-mode` | — | 以真实认证模式启动 Host（默认 `--dev`；仅此模式验证 `#login`，重连后的 token 自动恢复需实机人工确认） |
 | `--deploy-mode` | `SMOKE_DEPLOY_MODE` | `intent`（默认，VIEW 导入 mcaddon）/ `development`（写 development packs，需 adb root）/ `both` |
 | `--chat-open` | `SMOKE_CHAT_OPEN` | 打开聊天框方式：`key:50` / `key:76` / `tap:x,y`；默认普通聊天 `key:50`、斜杠命令 `key:76` |
 
@@ -63,9 +60,9 @@ python tools/smoke/run_smoke.py --keep-server --phase serve,connect
 | `env` | adb/AVD/Android/MCBE/ADBKeyboard/.env/reverse/raw log 自检 | 是 |
 | `build` | `pnpm install` + `build:production` + `mcaddon:production`，推送并按模式部署 | 是；导入确认/包激活为 MANUAL |
 | `serve` | 启动 `cli.py serve`，轮询端口与 `server_listening` | 是 |
-| `connect` | `/wsserver` → READY_V2 → 错误/正确密码 → `AI 你好` 首条聊天 → 流式增量 | 是（登录截图刻意省略，避免密码入证据） |
-| `commands` | 聊天触发（`AI` / `AI 聊天` / `@ai`）+ 会话数字 ID + 模型/帮助 | 是（逐条断言游戏内 tellraw 文本与 `text.done`） |
-| `flow` | CJK+emoji、text.done/usage、461 字节分片、text.failed | 是；渲染效果为 MANUAL |
+| `connect` | `/wsserver` → READY_V2 → 按模式核对错误/正确密码 → `AI 你好` 首条聊天 → 流式增量 | 登录自动断言；聊天内容和流式事件 MANUAL |
+| `commands` | 聊天触发、会话、模型、帮助、空闲停止 | 命令逐条核验专属 tellraw 回执；聊天终态 MANUAL |
+| `flow` | CJK+emoji、text.done/usage、461 字节分片、text.failed | 出站字节自动断言；渲染与 DDUI 终态 MANUAL |
 | `abnormal` | 断线、重连、快照往返、无 Addon、服务端重启 | 部分；破坏性 UI 步骤 MANUAL/SKIP |
 | `report` | 写 `results.json` 与 `report-auto.md` | 是 |
 
@@ -73,12 +70,21 @@ python tools/smoke/run_smoke.py --keep-server --phase serve,connect
 
 `connect` 与 `commands` 阶段覆盖：
 
-- 聊天触发：`AI 你好`、`AI 聊天 你好`、`@ai 你好`，均以 `text.done` 为成功条件。
-- 会话命令：`AI 对话 new` 后解析 `#数字编号`；`AI 对话 list`、`Assistant conv list`；
-  `AI 对话 resume <n>`、`AI 对话 切换 <n>`；`AI 对话 clear`。
-- 其他：`切换模型 list` / `切换模型 main`、`帮助`。
-- 未覆盖的负向行为（普通聊天不触发、`@ai` 优先于命令、重连自动恢复登录、失败轮次不写
-  JSONL）需要实机人工确认或由 Python 离线测试覆盖；脚本不把它们伪造成 PASS。
+- 默认 `--dev` 自动认证，不发口令。`--no-dev-mode` 先用带 `@ai` 的假口令核对拒绝回执，再用
+  `#login <password>` 验证成功。若已自动恢复登录，改用没有缓存令牌的玩家重新验收密码。
+- 聊天：`AI 你好`、`@ai 你好`。等待本连接出现回答颜色的 tellraw，连续 2.5 秒无新增后继续。
+  这不能证明完整回答已送达。SDK 的原始日志不提供可直接判定的 DDUI 流事件；请在实机核对
+  `text.delta`、唯一的 `text.done` 及 usage、失败时的 `text.failed`。
+- 会话：`#session new` 和 `#new` 必须产生不同编号；用 `#session resume <id>` 和
+  `#resume <id>` 分别恢复，并用 `#session list` 和 `#list` 核对当前标记。
+- 模型：`#model use main`、`#use main`，再分别用 `#model list`、`#models` 核对当前项。
+- 其他：`#help`、`#help session`、空闲时的 `#stop`。命令只匹配本连接的
+  `command_reply` / `command_reply_chunked` 定向回执，核对颜色、前缀和正文。即使模型给出
+  完全相同的回答，来源仍为 `agent`，不能算命令成功。
+- `abnormal` 拉起游戏后，请在 `--timeout` 内进入世界并重新执行 `/wsserver`。脚本只在看到
+  新连接的 `admission_ready` 后检查快照；否则将重连和快照标为 MANUAL。
+- 双玩家隔离、重连首条消息恢复登录、运行中停止、DDUI 切换与授权广播仍需人工验证。
+  测试 `#broadcast global` 前记下原开关和名单，结束后恢复。
 
 ## 输出与退出码
 
@@ -94,10 +100,10 @@ python tools/smoke/run_smoke.py --keep-server --phase serve,connect
 
 - 脚本不自动创建/删除世界，不重置账号；需要切换世界、禁用 Addon 等破坏性 UI 操作时标记 `MANUAL`。
 - 双玩家场景需要第二台已安装 MCBE 的客户端；脚本不自动准备第二个账号。
-- 会话数字 ID 从 `1` 开始且旧会话保留；脚本只断言当前连接的 `new/list/resume/clear` 流程，
+- 会话数字 ID 从 `1` 开始且旧会话保留；脚本只断言当前连接的 `new/list/resume` 流程，
   不删除或重排已有会话。
 - 主脚本不读取 PNG；截图统一交给截图子代理判读。
-- 密码从 `.env` 读取后只用于发送登录命令，不打印；登录步骤不保存截图证据。
+- 密码从 `.env` 读取后只用于发送登录命令，不打印；发出真实口令后本次运行不再截图。
 
 ---
 
@@ -145,13 +151,13 @@ python tools/smoke/device_smoke.py --serial 192.168.41.119:5555 --in-world \
 | `--adb-connect IP:5555` | 先执行 `adb connect`，未给 `--serial` 时直接使用该地址 |
 | `--host-ip` | 设备访问宿主机的 IP；默认先试 `adb reverse`，失败再用 LAN IP |
 | `--port` | Host 端口，默认 `8081` |
-| `--no-start-host` | 复用已有 Host；真实认证模式下需要先 `#登录` |
+| `--no-start-host` | 复用已有 Host；真实认证模式下需要先在聊天框发送 `#login <password>` |
 | `--keep-host` | 结束后保留脚本启动的 Host |
 | `--world-name` / `--world-dir` | 多世界时按 `levelname.txt` 或绝对路径选择 |
 | `--in-world` | 跳过启动/导航与部署（避免写运行中的世界）；更新包先跑 `--deploy-only` |
 | `--deploy-only` | 只构建/部署/开实验，不启动 Host 和游戏 |
 | `--skip-build` / `--skip-deploy` | 复用现有构建产物 / 跳过包部署 |
-| `--message` | 自定义聊天内容，可重复；默认 `AI 你好`、`@ai 你好` |
+| `--message` | 自定义聊天内容，可重复；会写入报告，禁止传登录命令。默认 `AI 你好`、`@ai 你好` |
 | `--play-button` / `--world-card` | 主菜单「游戏」与世界卡片坐标，默认 `959,464` / `860,563` |
 | `--launch-wait` / `--screen-wait` / `--world-wait` | 主菜单 / 世界列表 / 世界加载等待秒数 |
 | `--enter-timeout` / `--reply-timeout` | `/wsserver` 连接与单条回复的超时 |

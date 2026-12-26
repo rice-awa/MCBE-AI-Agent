@@ -217,7 +217,7 @@ function describeReason(reason: string): string {
     case "CONNECTION_CLOSED":
       return "连接已断开，请重新连接";
     case "UNAUTHORIZED":
-      return "尚未登录，请先在聊天框发送 #登录";
+      return "尚未登录，请先在聊天框发送 #login <password>";
     case "INVALID_PLAYER":
       return "无法识别玩家身份";
     case "EMPTY_MESSAGE":

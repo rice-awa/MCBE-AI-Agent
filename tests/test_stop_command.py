@@ -2,8 +2,7 @@
 
 覆盖三块：
 
-* 命令树：``stop`` 类型可编译、示例配置带默认节点、旧配置仍能编译，
-  以及带 ``#`` 前缀的别名不会吞掉普通聊天；
+* 入口：仅整词 ``#stop`` 可以停止，普通聊天和参数错误不影响正在运行的请求；
 * 命令处理器：未认证被拒、没有运行中轮次给 info、有运行中轮次给成功提示，
   且只作用于发起者自己；
 * 真实 ``AgentApplication``：取消后审计落 ``error_code=CANCELLED``、保留已流出的
@@ -29,24 +28,17 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config import observability
-from config.settings import SUPPORTED_COMMAND_TYPES, Settings
+from config.settings import Settings
 from services.agent.application import AgentApplication
 from services.agent.contracts import PlayerSnapshotOutcome, SnapshotStatus
 from services.agent.events import RunCompleted, RunFailed, TextDelta
 from services.agent.history import ConversationStore
-from services.gateway.command_handlers import HostCommandHandlers, render_command_help
+from services.gateway.command_handlers import HostCommandHandlers
 from services.gateway.events import EventBusRegistry
 from services.gateway.hook import HostConnectionHook
 from services.gateway.session_store import HostSessionStore
-from services.gateway.settings_map import (
-    build_command_registry,
-    build_gateway_settings,
-    compile_command_tree,
-)
+from services.gateway.settings_map import build_gateway_settings
 from tools.audit.store import AuditStore
-
-ROOT = Path(__file__).resolve().parents[1]
-
 
 # ---------------------------------------------------------------------------
 # 测试替身
@@ -170,19 +162,6 @@ def _settings(tmp_path: Path, **agent_overrides: Any) -> Settings:
     return Settings.model_validate(data)
 
 
-def _example_command_tree() -> dict[str, Any]:
-    data = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8"))
-    return data["minecraft"]["command_tree"]
-
-
-def _example_settings() -> Settings:
-    """``cli.py init`` 生成的配置形态：命令树来自 ``config.example.json``。"""
-
-    return Settings.model_validate(
-        {"minecraft": {"command_tree": _example_command_tree()}}
-    )
-
-
 def _state(cid: UUID, sent: list[str]) -> ConnectionState:
     async def send(payload: str) -> None:
         sent.append(payload)
@@ -203,16 +182,17 @@ def _command_lines(sent: list[str]) -> list[str]:
 async def _dispatch(
     message: str,
     *,
-    app: FakeStopApp,
+    app: FakeStopApp | AgentApplication,
+    cid: UUID | None = None,
     settings: Settings,
     sender: str = "Alice",
     jwt: FakeJWT | None = None,
-) -> tuple[list[str], FakeStopApp, UUID]:
+) -> tuple[list[str], UUID]:
     """像 SDK 那样把一条消息送进连接钩子。"""
 
     sessions = HostSessionStore(dev_mode=settings.dev_mode)
     buses = EventBusRegistry()
-    cid = uuid4()
+    cid = cid or uuid4()
     sessions.create(cid)
     sent: list[str] = []
     state = _state(cid, sent)
@@ -233,10 +213,10 @@ async def _dispatch(
         snapshots=None,  # type: ignore[arg-type]
         flow=build_gateway_settings(settings).flow,
     )
-    registry = build_command_registry(settings)
+    registry = handlers.commands.registry
     event = PlayerMessageEvent(sender=sender, message=message)
     await hook.on_player_message(state, event, registry.resolve_parsed(message))
-    return sent, app, cid
+    return sent, cid
 
 
 async def _wait_until(predicate: Any, timeout: float = 5.0) -> None:
@@ -248,68 +228,9 @@ async def _wait_until(predicate: Any, timeout: float = 5.0) -> None:
         await asyncio.sleep(0.01)
 
 
-
 async def _never_called(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
     """本测试不真正跑模型；模型工厂只是构造参数。"""
     yield ""
-
-# ---------------------------------------------------------------------------
-# 命令树编译
-# ---------------------------------------------------------------------------
-
-
-def test_stop_type_is_supported():
-    assert "stop" in SUPPORTED_COMMAND_TYPES
-
-
-def test_example_command_tree_compiles_the_stop_node():
-    compiled = compile_command_tree(_example_settings().minecraft.command_tree)
-
-    assert compiled["#stop"]["type"] == "stop"
-    assert compiled["#停止"]["type"] == "stop"
-    assert compiled["#stop"]["description"] == "停止当前正在运行的请求"
-
-
-def test_default_command_tree_carries_the_stop_node():
-    compiled = compile_command_tree(Settings().minecraft.command_tree)
-
-    assert compiled["#stop"]["type"] == "stop"
-    assert compiled["#停止"]["type"] == "stop"
-
-
-def test_old_command_tree_without_stop_still_compiles():
-    old_tree = {
-        key: node
-        for key, node in _example_command_tree().items()
-        if key != "stop"
-    }
-    compiled = compile_command_tree(
-        Settings.model_validate({"minecraft": {"command_tree": old_tree}}).minecraft.command_tree
-    )
-
-    assert "stop" not in {entry["type"] for entry in compiled.values()}
-    assert compiled["AI"]["type"] == "chat"
-    assert compiled["#登录"]["type"] == "login"
-
-
-def test_stop_aliases_do_not_swallow_ordinary_chat():
-    registry = build_command_registry(_example_settings())
-
-    assert registry.resolve_parsed("#stop").type == "stop"
-    assert registry.resolve_parsed("#停止").type == "stop"
-    # 裸 stop / 停止 会把玩家正常聊天当成命令，因此别名必须带前缀。
-    assert registry.resolve_parsed("stop") is None
-    assert registry.resolve_parsed("stop it") is None
-    assert registry.resolve_parsed("Stop it") is None
-    assert registry.resolve_parsed("停止") is None
-    assert registry.resolve_parsed("stopwatch") is None
-
-
-def test_help_lists_the_stop_command():
-    lines = render_command_help(_example_settings().minecraft.command_tree)
-
-    assert "• #stop - 停止当前正在运行的请求" in lines
-
 
 # ---------------------------------------------------------------------------
 # 命令处理器
@@ -317,10 +238,10 @@ def test_help_lists_the_stop_command():
 
 
 @pytest.mark.asyncio
-async def test_stop_requires_authentication():
+async def test_stop_requires_authentication() -> None:
     app = FakeStopApp(running={"Alice"})
-    sent, app, _ = await _dispatch(
-        "#stop", app=app, settings=_example_settings(), jwt=FakeJWT()
+    sent, _ = await _dispatch(
+        "#stop", app=app, settings=Settings(), jwt=FakeJWT()
     )
 
     assert any("请先登录" in line for line in _command_lines(sent))
@@ -328,12 +249,12 @@ async def test_stop_requires_authentication():
 
 
 @pytest.mark.asyncio
-async def test_stop_without_running_turn_replies_info():
+async def test_stop_without_running_turn_replies_info() -> None:
     jwt = FakeJWT()
     jwt.tokens["Alice"] = "token-Alice"
     app = FakeStopApp()
-    sent, app, cid = await _dispatch(
-        "#stop", app=app, settings=_example_settings(), jwt=jwt
+    sent, cid = await _dispatch(
+        "#stop", app=app, settings=Settings(), jwt=jwt
     )
 
     lines = _command_lines(sent)
@@ -343,12 +264,12 @@ async def test_stop_without_running_turn_replies_info():
 
 
 @pytest.mark.asyncio
-async def test_stop_cancels_running_turn_with_success_reply():
+async def test_stop_cancels_running_turn_with_success_reply() -> None:
     jwt = FakeJWT()
     jwt.tokens["Alice"] = "token-Alice"
     app = FakeStopApp(running={"Alice"})
-    sent, app, cid = await _dispatch(
-        "#停止", app=app, settings=_example_settings(), jwt=jwt
+    sent, cid = await _dispatch(
+        "#stop", app=app, settings=Settings(), jwt=jwt
     )
 
     lines = _command_lines(sent)
@@ -356,43 +277,52 @@ async def test_stop_cancels_running_turn_with_success_reply():
     assert app.stop_calls == [(cid, "Alice")]
 
     # 重复调用幂等：第二次没有运行中的轮次，只给 info。
-    sent_again, app, _ = await _dispatch(
-        "#stop", app=app, settings=_example_settings(), jwt=jwt
+    sent_again, _ = await _dispatch(
+        "#stop", app=app, settings=Settings(), jwt=jwt
     )
     assert any("当前没有正在运行的请求" in line for line in _command_lines(sent_again))
 
 
 @pytest.mark.asyncio
-async def test_stop_only_touches_the_requesting_player():
+async def test_stop_only_touches_the_requesting_player() -> None:
     jwt = FakeJWT()
     jwt.tokens["Alice"] = "token-Alice"
     jwt.tokens["Bob"] = "token-Bob"
     app = FakeStopApp(running={"Alice"})
 
-    sent_bob, app, cid = await _dispatch(
-        "#stop", app=app, settings=_example_settings(), sender="Bob", jwt=jwt
+    sent_bob, cid = await _dispatch(
+        "#stop", app=app, settings=Settings(), sender="Bob", jwt=jwt
     )
     assert any("当前没有正在运行的请求" in line for line in _command_lines(sent_bob))
     assert app.stop_calls == [(cid, "Bob")]
 
-    sent_alice, app, _ = await _dispatch(
-        "#stop", app=app, settings=_example_settings(), sender="Alice", jwt=jwt
+    sent_alice, _ = await _dispatch(
+        "#stop", app=app, settings=Settings(), sender="Alice", jwt=jwt, cid=cid
     )
     assert any("已取消正在运行的请求" in line for line in _command_lines(sent_alice))
-    assert app.stop_calls[-1][1] == "Alice"
+    assert app.stop_calls[-1] == (cid, "Alice")
 
 
 @pytest.mark.asyncio
-async def test_plain_stop_chat_is_not_a_command():
+@pytest.mark.parametrize("message", ["stop", "stop it", "停止", "#停止", "#stopwatch"])
+async def test_plain_stop_chat_is_not_a_command(message: str) -> None:
     jwt = FakeJWT()
     jwt.tokens["Alice"] = "token-Alice"
     app = FakeStopApp(running={"Alice"})
-    sent, app, _ = await _dispatch(
-        "stop", app=app, settings=_example_settings(), jwt=jwt
+    sent, _ = await _dispatch(
+        message, app=app, settings=Settings(), jwt=jwt
     )
 
     assert app.stop_calls == []
     assert _command_lines(sent) == []
+
+
+@pytest.mark.asyncio
+async def test_stop_rejects_arguments_without_cancelling() -> None:
+    app = FakeStopApp(running={"Alice"})
+    sent, _ = await _dispatch("#stop Bob", app=app, settings=Settings(dev_mode=True))
+    assert app.stop_calls == []
+    assert any("#stop" in line for line in _command_lines(sent))
 
 
 # ---------------------------------------------------------------------------
@@ -702,7 +632,9 @@ async def test_stop_audits_queued_turn_that_never_started(
     )
     assert queued.accepted and queued.response_id
 
-    assert app.request_stop(cid, "Alice") is True
+    jwt = FakeJWT()
+    jwt.tokens["Alice"] = "token-Alice"
+    await _dispatch("#stop", app=app, cid=cid, settings=settings, jwt=jwt)
     await _wait_until(
         lambda: (audit.get_request(queued.response_id) or {}).get("status")
         != "running"

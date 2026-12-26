@@ -27,7 +27,7 @@ MCP 与 `skills/dynamic-js` Agent Skill 已接入，Wiki 检索工具已回归�
 | 指南 | 内容 |
 |---|---|
 | [目录与模块边界](./directory-structure.md) | Python 模块职责、测试和文档位置 |
-| [运行时架构](./runtime-architecture.md) | MCBEWS/2、业务方法、AgentApplication 与 Agent 的异步边界 |
+| [运行时架构](./runtime-architecture.md) | MCBEWS/2、[游戏内命令](./runtime-architecture.md#游戏内命令)、业务方法、AgentApplication 与 Agent 的异步边界 |
 | [会话与身份](./session-and-identity.md) | 玩家隔离、对话键、锁和身份传递 |
 | [配置与敏感信息](./configuration-and-secrets.md) | `config.json`、`.env`、provider 实例和新增配置字段 |
 | [错误处理](./error-handling.md) | 边界转换、取消、超时与"结果未知" |

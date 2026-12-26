@@ -210,50 +210,15 @@
   关闭导出时 `export_workspace` 不出现在系统提示词的未启用工具说明里，但 `info` 与审计仍
   能看到它被禁用。
 
-## 游戏内命令树与聊天触发
+## 游戏内命令与配置迁移
 
-`minecraft` 配置使用层级 `command_tree`，不再接受扁平 `commands`：
+命令和提及由 [Gateway](./runtime-architecture.md#游戏内命令) 内置。`minecraft.command_tree`、
+`minecraft.chat_mentions` 或 `minecraft.commands` 即使为空也必须在监听前拒绝。错误指出字段路径和
+删除方法，不打印原值、不自动覆盖配置。欢迎语的 `{help_command}` 展示 `#help`。
 
-```json
-{
-  "minecraft": {
-    "command_tree": {
-      "login": {"aliases": ["#登录"], "type": "login", "usage": "<密码>"},
-      "ai": {
-        "aliases": ["AI", "Assistant"],
-        "type": "chat",
-        "usage": "<内容>",
-        "children": {
-          "chat": {"aliases": ["聊天", "chat", "聊"], "type": "chat"},
-          "conversation": {
-            "aliases": ["对话", "会话", "conversation", "conv"],
-            "type": "conversation",
-            "children": {
-              "new": {"aliases": ["new", "新建", "新"], "type": "conversation.new"},
-              "clear": {"aliases": ["clear", "清空", "清除"], "type": "conversation.clear"},
-              "resume": {"aliases": ["resume", "恢复", "切换", "switch"], "type": "conversation.resume"},
-              "list": {"aliases": ["list", "列表"], "type": "conversation.list"}
-            }
-          }
-        }
-      },
-      "model": {"aliases": ["切换模型"], "type": "switch_model"},
-      "help": {"aliases": ["帮助"], "type": "help"}
-    },
-    "chat_mentions": ["@ai", "＠ai"]
-  }
-}
-```
-
-- 节点 key 是稳定 ID，不参与匹配；`aliases` 必须是非空单 token。
-- `services/gateway/settings_map.py:compile_command_tree()` 递归展开
-  `根别名 × 子别名 × …`，按 `(-depth, -token_length)` 排序后交给 SDK
-  `CommandRegistry`；重复前缀在启动时抛错，不允许静默覆盖。
-- `type` 只允许 `SUPPORTED_COMMAND_TYPES`（login / chat / conversation /
-  conversation.new|clear|resume|list / switch_model / help）；旧 `template`、`variable`、
-  `mcp`、`broadcast`、`approve`、`run_command` 在编译期 warning 后跳过，不注册。
-- `chat_mentions` 中的任一标记在消息任意位置出现（大小写不敏感）即优先进入聊天，优先于
-  命令解析；清洗后为空则回复用法。
+升级前先备份并核对被删减的入口：移除旧树会重新开放内置命令，不能把删除别名当授权。
+用临时配置验证 `cli.py init`、旧字段报错、删除后可加载，核对 `auth.admins`、
+`agent.command_denylist` 及存储路径不变。见 [配置测试](../../../tests/test_cli_config_validation.py)。
 
 ## 认证 token 文件
 

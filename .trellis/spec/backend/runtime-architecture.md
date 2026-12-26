@@ -30,6 +30,60 @@ WebSocket 服务。
 - `on_disconnected` 取消该连接的 Agent 任务、关闭事件总线并移除会话；停止时还要取消
   后台任务并等待清理完成。
 
+## 游戏内命令
+
+### 范围与入口
+
+只有 `READY_V2` 后的原生玩家消息走文字路由。SDK 按整词匹配首词，
+`HostConnectionHook.on_player_message(state, player_event, parsed)` 以 `state.id` 和
+`player_event.sender` 分派。DDUI 的 `host.session.request` 直接传结构化动作，仍支持
+`clear` 和 `history`，不拼装聊天命令。
+
+### 声明与签名
+
+在 [build_commands](../../../services/gateway/commands/__init__.py) 中为每个动作声明一次路径、
+说明、访问条件、回调、参数与可选简写。例如：
+
+```python
+Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, Arguments.MODEL, "#use")
+```
+
+`Commands` 从同一组定义生成 SDK 首词索引与可见帮助。重复路径、叶子又做父路径、
+简写冲突、缺访问条件或回调时在启动阶段报错。共享组名合法。
+
+### 授权与结果
+
+仅 `#login` 公开；登录态由 `ensure_authenticated` 恢复，`is_admin` 判定管理员。
+帮助和执行均调用 `Access.allows`，不把帮助可见性当作授权。命令回复经 SDK delivery
+分片给本人。原生 `new` / `resume` 与 DDUI `new` / `clear` / `resume` 成功时各发一次
+`session.changed`；查询和失败不发。停止调用 `request_stop`，不清会话。
+
+### 输入与错误
+
+| 输入 | 唯一结果 |
+| --- | --- |
+| `#login abc@ai123` | 完整密码只交认证。原生聊天和 DDUI 聊天误贴登录凭据均不提交模型 |
+| `@ai #new 怎么用`、`#stop @ai` | 只聊天；移除首个提及，再剥离开头的独立 `AI` |
+| `#news`、`AI你好` | 普通消息，仍尝试恢复 JWT |
+| `#resume 0`、`#session clear`、`#new 多余` | 只提示用法，不变更会话 |
+| `#broadcast world reset`、省略范围或姓名引号不配对 | 拒绝；不得改写全局策略，普通玩家看不到管理用法 |
+
+### 成功、默认与失败示例
+
+`#use list` 选择原名为 `list` 的实例；`#models` 仅列出实例与当前项。实例名大小写不符
+时保留原选择。已受理的请求继续使用提交时的实例和广播策略。
+
+### 验证
+
+`test_gateway_commands.py` 验证完整写法与简写命中同一声明、参数和冲突；
+`test_gateway_v2.py` 经 SDK 匹配与钩子核对双玩家、登录、会话事件和帮助分片；
+`test_stop_command.py`、`test_broadcast.py` 分别核对取消终态和成功轮次的广播范围。
+
+### 避免二次分派
+
+不要把 `#resume 2` 改写成聊天再投回钩子，也不要在处理函数里解析别名。
+两种拼写直接调用同一回调，文字入口只接受本人正整数编号，结构化请求仍可传完整会话 ID。
+
 ## AgentApplication 契约
 
 `services/agent/application.py` 的 `AgentApplication` 是 Gateway 与 Agent 的唯一边界：

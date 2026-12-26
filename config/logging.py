@@ -8,7 +8,19 @@ from typing import Any, cast
 
 import structlog
 
+from config.redaction import redact_login
 from config.settings import Settings, get_settings
+
+
+def _redact_login_fields(
+    logger: Any, method_name: str, event_dict: structlog.types.EventDict
+) -> structlog.types.EventDict:
+    # SDK 下行 rawtext 是结构化的命令回执（也含登录用法），不能当作异常文本截断。
+    for key in ("event", "message", "detail", "error", "exception"):
+        value = event_dict.get(key)
+        if isinstance(value, str):
+            event_dict[key] = redact_login(value)
+    return event_dict
 
 
 def _build_shared_processors() -> list[Any]:
@@ -20,6 +32,7 @@ def _build_shared_processors() -> list[Any]:
         structlog.processors.StackInfoRenderer(),
         structlog.processors.format_exc_info,
         structlog.processors.UnicodeDecoder(),
+        _redact_login_fields,
     ]
 
 
@@ -129,6 +142,8 @@ def setup_logging(
     # 配置标准库 logging
     root_logger = logging.getLogger()
     root_logger.setLevel(level)
+    # websockets 在 SDK 分派之前按 DEBUG 输出原始帧片段，截断后无法安全识别登录参数。
+    logging.getLogger("websockets.server").setLevel(max(level, logging.INFO))
     root_logger.handlers.clear()
 
     console_renderer = (
