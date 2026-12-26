@@ -425,7 +425,7 @@ async def test_diagnosis_runs_once_without_player_message(tmp_path: Path) -> Non
         assert gateway.diagnoses == 1
         # 诊断请求禁用全部工具，并把渲染后的故障正文放进实际模型输入。
         assert "落点无效" in seen[-1]
-        assert "<script_fault>" in seen[-1]
+        assert '<pyai:data kind="mcbe.script_fault">' in seen[-1]
 
         # 每个原发布请求只有一次额外调用；重复信号不会再起请求。
         app.notify_script_fault(connection, "Alex")
