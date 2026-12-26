@@ -113,7 +113,10 @@ export function toHostError(error: unknown): HostError {
   return { code: "REQUEST_FAILED", message: "request failed" };
 }
 
+export const LOGIN_HINT = "尚未登录，请先在聊天框发送 #login <password>";
+
 export function formatHostError(error: HostError | undefined): string {
+  if (error?.code === "UNAUTHORIZED") return LOGIN_HINT;
   return error ? `${error.code}: ${error.message}` : "未知错误";
 }
 

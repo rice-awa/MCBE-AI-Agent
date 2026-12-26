@@ -13,20 +13,22 @@ from pathlib import Path
 from uuid import uuid4
 
 from config.logging import get_logger
+from config.redaction import LOGIN_MARKER
 
 logger = get_logger(__name__)
 _ERRORS = (sqlite3.Error, OSError, ValueError, TypeError)
 _UNAVAILABLE = "任务进度存储不可用。"
 _SENSITIVE = re.compile(
-    r"密码|密钥|凭据|口令|#登录|token\b|password|secret|api[_-]?key|bearer\s|sk-[\w-]+|"
+    rf"密码|密钥|凭据|口令|{LOGIN_MARKER.pattern}|token\b|password|secret|api[_-]?key|bearer\s|sk-[\w-]+|"
     r"eyJ[\w-]+\.[\w-]+\.|\x60{3}|<think>|=>|[{};]|\b(?:import|function|const|let|var|class|def)\s",
     re.I,
 )
 
 
-def summary(value: str, limit: int = 256) -> str:
+def summary(value: str, limit: int = 256, *, preserve_spacing: bool = False) -> str:
     text = _SENSITIVE.split(value, maxsplit=1)[0]
-    return " ".join(text.split())[:limit].replace("<", "＜").replace(">", "＞")
+    text = text.strip() if preserve_spacing else " ".join(text.split())
+    return text[:limit].replace("<", "＜").replace(">", "＞")
 
 
 def error(message: str) -> dict[str, object]:
@@ -48,7 +50,7 @@ class Task:
 
     def view(self) -> dict[str, object]:
         def public(op: dict[str, str]) -> dict[str, str]:
-            return {k: v for k, v in op.items() if k != "signature"}
+            return {k: v for k, v in op.items() if k not in ("signature", "exact_schedule")}
 
         return {
             "ok": True, "task_id": self.id, "goal": self.goal, "revision": self.revision,

@@ -17,6 +17,15 @@ DEFAULT_BODY_MAX = 2_000
 DEFAULT_EXCEPTION_MAX = 300
 DEFAULT_PARAM_MAX = 120
 
+# 旧拼写也可能出现在误发的登录消息或脚本故障中。密码可能包含空格。
+LOGIN_MARKER = re.compile(r"[#＃](?:login|登录)(?=[\s:=：＝]|$)", re.I)
+
+
+def redact_login(text: str) -> str:
+    match = LOGIN_MARKER.search(text)
+    return text[:match.start()] + "[REDACTED]" if match else text
+
+
 _SENSITIVE_KEYS = frozenset({
     "password",
     "passwd",
@@ -33,10 +42,17 @@ _SENSITIVE_KEYS = frozenset({
     "private_key",
     "credential",
 })
-_SENSITIVE_KEY_PATTERN = "|".join(
-    r"[-_]?".join(re.escape(part) for part in key.replace("-", "_").split("_"))
-    for key in _SENSITIVE_KEYS
-)
+
+
+def _sensitive_key_pattern(separator: str) -> str:
+    return "|".join(
+        separator.join(re.escape(part) for part in key.replace("-", "_").split("_"))
+        for key in _SENSITIVE_KEYS
+    )
+
+
+_SENSITIVE_KEY_PATTERN = _sensitive_key_pattern(r"[-_]?")
+_PROMPT_FIELD = re.compile(_sensitive_key_pattern(r"[-_\s]*"), re.IGNORECASE)
 
 _SENSITIVE_QUERY_KEYS = frozenset(
     {
@@ -53,6 +69,12 @@ _SENSITIVE_QUERY_KEYS = frozenset(
         "authorization",
     }
 )
+
+
+def before_sensitive_field(text: str) -> str:
+    """玩家摘录只取凭据字段之前的文字；兼容 API key 和中文紧邻字段的写法。"""
+    match = _PROMPT_FIELD.search(text)
+    return text[:match.start()] if match else text
 
 
 def is_sensitive_key(key: Any) -> bool:
@@ -131,6 +153,7 @@ def _redact_exception_value(value: Any, max_length: int) -> Any:
 
 
 def _redact_exception_text(text: str) -> str:
+    text = redact_login(text)
     text = re.sub(
         rf"(?i)(['\"]?(?:{_SENSITIVE_KEY_PATTERN})['\"]?\s*:\s*)"
         r"(['\"])(?:bearer\s+)?[^'\"]*\2",

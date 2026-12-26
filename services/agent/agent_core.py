@@ -14,6 +14,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
+import httpx2
 from pydantic_ai import (
     Agent,
     AgentRunResult,
@@ -28,9 +29,10 @@ from pydantic_ai import (
     TextPartDelta,
     ThinkingPart,
     ThinkingPartDelta,
+    ToolDefinition,
     UsageLimits,
 )
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, PrepareTools
 from pydantic_ai.exceptions import (
     AgentRunError,
     ModelHTTPError,
@@ -48,6 +50,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    repair_messages,
 )
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.tools import RunContext
@@ -57,9 +60,10 @@ from pydantic_ai_harness.system_reminders import SystemReminders
 
 from config.logging import get_logger
 from config.settings import Settings
-from services.agent.budgets import RunBudget, maintain_lease
+from services.agent.budgets import ModelIdleTimeout, RunBudget, maintain_lease
 from services.agent.context import estimate_tokens, token_budget
 from services.agent.dynamic_js.public import LIST_TOOLS, list_history
+from services.agent.error_feedback import interrupted_prompt, request_hint
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
 from services.agent.reminders import (
     ScriptFaultPart,
@@ -68,7 +72,9 @@ from services.agent.reminders import (
 )
 from services.agent.steering import SteeringCapability
 from services.agent.tool_feedback import ToolTiming, result_failed
+from services.agent.tool_timeout import ToolTimeout
 from services.agent.tools import AgentDeps, ToolManager
+from services.agent.tools.manager import DYNAMIC_JS_TOOL_NAMES
 
 logger = get_logger(__name__)
 
@@ -124,6 +130,77 @@ _LEGACY_PROGRESS_DENIALS = {
     "请先只读核实当前世界和同键部署，仅补缺口。",
     "当前世界与对话没有可续做的任务，请先确认目标。",
 }
+
+
+def _valid_tool_args(call: ToolCallPart) -> bool:
+    # repair_messages 会原样保留截断的参数并补回执，必须在配对前排除。
+    if not isinstance(call.args, str):
+        return call.args is None or isinstance(call.args, dict)
+
+    def reject_constant(value: str) -> None:
+        raise ValueError(value)  # json.loads 默认接受 NaN 和 Infinity。
+
+    try:
+        return isinstance(json.loads(call.args, parse_constant=reject_constant), dict)
+    except (ValueError, RecursionError):
+        return False
+
+
+def interrupted_history(
+    captured: Sequence[ModelMessage], run_id: str, prompt: str, code: str,
+) -> list[ModelMessage]:
+    """只取本次运行的完整消息，补齐未决调用，不让下一轮重放它们。"""
+    trace: list[ModelMessage] = []
+    for message in captured:
+        if message.run_id != run_id:
+            continue
+        if isinstance(message, ModelResponse):
+            if message.state != "complete":
+                continue
+            response_parts = []
+            for response_part in message.parts:
+                if isinstance(response_part, ToolCallPart):
+                    # 框架按无参调用执行空字符串，保留其真实回执。
+                    if response_part.args == "":
+                        response_part = replace(response_part, args="{}")
+                    elif not _valid_tool_args(response_part):
+                        continue
+                response_parts.append(response_part)
+            if response_parts:
+                trace.append(replace(message, parts=response_parts, failed_attempts=None))
+        else:
+            parts: list[UserPromptPart | ToolReturnPart | RetryPromptPart] = []
+            for part in message.parts:
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                    parts.append(replace(part, content=interrupted_prompt(part.content)))
+                elif isinstance(part, (ToolReturnPart, RetryPromptPart)):
+                    parts.append(part)
+            if parts:
+                trace.append(replace(message, parts=parts, instructions=None, state="complete"))
+
+    # 首次请求就失败时，框架可能还没有登记输入。
+    if not trace or not isinstance(trace[0], ModelRequest):
+        trace.insert(0, ModelRequest(parts=[UserPromptPart(prompt)], run_id=run_id))
+    if isinstance(trace[-1], ModelResponse):
+        # 工具配额在整批执行前检查，拒绝时 capture 以空的 interrupted 请求收尾。
+        # 请求配额耗尽时末条是实际回执；普通取消即使无回执也要保留待核实调用。
+        tail = captured[-1]
+        rejected_batch = (
+            code == "USAGE_LIMIT"
+            and tail.run_id == run_id
+            and isinstance(tail, ModelRequest)
+            and tail.state == "interrupted"
+            and not tail.parts
+        )
+        # 最终回答在提交前被取消，不作为成功答复保留。
+        if rejected_batch or not trace[-1].tool_calls:
+            trace.pop()
+    marker = UserPromptPart(
+        f"<turn_aborted>本轮中断（{code}）。未收到回执的操作结果未知，可能已部分生效。"
+        "以新消息为准，新问题不要续做旧任务；续做前先核对现场，不要盲目重放。</turn_aborted>"
+    )
+    trace.append(ModelRequest(parts=[marker], run_id=run_id))
+    return _history_messages(repair_messages(trace))
 
 
 def _historical_result(part: ToolReturnPart, skills: Mapping[str, str]) -> ToolReturnPart:
@@ -218,6 +295,17 @@ class ScriptFeedbackCapability(AbstractCapability[AgentDeps]):
         return response
 
 
+async def _visible_tools(
+    ctx: RunContext[AgentDeps], tools: list[ToolDefinition],
+) -> list[ToolDefinition]:
+    """按当轮身份和可读指南过滤，不改动玩家间共享的工具定义。"""
+    return [
+        tool for tool in tools
+        if (ctx.deps.is_admin or tool.name not in DYNAMIC_JS_TOOL_NAMES)
+        and (tool.name != "read_skill" or (ctx.deps.is_admin and ctx.deps.skills))
+    ]
+
+
 def build_agent(
     settings: Settings,
     *,
@@ -243,6 +331,7 @@ def build_agent(
         retries=settings.agent.agent_retries,
         capabilities=[
             SteeringCapability(),
+            PrepareTools(_visible_tools),
             *(capabilities or ()),
         ],
     )
@@ -480,13 +569,16 @@ async def run_agent(
     provider = settings.provider(provider_name or None)
     budget = RunBudget(settings.agent, provider.context_window, instructions,
                        reserve_tokens=deps.script_inbox.budget if deps.script_inbox else 0)
+    timeout = settings.request_timeout_for(provider_name or None)
     request_settings: ModelSettings = {
-        "request_timeout": settings.request_timeout_for(provider_name or None),
         **(model_settings or {}),
+        "timeout": timeout,
+        "first_event_timeout": timeout,
     }
-    idle = asyncio.timeout(settings.agent.idle_timeout)
+    # request_timeout 会覆盖整条流（含消费耗时），只用于非流式请求。
+    request_settings.pop("request_timeout", None)
     try:
-        async with maintain_lease(deps), idle, agent.run_stream_events(
+        async with maintain_lease(deps), agent.run_stream_events(
             prompt,
             message_history=list(history),
             instructions=skill_catalog or None,
@@ -495,6 +587,7 @@ async def run_agent(
             model_settings=request_settings,
             capabilities=[
                 budget,
+                ToolTimeout(settings.agent.tool_timeout),
                 SystemReminders(dynamic_reminders=[budget.reminder]),
                 ScriptFeedbackCapability(token_budget(
                     context_window=provider.context_window,
@@ -510,12 +603,9 @@ async def run_agent(
                 request_limit=request_limit if request_limit is not None else settings.agent.request_limit,
                 tool_calls_limit=settings.agent.tool_calls_limit,
             ),
-            timeout=settings.agent.run_timeout,
             workspace=workspace,
         ) as events:
             async for event in events:
-                if isinstance(event, (PartStartEvent, PartDeltaEvent, FunctionToolCallEvent, FunctionToolResultEvent)):
-                    idle.reschedule(asyncio.get_running_loop().time() + settings.agent.idle_timeout)
                 if isinstance(event, PartStartEvent):
                     # 每次模型响应从 part 0 开始；无正文的工具调用不占 answer 序号。
                     if event.index == 0 and has_answer:
@@ -687,6 +777,8 @@ async def run_agent(
                     # SystemReminders 也使用 enqueue；系统提醒不是玩家补充指令。
                     if not prompts:
                         continue
+                    if deps.steering is not None:
+                        deps.steering.delivered.extend(request_hint(item) for item in prompts)
                     _audit_emit(
                         audit,
                         "step.steered",
@@ -704,15 +796,20 @@ async def run_agent(
         text_buffer.flush()
         _audit_error("CANCELLED", "本次请求已取消")
         raise
-    except (ModelRequestTimeout, ModelTimeoutError):
+    except (ModelRequestTimeout, ModelTimeoutError, httpx2.TimeoutException) as exc:
         text_buffer.flush()
-        _audit_error("REQUEST_TIMEOUT", "单次模型请求超时")
-        return RunOutcome.failed("REQUEST_TIMEOUT", "单次模型请求超时", "".join(streamed))
+        message = "模型网络请求超时"
+        if isinstance(exc, ModelRequestTimeout) and exc.setting == "first_event_timeout":
+            message = "等待模型首次输出超时"
+        _audit_error("REQUEST_TIMEOUT", message)
+        return RunOutcome.failed("REQUEST_TIMEOUT", message, "".join(streamed))
+    except ModelIdleTimeout:
+        text_buffer.flush()
+        message = "模型输出停滞，等待后续内容超时"
+        _audit_error("IDLE_TIMEOUT", message)
+        return RunOutcome.failed("IDLE_TIMEOUT", message, "".join(streamed))
     except TimeoutError:
         text_buffer.flush()
-        if idle.expired():
-            _audit_error("IDLE_TIMEOUT", "本轮长时间无有效进展")
-            return RunOutcome.failed("IDLE_TIMEOUT", "本轮长时间无有效进展", "".join(streamed))
         _audit_error("TIMEOUT", "本次运行超时")
         return RunOutcome.failed("TIMEOUT", "本次运行超时", "".join(streamed))
     except UsageLimitExceeded as exc:
@@ -775,6 +872,7 @@ __all__ = [
     "AuditStepSink",
     "RunOutcome",
     "build_agent",
+    "interrupted_history",
     "prepare_history",
     "run_agent",
     "sanitize_error",

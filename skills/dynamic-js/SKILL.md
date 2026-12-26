@@ -60,12 +60,17 @@ when_to_use: 管理员需要一段短小、当前世界即时执行的 JavaScrip
 硬约束：
 
 - 禁止 `import` / `export`、`eval` / `Function`、`globalThis`、`process`、`require`、
-  裸 `runCommand`、`while`、`do` 与 C 风格 `for`。
+  裸 `runCommand`、`while`、`do`。
+- 计数循环用 `for(let i=0;i<8;i++){...}`：十进制安全整数边界，`<`/`<=` 配 `++` 或 `+=1`，
+  `>`/`>=` 配 `--` 或 `-=1`。循环体必须加花括号，不改写任何层计数器。
+  可嵌套两个边界明确的计数循环，不要把计数循环放进 `for...of` 或调用参数中的回调里。
+  各层循环体累计最多 256 次（16 × 13 计 16 + 208），更多用 `ctx.batch`。
+- 简单执行完成返回 `status=completed`；完整对象、数组见 `value`。登记后仍需核对运行状态。
 - 同步有限重复用 `ctx.repeat(n, fn)`（`n` 最多 256），延时用 `ctx.after(ticks, fn)`；
   `for (const x of ...)` 允许。
 - 结果 `value_preview` 最多 2048 B、整条结果最多 4096 B；日志最多 20 条 × 200 字符；
   栈最多 8 帧。返回大对象前先裁剪。
-- 脚本执行最多 3000 ms，传输等待另计；无法抢占阻塞的同步代码。
+- 入口默认限时 3 秒，网关最多等 15 秒接收桥接回执。同步代码阻塞时无法保证强制停止。
 - 明确影响范围；不要清空背包、循环填区块或做无界操作。
 
 ## 调度与部署的生命周期
@@ -75,21 +80,23 @@ when_to_use: 管理员需要一段短小、当前世界即时执行的 JavaScrip
 需要回复后继续运行、跨轮保留的玩法，用 `put_js_deployment` 持久化事件部署；持续轮询用
 `execute_js` 传固定 `deployment_id`（如 `pong-main`）。同玩家同 ID 成功注册后整体替换
 旧版；只有注册回执才是替换证据。入口完成却没有受管资源不能算已登记；不要与持久事件部署重名。同一玩法的修复、重开和重启都沿用原
-ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。这类跨轮 schedule 只在
-Host 与当前世界会话期间有效，不随世界重载恢复，也不能对玩家说成“重开世界也能运行”。
+ID，不要用 `brick1` / `brick2` 之类的新名字重复部署同一用途。`#stop` 和 Host 断线都不会自动停止已登记的个人调度；世界重载后不恢复。
 
 完整多文件 TypeScript 工程要离线持久化时，用 `run_workspace(lifecycle="persistent", deployment_id="…")`
 （见 `script-workspace` Skill）；它保存到世界，加载就绪后无需 Host 即可恢复，列表里 `kind="workspace"`。
-事件部署与工作区工程在世界存储中共享 ID 空间，同名会拒绝。`list_js_deployments` 区分
+事件部署与工作区工程共用世界 ID，不能互相覆盖。ID 用 1–128 个 ASCII 字母、数字、下划线或连字符，如 `fireworks-1`。`list_js_deployments` 区分
 `kind="event"` 与 `kind="workspace"`，记录版本、运行实例、监听数、活动任务和最近成功刻。
 
 周期用 `ctx.every(key, ticks, step)`；一次延迟用 `ctx.after(ticks, step)`；施工用
 `ctx.batch("court", blocks, (block, index) => place(block))`。单项工作要短，每刻可能处理多项。
-只注册后返回，不等待已部署任务跑完。用 `list_js_subscriptions` 查看 `schedules`：
-`scheduled` 只代表排程，检查 `last_success_tick`、`completed`、`total`、`error` 和实际效果。注册成功、事件命中、过滤通过、首拍成功是不同阶段；只有可区分的游戏状态变化才证明玩法生效。
+注册后就返回，不等待任务跑完。用 `list_js_subscriptions` 核对：
+
+- 只登记监听器时，查 `instances` 中本次实例的 `waiting_event` 和 `listeners`，再触发目标事件验证。此时 `schedules` 可以为空。
+- 有调度任务时，查 `schedules`。`scheduled` 只代表排程，检查 `last_success_tick`、`completed`、`total`、`error` 和实际效果。注册成功、事件命中、过滤通过、首拍成功是不同阶段；只有可区分的游戏状态变化才证明玩法生效。
+
 订阅事件中只在目标玩家与物品都匹配后启动循环；同一部署内用固定循环 key，开局前 `ctx.stop(key)` 再 `ctx.every(key, ...)` 可重开且不叠加。局末只停循环，保留事件订阅以便下一局。外部停止玩家调度用
 `disable_js_deployment(deployment_id="pong-main", target="schedule")`。
-停用或删除时省略 `target` 表示世界持久部署（事件或工作区工程）；找不到调度时不要切换目标重试。
+停用和删除都必须指定 `target`：本人调度用 `schedule`，世界事件或持久工程用 `world`。已知来源就直接操作；确实分不清时先问玩家，不要切换目标重试。
 
 ### 测试与诊断
 
@@ -125,9 +132,9 @@ ctx.every("pong-step", 1, () => {
 });
 ```
 
-首次验证世界部署时，用 `list_js_deployments` 记下 ID/version 和计数，做一次目标动作后再查；`hits` 未变说明尚未观察到事件，`failures` 增加先读 `last_error`，成功计数仍须核实目标效果。Host 收到 `script.runtime_error` 后，下一次相关模型请求会带当前实例的错误反馈。临时订阅和跨轮调度查 `list_js_subscriptions`，按原 key 或调度 ID 比对；过期实例的错误不应用于修复当前版本。
+首次验证世界部署时，用 `list_js_deployments` 记下 ID/version 和计数，做一次目标动作后再查；`hits` 未变说明尚未观察到事件，`failures` 增加先读 `last_error`，成功计数仍须核实目标效果。Host 收到 `script.runtime_error` 后，下一次相关模型请求会带当前实例的错误反馈。临时订阅和跨轮调度查 `list_js_subscriptions`，按原 key 或调度 ID 比对；过期实例的错误不应用于修复当前版本。`stage="cleanup"` 表示原实例解绑失败，`attempts` 是尝试次数，不代表新版回调出错。
 查询工具不可用或列表截断且未找到目标时，说明无法核实，不能据此认定已停止或盲目重放。
-故障也可能在最后一次请求之后才到达：此时宿主会为发布者补一次**只读诊断**（不带工具、不写历史、每个发布请求最多一次，且仅限原对话与原发布者）。诊断里只说明位置、已停止的任务与建议，真实修复仍要等玩家授权后再动工具；不要声称已经改好了脚本，也不要要求玩家复述故障。
+活动实例的故障也可能在最后一次请求之后才到达：此时宿主会为发布者补一次**只读诊断**（不带工具、不写历史、每个发布请求最多一次，且仅限原对话与原发布者）。诊断里只说明位置、已停止的任务与建议，真实修复仍要等玩家授权后再动工具；不要声称已经改好了脚本，也不要要求玩家复述故障。
 
 ## 多玩家
 
@@ -151,15 +158,17 @@ ctx.every("pong-step", 1, () => {
   - 退回订阅（`unsubscribe` / 停用部署 / 替换部署）若发生在受限阶段，引擎解绑会延后到可写阶段；
     不要依赖立即解绑后引擎不再派发。
 - `afterEvents` 回调在可写阶段运行，可以直接改世界；它无法取消已经发生的事件。
-- `key` 幂等：同 key 再次订阅会替换旧订阅；上限 32 个，超出淘汰最老。
-- 回调里事件对象是 `__ev`；注入与 `execute_js` 相同，但没有 `player` / `dimension` 快捷变量。
+- `key` 幂等：同 key 再次订阅会替换旧订阅；默认上限 32 个，满额时拒绝新键（`SUBSCRIPTION_LIMIT`），不会淘汰旧订阅。
+- 临时订阅和持久事件部署的回调可用 `__ev`、`ctx` 与 `@minecraft/server`，不注入 `@minecraft/server-ui`。
 - 回调/受管任务异常会记录为脚本运行时错误并关联当前执行与实例；由工具反馈给 Agent，修复原部署后再验证。不要用 `catch` 吞错或在 `catch` 中启动裸 `system.runInterval` 回退。
 - 临时订阅归当前玩家所有，本轮结束、`playerLeave` 或重载都会清理。持久部署随世界恢复监听，
   恢复监听不代表已经触发，也不代表上一局会继续运行。
 - `scriptEventReceive` 必须检查 `__ev.id`，需要时再核对 `__ev.sourceEntity`；
   不要让无关桥接事件启动循环。物品使用和方块交互的过滤见示例 7。
-- 需要持续循环就用 `ctx.every`：同一 key 再次启动会替换旧循环，状态可用 `ctx.status`
-  读取。所有持续工作都用 `ctx.every/after/batch`，不要创建裸 `system.run`、`system.runInterval` 或递归计时器：这些句柄不受部署所有者管理，替换/停用时可能泄漏并持续报错。
+- 一次性延后写入可用 `system.run`。Addon 会把 `system.run`、`system.runTimeout`、`system.runInterval`
+  和 `system.runJob` 的句柄登记到所属实例，替换或停用时一并清理。但原生句柄没有业务 key，
+  每次事件都调用 `system.runInterval` 会叠加循环。持续任务用 `ctx.every`，同 key 重启会替换旧循环，
+  可用 `ctx.status(key)` 查询、`ctx.stop(key)` 停止；不要用递归定时器模拟循环。
 
 ## 示例
 
@@ -272,7 +281,7 @@ source.sendMessage("检测到你使用了钻石");
 
 ### 8. 给提问玩家弹一个按钮表单
 
-`@minecraft/server-ui` 已注入，不需要（也不能）写 `import`。`show()` 是 Promise，
+`execute_js` 已注入 `@minecraft/server-ui`，不需要（也不能）写 `import`。`show()` 是 Promise，
 要用 `await`；玩家关闭表单时 `canceled` 为真，不要当成失败。
 
 ```js
@@ -306,7 +315,7 @@ if (__ev.id !== "court:start") {
   return;
 }
 const source = __ev.sourceEntity;
-if (!source || source.name !== "OWNER_NAME") {
+if (!(source instanceof Player) || source.name !== "OWNER_NAME") {
   return;
 }
 // 同一 key 再次启动会替换旧循环，不会叠加第二套。
@@ -325,32 +334,6 @@ return { started: true };
 
 不要在回调里无条件 `system.runInterval`：桥接事件重复触发时会叠加出多套无法按 key
 回收的循环。物品事件用 `__ev.source` 与 `__ev.itemStack` 过滤（见示例 7）。
-
-### 11. beforeEvents：拦截玩家破坏指定方块
-
-“玩家破坏钻石块时取消，并给目标玩家发一条提示”：用 `put_js_deployment` 持久化，
-signal：`world.beforeEvents.playerBreakBlock`。取消必须同步设置；世界写入和消息发送
-放进 `system.run`，在可写阶段执行。`OWNER_NAME` 替换为实际玩家名。
-
-```js
-const player = __ev.player;
-const block = __ev.block;
-if (!player || player.name !== "OWNER_NAME") {
-  return;
-}
-if (!block || block.typeId !== "minecraft:diamond_block") {
-  return;
-}
-__ev.cancel = true;
-const name = player.name;
-const pos = { x: block.x, y: block.y, z: block.z };
-system.run(() => {
-  world.setDynamicProperty("last_blocked", JSON.stringify({ name, pos }));
-});
-```
-
-`beforeEvents.itemUse` 同样可取消，但必须先核对 `__ev.player` 与 `__ev.itemStack`；
-不要把它当成 `afterEvents.itemUse` 的同步替代，也不要在回调里等待 Host 决策。
 
 ### 10. beforeEvents：拦截玩家破坏指定方块
 
@@ -375,7 +358,7 @@ system.run(() => {
 });
 ```
 
-`beforeEvents.itemUse` 同样可取消，但必须先核对 `__ev.player` 与 `__ev.itemStack`；
+`beforeEvents.itemUse` 同样可取消，但必须先核对 `__ev.source` 与 `__ev.itemStack`；
 不要把它当成 `afterEvents.itemUse` 的同步替代，也不要在回调里等待 Host 决策。
 
 ### 11. 回执未知后的只读核对
@@ -411,7 +394,8 @@ return {
 ## 失败与回报
 
 - 先看 `ok`、`status`、`reason` 和脚本返回值；只有结果能证明目标效果时才报告完成。
-- 明确未执行的语法/参数错误可做最小修正后重试；`GUARD_REJECTED`、权限或策略拒绝时说明限制并停止，不得绕过。
+- 明确未执行的语法或参数错误可按诊断修正后继续。`GUARD_REJECTED` 若提示循环边界不明，且 `execution_phase=not_started`、`side_effects=none`，可在原授权范围内补齐花括号、明确计数范围后再提交。
+- 权限不足或操作被禁止时停止该操作，说明限制，不得绕过。
 - `WORLD_NOT_READY` 只在确认脚本尚未执行、且世界状态允许时再尝试；先检查当前返回契约，不要把所有失败都当成可重试。
 - 执行开始后抛错、取消、超时或 `UNKNOWN` 都可能已有部分副作用。如实说明不确定性，结合最新指令和重复执行的风险选择下一步。
 - `DISABLED` / `UNAVAILABLE`：说明缺少的开关或世界能力，不改用其它工具绕过权限边界。

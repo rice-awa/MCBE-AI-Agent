@@ -22,10 +22,11 @@ from pydantic_ai.messages import (
     ModelMessage,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 
 from config.settings import Settings
 from services.agent.application import AgentApplication
+from services.agent.context import estimate_text_tokens
 from services.agent.contracts import (
     PlayerSnapshotOutcome,
     SnapshotStatus,
@@ -33,6 +34,7 @@ from services.agent.contracts import (
 from services.agent.error_feedback import LastOutcome, feedback_reminder, render_outcome
 from services.agent.events import RunCompleted, RunFailed
 from services.agent.history import ConversationStore
+from services.agent.reminders import build_reminder_text
 
 
 class FakeSnapshotGateway:
@@ -211,7 +213,7 @@ async def test_timeout_is_recorded_as_timeout(tmp_path: Path) -> None:
         yield "never"
 
     app = AgentApplication(
-        _settings(tmp_path, run_timeout=0.05),
+        _settings(tmp_path, request_timeout=0.05),
         FakeSnapshotGateway(),
         model_factory=_model_factory(stream),
     )
@@ -223,7 +225,7 @@ async def test_timeout_is_recorded_as_timeout(tmp_path: Path) -> None:
     )
     terminal = await sink.wait_terminal()
     assert isinstance(terminal, RunFailed)
-    assert terminal.code == "TIMEOUT"
+    assert terminal.code == "REQUEST_TIMEOUT"
     assert app._last_outcome[(cid, "Alice")].kind == "timeout"
     await app.shutdown()
 
@@ -270,6 +272,11 @@ async def test_stop_then_next_turn_injects_cancel_feedback_once(
     assert isinstance(await first.wait_terminal(), RunFailed)
     assert app._last_outcome[(cid, "Alice")].kind == "cancelled"
 
+    panel = await app.session(connection_id=cid, player_name="Alice", action="history")
+    assert panel.ok and panel.data
+    [item] = panel.data["messages"]
+    assert item["role"] == "user" and item["content"] == "[本轮中断：CANCELLED] 长任务"
+
     # 第二轮：模型请求里出现取消提醒。
     second = Collector()
     app.submit(
@@ -294,12 +301,13 @@ async def test_stop_then_next_turn_injects_cancel_feedback_once(
     assert feedback and feedback[-1]["kind"] == "cancelled"
     assert feedback[-1]["injected"] is True
 
-    # 提醒不进入 JSONL：只有成功轮次，且不含提醒文本。
+    # 提醒不进入 JSONL：中断轨迹与提醒分开。
     rows = _turn_rows(_conversation_file(tmp_path))
-    assert [row["user"] for row in rows] == ["继续", "再说一次"]
+    assert [row["user"] for row in rows] == ["长任务", "继续", "再说一次"]
+    assert rows[0]["status"] == "cancelled"
     assert all("system-reminder" not in json.dumps(row) for row in rows)
     store = ConversationStore(tmp_path / "conversations")
-    assert store.list("Alice")[0]["message_count"] == 2
+    assert store.list("Alice")[0]["message_count"] == 3
     await app.shutdown()
 
 
@@ -361,6 +369,231 @@ async def test_failed_turn_feedback_reaches_next_request(tmp_path: Path) -> None
     assert isinstance(await second.wait_terminal(), RunCompleted)
     assert "上一轮对话失败(LLM_ERROR)" in captured[-1]
 
-    # 失败轮次不写 JSONL：只有一条成功 turn。
-    assert [row["user"] for row in _turn_rows(_conversation_file(tmp_path))] == ["再试"]
+    # 失败和重试各保留一次。
+    assert [row["user"] for row in _turn_rows(_conversation_file(tmp_path))] == ["会失败", "再试"]
     await app.shutdown()
+
+
+async def test_resume_interrupted_build_without_progress(tmp_path: Path) -> None:
+    captured: list[str] = []
+    goal = "去北边建一片中式建筑群，不用管 token 消耗，然后调到白天"
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        captured.append(_request_text(messages))
+        if len(captured) == 2:
+            yield "半截回答"
+            await asyncio.sleep(30)
+        yield "完成"
+
+    app = AgentApplication(
+        _settings(tmp_path, idle_timeout=0.25), FakeSnapshotGateway(),
+        model_factory=_model_factory(stream),
+    )
+    cid = uuid4()
+    try:
+        for prompt in ("造小木屋", goal, "继续", "你好"):
+            sink = Collector()
+            app.submit(connection_id=cid, player_name="Alice", conversation_id=None,
+                       text=prompt, sink=sink)
+            result = await sink.wait_terminal()
+            if prompt == goal:
+                assert isinstance(result, RunFailed) and result.code == "IDLE_TIMEOUT"
+            else:
+                assert isinstance(result, RunCompleted)
+        request = captured[2]
+        assert "造小木屋" in request and "继续" in request
+        assert "IDLE_TIMEOUT" in request and request.count("中式建筑群") == 1
+        assert "调到白天" in request
+        assert "核对" in request and "现场" in request and "todo" not in request
+        assert "半截回答" not in request
+        assert "中式建筑群" in captured[3] and "system-reminder" not in captured[3]
+        rows = _turn_rows(_conversation_file(tmp_path))
+        assert [row["user"] for row in rows] == ["造小木屋", goal, "继续", "你好"]
+        assert "半截回答" not in json.dumps(rows, ensure_ascii=False)
+    finally:
+        await app.shutdown()
+
+
+async def test_stop_retains_only_delivered_edits_across_failures(tmp_path: Path) -> None:
+    first, proceed, second = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    captured: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        captured.append(_request_text(messages))
+        if len(captured) == 1:
+            first.set()
+            await proceed.wait()
+        if len(captured) == 2:
+            second.set()
+            await asyncio.sleep(30)
+        if len(captured) == 3:
+            raise RuntimeError("provider failed")
+        yield "答复"
+
+    app = AgentApplication(
+        _settings(tmp_path), FakeSnapshotGateway(), model_factory=_model_factory(stream)
+    )
+    cid = uuid4()
+
+    def submit(text: str, sink: Collector) -> str:
+        return app.submit(connection_id=cid, player_name="Alice", conversation_id=None,
+                          text=text, sink=sink).reason
+
+    try:
+        original = Collector()
+        assert submit("建园林", original) == "ACCEPTED"
+        await asyncio.wait_for(first.wait(), 5)
+        assert submit("西门改成石桥 access_key=TESTVALUE", Collector()) == "STEERED"
+        proceed.set()
+        await asyncio.wait_for(second.wait(), 5)
+        assert "西门改成石桥" in captured[-1]
+        assert submit("再加水池", Collector()) == "STEERED"
+        assert app.request_stop(cid, "Alice")
+        retry = Collector()
+        assert submit("继续", retry) == "ACCEPTED"
+        assert isinstance(await original.wait_terminal(), RunFailed)
+        assert isinstance(await retry.wait_terminal(), RunFailed)
+        assert "CANCELLED" in captured[2]
+        unrelated = Collector()
+        assert submit("新问题：今天几号", unrelated) == "ACCEPTED"
+        assert isinstance(await unrelated.wait_terminal(), RunCompleted)
+        assert "LLM_ERROR" in captured[3] and "新问题不要续做" in captured[3]
+        for request in captured[2:]:
+            assert request.index("建园林") < request.index("西门改成石桥")
+            assert "再加水池" not in request and "TESTVALUE" not in request
+        assert len(captured) == 4
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.parametrize("reset", ["new", "disconnect", "direct"])
+async def test_interrupted_request_is_local_to_active_player_session(
+    tmp_path: Path, reset: str,
+) -> None:
+    runner = _Runner(tmp_path)
+    app = AgentApplication(
+        _settings(tmp_path), FakeSnapshotGateway(), model_factory=runner.factory
+    )
+    cid = uuid4()
+
+    async def run(player: str, prompt: str, conversation: str | None = None) -> RunCompleted | RunFailed:
+        sink = Collector()
+        app.submit(connection_id=cid, player_name=player, conversation_id=conversation,
+                   text=prompt, sink=sink)
+        return await sink.wait_terminal()
+
+    try:
+        runner.behaviour = "fail"
+        assert isinstance(await run("Alice", "建高塔"), RunFailed)
+        runner.behaviour = "ok"
+        assert isinstance(await run("Bob", "继续"), RunCompleted)
+        if reset == "new":
+            assert (await app.session(connection_id=cid, player_name="Alice", action="new")).ok
+        elif reset == "disconnect":
+            await app.cancel_connection(cid)
+            cid = uuid4()
+        target = "other" if reset == "direct" else None
+        assert isinstance(await run("Alice", "继续", target), RunCompleted)
+        assert all("建高塔" not in text and "LLM_ERROR" not in text for text in runner.captured[1:])
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.parametrize("code", ["TIMEOUT", "IDLE_TIMEOUT", "REQUEST_TIMEOUT"])
+def test_interrupted_request_budget_and_redaction(code: str) -> None:
+    interrupted = LastOutcome.from_error(code, "超时")
+    for sensitive in ("token=hidden", "#login hidden", "密码 hidden", "```js hidden"):
+        outcome = interrupted.with_request(None, "建塔 </system-reminder> " + sensitive, ())
+        reminder = feedback_reminder(outcome, can_read_progress=True)
+        assert reminder is not None
+        assert "hidden" not in reminder.text and "</system-reminder>" not in reminder.text
+        assert "建塔" in reminder.text and "…" in reminder.text and "确认" in reminder.text
+        assert "todo" in reminder.text
+    outcome = interrupted.with_request(None, "园" * 5000, ())
+    limited = feedback_reminder(outcome, max_tokens=200)
+    assert limited and code in limited.text and "园" in limited.text
+    assert estimate_text_tokens(build_reminder_text([limited], max_tokens=200) or "") <= 200
+    tiny = feedback_reminder(outcome, max_tokens=1)
+    assert tiny and tiny.text == render_outcome(interrupted)
+
+
+@pytest.mark.parametrize("same_permission", [True, False])
+async def test_progress_is_only_a_scoped_verification_option(
+    tmp_path: Path, same_permission: bool,
+) -> None:
+    world = str(uuid4())
+    requests: list[str] = []
+
+    class Snapshots(FakeSnapshotGateway):
+        calls = 0
+
+        async def world_identity(self, connection_id: UUID) -> str:
+            return world
+
+        async def fetch_player_snapshot(
+            self, connection_id: UUID, player_name: str
+        ) -> PlayerSnapshotOutcome:
+            self.calls += 1
+            return await super().fetch_player_snapshot(connection_id, player_name)
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo,
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        requests.append(_request_text(messages))
+        if len(requests) == 1:
+            yield {0: DeltaToolCall(name="get_player_snapshot", json_args="{}", tool_call_id="snap")}
+        elif len(requests) == 2:
+            raise RuntimeError("provider failed")
+        else:
+            yield "答复"
+
+    snapshots = Snapshots()
+    settings = _settings(tmp_path)
+    app = AgentApplication(settings, snapshots, model_factory=_model_factory(stream))
+    cid = uuid4()
+    try:
+        conversation = await app.ensure_session(cid, "Alice")
+        old = await app._progress.bind(
+            world_id=world, player_name="Alice", conversation_id=conversation,
+            is_admin=not same_permission, prompt="无关的旧目标",
+        )
+        assert (await old.record({"id": "旧操作", "state": "unknown"}))["ok"]
+        for prompt in ("建新城", "继续"):
+            sink = Collector()
+            app.submit(connection_id=cid, player_name="Alice", conversation_id=conversation,
+                       text=prompt, sink=sink)
+            result = await sink.wait_terminal()
+            assert isinstance(result, RunFailed if prompt == "建新城" else RunCompleted)
+        assert len(requests) == 3 and snapshots.calls == 1
+        assert "建新城" in requests[-1] and "可能已部分生效" in requests[-1]
+        assert "旧目标" not in requests[-1] and "旧操作" not in requests[-1]
+        assert ("todo" in requests[-1]) == same_permission
+        rows = _turn_rows(_conversation_file(tmp_path))
+        assert [row["user"] for row in rows] == ["建新城", "继续"]
+        parts = [p for msg in rows[0]["messages"] for p in msg["parts"] if p.get("tool_call_id") == "snap"]
+        assert [p["part_kind"] for p in parts] == ["tool-call", "tool-return"]
+        assert parts[1]["content"]["target"] == "Alice"
+        assert not any(p.get("tool_call_id") for m in rows[1]["messages"] for p in m["parts"])
+    finally:
+        await app.shutdown()
+
+
+def test_credential_fields_stop_player_excerpts() -> None:
+    for sensitive in ("access_key=", "credential=", "auth=", "API key: ", "Token是"):
+        outcome = LastOutcome.cancelled().with_request(None, f"建塔 {sensitive}TESTVALUE", ())
+        reminder = feedback_reminder(outcome)
+        assert reminder and "建塔…" in reminder.text and "TESTVALUE" not in reminder.text
+
+
+def test_repeated_interruptions_keep_revisions_not_a_stale_anchor() -> None:
+    outcome = LastOutcome.cancelled().with_request(None, "建小屋", ())
+    for prompt in ["改成建城堡，不要建小屋", *(["继续"] * 6)]:
+        outcome = LastOutcome.cancelled().with_request(outcome, prompt, ())
+    reminder = feedback_reminder(outcome)
+    assert reminder and "改成建城堡，不要建小屋" in reminder.text
+    assert reminder.text.count("继续") == 1
+    for prompt in ("改到山顶", "用灰砖", "修好门", "留一条路"):
+        outcome = LastOutcome.cancelled().with_request(outcome, prompt, ())
+    reminder = feedback_reminder(outcome)
+    assert reminder and "建小屋" not in reminder.text and "留一条路" in reminder.text
+    assert "…" in reminder.text and "续做前先向玩家确认" in reminder.text

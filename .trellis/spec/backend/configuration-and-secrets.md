@@ -71,11 +71,12 @@
 
 | 字段 | 默认 | 约束与语义 |
 |---|---|---|
-| `agent.run_timeout` | `3600.0` | 允许显式 `null` 关闭整轮时限，其余预算仍生效 |
+| `agent.run_timeout` | `null` | 仅兼容旧配置，不对整轮计时 |
 | `agent.request_limit` | `300` | 每轮新建 `UsageLimits`，不跨轮累计 |
 | `agent.tool_calls_limit` | `1000` | 同上；超限时整批未执行 |
-| `agent.request_timeout` | `300.0` | provider 未写 `timeout` 时的单次请求超时 |
-| `agent.idle_timeout` | `300.0` | 只有流式增量与工具事件刷新，连接心跳不刷新 |
+| `agent.request_timeout` | `300.0` | 实例未指定 `timeout` 时，限制聊天的首个模型事件与每次网络等待 |
+| `agent.idle_timeout` | `300.0` | 模型出流后等待后续增量的时限，连接心跳不刷新，工具执行不计入 |
+| `agent.tool_timeout` | `120.0` | 单次工具等待的默认秒数，须为有限正数；模型可传 `timeout_seconds` 覆盖本次调用，较短的内部超时照常生效 |
 | `agent.agent_retries` | `5` | 传给 `Agent(retries=...)` |
 | `agent.context_output_reserve_tokens` | `16384` | 运行时与 `context_window // 4` 取小 |
 | `agent.reminder_max_tokens` | `2048` | `<system-reminder>` 注入预算，与裁剪同一估算口径 |
@@ -85,9 +86,8 @@
   `Settings.request_timeout_for(name)` 是唯一解析点，`run_agent`、`cli.py info` 与
   `ModelRegistry` 都从这里取。为什么：以前 provider 的 60 秒默认值会盖住 Agent 级设置。
   违反：两处各算一次会出现"info 显示 300 秒、实际 60 秒"。
-- 升级保留显式值：`config.json` 写死的 `run_timeout` / `request_limit` /
-  `tool_calls_limit` 不会因为模板变化而失效，只有缺失字段才用新默认。为什么：静默放大预算
-  会让已有部署的成本与延迟突变。违反：用模板覆盖用户配置，长轮行为无法复现。
+- 保留显式的 `request_limit` / `tool_calls_limit`，不要用模板覆盖用户的用量限制。
+  旧 `run_timeout` 即使为 `180` 也不再生效。`serve` 与 `info` 提示非空旧值可删除。
 - 压缩默认值随长程调整：`agent.compaction.trigger_ratio` 未显式配置时取 `0.75`，
   `keep_ratio` 默认 `0.6`；`trigger_tokens` 与 `trigger_ratio` 仍互斥。
 - 进度检查点没有独立开关，路径由 `storage.conversations_dir` 派生
@@ -210,50 +210,15 @@
   关闭导出时 `export_workspace` 不出现在系统提示词的未启用工具说明里，但 `info` 与审计仍
   能看到它被禁用。
 
-## 游戏内命令树与聊天触发
+## 游戏内命令与配置迁移
 
-`minecraft` 配置使用层级 `command_tree`，不再接受扁平 `commands`：
+命令和提及由 [Gateway](./runtime-architecture.md#游戏内命令) 内置。`minecraft.command_tree`、
+`minecraft.chat_mentions` 或 `minecraft.commands` 即使为空也必须在监听前拒绝。错误指出字段路径和
+删除方法，不打印原值、不自动覆盖配置。欢迎语的 `{help_command}` 展示 `#help`。
 
-```json
-{
-  "minecraft": {
-    "command_tree": {
-      "login": {"aliases": ["#登录"], "type": "login", "usage": "<密码>"},
-      "ai": {
-        "aliases": ["AI", "Assistant"],
-        "type": "chat",
-        "usage": "<内容>",
-        "children": {
-          "chat": {"aliases": ["聊天", "chat", "聊"], "type": "chat"},
-          "conversation": {
-            "aliases": ["对话", "会话", "conversation", "conv"],
-            "type": "conversation",
-            "children": {
-              "new": {"aliases": ["new", "新建", "新"], "type": "conversation.new"},
-              "clear": {"aliases": ["clear", "清空", "清除"], "type": "conversation.clear"},
-              "resume": {"aliases": ["resume", "恢复", "切换", "switch"], "type": "conversation.resume"},
-              "list": {"aliases": ["list", "列表"], "type": "conversation.list"}
-            }
-          }
-        }
-      },
-      "model": {"aliases": ["切换模型"], "type": "switch_model"},
-      "help": {"aliases": ["帮助"], "type": "help"}
-    },
-    "chat_mentions": ["@ai", "＠ai"]
-  }
-}
-```
-
-- 节点 key 是稳定 ID，不参与匹配；`aliases` 必须是非空单 token。
-- `services/gateway/settings_map.py:compile_command_tree()` 递归展开
-  `根别名 × 子别名 × …`，按 `(-depth, -token_length)` 排序后交给 SDK
-  `CommandRegistry`；重复前缀在启动时抛错，不允许静默覆盖。
-- `type` 只允许 `SUPPORTED_COMMAND_TYPES`（login / chat / conversation /
-  conversation.new|clear|resume|list / switch_model / help）；旧 `template`、`variable`、
-  `mcp`、`broadcast`、`approve`、`run_command` 在编译期 warning 后跳过，不注册。
-- `chat_mentions` 中的任一标记在消息任意位置出现（大小写不敏感）即优先进入聊天，优先于
-  命令解析；清洗后为空则回复用法。
+升级前先备份并核对被删减的入口：移除旧树会重新开放内置命令，不能把删除别名当授权。
+用临时配置验证 `cli.py init`、旧字段报错、删除后可加载，核对 `auth.admins`、
+`agent.command_denylist` 及存储路径不变。见 [配置测试](../../../tests/test_cli_config_validation.py)。
 
 ## 认证 token 文件
 

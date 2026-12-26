@@ -1,5 +1,9 @@
 import rulesSource from "./guards.rules.json";
 
+import { loopError } from "./loops";
+
+const operator = />>>=|<<=|>>=|\*\*=|&&=|\|\|=|\?\?=|===?|!==?|=>|\+\+|--|[<>+*/%&|^-]=/y;
+
 type GuardRules = {
   banned_keywords: string[];
   banned_identifiers: string[];
@@ -13,7 +17,9 @@ const rules = rulesSource as GuardRules;
 type Token = { type: "ident" | "punct" | "literal"; value: string };
 
 const REGEX_PREFIX_KEYWORDS = new Set([
+  "of",
   "await",
+  "yield",
   "case",
   "delete",
   "do",
@@ -21,20 +27,24 @@ const REGEX_PREFIX_KEYWORDS = new Set([
   "in",
   "instanceof",
   "new",
-  "of",
   "return",
   "throw",
   "typeof",
   "void",
-  "yield",
 ]);
 
 function isWhitespace(ch: string): boolean {
-  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\f" || ch === "\v";
+  return /\s/.test(ch);
 }
 
 function isIdentifierStart(ch: string): boolean {
-  return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_" || ch === "$";
+  return (
+    (ch >= "a" && ch <= "z") ||
+    (ch >= "A" && ch <= "Z") ||
+    ch === "_" ||
+    ch === "$" ||
+    (ch.charCodeAt(0) > 127 && !isWhitespace(ch))
+  );
 }
 
 function isIdentifierPart(ch: string): boolean {
@@ -44,7 +54,14 @@ function isIdentifierPart(ch: string): boolean {
 function canStartRegex(previous: Token | null): boolean {
   if (!previous) return true;
   if (previous.type === "ident") return REGEX_PREFIX_KEYWORDS.has(previous.value);
-  if (previous.type === "punct") return previous.value !== ")" && previous.value !== "]" && previous.value !== "}";
+  if (previous.type === "punct")
+    return (
+      previous.value !== ")" &&
+      previous.value !== "]" &&
+      previous.value !== "}" &&
+      previous.value !== "++" &&
+      previous.value !== "--"
+    );
   return false;
 }
 
@@ -52,6 +69,7 @@ function tokenize(source: string): Token[] {
   const tokens: Token[] = [];
   const length = source.length;
   let i = 0;
+  let nesting = 0;
 
   const previous = (): Token | null => (tokens.length ? tokens[tokens.length - 1] : null);
   const pushLiteral = (): void => {
@@ -111,7 +129,14 @@ function tokenize(source: string): Token[] {
       }
       if (ch === "$" && source[i + 1] === "{") {
         i += 2;
+        if (nesting >= 64) {
+          tokens.push({ type: "punct", value: "\\" });
+          i = length;
+          return;
+        }
+        nesting++;
         scanBlock(true);
+        nesting--;
         continue;
       }
       i += 1;
@@ -121,6 +146,8 @@ function tokenize(source: string): Token[] {
 
   function scanBlock(stopAtBrace: boolean): void {
     let depth = 0;
+    const controlParens: boolean[] = [];
+    let afterControl = false;
     while (i < length) {
       const ch = source[i];
       if (ch === "}" && stopAtBrace && depth === 0) {
@@ -133,7 +160,7 @@ function tokenize(source: string): Token[] {
       }
       if (ch === "/" && source[i + 1] === "/") {
         i += 2;
-        while (i < length && source[i] !== "\n") i += 1;
+        while (i < length && !/[\n\r\u2028\u2029]/.test(source[i])) i += 1;
         continue;
       }
       if (ch === "/" && source[i + 1] === "*") {
@@ -150,9 +177,15 @@ function tokenize(source: string): Token[] {
         skipTemplate();
         continue;
       }
-      if (ch === "/" && canStartRegex(previous())) {
-        skipRegex();
-        continue;
+      if (ch === "/" && tokens[tokens.length - 2]?.value !== ".") {
+        const prior = previous();
+        if (prior && ["}", "of", "await", "yield"].includes(prior.value)) {
+          tokens.push({ type: "literal", value: "<ambiguous-slash>" });
+        }
+        if ((prior?.value === ")" && afterControl) || canStartRegex(prior)) {
+          skipRegex();
+          continue;
+        }
       }
       if (isIdentifierStart(ch)) {
         const start = i;
@@ -162,9 +195,24 @@ function tokenize(source: string): Token[] {
         continue;
       }
       if (ch >= "0" && ch <= "9") {
+        const start = i;
         i += 1;
         while (i < length && /[0-9A-Za-z_.]/.test(source[i])) i += 1;
-        pushLiteral();
+        tokens.push({ type: "literal", value: source.slice(start, i) });
+        continue;
+      }
+      if (ch === "(") {
+        controlParens.push(
+          ["if", "while", "for", "with"].includes(previous()?.value ?? "") && tokens[tokens.length - 2]?.value !== "."
+        );
+      } else if (ch === ")") {
+        afterControl = controlParens.pop() ?? false;
+      }
+      operator.lastIndex = i;
+      const match = operator.exec(source);
+      if (match) {
+        tokens.push({ type: "punct", value: match[0] });
+        i = operator.lastIndex;
         continue;
       }
       tokens.push({ type: "punct", value: ch });
@@ -176,28 +224,6 @@ function tokenize(source: string): Token[] {
 
   scanBlock(false);
   return tokens;
-}
-
-function isForOfOrIn(tokens: Token[], index: number): boolean {
-  let cursor = index + 1;
-  if (tokens[cursor]?.value === "await") cursor += 1;
-  if (tokens[cursor]?.value !== "(") return false;
-
-  let depth = 0;
-  for (; cursor < tokens.length; cursor += 1) {
-    const token = tokens[cursor];
-    if (token.value === "(") {
-      depth += 1;
-      continue;
-    }
-    if (token.value === ")") {
-      depth -= 1;
-      if (depth === 0) return false;
-      continue;
-    }
-    if (depth === 1 && token.type === "ident" && (token.value === "of" || token.value === "in")) return true;
-  }
-  return false;
 }
 
 /**
@@ -230,17 +256,18 @@ export function checkCode(source: string): GuardResult {
       const prior = tokens[index - 1];
       const next = tokens[index + 1];
       const afterDot = prior?.type === "punct" && prior.value === ".";
-      const objectKey =
-        next?.value === ":" && prior?.type === "punct" && (prior.value === "{" || prior.value === ",");
+      const objectKey = next?.value === ":" && prior?.type === "punct" && (prior.value === "{" || prior.value === ",");
       if (!afterDot && !objectKey) {
         return { ok: false, message: `banned keyword: ${token.value}` };
       }
     }
-
-    if (token.value === "for" && rules.c_style_for && !isForOfOrIn(tokens, index)) {
-      return { ok: false, message: "use for...of/for...in or ctx.repeat" };
-    }
   }
-
+  if (rules.c_style_for) {
+    const message = loopError(
+      tokens.map((token) => token.value),
+      source
+    );
+    if (message) return { ok: false, message };
+  }
   return { ok: true };
 }

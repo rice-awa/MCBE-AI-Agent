@@ -172,7 +172,7 @@ def make_broadcast_sender(
 ) -> TellrawSender:
     """Build the ``tellraw @a`` sender that reuses the requester's connection."""
     return make_tellraw_sender(
-        state, flow, target=BROADCAST_TARGET, log_raw=log_raw
+        state, flow, target=BROADCAST_TARGET, source="broadcast", log_raw=log_raw
     )
 
 

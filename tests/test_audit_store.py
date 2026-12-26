@@ -55,7 +55,15 @@ def test_usage_indexes_old_chat_spans_and_tracks_upserts(tmp_path: Path) -> None
         "end_ns": 2,
         "events_json": "[]",
     }
-    metrics = json.dumps({"gen_ai.usage.details.reasoning_tokens": 3, "operation.cost": 0.01})
+    metrics = json.dumps(
+        {
+            "gen_ai.usage.details.reasoning_tokens": 3,
+            "operation.cost": 0.01,
+            "gen_ai.usage.cache_read.input_tokens": 12,
+            "gen_ai.usage.details.cache_read_tokens": 12,
+            "gen_ai.usage.details.cache_write_tokens": 4,
+        }
+    )
     try:
         store.upsert_request("r", {"trace_id": "t", "input_tokens": 50, "output_tokens": 10})
         for key, attrs in [("1", metrics), ("2", metrics), ("3", "{…[truncated]"), ("4", "{}")]:
@@ -67,7 +75,7 @@ def test_usage_indexes_old_chat_spans_and_tracks_upserts(tmp_path: Path) -> None
     # 模拟尚未建立用量索引的旧库。
     conn = sqlite3.connect(db)
     try:
-        conn.execute("DROP INDEX idx_chat_usage")
+        conn.execute("DROP INDEX idx_chat_usage_v2")
     finally:
         conn.close()
 
@@ -76,15 +84,19 @@ def test_usage_indexes_old_chat_spans_and_tracks_upserts(tmp_path: Path) -> None
         usage = store.usage()
         assert usage["input_tokens"] == 50 and usage["output_tokens"] == 10
         assert usage["reasoning_tokens"] == 6 and usage["cost"] == 0.02
+        for row in (usage, usage["series"][0], usage["models"][0], usage["players"][0]):
+            assert row["cache_read_tokens"] == 24 and row["cache_write_tokens"] == 8
+        assert store.usage(model="other")["cache_read_tokens"] is None
         for key in ("1", "2"):
             store.upsert_span(
                 {
                     **span,
                     "span_id": key,
-                    "attributes_json": '{"gen_ai.usage.details.reasoning_tokens": 0}',
+                    "attributes_json": '{"gen_ai.usage.details.reasoning_tokens": 0, "gen_ai.usage.cache_creation.input_tokens": 0}',
                 }
             )
         updated = store.usage()
+        assert updated["cache_read_tokens"] is None and updated["cache_write_tokens"] == 0
         assert updated["reasoning_tokens"] == 0 and updated["cost"] is None
     finally:
         store.close()

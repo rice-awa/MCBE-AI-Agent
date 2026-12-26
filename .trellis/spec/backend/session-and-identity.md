@@ -28,10 +28,10 @@ Session 与工具调用的业务 `player_name`、`conversation_id` 必须来自�
 - `HostSessionStore` / `ConnectionRuntime` 管理每玩家运行时：`authenticated`、
   `current_provider`、`active_conversation_id`。认证是**玩家级**而不是连接级；同一连接
   下 Alice 登录不影响 Bob。不要把这些值挂在连接本身。
-- `#登录 <密码>` 成功后为该玩家签发绑定 `player_name` 的 JWT，并写入
+- `#login <密码>` 成功后为该玩家签发绑定 `player_name` 的 JWT，并写入
   `storage.tokens_file`（格式 `{"version": 2, "players": {...}}`）。每条入站消息先经
   `ensure_authenticated` 恢复：`dev_mode` 直接通过；有效 token 自动认证并滑动续期；
-  旧 `uuid → token` 列表格式视为不存在，不迁移。已登录时 `#登录` 只提示无需重复登录；
+  旧 `uuid → token` 列表格式视为不存在，不迁移。已登录时 `#login` 只提示无需重复登录；
   在线期间连接钩子的后台任务在 token 临期时换发，保证重连仍可自动恢复。
 - 每个玩家的对话数字 ID 从 1 开始、单调递增、不复用，持久化在会话 JSONL 头。
 
@@ -56,6 +56,20 @@ usage 只出现在完成帧。
 状态，前者若在回退分支读取连接状态，就会得到后者的身份。缺少显式 `player_name` 时，
 应拒绝请求或使用非业务性默认值，而不是连接级状态。
 
+## 玩家轮次交接
+
+`AgentApplication.submit(..., provider_name=...)` 按实例名（省略时为默认实例）选择当前玩家的
+消息去向。不能仅凭存在 `SteerInbox` 就向正在运行的模型注入新问题。
+
+| 场景 | 预期行为 |
+|---|---|
+| `steer`、同实例、仍接受补充 | 返回 `STEERED`，沿用当前 `response_id` |
+| 切换实例或已进入收尾 | 独立排队，按提交时的实例执行；未送达的补充仍占容量，满额返回 `BUSY` |
+| A 结束时 B 尚未送达，随后提交 C | B 在 C 前由原实例续跑；`#stop` 和断线则丢弃未送达消息 |
+
+在 `tests/test_agent_minimal.py` 中分别暂停终态发送和游戏清理，核对模型请求的顺序、实例及次数。
+不能只检查任务创建顺序：等待玩家锁的顺序才决定实际执行顺序。
+
 ## 会话生命周期与 JSONL
 
 - 路径：`<storage.conversations_dir>/<safe_player>/<safe_conversation_id>.jsonl`。
@@ -65,15 +79,17 @@ usage 只出现在完成帧。
   {"kind":"meta","version":1,"player_name":"Alice","conversation_id":"c-1a2b3c4d","numeric_id":1,"title":"你好","created_at":"...","updated_at":"..."}
   ```
 
-- 每个**成功**轮次追加一行：
+- 每个已进入 Agent 的聊天轮次追加一行：
 
   ```json
-  {"kind":"turn","version":1,"run_id":"...","timestamp":"...","user":"...","assistant":"...","usage":{"i":0,"o":0},"messages":[<ModelMessagesTypeAdapter JSON>]}
+  {"kind":"turn","version":1,"run_id":"...","timestamp":"...","status":"ok","code":null,"user":"...","assistant":"...","usage":{"i":0,"o":0},"messages":[<ModelMessagesTypeAdapter JSON>]}
   ```
 
-- 只有 `outcome.success` 追加；失败、超时、取消不写，内存上下文保持上次成功状态。
-- 加载时跳过损坏/半截行，按顺序拼接所有 `turn.messages`；上下文压缩只在内存按阈值与
-  `keep_ratio` 执行，磁盘保留完整记录。
+- `turn.status` 为 `ok`（旧行默认）、`failed`、`timeout` 或 `cancelled`，`code` 记录错误码。
+  [中断轨迹](./error-handling.md#结构化结果)只写原会话，计入列表；未启动的排队任务不落盘。
+- 加载时跳过损坏/半截行，按最后一条 `summary.covered_messages` 拼接摘要和未覆盖的
+  `turn.messages`。写摘要时在存储锁内比较 `expected_history` 和当前有效历史，不能用
+  脱敏后的模型副本比较。冲突时返回最新历史，不写旧摘要，也不覆盖任何 `turn` 行。
 - 旧 `data/conversations_v2/**/*.json` 不读取、不迁移；`list` 只返回 `.jsonl` 会话。
 
 ## 进度只记录事实，工具独立授权

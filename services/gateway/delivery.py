@@ -9,14 +9,14 @@ It performs two independent jobs:
 
 Tellraw flushes at sentence boundaries (or roughly every 80 characters) so a
 long answer starts appearing before the model finishes, while the completion
-event carries the merged text exactly once.  No keys, secrets or full usage
+event carries the committed answer exactly once.  No keys, secrets or full usage
 dictionaries are published.
 """
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Protocol
 
 from mcbe_ws_sdk import FlowControlSettings
 from mcbe_ws_sdk.gateway.connection import ConnectionState
@@ -37,6 +37,11 @@ from services.gateway.sink import build_outbound_delivery
 logger = get_logger(__name__)
 
 TellrawSender = Callable[[str, str], Awaitable[None]]
+
+
+class DeliverySender(Protocol):
+    async def __call__(self, text: str, color: str, source: str = ..., /) -> None: ...
+
 
 _SENTENCE_BOUNDARIES = frozenset("。！？!?\n")
 _FLUSH_THRESHOLD = 80
@@ -75,14 +80,15 @@ def make_tellraw_sender(
     flow: FlowControlSettings,
     *,
     target: str,
+    source: str = "agent",
     log_raw: bool = False,
     require_submission: bool = False,
-) -> TellrawSender:
-    """Build an async ``(text, color)`` tellraw sender for one player."""
+) -> DeliverySender:
+    """Use the caller's source unless a delivery event supplies a more specific one."""
 
-    async def send(text: str, color: str = "") -> None:
+    async def send(text: str, color: str = "", event_source: str = source) -> None:
         delivery = build_outbound_delivery(state, flow, log_raw=log_raw) if state is not None else None
-        if delivery is None:
+        if state is None or delivery is None:
             if require_submission:
                 raise RuntimeError("private delivery unavailable")
             return
@@ -90,7 +96,7 @@ def make_tellraw_sender(
             count = await delivery.send_tellraw(
                 text,
                 color=color,
-                source="agent",
+                source=event_source,
                 target=target,
             )
             if require_submission and not count:
@@ -116,7 +122,7 @@ class TextDelivery:
         player_name: str,
         conversation_id: str,
         bus: ConnectionEventBus | None = None,
-        tellraw: TellrawSender | None = None,
+        tellraw: Callable[[str, str, str], Awaitable[None]] | None = None,
         agent_color: str = _DEFAULT_AGENT_COLOR,
         error_color: str = _DEFAULT_ERROR_COLOR,
     ) -> None:
@@ -127,20 +133,15 @@ class TextDelivery:
         self._agent_color = agent_color
         self._error_color = error_color
         self._pending = ""
-        self._full = ""
+        self._has_text = False
         self._thinking_pending = ""
         self._thinking_open = False
 
     def reset(self) -> None:
-        """Drop buffered text so the next run can reuse this delivery.
-
-        ``AgentApplication`` reuses the sink when it requeues messages that
-        arrived after a run finished; clearing the buffers keeps the previous
-        answer out of the new ``text.done``.
-        """
+        """Clear the previous run's streaming state before a queued follow-up."""
 
         self._pending = ""
-        self._full = ""
+        self._has_text = False
         self._thinking_pending = ""
         self._thinking_open = False
 
@@ -164,7 +165,8 @@ class TextDelivery:
     async def _on_delta(self, event: TextDelta) -> None:
         # 正文开始前先收尾思考块，避免答案被包在标记里面。
         await self._finish_thinking()
-        self._full += event.text
+        if event.text:
+            self._has_text = True
         self._pending += event.text
         self._publish(
             {
@@ -205,18 +207,18 @@ class TextDelivery:
     async def _on_completed(self, event: RunCompleted) -> None:
         await self._finish_thinking()
         await self._flush()
-        if not self._full and event.text:
+        if not self._has_text and event.text:
             # Some non-streaming paths only surface the text on the final
             # result; make sure the in-game answer is not lost.
-            await self._send_tellraw(event.text, self._agent_color)
-        merged = self._full or event.text
+            await self._send_tellraw(event.text, self._agent_color, "agent")
         self._publish(
             {
                 "type": "text.done",
                 "player_name": event.player_name,
                 "conversation_id": event.conversation_id,
                 "response_id": event.response_id,
-                "text": merged,
+                # 流式预览可能包含改口前的内容；完成帧与已落盘的答复一致。
+                "text": event.text,
                 "usage": _compact_usage(event.usage),
             }
         )
@@ -235,12 +237,12 @@ class TextDelivery:
             }
         )
         await self._send_tellraw(
-            f"{event.message}（{event.code}）", self._error_color
+            f"{event.message}（{event.code}）", self._error_color, "agent_error"
         )
 
     async def _on_notice(self, event: Notice) -> None:
         # 独立提示（压缩开始 / 降级等）：只发灰色 tellraw，不发布 DDUI 事件，
-        # 也不进入答案流（不累积到 ``_full``）。
+        # 也不进入答案流。
         await self._send_tellraw(event.text, _THINKING_TEXT_COLOR)
 
     def _should_flush(self, latest: str, pending: str) -> bool:
@@ -252,7 +254,7 @@ class TextDelivery:
         if not self._pending:
             return
         text, self._pending = self._pending, ""
-        await self._send_tellraw(text, self._agent_color)
+        await self._send_tellraw(text, self._agent_color, "agent")
 
     async def _flush_thinking(self) -> None:
         if not self._thinking_pending:
@@ -271,10 +273,10 @@ class TextDelivery:
         self._thinking_open = False
         await self._send_tellraw(_THINKING_END, _THINKING_COLOR)
 
-    async def _send_tellraw(self, text: str, color: str) -> None:
+    async def _send_tellraw(self, text: str, color: str, source: str = "agent_notice") -> None:
         if self._tellraw is None:
             return
-        await self._tellraw(text, color)
+        await self._tellraw(text, color, source)
 
     def _publish(self, item: dict[str, object]) -> None:
         if self._bus is not None:

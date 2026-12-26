@@ -30,6 +30,60 @@ WebSocket 服务。
 - `on_disconnected` 取消该连接的 Agent 任务、关闭事件总线并移除会话；停止时还要取消
   后台任务并等待清理完成。
 
+## 游戏内命令
+
+### 范围与入口
+
+只有 `READY_V2` 后的原生玩家消息走文字路由。SDK 按整词匹配首词，
+`HostConnectionHook.on_player_message(state, player_event, parsed)` 以 `state.id` 和
+`player_event.sender` 分派。DDUI 的 `host.session.request` 直接传结构化动作，仍支持
+`clear` 和 `history`，不拼装聊天命令。
+
+### 声明与签名
+
+在 [build_commands](../../../services/gateway/commands/__init__.py) 中为每个动作声明一次路径、
+说明、访问条件、回调、参数与可选简写。例如：
+
+```python
+Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, Arguments.MODEL, "#use")
+```
+
+`Commands` 从同一组定义生成 SDK 首词索引与可见帮助。重复路径、叶子又做父路径、
+简写冲突、缺访问条件或回调时在启动阶段报错。共享组名合法。
+
+### 授权与结果
+
+仅 `#login` 公开；登录态由 `ensure_authenticated` 恢复，`is_admin` 判定管理员。
+帮助和执行均调用 `Access.allows`，不把帮助可见性当作授权。命令回复经 SDK delivery
+分片给本人。原生 `new` / `resume` 与 DDUI `new` / `clear` / `resume` 成功时各发一次
+`session.changed`；查询和失败不发。停止调用 `request_stop`，不清会话。
+
+### 输入与错误
+
+| 输入 | 唯一结果 |
+| --- | --- |
+| `#login abc@ai123` | 完整密码只交认证。原生聊天和 DDUI 聊天误贴登录凭据均不提交模型 |
+| `@ai #new 怎么用`、`#stop @ai` | 只聊天；移除首个提及，再剥离开头的独立 `AI` |
+| `#news`、`AI你好` | 普通消息，仍尝试恢复 JWT |
+| `#resume 0`、`#session clear`、`#new 多余` | 只提示用法，不变更会话 |
+| `#broadcast world reset`、省略范围或姓名引号不配对 | 拒绝；不得改写全局策略，普通玩家看不到管理用法 |
+
+### 成功、默认与失败示例
+
+`#use list` 选择原名为 `list` 的实例；`#models` 仅列出实例与当前项。实例名大小写不符
+时保留原选择。已受理的请求继续使用提交时的实例和广播策略。
+
+### 验证
+
+`test_gateway_commands.py` 验证完整写法与简写命中同一声明、参数和冲突；
+`test_gateway_v2.py` 经 SDK 匹配与钩子核对双玩家、登录、会话事件和帮助分片；
+`test_stop_command.py`、`test_broadcast.py` 分别核对取消终态和成功轮次的广播范围。
+
+### 避免二次分派
+
+不要把 `#resume 2` 改写成聊天再投回钩子，也不要在处理函数里解析别名。
+两种拼写直接调用同一回调，文字入口只接受本人正整数编号，结构化请求仍可传完整会话 ID。
+
 ## AgentApplication 契约
 
 `services/agent/application.py` 的 `AgentApplication` 是 Gateway 与 Agent 的唯一边界：
@@ -39,13 +93,14 @@ WebSocket 服务。
   可并发。上下文始终开启，没有 `context_enabled` 参数。
 - `ensure_session(connection_id, player_name)` 在第一次交互时创建新会话，返回
   `conversation_id`；新连接不继承旧会话，`active_conversation_id` 初始为 `None`。
-- 每次会话切换分配 generation token。切换/清除对话、取消或断线后，旧任务的结果会被丢弃，
+- 每次会话切换分配 generation token。切换/清除对话、取消或断线后，旧任务只在原会话保存中断轨迹，
   不能写回新对话。
 - 运行结果通过 `EventSink` 推送 `TextDelta` / `ToolStatus` / `RunCompleted` / `RunFailed`。
 - `session(...)` 只处理 `list` / `new` / `clear` / `resume` / `history`，返回
   `SessionResult`；`resume` 接受完整 conversation id 或数字 ID。`save` / `restore` /
   `delete` / `status` / `saved` / `switch` 已删除。
-- 成功轮次先追加 JSONL，再发 `text.done`；失败/超时/取消不追加。
+- 成功轮次先追加 JSONL，再用 `RunCompleted.text` 发 `text.done`。不能把中途改口前的
+  `text.delta` 拼进最终答复。失败/超时/取消以独立终态追加有效轨迹，不发成功事件。
 - `cancel_connection` / `cancel_player` / `active_conversation` / `shutdown` 管理生命周期，
   并按连接+玩家清理 active 会话。
 - `start()` 在监听前解析 `skills/`（失败即部署错误）并逐个有界探测 `agent.mcp.servers`；
@@ -82,14 +137,22 @@ WebSocket 服务。
 
 | 层 | 配置 | 默认 | 落点 |
 |---|---|---|---|
-| 整轮 | `agent.run_timeout`（`null` 关闭） | 3600 秒 | `run_stream_events(timeout=...)` |
-| 单次请求 | `provider.timeout` → `agent.request_timeout` | 300 秒 | `ModelSettings.request_timeout` |
-| 空闲 | `agent.idle_timeout` | 300 秒 | `asyncio.timeout(...)`，由 part 与工具事件重排 |
+| 模型首个事件和网络等待 | `provider.timeout` → `agent.request_timeout` | 300 秒 | 流式请求的 `ModelSettings.first_event_timeout` 和 `timeout` |
+| 模型流空闲 | `agent.idle_timeout` | 300 秒 | `RunBudget.wrap_run_event_stream` 仅在出流后等待后续事件时计时 |
+| 单工具执行 | 调用级 `timeout_seconds` → `agent.tool_timeout` | 120 秒 | `ToolTimeout` 为每次异步工具调用单独计时 |
 | 用量 | `agent.request_limit` / `agent.tool_calls_limit` | 300 / 1000 | 每轮新建 `UsageLimits` |
 
+- 不给 `run_stream_events` 设置总时限，也不把非流式探测或摘要的 `ModelSettings.request_timeout`
+  带入聊天。后者会限制整条流，连消费耗时都计入。首个事件后，文本、思考与工具参数增量
+  刷新空闲时限；工具执行、下一次模型请求与宿主交付不计入本次模型流空闲。
+- `timeout_seconds` 是可选的模型调用参数，省略或传 `null` 时使用配置值。只扩展可计时工具的定义副本，
+  在原参数校验及工具执行前分离该字段，保留审计中的原始调用。已有同名参数的工具保留原义。
+- `ToolTimeout` 的工具集包在 `ProgressGuard` 内层，等待派发锁和保存回执不占执行预算。
+  本地工作区写文件、建目录和 `todo(update)` 不施加该期限。取消等待不能取消写线程，
+  若提前释放锁，下一次修改可能与未完成的写入交错。
 - `RunBudget.before_model_request` 更新失败计数，紧随其后的 `SystemReminders` 通过
   `budget.reminder` 将预算警告与回合提醒合并为一个 request-scoped 的 `<system-reminder>` 块。
-  任一有限预算用到 80%，或同一工具连续 5 次相同失败时触发警告。提醒只对本次模型请求
+  任一用量上限用到 80%，或同一工具连续 5 次相同失败时触发警告。提醒只对本次模型请求
   可见，持久化前剔除，不写 JSONL。为什么：预算
   耗尽的收尾不能依赖"再请求一次模型"，但模型必须提前知道该收尾。违反：写进历史会在后续
   轮次重复注入；把收尾说明放到终态之后则玩家永远看不到。
@@ -101,10 +164,9 @@ WebSocket 服务。
   启动后台续租，周期为 `lease_seconds / 3`，结束、取消或异常时取消该任务；释放仍由
   `AgentApplication` 的收尾路径按 token 完成。为什么：长轮会超过 300 秒租约，但不持锁的
   轮次不能替别人续租。违反：无条件续租会把别人的锁一直续下去；漏掉取消会留下后台任务。
-- 终态必须区分 `TIMEOUT` / `IDLE_TIMEOUT` / `REQUEST_TIMEOUT` / `USAGE_LIMIT`；
-  `USAGE_LIMIT` 还要按 `request_limit` / `tool_calls_limit` 给出不同说明，不得合并成
-  `LLM_ERROR`。为什么：三者对玩家意味着不同的可恢复程度。违反：合并后无法判断是模型慢、
-  连接慢还是预算用尽。
+- 终态区分模型等待超时（`REQUEST_TIMEOUT`）、模型流停滞（`IDLE_TIMEOUT`）、其他未分类
+  超时（`TIMEOUT`）与用量耗尽（`USAGE_LIMIT`）。用量还要按 `request_limit` / `tool_calls_limit`
+  给出不同说明。单工具超时是失败回执，不是整轮终态。
 
 ## SDK 适配边界
 
@@ -113,7 +175,7 @@ WebSocket 服务。
 
 - 长文本发送统一经过 `services/gateway/delivery.py` 或 SDK `McbeOutboundDelivery`。
 - 不在调用点重新计算 `commandLine` 字节预算，不复制 tellraw / scriptevent 分片逻辑。
-- `command_line_byte_budget=461` 是 empirical 兼容预算，不是官方上限。
+- `command_line_byte_budget=400` 是 empirical 兼容预算，不是官方上限。
 - 不直接修改安装的 SDK 源码；SDK 契约不足时在独立 SDK 仓库形成变更并发布，再升级主仓库依赖。
 
 ## 世界工具链路
@@ -123,8 +185,9 @@ WebSocket 服务。
 `get_inventory_snapshot`、`find_entities` 与 `run_world_command` 由
 `V2WorldGateway` 调用；其中服务端命令走 `ConnectionState.command_client`，Addon
 命令走 `server.v2.request("run_world_command", ...)`。结果必须区分
-`ok` / `unavailable` / `not_executed` / `failed` / `unknown` 等状态，并原样交给模型，
-不要预格式化成聊天文本。
+`ok` / `unavailable` / `not_executed` / `failed` / `unknown` 等状态。`RunBudget` 仅在模型请求副本中精简：
+世界查询以 `status` 为准；命令的普通成功/失败用 `ok`，其他状态保留原值，始终保留
+已有的 `executor`、`command`、零计数与不同的输出。不从调用参数补造旧回执。
 
 命令策略在宿主工具层执行：`services/agent/command_policy.py` 读取
 `agent.command_denylist`，命中时不发送请求。SDK 与 Addon 不做命令过滤。
@@ -190,7 +253,24 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 门禁，再由 `server.v2.request` 调用 `eval_execute` / `eval_subscribe` /
 `eval_unsubscribe` / `eval_registry`。拒绝路径不产生请求；超时返回 `UNKNOWN`，连接/协商
 失败返回 `UNAVAILABLE`。Addon 的 `ctx.cmd` 走反向方法 `host.command.request`，在
-`HostBusiness` 内复用认证、管理员判定、denylist 与 `WorldGateway`。
+`HostBusiness` 内复用认证、管理员判定、denylist 与 `WorldGateway`。接收端也必须检查
+`dynamic_js.enabled` 与 `allow_commands`；任一关闭都返回 `DISABLED`，不得调用世界。
+
+### 模型工具与执行权限
+
+`ToolManager` 决定配置上限。每轮按当前 `player_name` 的管理员权限过滤动态 JS 工具，按同一轮的可读正文生成 Skill 目录；无正文则隐藏 `read_skill`。不要修改共享 Agent 的工具列表，也不要用可见性代替 Gateway 鉴权和拒绝审计。用 `test_agent_prompts.py` 的 `FunctionModel` 查看实际请求：默认名单且关闭工作区与 MCP 时，开启动态 JS 后管理员看到 17 个工具、普通玩家 8 个；撤权或关闭动态 JS 后仅 8 个。
+
+模型调用 `disable_js_deployment(deployment_id, target)` 和 `delete_js_deployment(deployment_id, target)` 必须传 `schedule`（本人）或 `world`（世界事件或持久工程）。只有 Python 直调保留 `target="world"` 默认值。`test_dynamic_js_tools.py` 须同时验证模型漏参零下发和显式作用域只下发一次，不能只检查描述或 schema。
+
+| 输入 | 必须发生在编译和下发之前的判断 |
+| --- | --- |
+| 世界事件或持久工程 ID | `[A-Za-z0-9_-]{1,128}`；`fireworks-1` 合法，`烟花` 返回 `INVALID_DEPLOYMENT_ID`。本人调度仍允许 `烟花` |
+| `run_workspace(lifecycle="persistent")` 缺 ID | `DEPLOYMENT_ID_REQUIRED` |
+| 持久工程 ID 合法但禁用 `put_js_deployment` | `PERSISTENCE_DISABLED` |
+
+验证见 `test_dynamic_js_gateway.py`、`test_workspace_execution.py` 和 `test_progress.py`。经过 `ProgressGuard` 时也必须先校验，再预检一次；正常执行使用同一份产物。网关对非法世界 ID 写一条 `reject` 审计；工作区参数校验提前返回时仍记录 `not_sent` 并调用 `notify_execution("failed")`，沿用每轮去重。
+
+订阅和退订记录 `key`，停用和删除记录作用域与 ID。核对个人调度回执时只去除 ID 首尾空白，不能用展示摘要把 `a  b` 认成 `a b`。只有无损记录的个人调度才写内部标志 `exact_schedule="1"`。脱敏改变过 ID 的记录和缺少标志的旧摘要都不能证明原 ID，查询列表后仍为 `unknown`。
 
 ### 传输、终态与发布关联
 
@@ -198,10 +278,20 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 通过 `dynamic_receipts.interpret` 解释 SDK 异常和 Addon 信封，核实发布关联后再写审计。
 `ScriptRegistry` 负责将回执归到具体发布并处理定向补查、换版和停用。
 同名旧停用回执只按原世界、目标和 `stopped_execution_id` 核销，不能按部署名清掉新版。
+退订后，`records_for` 仍只返回活动记录。原对话恢复或新一轮开始时，可按原执行 ID 补查
+`eval_registry`：每批最多 4 条退订记录，每个实例最多查 2 次，显式列表不消耗次数。
+只接收与终态实例匹配的 `stage=cleanup`，保留 `attempts`。普通旧故障、其他玩家或对话均不可见；
+收到清理错误不恢复实例、不唤醒主动诊断。回归须模拟先退订、丢失通知、补查时仍在重试、再读到错误。
 未决操作先查证，不能用新的成功回执替它确认。验证见 `test_dynamic_js_gateway.py`、
 `test_script_feedback.py` 和 `test_script_replay.py`。
 
 ### 工作区准入与脚本回执
+
+- Host `dynamic_js/loops.py` 和 Addon `eval/loops.ts` 对最终代码独立判断。每层计数循环体的
+  进入次数乘以外层倍率再求和（16 × 13 计 224），上限 256。规则、分词器改动必须扩展
+  `tests/fixtures/dynamic_js_guards.json` 并用两端运行；不能靠超时停止同步循环。
+- 仅完整、类型匹配且无损的对象或数组预览可转 `value`，不递归清洗业务字段。登记不是完成；
+  超时保留 `data.execution_id`，工作区预检和运行截断分开。见 `tests/test_model_receipts.py`。
 
 - `WorkspaceCode.checked(code, rules)` 仅在编译器对同一字符串、同一份未变预检报告和等值
   不可变规则完成准入时成立。只检查字符串子类或 `typecheck_status` 会把伪造的结果当作证明。
@@ -230,13 +320,14 @@ Addon 的 `MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/scheduler.ts` �
   成"正在运行"。
 - 每个 owner 最多 16 个定时器、全局最多 64 个；`ctx.after` 用内部序号，不占用稳定 key。
   违反：无界注册会把 tick 预算拖垮。
-- `schedules` 中的 `scheduled` 只表示已排程；`last_success_tick` / `completed` / `total` /
+- `eval_execute` 仅凭本次关联的活动 `runtime` 确认新登记。只有历史 `schedules` 或
+  `scheduled_count` 时不得宣称替换成功；仅监听器的实例查 `instances` 中的 `waiting_event`。
+  `schedules` 中的 `scheduled` 只表示已排程；`last_success_tick` / `completed` / `total` /
   `error` 才是运行证据，宿主与模型都必须把注册回执与效果验证分开。
 - 未传 `deployment_id` 的临时作业在本轮结束时清理。当前 `host.events` 关闭或重绑时，
   Addon 也会取消临时作业与临时订阅，拒绝旧连接尚未完成的临时注册。传了
   `deployment_id` 的正式部署经 `publishTimers` 登记，请求结束后继续运行，
-  `disable_js_deployment` 和 `delete_js_deployment` 必须指定 `target="schedule"` 才操作玩家调度。
-  缺省的 `world` 仅操作世界持久事件部署；重试不得切换目标。`publishTimers` 在有新排程时先 `stopDeployment` 同玩家
+  停用本人调度须指定 `target="schedule"`；重试不得切换目标。`publishTimers` 在有新排程时先 `stopDeployment` 同玩家
   同 ID 的旧登记，因此"新版本就绪再替换、失败保留旧版"成立；没有排程的版本不触发替换。
   工作区导出包用原生 `system` 实现同一套语义，不依赖宿主注入。
 

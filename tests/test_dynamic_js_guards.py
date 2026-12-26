@@ -60,12 +60,12 @@ def test_while_and_do_are_statement_only(rules) -> None:
     assert check_code("do {} while (x);", rules) is not None
 
 
-def test_for_of_and_for_in_are_allowed_but_c_style_is_not(rules) -> None:
+def test_iterable_and_bounded_loops_are_allowed(rules) -> None:
     assert check_code("for (const x of xs) {}", rules) is None
     assert check_code("for (const k in obj) {}", rules) is None
     assert check_code("for (const [k, v] of entries) {}", rules) is None
     assert check_code("for (;;) {}", rules) is not None
-    assert check_code("for (let i = 0; i < 3; i++) {}", rules) is not None
+    assert check_code("for (let i = 0; i < 3; i++) {}", rules) is None
 
 
 def test_template_substitutions_are_inspected(rules) -> None:
@@ -155,3 +155,12 @@ def test_check_subscription_combines_signal_and_handler(rules) -> None:
     assert check_subscription(
         "world.beforeEvents.playerBreakBlock", "while (true) {}", rules
     ) is not None
+
+
+def test_counted_loop_switch_does_not_disable_other_rules(rules):
+    from dataclasses import replace
+
+    disabled = replace(rules, c_style_for=False)
+    assert check_code('for (;;) {}', disabled) is None
+    assert check_code('for (;;) {while(true){}}', disabled) is not None
+    assert 'ctx.batch' in check_code('for(let i=0;i<257;i++){}', rules).detail

@@ -391,8 +391,8 @@ class CompactionConfig(BaseModel):
 class MidTurnConfig(BaseModel):
     """回合中途消息的受理语义。
 
-    ``steer``：玩家在活跃 run 期间再发一条消息时，把它注入当前 run 的下一次
-    model request；``queue``：作为独立的一轮排在当前轮之后（原有行为）。
+    ``steer``：同一实例的补充注入当前 run 的下一次模型请求，切换实例后独立排队；
+    ``queue``：每条消息都作为独立的一轮排队。
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -773,9 +773,11 @@ class AgentConfig(BaseModel):
     mid_turn: MidTurnConfig = Field(default_factory=MidTurnConfig)
     request_limit: int = Field(default=300, ge=1)
     tool_calls_limit: int = Field(default=1000, ge=1)
-    run_timeout: float | None = Field(default=3600.0, gt=0)
+    # 旧配置仍可加载；仅供 CLI 提示迁移，不参与运行计时。
+    run_timeout: float | None = Field(default=None, gt=0)
     request_timeout: float = Field(default=300.0, gt=0)
     idle_timeout: float = Field(default=300.0, gt=0)
+    tool_timeout: float = Field(default=120.0, gt=0, allow_inf_nan=False)
     agent_retries: int = Field(default=5, ge=0)
     max_pending_per_player: int = Field(default=4, ge=1)
     wiki_base_url: str = "https://mcwiki.rice-awa.top"
@@ -844,7 +846,7 @@ class FlowControlConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    command_line_byte_budget: int = Field(default=461, gt=0)
+    command_line_byte_budget: int = Field(default=400, gt=0)
     max_chunk_content_length: int = Field(default=400, gt=0)
     chunk_sentence_mode: bool = True
     chunk_delays: dict[str, float] = Field(
@@ -871,153 +873,16 @@ class StorageConfig(BaseModel):
     broadcast_file: Path = Path("data/broadcast.json")
 
 
-SUPPORTED_COMMAND_TYPES = frozenset(
-    {
-        "login",
-        "chat",
-        "conversation",
-        "conversation.new",
-        "conversation.clear",
-        "conversation.resume",
-        "conversation.list",
-        "switch_model",
-        "stop",
-        "broadcast",
-        "help",
-    }
-)
-
-
-class CommandNode(BaseModel):
-    """One node in the hierarchical in-game command tree.
-
-    The dictionary key that holds a node is a stable identity and never takes
-    part in matching; only ``aliases`` do.  A node either carries a command
-    ``type`` (a leaf action) or children (a namespace), or both.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    aliases: list[str] = Field(min_length=1)
-    type: str | None = None
-    description: str = ""
-    usage: str | None = None
-    children: dict[str, CommandNode] = Field(default_factory=dict)
-
-    @field_validator("aliases")
-    @classmethod
-    def _valid_aliases(cls, value: list[str]) -> list[str]:
-        cleaned: list[str] = []
-        for alias in value:
-            token = alias.strip()
-            if not token or len(token.split()) != 1:
-                raise ValueError("each alias must be a non-empty single token")
-            cleaned.append(token)
-        return cleaned
-
-    @model_validator(mode="after")
-    def _needs_type_or_children(self) -> CommandNode:
-        if self.type is None and not self.children:
-            raise ValueError("command node needs a type or children")
-        return self
-
-
-CommandNode.model_rebuild()
-
-
-def _default_command_tree() -> dict[str, CommandNode]:
-    return {
-        "login": CommandNode(
-            aliases=["#登录"],
-            type="login",
-            description="登录服务器",
-            usage="<密码>",
-        ),
-        "ai": CommandNode(
-            aliases=["AI", "Assistant"],
-            type="chat",
-            description="与 AI 对话",
-            usage="<内容>",
-            children={
-                "chat": CommandNode(
-                    aliases=["聊天", "chat", "聊"],
-                    type="chat",
-                    description="与 AI 对话",
-                    usage="<内容>",
-                ),
-                "conversation": CommandNode(
-                    aliases=["对话", "会话", "conversation", "conv"],
-                    type="conversation",
-                    description="管理对话",
-                    usage="<new|clear|resume|list>",
-                    children={
-                        "new": CommandNode(
-                            aliases=["new", "新建", "新"],
-                            type="conversation.new",
-                            description="新建对话",
-                        ),
-                        "clear": CommandNode(
-                            aliases=["clear", "清空", "清除"],
-                            type="conversation.clear",
-                            description="清空当前对话",
-                        ),
-                        "resume": CommandNode(
-                            aliases=["resume", "恢复", "切换", "switch"],
-                            type="conversation.resume",
-                            description="恢复指定对话",
-                            usage="<编号>",
-                        ),
-                        "list": CommandNode(
-                            aliases=["list", "列表"],
-                            type="conversation.list",
-                            description="列出对话",
-                        ),
-                    },
-                ),
-            },
-        ),
-        "model": CommandNode(
-            aliases=["切换模型"],
-            type="switch_model",
-            description="切换 provider 实例",
-            usage="<实例名|list>",
-        ),
-        "stop": CommandNode(
-            # 带 ``#`` 前缀：SDK 的命令解析是整词前缀匹配，裸 ``stop`` / ``停止``
-            # 会把玩家正常聊天里的这两个词当成命令吞掉。
-            aliases=["#stop", "#停止"],
-            type="stop",
-            description="停止当前正在运行的请求",
-        ),
-        "broadcast": CommandNode(
-            # 与 ``#stop`` 同理带 ``#`` 前缀：裸 ``广播`` 会吞掉正常聊天。
-            aliases=["#广播", "#broadcast"],
-            type="broadcast",
-            description="（管理员）管理 AI 消息广播",
-            usage="<状态|全服 on|off|玩家 <名字> on|off|列表|重置>",
-        ),
-        "help": CommandNode(
-            aliases=["帮助"],
-            type="help",
-            description="显示帮助",
-        ),
-    }
-
-
 class MinecraftConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    command_tree: dict[str, CommandNode] = Field(
-        default_factory=_default_command_tree
-    )
-    chat_mentions: list[str] = Field(default_factory=lambda: ["@ai", "＠ai"])
     welcome_message_template: str = (
         "-----------\n"
         "成功连接 MCBE AI Agent v{version}\n"
         "连接 ID: {connection_id}...\n"
         "当前模型: {provider}/{model}\n"
         "-----------\n"
-        '使用 "{help_command}" 查看可用命令'
+        "{login_hint}  ·  查看命令：{help_command}"
     )
     error_prefix: str = "❌ 错误: "
     info_prefix: str = "ℹ "
@@ -1026,17 +891,6 @@ class MinecraftConfig(BaseModel):
     info_color: str = "§b"
     success_color: str = "§a"
     agent_color: str = "§a"
-
-    @field_validator("chat_mentions")
-    @classmethod
-    def _valid_mentions(cls, value: list[str]) -> list[str]:
-        cleaned: list[str] = []
-        for mention in value:
-            token = mention.strip()
-            if not token:
-                raise ValueError("chat_mentions entries must not be blank")
-            cleaned.append(token)
-        return cleaned
 
 
 class LoggingFilesConfig(BaseModel):
@@ -1277,6 +1131,18 @@ def load_settings(path: Path = CONFIG_FILE) -> Settings:
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("config.json root must be an object")
+    minecraft = raw.get("minecraft")
+    if isinstance(minecraft, dict):
+        removed = [
+            f"minecraft.{key}"
+            for key in ("command_tree", "chat_mentions", "commands")
+            if key in minecraft
+        ]
+        if removed:
+            raise ValueError(
+                f"游戏内命令和提及已内置，请备份 config.json 后删除 {'、'.join(removed)}。"
+                "请按 docs/commands.md 更新欢迎语和自动化脚本。"
+            )
     env = secret_environment()
     missing_keys = _drop_blank_provider_keys(raw, env)
     try:
@@ -1289,10 +1155,7 @@ def load_settings(path: Path = CONFIG_FILE) -> Settings:
             "提示：\"providers\" 每个实例都要显式声明 \"protocol\"，例如\n"
             '  "main": {"protocol": "openai-chat-completions", "model": "...", '
             '"api_key": "${OPENAI_API_KEY}", "base_url": null, "timeout": 60, '
-            '"context_window": 128000}\n'
-            "游戏内命令使用层级 \"minecraft.command_tree\"（节点含 "
-            "\"aliases\" / \"type\" / \"children\"）加 \"minecraft.chat_mentions\"，"
-            "旧的扁平 \"minecraft.commands\" 不再接受。"
+            '"context_window": 128000}'
         ) from exc
     settings.providers.record_missing_api_keys(missing_keys)
     return settings

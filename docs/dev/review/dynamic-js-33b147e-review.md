@@ -363,7 +363,7 @@ and self.request_id == request_id
 
 ## 1. 持久化编译缓存：我仍然倾向于简化
 
-之前的任务已经实际进行过性能测量，记录在 [工作区导出验收证据](../../../.trellis/tasks/12-19-workspace-export/evidence.md)。
+之前的任务已经实际进行过性能测量，记录在 [工作区导出验收证据](../../../.trellis/tasks/archive/2026-12/12-19-workspace-export/evidence.md)。
 
 修复后的测量数据如下，单位为毫秒：
 

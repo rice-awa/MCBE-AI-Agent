@@ -14,9 +14,11 @@ from dataclasses import dataclass
 from config.logging import get_logger
 from config.settings import AgentConfig
 from services.agent.tools.command import run_command
-from services.agent.tools.dynamic_js import (
+from services.agent.tools.deployment_actions import (
     delete_js_deployment,
     disable_js_deployment,
+)
+from services.agent.tools.dynamic_js import (
     execute_js,
     list_js_deployments,
     list_js_subscriptions,

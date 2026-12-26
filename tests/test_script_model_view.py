@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from test_dynamic_js_gateway import FakeBridge, _gateway
 
 from config.settings import Settings
 from services.agent.agent_core import build_agent, run_agent
@@ -27,6 +28,60 @@ from services.agent.wiki import UnavailableWikiGateway
 from services.agent.workspace import WorkspaceCompileResult
 from services.agent.workspace_lock import WorkspaceLock
 from services.agent.workspace_maps import SourceMap, WorkspaceCode
+
+
+async def test_short_script_feedback_reaches_model(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+    calls: list[tuple[str, dict[str, str]]] = [
+        ("execute_js", {}),
+        ("subscribe_js", {"key": "test", "signal": "world.afterEvents.itemUse",
+                          "code": "try {} catch {}\n" * 21}),
+        ("put_js_deployment", {"deployment_id": "test", "signal": "world.afterEvents.itemUse",
+                               "purpose": "gameplay"}),
+        ("execute_js", {"code": "try {} catch {} return {ok:false};"}),
+    ]
+
+    async def respond(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_execute":
+            return {"result": {"ok": True, "business_ok": "false" not in params["code"],
+                               "value_preview": "球" * 680, "truncated": True}}
+        return {"result": {"ok": True, "active": True, "status": "ready"}}
+
+    bridge.handler = respond
+    settings = Settings.model_validate({"agent": {"dynamic_js": {"enabled": True}}})
+    agent = build_agent(settings, instructions="测试", tools=ToolManager.from_settings(settings.agent))
+    deps = AgentDeps(connection_id=uuid4(), player_name="Admin", snapshots=SnapshotBinding(),
+                     world=WorldBinding(), wiki=UnavailableWikiGateway(), is_admin=True,
+                     dynamic_js=_gateway(bridge, tmp_path), request_id="test")
+    seen: list[Any] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[Any]:
+        seen[:] = [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+        if len(seen) == len(calls):
+            yield "ok"
+            return
+        name, args = calls[len(seen)]
+        code = 'try { ctx.log(1); } catch {}'
+        yield {0: DeltaToolCall(name, json.dumps({"code": code, **args}), tool_call_id=str(len(seen)))}
+
+    outcome = await run_agent(agent, model=FunctionModel(stream_function=stream), model_settings=None,
+                              prompt="测试", history=[], deps=deps, settings=settings, sink=None)
+    assert outcome.success, outcome
+    assert [item["ok"] for item in seen] == [True, True, True, False], seen
+    assert seen[-1]["reason"] == "BUSINESS_FAILED"
+    for item in seen:
+        assert item["diagnostics"][0]["code"] == "SWALLOWED_ERROR"
+        assert item["diagnostics"][0]["severity"] == "warning"
+    assert seen[0]["truncated"] and seen[-1]["truncated"]
+    assert "预检诊断已截断" in seen[1]["message"] and not seen[1].get("truncated")
+
+
+def test_workspace_result_and_diagnostic_truncation_are_independent() -> None:
+    result = model_result("run_workspace", {
+        "preflight_status": "succeeded", "truncated": True, "diagnostics": [{"line": 1}],
+        "data": {"truncated": True},
+    })
+    assert result["truncated"] and result["data"]["truncated"]
 
 
 @pytest.mark.parametrize("compact", [True, False])
@@ -163,3 +218,46 @@ def test_public_list_prefix_survives_replay(tool: str, data: dict[str, Any]) -> 
     assert live["data"] == list_history(tool, receipt)["data"]
     failed = DynamicCodeOutcome(DynamicCodeStatus.FAILED, message="查询失败").as_tool_result()
     assert model_result(tool, failed)["message"] == "查询失败"
+
+
+@pytest.mark.parametrize('tool', ['execute_js', 'run_workspace'])
+@pytest.mark.parametrize(('kind', 'preview', 'truncated', 'decode'), [
+    ('array', '[false,0,null,{},[]]', False, True),
+    ('object', '{"execution_id":0,"queue_ms":null,"ok":false}', False, True),
+    ('array', '[]', True, False), ('string', '{}', False, False),
+    ('object', '[]', False, False), ('array', '[1,', False, False),
+    ('object', '{"a":1,"a":2}', False, False), ('array', '[NaN]', False, False),
+    ('array', '[1.234567890123456789]', False, False),
+])
+def test_preview_conversion(tool, kind, preview, truncated, decode):
+    raw = {'value_type': kind, 'value_preview': preview, 'status': 'cancelled',
+           'execution_phase': 'running', 'side_effects': 'possible', 'reason': 'CANCELLED',
+           'data': {'truncated': truncated, 'execution_id': 'a'}}
+    view = model_result(tool, raw)
+    assert view == model_result(tool, view)
+    assert view['status'] == 'cancelled' and view['data'] == raw['data']
+    if decode:
+        assert view['value'] == json.loads(preview)
+        assert 'value_preview' not in view and 'value_type' not in view
+    else:
+        assert view == raw
+
+
+def test_warning_locations_and_distinct_truncations_survive_reprojection():
+    warnings = [{'message': 'same', 'line': line} for line in (1, 2)]
+    raw = {'preflight_status': 'succeeded', 'truncated': True, 'diagnostics': warnings,
+           'data': {'truncated': True, 'diagnostics': warnings}}
+    view = model_result('run_workspace', raw)
+    assert view == model_result('run_workspace', view)
+    assert view == {'truncated': True, 'diagnostics': warnings, 'data': {'truncated': True}}
+
+
+def test_preview_depth_and_workspace_diagnostic_truncation():
+    preview = '[' * 300 + '0' + ']' * 300
+    deep = {'value_type': 'array', 'value_preview': preview}
+    assert model_result('execute_js', deep) == deep
+    checked = {'value_type': 'object', 'value_preview': '{"qty":0}', 'truncated': True,
+               'preflight_status': 'succeeded', 'data': {'truncated': False}}
+    assert model_result('run_workspace', checked) == {
+        'truncated': True, 'data': {'truncated': False}, 'value': {'qty': 0},
+    }

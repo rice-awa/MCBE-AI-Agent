@@ -27,19 +27,19 @@ from pydantic_ai.messages import (
     ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.models import Model
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness.compaction import (
-    CompactionStrategy,
-    SummarizingCompaction,
-    compact_now,
-)
+from pydantic_ai_harness.compaction import SummarizingCompaction, compact_now
 
 from config.logging import get_logger
 from config.settings import CompactionConfig
-from services.agent.context import estimate_text_tokens, estimate_tokens, token_budget
+from services.agent.context import (
+    estimate_text_tokens,
+    estimate_tokens,
+    is_user_request,
+    token_budget,
+)
 
 logger = get_logger(__name__)
 
@@ -123,18 +123,8 @@ def resolve_keep_tokens(*, threshold: int, config: CompactionConfig) -> int:
 
 
 def count_user_turns(messages: Sequence[ModelMessage]) -> int:
-    """含 ``UserPromptPart`` 的 ``ModelRequest`` 数，即真实用户轮次数。
-
-    摘要消息（``CompactionPart``）不是用户轮次，因此审计轮次口径必须用它而不是
-    ``split_turns`` 的长度。
-    """
-
-    return sum(
-        1
-        for message in messages
-        if isinstance(message, ModelRequest)
-        and any(isinstance(part, UserPromptPart) for part in message.parts)
-    )
+    """只计真实用户请求，不把摘要或回执后的中断标记计成新轮次。"""
+    return sum(is_user_request(message) for message in messages)
 
 
 # ---------------------------------------------------------------------------
@@ -144,26 +134,20 @@ def count_user_turns(messages: Sequence[ModelMessage]) -> int:
 
 def build_strategy(
     *,
-    threshold: int,
     keep_tokens: int,
     summary_model: Model | None,
     summary_settings: ModelSettings | None,
-) -> CompactionStrategy[Any]:
-    """纯摘要策略：把阈值之前的整轮折叠成一条摘要，尾部按 ``keep_tokens`` 保留原文。
+) -> SummarizingCompaction[None]:
+    """由 ``compaction_plan`` 决定触发时机，策略只生成增量摘要并保留逐字后缀。
 
-    ``max_tokens`` 是策略自述的触发口径（``require_trigger`` 与 ``before_model_request``
-    使用）；``compact_now`` 不读它，触发完全由 :func:`compaction_plan` 决定。
-    ``preserve_first_user_message=False`` 等开关保证压缩结果恒为「摘要 + 后缀」，
-    这样落盘只存摘要前缀 + ``kept_messages`` 即可精确重建。
+    不额外插入用户消息、回执或过渡文本，确保落盘后能按 ``kept_messages`` 重建历史。
     """
 
     return SummarizingCompaction(
-        max_tokens=threshold,
         keep_tokens=keep_tokens,
         model=summary_model,
         model_settings=summary_settings,
         incremental=True,
-        preserve_first_user_message=False,
         keep_user_messages=False,
         receipts=False,
         bridge_prefix=False,
@@ -393,7 +377,6 @@ async def maybe_compact(
 
     history = list(history)
     strategy = build_strategy(
-        threshold=plan.threshold,
         keep_tokens=plan.keep_tokens,
         summary_model=summary_model,
         summary_settings=summary_settings,

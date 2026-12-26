@@ -39,6 +39,7 @@ from services.gateway.broadcast import (
     BroadcastSink,
     make_broadcast_sender,
 )
+from services.gateway.commands import LOGIN_USAGE, contains_login
 from services.gateway.delivery import TextDelivery, make_tellraw_sender
 from services.gateway.events import EventBusRegistry
 from services.gateway.session_store import HostSessionStore
@@ -236,6 +237,9 @@ class HostBusiness:
         ):
             return _error("UNAUTHORIZED", "login required")
 
+        if contains_login(message):
+            return _error("INVALID_PARAMS", f"请在游戏聊天栏使用 {LOGIN_USAGE} 登录")
+
         # The host owns the active session; a client-supplied conversation_id
         # is advisory only and must never select the conversation bucket.  The
         # session is materialised before building the sink so text.done and the
@@ -408,6 +412,10 @@ class HostBusiness:
             )
         if not is_admin(self._settings, player_name):
             return _command_failure("FORBIDDEN", "administrator role required")
+
+        dynamic_js = self._settings.agent.dynamic_js
+        if not dynamic_js.enabled or not dynamic_js.allow_commands:
+            return _command_failure("DISABLED", "动态 JS 命令未启用，未执行。")
 
         denied = find_denied_command(
             command, self._settings.agent.command_denylist

@@ -46,7 +46,7 @@ import json
 from typing import Any
 from urllib.parse import urlsplit
 
-from tools.audit.usage import COST_KEY, REASONING_KEY
+from tools.audit.usage import CACHE_KEYS, COST_KEY, REASONING_KEY
 
 #: 排序用的 kind 优先级（``t0`` 相同时的次级键）。
 KIND_PRIORITY: dict[str, int] = {
@@ -386,12 +386,17 @@ def chat_usage(attributes: dict[str, Any]) -> dict[str, int | None] | None:
     input_tokens = _int(attributes.get("gen_ai.usage.input_tokens"))
     output_tokens = _int(attributes.get("gen_ai.usage.output_tokens"))
     reasoning = _int(attributes.get(REASONING_KEY))
-    if input_tokens is None and output_tokens is None and reasoning is None:
+    cache = {}
+    for name, (primary, alias) in CACHE_KEYS.items():
+        value = _int(attributes.get(primary))
+        cache[name] = value if value is not None else _int(attributes.get(alias))
+    if all(v is None for v in (input_tokens, output_tokens, reasoning, *cache.values())):
         return None
     return {
         "in": input_tokens or 0,
         "out": output_tokens or 0,
         "reasoning": reasoning,
+        **cache,
     }
 
 

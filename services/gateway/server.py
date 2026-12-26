@@ -35,7 +35,6 @@ from services.gateway.events import EventBusRegistry
 from services.gateway.hook import HostConnectionHook
 from services.gateway.session_store import HostSessionStore
 from services.gateway.settings_map import (
-    build_command_registry,
     build_gateway_settings,
     build_message_surface,
 )
@@ -85,7 +84,6 @@ class HostGatewayServer:
         # receives a lazy SnapshotBinding that we resolve here.
         snapshot_binding.bind(self._snapshots)
 
-        self._registry = build_command_registry(settings)
         self._surface = build_message_surface(settings)
         # 广播策略启动时加载一次；文件缺失/损坏回落默认关闭，不阻止 serve。
         self._broadcast = BroadcastPolicy.load(settings.storage.broadcast_file)
@@ -116,7 +114,7 @@ class HostGatewayServer:
             settings=self._gateway_settings,
             hook=self._hook,
             sink=self._sink,
-            registry=self._registry,
+            registry=self._handlers.commands.registry,
             surface=self._surface,
             diagnostics=(
                 DiagnosticSettings(full_packets=False)

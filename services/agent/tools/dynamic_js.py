@@ -1,6 +1,6 @@
 """管理员动态 JS 工具。
 
-四个工具只通过 ``AgentDeps.dynamic_js`` 调用宿主能力；玩家身份来自
+工具只通过 ``AgentDeps.dynamic_js`` 调用宿主能力；玩家身份来自
 ``AgentDeps``，模型参数里没有可自由选择的玩家名。执行与订阅的准入、开关、
 管理员校验、guards 和审计都在 ``services/gateway/dynamic_code.py`` 完成。
 """
@@ -46,15 +46,19 @@ async def execute_js(
         code: 函数体代码。可用 ``world`` / ``system`` / ``ItemStack`` 等
             ``@minecraft/server`` 导出、``player``、``dimension`` 与 ``ctx``。
             用 ``return`` 返回结果，可 ``await``；不支持 ``import`` / ``export``、
-            ``eval`` / ``Function``、``while`` / ``do`` 与 C 风格 ``for``。有限同步重复可用
+            ``eval`` / ``Function``、``while`` / ``do``。计数循环如 ``for(let i=0;i<8;i++){}``，
+            循环体必须加花括号，不嵌入 ``for...of`` 或调用参数中的回调。
+            限十进制安全整数边界、同一 let 计数器逐次加减 1，体内不改计数器，
+            各层循环体累计最多进入 256 次。也可用
             ``for...of`` / ``ctx.repeat(n, fn)``；延时、周期和分批分别用
             ``ctx.after`` / ``ctx.every`` / ``ctx.batch``。
         mode: ``function``（默认，支持 return / await）或 ``expr``（表达式求值）。
         deployment_id: 需要让本次创建的受管调度跨轮运行时使用稳定 ID；省略时调度只在本轮有效。
             诊断不传 ID。用 list_js_subscriptions 查看调度的最近成功 tick。
 
-    结果包含 ``status``、``value_preview``、可选 ``logs`` / ``frames`` 与失败
-    ``message``；``status`` 不是 ``executed`` 时不要声称执行成功。
+    简单执行完成返回 ``status=completed``；完整对象或数组见 ``value``，其他见
+    ``value_preview``。``executed`` 要结合 ``execution_phase`` 判断，登记不等于完成。
+    失败看 ``reason``、``message`` 和可选 ``logs`` / ``frames``。
     """
 
     if not code.strip():
@@ -158,6 +162,7 @@ async def list_js_subscriptions(
     返回 ``size`` 与 ``entries``（``key`` / ``signal`` / ``owner`` / ``hits``）；
     ``hits`` 表示事件派发次数，不代表回调成功或业务效果已发生。不会返回订阅代码，
     也不包含其他玩家的订阅。schedules 给出游戏调度的进度和最近成功 tick。
+    仅登记监听器时查 ``instances`` 中的 ``waiting_event`` 和 ``listeners``，再触发目标事件验证。
     size、schedule_size 分别是本人订阅和调度总数。truncated=true 时只返回部分记录，
     缺项不能证明已停止，不要据此重复发布。
     """
@@ -178,7 +183,7 @@ async def put_js_deployment(
     核对原部署的触发和失败记录。物品使用用 itemUse，不能把任意右键当成成功交互。
 
     Args:
-        deployment_id: 调用方提供的稳定部署 ID，同 ID 更新原部署。
+        deployment_id: 世界部署 ID，须匹配 ``[A-Za-z0-9_-]{1,128}``，例如 ``fireworks-1``。同 ID 更新原部署。
         signal: ``world.beforeEvents.*``、``world.afterEvents.*`` 或
             ``system.afterEvents.*``；不支持 ``system.beforeEvents.*``。
         code: 世界就绪时恢复监听，事件到来才执行函数体。持久部署不会自动过滤玩家；

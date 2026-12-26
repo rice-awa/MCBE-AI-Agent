@@ -3,13 +3,20 @@
  *
  * 口径：
  *  - 工具调用 = `kind === "tool"` 的行数；`sub`（httpx 子调用）不算工具，避免重复计数。
- *  - token 用轮次上的 `input_tokens` / `output_tokens`（与请求行同源）；推理 token 只在
+ *  - token 用轮次上的 `input_tokens` / `output_tokens`（与请求行同源）；缓存和推理 token 只在
  *    model 行上出现，按行累加。
  *  - 费用只在至少一个 model 行报告了 `cost` 时才给出，否则为 null（界面显示 `—` 不如不显示）。
  */
-import type { TrajectoryTurn } from "./types";
+import type { CacheUsage, TrajectoryTurn } from "./types";
+
+function addCache(sum: CacheUsage, usage?: CacheUsage | null) {
+  for (const key of ["cache_read_tokens", "cache_write_tokens"] as const) {
+    if (usage?.[key] != null) sum[key] = (sum[key] ?? 0) + usage[key];
+  }
+}
 
 export interface TurnStats {
+  cache: CacheUsage;
   stepCount: number;
   toolCalls: number;
   modelCalls: number;
@@ -29,6 +36,7 @@ export interface SessionStats extends TurnStats {
 }
 
 export function turnStats(turn: TrajectoryTurn): TurnStats {
+  const cache: CacheUsage = { cache_read_tokens: null, cache_write_tokens: null };
   let toolCalls = 0;
   let modelCalls = 0;
   let reasoningTokens: number | null = null;
@@ -40,6 +48,7 @@ export function turnStats(turn: TrajectoryTurn): TurnStats {
       toolCalls += 1;
     } else if (step.kind === "model") {
       modelCalls += 1;
+      addCache(cache, step.tokens);
       if (step.tokens?.reasoning != null) reasoningTokens = (reasoningTokens ?? 0) + step.tokens.reasoning;
       if (step.cost != null) {
         cost += step.cost;
@@ -49,6 +58,7 @@ export function turnStats(turn: TrajectoryTurn): TurnStats {
   }
 
   return {
+    cache,
     stepCount: turn.steps.length,
     toolCalls,
     modelCalls,
@@ -61,6 +71,7 @@ export function turnStats(turn: TrajectoryTurn): TurnStats {
 
 export function sessionStats(turns: TrajectoryTurn[]): SessionStats {
   const stats: SessionStats = {
+    cache: { cache_read_tokens: null, cache_write_tokens: null },
     turnCount: turns.length,
     okCount: 0,
     errorCount: 0,
@@ -77,6 +88,7 @@ export function sessionStats(turns: TrajectoryTurn[]): SessionStats {
 
   for (const turn of turns) {
     const one = turnStats(turn);
+    addCache(stats.cache, one.cache);
     stats.stepCount += one.stepCount;
     stats.toolCalls += one.toolCalls;
     stats.modelCalls += one.modelCalls;

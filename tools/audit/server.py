@@ -150,6 +150,8 @@ def _chat_view(span: dict[str, Any]) -> dict[str, Any]:
         "input_tokens": usage.get("in", 0),
         "output_tokens": usage.get("out", 0),
         "reasoning_tokens": usage.get("reasoning"),
+        "cache_read_tokens": usage.get("cache_read_tokens"),
+        "cache_write_tokens": usage.get("cache_write_tokens"),
         "ttft_ms": None if ttft is None else ttft * 1_000,
         "cost": _optional_float_value(attributes.get(COST_KEY)),
         "finish_reasons": _finish_reasons(attributes),

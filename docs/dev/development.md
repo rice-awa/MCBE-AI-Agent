@@ -6,7 +6,8 @@
 
 - Python 3.11+，建议使用虚拟环境
 - 依赖安装：`pip install -r requirements.txt`
-- [requirements.txt](../../requirements.txt) 中的 `pydantic-ai` 与 `pydantic-ai-harness` 要配套升级。
+- [requirements.txt](../../requirements.txt) 中的 `pydantic-ai` 与 `pydantic-ai-harness` 按各自声明的
+  `pydantic-ai-slim` 依赖配对，升级时确认两者要求的版本一致。
   Harness 提供上下文压缩、系统提醒、技能加载和工作区文件工具。许可见 [NOTICE](../../NOTICE)。
 - 升级 `mcbe-ws-sdk` 时只改 `requirements.txt` 的固定版本。先确认对应的 SDK 标签和 wheel 已发布，
   再按[构建指南](../build-addon.md)检出同版源码。CI、发布构建和 wheel 契约检查共用这个版本。
@@ -41,7 +42,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 - 认证按玩家隔离；命令与 `host.*` 业务共用
   [`services/gateway/auth.py`](../../services/gateway/auth.py) 的 `ensure_authenticated`。
 - 会话由 `AgentApplication` 拥有：每次新连接从空 active 会话开始，第一次交互才创建会话，
-  成功轮次追加到 JSONL。
+  已进入 Agent 的聊天按终态追加到 JSONL。
 - Agent 不导入 SDK DTO、DDUI 类型或分片逻辑。
 - 线协议只有 MCBEWS/2；不保留 V1 双栈、V1 fallback 或旧 Addon 兼容。
 
@@ -50,11 +51,12 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | 路径 | 职责 |
 |------|------|
 | `cli.py` | 应用入口；组装 `HostGatewayServer` + `AgentApplication` |
-| `config/settings.py` | `config.json` 加载、`command_tree` / `chat_mentions`、provider 实例、Agent/流控/存储/Logfire 配置 |
+| `config/settings.py` | `config.json` 加载、provider 实例、Agent/流控/存储/Logfire 配置 |
 | `config/observability.py` | Logfire 初始化、审计接入与 instrumentation（Pydantic AI / httpx / 日志） |
 | `core/session.py` | 连接 / 玩家运行时标识；认证与 active 会话挂在玩家上 |
 | `services/gateway/` | MCBEWS/2 适配：server / hook / business / delivery / auth / session store |
-| `services/gateway/settings_map.py` | `compile_command_tree`：把层级命令树编译成 SDK `CommandRegistry` 的扁平表 |
+| `services/gateway/settings_map.py` | 将服务配置映射到 SDK 设置 |
+| `services/gateway/commands/` | 内置命令清单、SDK 首词注册、参数解析、访问条件与帮助用法 |
 | `services/gateway/command_handlers.py` | 游戏内命令动作、帮助输出、会话、模型切换与广播管理 |
 | `services/gateway/broadcast.py` | 广播策略持久化、`BroadcastSink` 包装器与管理员判定 |
 | `services/agent/` | Model registry、摘要式压缩 / 上下文裁剪、Agent 内核、AgentApplication |
@@ -76,36 +78,22 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 | `docs/` | 使用与部署指南（Termux、审计平台） |
 | `docs/dev/` | 开发文档：开发指南、工具迁移、评审记录、冒烟提示词 |
 
-## 聊天触发与命令树
+## 聊天触发与命令分发
 
-游戏内命令由 `settings.minecraft.command_tree` 驱动，而不是旧的扁平 `commands` 字典：
+[游戏内命令](../commands.md)由 [Gateway 命令清单](../../services/gateway/commands/) 定义，随 Host 发布。
+启动时从完整路径与五个简写生成 SDK `CommandRegistry` 的 12 个整词入口。
+例如 `#resume 2` 和 `#session resume 2` 直接指向同一动作，不把简写重新拼成消息。
 
-- 节点 key 是稳定 ID，不参与匹配；匹配只使用 `aliases`。
-- 节点可以带 `type`（动作叶）、`children`（命名空间），或两者都有。
-- `config/settings.py` 的 `SUPPORTED_COMMAND_TYPES` 是支持白名单；不在白名单的节点会在
-  编译期告警并跳过。
-- [`services/gateway/settings_map.py`](../../services/gateway/settings_map.py) 的
-  `compile_command_tree` 递归展开 `根别名 × 子别名 × …`，按深度和 token 长度从深到长排序
-  后写入扁平表；重复前缀会让启动失败，避免静默覆盖。
-- 排序是硬约束：SDK `CommandRegistry` 按插入顺序返回第一个命中，`AI 对话` 必须排在
-  `AI 对话 new` 之后，否则子命令永远无法命中。
+`READY_V2` 后过滤外部发送者，以连接 ID 和 `event.sender` 确定玩家，每条消息只走一个分支：
 
-`HostConnectionHook._dispatch` 的分发顺序：
+1. 先隔离登录凭据。只有 `#login` 免认证，密码原文可以含 `@ai`。旧登录词和误加提及的登录输入不执行、不交给模型；错误提示、日志与审计不得带入口令。
+2. 再识别任意位置的 `@ai` 或 `＠ai`（大小写不敏感）。去掉首个提及，再剥离开头独立的 `AI`，剩余正文只用于聊天，不再解释为命令。
+3. 无提及时按首词、固定子词和参数解析。独立的 `AI` 后都是正文；命令参数有误只提示用法。普通聊天只尝试恢复登录。
+4. 登录以外共用 `ensure_authenticated`，管理员判定复用 `is_admin`。帮助按访问条件过滤，执行时重新检查。通过 Gateway 或 SDK delivery 向本人分片回复。
 
-1. 消息包含 `minecraft.chat_mentions` 中的标记（默认 `@ai` / `＠ai`，大小写不敏感）时，
-   先去标记、再剥离最长聊天前缀，剩余内容作为聊天提交；结果为空时回复用法。
-2. 否则按命令树解析；`login` 是唯一未认证也可执行的动作。
-3. 既无提及也无命令的普通聊天不会触发 Agent，只会执行登录恢复。
-
-`@ai` 优先于命令：`@ai AI 对话 list` 是聊天内容 `对话 list`，不会执行会话命令。
-默认命令面是 `#登录`、`AI`（`聊天` / `对话` 子节点）、`切换模型`、`#stop`、`#广播`、`帮助`。
-
-新增命令时：
-
-1. 在 `config.example.json` 的 `command_tree` 和 `_default_command_tree()` 中同步节点；
-2. 在 `SUPPORTED_COMMAND_TYPES` 中加入新的 `type`；
-3. 在 `HostCommandHandlers.handle_command` 中分派并实现动作；
-4. 补相邻测试（编译、别名、冲突、权限）。
+新增动作时，在 `build_commands` 中登记一次路径、说明、访问条件、处理函数、参数和可选简写。
+参数解析与用法共用 `Arguments`，处理函数只接收校验后的值。不要在配置或处理函数中另设别名。
+补测完整写法与简写的成功、错误和权限，覆盖重复路径、简写冲突与参数歧义的启动失败。
 
 ## 广播
 
@@ -118,7 +106,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   成功记 `broadcast_sent`。
 - `reset()` 转发给内层 `reset`（存在时），并在复用 sink 重排下一轮时停止广播，避免旧提问
   配新回答。
-- 管理命令 `#广播` 用 `is_admin(settings, player_name)` 鉴权；`#广播 玩家 <名字> on` 对已存在
+- 管理命令 `#broadcast global …` 用 `is_admin(settings, player_name)` 鉴权；`#broadcast global player <名字> on` 对已存在
   玩家保持幂等，存储保留管理员输入的原始大小写。
 - **未实机验证**：`tellraw @a` 在真实 MCBE 服务器上的覆盖范围、请求者副本行为与长回答分片
   尚未实机验证。
@@ -129,14 +117,14 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 
 - [`core/session.py`](../../core/session.py) 的 `PlayerRuntime.authenticated` 记录当前连接的
   玩家认证；`ConnectionRuntime` 不再持有 `authenticated`。
-- `#登录 <密码>` 成功后设置 `runtime.authenticated = True`，签发绑定 `sub=player_name`
+- `#login <密码>` 成功后设置 `runtime.authenticated = True`，签发绑定 `sub=player_name`
   的 JWT，并通过 `JWTHandler.remember` 写入 `storage.tokens_file`。
 - token 文件格式是 `{"version": 2, "players": {"<玩家名>": {"token": "...", "updated_at": "..."}}}`；
   旧的 `{uuid, token}` 列表格式会告警并视为空，不做迁移。
 - `ensure_authenticated` 的顺序是：已认证 → `dev_mode` 自动认证 → 该玩家名存在且未过期的
   token（自动认证并滑动续期）→ 要求登录。
 - 每个玩家的第一条消息（命令或聊天）都会走登录恢复，因此重连后不需要重新输入密码。
-- 已登录时 `#登录` 只提示「你已登录，无需重复登录」，不重新签发 token。
+- 已登录时 `#login` 只提示「你已登录，无需重复登录」，不重新签发 token。
 - 玩家在线期间，连接钩子的后台任务按 `jwt_expiration` 自适应周期检查：持久化 token
   剩余寿命不足一半（至少 30 秒）时换发新 token，避免长时间在线后重连被要求重新登录。
 - 新的 `host.*` 业务入口必须调用同一个 `ensure_authenticated`，不要按连接判断认证。
@@ -147,14 +135,14 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 
 - 新连接不继承 `"default"`；`active_conversation_id` 初始为空，玩家第一次交互时才
   `ensure_session` 创建新会话。
-- 会话动作只保留 `list` / `new` / `clear` / `resume` / `history`：
+- 结构化会话请求保留 `list` / `new` / `clear` / `resume` / `history`：
   - `new` 与 `clear` 都创建新的空 active 会话，旧会话保留；
   - `resume <数字>` 按该玩家的数字 ID 切换；
   - `history` 返回当前/指定会话最近若干轮的 user/assistant 文本，供 DDUI 同步。
 - 数字 ID 按玩家独立分配，从 `1` 开始、只增不复用；分配在存储层串行化。
 - 客户端（DDUI）传入的 `conversation_id` 不是聊天归属的权威来源；宿主使用当前 active
-  会话，只有显式 `resume` 才改变它。
-- 会话切换（聊天命令或 DDUI 请求）都会发布 `session.changed`。
+  会话；恢复旧会话须显式 `resume`。
+- 文字命令只提供 `new`、`list` 和 `resume`；DDUI 不经过文字解析器。切换成功只发布一次 `session.changed`，查询和失败不发布。
 
 磁盘格式是每会话一个 JSONL：
 
@@ -168,14 +156,16 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 {"kind":"meta","version":1,"player_name":"Alice","conversation_id":"c-1a2b3c4d","numeric_id":1,"title":"你好","created_at":"...","updated_at":"..."}
 ```
 
-每个成功轮次追加一行：
+每个已运行的聊天轮次追加一行：
 
 ```json
-{"kind":"turn","version":1,"run_id":"...","timestamp":"...","user":"你好","assistant":"你好！","usage":{"i":12,"o":8},"messages":[...]}
+{"kind":"turn","version":1,"run_id":"...","timestamp":"...","status":"ok","code":null,"user":"你好","assistant":"你好！","usage":{"i":12,"o":8},"messages":[...]}
 ```
 
-- 只有 `outcome.success` 时追加；失败、超时、取消不写 JSONL，也不修改下一次成功轮次使用
-  的上下文。
+- `status` 为 `ok`（旧行默认）、`failed`、`timeout` 或 `cancelled`，`code` 记录错误码。
+  失败、超时和取消保留本次 `run_id` 的有效消息，`assistant` 留空，列表计一轮。
+  工具调用缺少回执时由 `repair_messages` 补 `interrupted`，不代表工具未执行。
+  `<turn_aborted>` 提醒核对现场。半截回答仅供审计；未运行的排队请求不生成轮次。
 - 加载时跳过损坏或半截行，按顺序拼接 `turn.messages`；确定性裁剪只在内存 / prompt 中执行。
   压缩摘要以 `summary` 行追加，详见下文「上下文压缩」。
 - 旧的 `data/conversations_v2/**/*.json` 不读取、不迁移。
@@ -209,7 +199,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   LLM 调用。
 - **保留尾部**：`keep_tokens = max(1, floor(threshold × keep_ratio) - summary_max_tokens)`，
   压缩后总量约为 `threshold × keep_ratio`，严格小于阈值，保证下一轮不会立刻再次触发。
-  harness 的 `find_token_cutoff` 保证工具调用/结果配对完整；尾部可以从中途消息开始，
+  Harness 在选择尾部时保证工具调用/结果配对完整；尾部可以从中途消息开始，
   不强制对齐用户轮次。
 - **失败处理**：摘要失败 / 超时时本轮在内存内按硬预算（含提醒文本）做一次紧急裁剪，
   本轮照常运行，不会变成 `LLM_ERROR` / `TIMEOUT`；游戏内提示「会话压缩失败，本轮已回退为
@@ -220,8 +210,10 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 - **存储**：不改写、不删除任何已有 `turn` 行；成功后追加一行
   `{"kind":"summary","version":1,"messages":[...],"covered_messages":10,"kept_messages":12,"covered_turns":8,...}`。
   `load()` 应用最后一条 summary 行 = 摘要前缀 + `turn` 消息流中 `covered_messages` 之后的
-  原文（旧行无该字段时回退为末 `kept_messages` 条）；`AI 对话 list` 轮次计数不变。
-  摘要只在成功后写入，失败 / 超时 / 取消不写任何行。
+  原文（旧行无该字段时回退为末 `kept_messages` 条）；`#list` 轮次计数不变。
+  压缩成功才写入摘要行；压缩失败、超时或取消不写摘要。
+- **并发写入**：`append_summary` 在存储锁内核对压缩前读取的原始有效历史。若另一连接已更新
+  同一会话，丢弃旧摘要，用本轮权限重新处理最新历史，计入提醒和故障预留后按整轮裁剪请求副本。
 - **审计**：产生 `step.compaction_started` / `step.compaction_finished` /
   `step.compaction_failed` 事件，轨迹新增 `compact` 步骤行（kind=`compact`，标签
   「压缩」）。审计关闭（`logfire.audit_db: null`）时一律 no-op。
@@ -258,32 +250,45 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 - **未实机验证**：`<system-reminder>` 在四个真实 provider 协议上的渲染与接受度、真实 MCBE
   客户端下的端到端注入与多轮压缩组合尚未实机验证；离线测试使用 `FunctionModel`。
 
+## 区分模型等待和工具超时
+
+一轮可以持续输出、思考和调用工具，不设累计时限。`run_agent` 只限制等待模型首次输出
+和网络响应的时间。`RunBudget` 从出流后开始计算相邻增量间的空闲时间，不把工具执行和
+消息交付算进去。用 `MCBE_LONG_REPLAY=1 pytest tests/test_agent_budget.py::test_continuous_progress_survives_idle_timeout`
+可验证旧配置 `run_timeout=180` 下的持续输出。
+
+若 `agent.tool_timeout` 配为 60，模型调用 `get_player_snapshot` 时传
+`{"timeout_seconds": 2}`，Host 只为这一次查询等待最多 2 秒。下一次传 `{}` 则仍用 60 秒，
+并受网关自身时限约束。未配置时默认 120 秒。
+
+单次工具超时看审计中的工具结果和同轮下一次模型请求。`services/agent/tool_timeout.py`
+在工具集内返回结构化失败，保留调用 ID 和用量计数。查询超时没有可用数据，已发出的写入
+则可能生效，不能自动重放。若模型随后正常作答，这一轮仍成功，不产生 `prev_error`。
+
 ## 上一轮错误反馈
 
-失败 / 超时 / 取消的轮次不写 JSONL，模型在下一轮上下文里看不到这些结果。
-`services/agent/error_feedback.py` 把每轮终态转成一条 `volatile` 提醒，由上面的注入通道
-在本轮组装时带上，让模型知道上一轮发生了什么。
+玩家先建好小屋，再要求建一个中式建筑群。如果第二轮超时，原对话会保留建筑群的建造请求和已收到的工具回执。
+玩家说“继续”时，下一轮的首次模型请求还会带上 `prev_error` 提醒，说明中断原因，
+不重复引用已保存的请求。旧消息只作背景，以当前问题为准。
 
-- **状态缓存**：`AgentApplication` 以 `(connection_id, player_name)` 为键保存
-  `LastOutcome(kind, code, message)`，`kind` 为 `ok` / `failed` / `cancelled` / `timeout`。
-  成功轮次记 `ok`；失败（含 `SESSION_ERROR`）、超时、`#stop` 取消分别记对应 kind。
-- **一次性**：下一轮组装时若上轮非 `ok`，插入 `Reminder(key="prev_error",
-  durability="volatile")` 并在取出时消费；随后再下一轮不再注入。成功轮次不注入。
-- **渲染**：`上一轮对话被中断(#stop/CANCELLED)，未完成。` /
-  `上一轮对话因超时(TIMEOUT)中断。` / `上一轮对话失败(<code>)：<message>。`。文案由通道
-  统一包进 `<system-reminder>`。
-- **不落盘**：提醒是 `volatile`，不写 `turn` 行、不进入 `messages`，也不计入
-  `AI 对话 list` 的轮次；失败轮次仍不补写成成功历史。
-- **保留范围**：只在同连接的玩家运行时内有效。断线重连会重置运行时，提醒随之丢失；
-  跨重连或跨重启不做持久化（需要时另存独立文件，本实现未做）。`AI 对话 new/clear/resume`
-  会先 `cancel_player` 并清理运行时，因此切换对话也会丢弃待注入的错误反馈——提醒不跨对话
-  继续。
-- **审计**：由通道产生 `step.reminder`，另记 `step.error_feedback`
-  （`kind` / `code` / `message` / `injected`）说明来源终态；审计关闭时 no-op。注入的
-  system 消息在轨迹里是独立的 `remind` 行（`<system-reminder>`，`visible=False` 的历史残留
-  不画），不会被拼进 `user` 行。
-- **未实机验证**：真实客户端下 `#stop` / 断线后重连的错误提醒表现尚未实机验证，离线测试
-  使用 `FunctionModel`。
+- **轨迹未保存时的后备线索**：`services/agent/error_feedback.py` 的 `LastOutcome` 保存终态和脱敏摘录。
+  失败（含 `SESSION_ERROR`）、超时或 `#stop` 时，记录本轮请求和 `EnqueuedMessagesEvent`
+  已确认注入的玩家补充。仍在排队的补充由交接逻辑处理，不从进度表推断送达情况。
+  摘录沿用进度摘要的脱敏规则，并在凭据字段前截断（包括 `API key`、`Token是…` 等写法）。
+  不引用半截回答、工具调用或思考内容。
+- **一次性与预算**：`AgentApplication` 在玩家锁内取走上轮终态，按 `volatile` 提醒注入。
+  连续中断时按时间顺序记录，合并相邻重复摘录，每条最多摘录 192 字。超过五条时只保留
+  最近四条，并标明有省略。超出 `agent.reminder_max_tokens` 时先缩短摘录，再退回原错误提示。
+  有省略或目标、授权不清时，应先向玩家确认再续做。
+- **核对效果**：操作可能已部分生效，续做前先核对现场。同世界、玩家、会话和权限下恢复了
+  进度、且 `todo` 可用时，也可读取相关回执。提醒不包含进度表内容，不触发重试或重放。
+- **临时提醒的保留范围**：只在当前连接、玩家、对话内有效。成功后清空，切换对话或断线时丢弃。
+  提醒不写入 `turn` 或 `messages`，也不增加 `#list` 轮次。
+- **审计**：`step.error_feedback` 记录来源终态；`step.reminder` 的预览不复制玩家摘录。
+  核对实际注入内容时，查看下一轮首次模型请求的输入实录。
+- **未实机验证**：`tests/test_error_feedback.py` 用 `FunctionModel` 检查请求内容、中断轨迹和成功历史；
+  真实模型如何续做、游戏内的最终效果仍需实机确认。
+
 ## 回合中途消息（steering / queue）
 
 玩家在 Agent 执行途中再发一条消息时，默认以 `steer` 注入当前 run：实现位于
@@ -302,12 +307,13 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 }
 ```
 
-- 只有该玩家存在活跃 run（已注册 inbox）时才走 steer；compaction / trim 等 run 开始前的
-  窗口与 `mode="queue"` 一样走普通排队。
-- 容量复用 `agent.max_pending_per_player`，超限返回 `BUSY`；`submit` 返回
-  `accepted=True, reason="STEERED"`。
-- `#stop` / 断线取消时未送达的 steer 消息丢弃，不自动续跑；正常完成或失败结束时，残留
-  消息在 `TextDelivery.reset()` 后作为下一轮重新入队。
+- 只有当前轮仍接收补充、且玩家选择的实例与当前轮一致时，`submit` 才返回 `STEERED`。
+  比较实例名而非模型 ID；未指定实例时按默认实例判断。切换实例、压缩历史或正在发送终态时，
+  新问题作为独立轮次排队。
+- 运行中、已排队的请求和未送达的补充共用 `agent.max_pending_per_player`，超限返回 `BUSY`。
+- `#stop` / 断线丢弃未送达的补充。正常完成或失败时，残留补充由原实例续跑，排在后到的新问题之前。
+  交出玩家锁前完成计划结算和工作区写锁释放，游戏端清理在锁外等待。
+- `text.delta` 用于预览，`text.done` 只使用已写入历史的最终答复，不能拼接改口前的内容。
 - 审计新增 `step.steered`（`enqueue_id`、`text_chars`），审计关闭时 no-op。
 - **未实机验证**：真实 MCBE 客户端下「工具执行中再发一条」与「流式回复中再发一条」的
   端到端行为尚未实机验证；离线测试使用 `FunctionModel`。
@@ -378,4 +384,4 @@ python tools/audit_viewer.py         # 单独启动查看器
   `ci-python.yml` 跑 `ruff check` 与 `pytest`。
 - 真实 MCBE 验证必须在目标世界单独进行。自动化测试不等于实机通过，未验证项要如实标注。
 - 涉及 Addon 时，在 `MCBE-AI-Agent-addon/` 运行 `pnpm test`、`pnpm protocol:check`、
-  `pnpm build`；实机冒烟脚本见 [`tools/smoke/README.md`](../../tools/smoke/README.md)。
+  `pnpm build`

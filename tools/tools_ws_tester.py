@@ -12,6 +12,9 @@ MCBE WebSocket 发包压力测试程序（MCBEWS/2 适配版）
   ``scriptevent mcbews:packet_v2`` 载体帧；以 Addon 通过
   ``MCBEWS_BRIDGE`` 返回的上行响应确认收到。需要世界内已加载配套 Addon。
 
+隔离世界中可用 ``probe tellraw 427 428 768`` 固定 WS JSON 为 768 B，
+逐字节改变完整 commandLine。换成 ``probe scriptevent 427 428 768`` 测原生
+单条命令（只看 commandResponse，不代表 Addon 收到）。临界值可能使世界断开。
 交互命令见控制台 ``help``。日志与 Markdown 报告写入 ``--log-dir``。
 """
 
@@ -26,6 +29,7 @@ import uuid
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +47,7 @@ _CONFIRM_PREFIX = str(_NEGOTIATION["confirm_prefix"])
 _REFRESH_PREFIX = str(_NEGOTIATION["refresh_prefix"])
 _VERSION_TOKEN = str(_NEGOTIATION["version_number"])
 _CONNECTION_KEY = "tester"
+_COMMAND_BUDGET = 400
 
 # 这些错误码表示 Addon 没有成功接收/解码载体帧；其余错误（如
 # UNSUPPORTED_METHOD）说明请求已经到达 Addon，只是没有对应能力。
@@ -101,7 +106,7 @@ class TestRecord:
     """单次测试记录"""
 
     timestamp: str
-    test_type: str  # burst / sweep / auto
+    test_type: str  # burst / sweep / auto / probe
     packet_mode: str
     parameters: dict[str, Any]
     result: str  # success / failed / partial
@@ -233,6 +238,9 @@ class InteractiveWSTester:
             self._cancel_v2()
             self.client = None
             self._client_connected.clear()
+            # 掉线本身是测量结果。唤醒等待者，不把它记成稍后的回执超时。
+            for event in self._pending_acks.values():
+                event.set()
 
     def _handle_incoming(self, raw: str) -> None:
         try:
@@ -474,7 +482,6 @@ class InteractiveWSTester:
 
         event = asyncio.Event()
         self._pending_acks[request_id] = event
-        self._ack_results[request_id] = False
         try:
             await self.client.send(payload)
             self.stats.sent_packets += 1
@@ -494,7 +501,9 @@ class InteractiveWSTester:
 
         try:
             await asyncio.wait_for(event.wait(), timeout=timeout)
-            success = self._ack_results.get(request_id, False)
+            ack = self._ack_results.get(request_id)
+            success = ack is True
+            error = None
             if success:
                 self.stats.max_success_payload_bytes = max(
                     self.stats.max_success_payload_bytes, payload_bytes
@@ -503,13 +512,14 @@ class InteractiveWSTester:
                     self.stats.max_success_command_line_bytes, command_line_bytes
                 )
             else:
+                error = "连接断开，未收到回执" if ack is None else self.stats.last_command_error
                 self.stats.last_failed_payload_bytes = payload_bytes
                 self.stats.last_failed_command_line_bytes = command_line_bytes
             return SendOutcome(
                 success,
                 payload_bytes=payload_bytes,
                 command_line_bytes=command_line_bytes,
-                error=None if success else self.stats.last_command_error,
+                error=error,
             )
         except TimeoutError:
             self.stats.last_failed_payload_bytes = payload_bytes
@@ -562,7 +572,9 @@ class InteractiveWSTester:
                 wire = logical_wire.replace("@", "\\u0040")
                 frames = [f"{PREFIX}|{transport_id}|1/1|{wire}"]
             else:
-                frames = fragment(message, transport_id, "down")
+                frames = fragment(
+                    message, transport_id, "down", overrides={"command_bytes": _COMMAND_BUDGET}
+                )
         except Exception as exc:
             return SendOutcome(False, error=f"V2 编码失败: {exc}")
 
@@ -659,12 +671,81 @@ class InteractiveWSTester:
             return await self._send_v2_request(text, timeout=timeout)
         return await self._send_tellraw(text, timeout=timeout)
 
+    @staticmethod
+    def _probe_payload(kind: str, size: int, ws_bytes: int | None) -> str:
+        """只在 JSON 对象内补空白，保持游戏收到的命令不变。"""
+        if kind == "tellraw":
+            build = MinecraftCommand.create_tellraw
+        elif kind == "scriptevent":
+            build = partial(MinecraftCommand.create_scriptevent, message_id="tester:probe")
+        else:
+            raise ValueError("probe 只支持 tellraw 或 scriptevent")
+        overhead = len(build("").body.commandLine.encode())
+        if size <= overhead:
+            raise ValueError(f"{kind} 的 commandLine 至少需要 {overhead + 1} B")
+        payload = build("X" * (size - overhead)).model_dump_json(exclude_none=True)
+        if ws_bytes is None:
+            return payload
+        minimum = len(payload.encode())
+        if ws_bytes < minimum:
+            raise ValueError(f"WS JSON 至少需要 {minimum} B")
+        return "{" + " " * (ws_bytes - minimum) + payload[1:]
+
+    async def _cmd_probe(self, parts: list[str]) -> None:
+        if len(parts) not in (4, 5):
+            raise ValueError("probe <tellraw|scriptevent> <start> <end> [ws_bytes]")
+        kind = parts[1]
+        start, end = int(parts[2]), int(parts[3])
+        ws_bytes = int(parts[4]) if len(parts) == 5 else None
+        if not 1 <= start <= end <= 65_536 or (
+            ws_bytes is not None and not 1 <= ws_bytes <= 1_048_576
+        ):
+            raise ValueError("commandLine 范围 1–65536 B，WS JSON 范围 1–1048576 B")
+        # 在首包前校验区间两端，避免中途才发现固定包长放不下命令。
+        self._probe_payload(kind, end, ws_bytes)
+        self._probe_payload(kind, start, ws_bytes)
+        await self._wait_client()
+        client = self.client
+        for size in range(start, end + 1):
+            if client is None or self.client is not client:
+                break
+            payload = self._probe_payload(kind, size, ws_bytes)
+            request_id = json.loads(payload)["header"]["requestId"]
+            timestamp = datetime.now().isoformat()
+            before = time.perf_counter()
+            outcome = await self._send_command(request_id, payload, timeout=10.0)
+            duration = time.perf_counter() - before
+            status = "成功" if outcome.success else outcome.error or "命令失败"
+            line = (
+                f"probe {kind} commandLine={outcome.command_line_bytes}B "
+                f"WS={outcome.payload_bytes}B {status} {duration:.3f}s"
+            )
+            self._log(f"{line} requestId={request_id}")
+            print(line)
+            record = TestRecord(
+                timestamp=timestamp,
+                test_type="probe",
+                packet_mode=kind,
+                parameters={"command": outcome.command_line_bytes, "ws": outcome.payload_bytes},
+                result="success" if outcome.success else "failed",
+                actual_packets=int(outcome.success),
+                actual_frames=int(outcome.success),
+                duration=duration,
+                pps=1 / duration if outcome.success and duration else 0,
+                error_msg=outcome.error,
+            )
+            self.test_records.append(record)
+            if not outcome.success:
+                break
+
     # ==================== 交互命令 ====================
     async def _run_console(self) -> None:
         help_text = (
             "命令:\n"
             "  wait                              等待客户端连接\n"
             "  mode [tellraw|scriptevent]        查看/切换发包模式\n"
+            "  probe <tellraw|scriptevent> <start> <end> [ws_bytes]\n"
+            "      原生命令逐字节测试；可固定 WS JSON 字节数。超限可能掉线。\n"
             "  burst <count> <size> [gap_ms]     连续发包\n"
             "  sweep <start> <step> <max> <size> [gap_ms]  扫描极限发包量\n"
             "  auto <start> <end> <step> [count] [gap_ms]  自动递增 payload 测试\n"
@@ -672,7 +753,7 @@ class InteractiveWSTester:
             "  report                            生成测试报告\n"
             "  quit                              退出\n"
             "说明: scriptevent 模式中 size 是逻辑 request 的 text 长度，\n"
-            "      工具会按 461 字节预算自动分片；--no-fragment 可关闭分片扫描单帧上限。\n"
+            f"      工具会按 {_COMMAND_BUDGET} 字节预算自动分片；--no-fragment 可关闭分片扫描单帧上限。\n"
         )
         print(help_text)
         while not self._stop.is_set():
@@ -686,6 +767,8 @@ class InteractiveWSTester:
                     await self._wait_client()
                 elif cmd == "mode":
                     self._cmd_mode(parts)
+                elif cmd == "probe":
+                    await self._cmd_probe(parts)
                 elif cmd == "burst":
                     await self._cmd_burst(parts)
                 elif cmd == "sweep":
@@ -1126,7 +1209,7 @@ class InteractiveWSTester:
             f.write(f"**生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
             f.write(f"**会话开始**: {self.session_start.strftime('%Y-%m-%d %H:%M:%S')}\n")
             f.write(f"**服务地址**: ws://{self.host}:{self.port}\n")
-            f.write(f"**发包模式**: {self._packet_mode}\n")
+            f.write(f"**常规发包模式**: {self._packet_mode}（probe 按表中命令）\n")
             v2_line = f"**MCBEWS/2**: {self._v2_state}"
             if self._v2_epoch:
                 features = ",".join(sorted(self._v2_features)) or "-"
@@ -1135,7 +1218,7 @@ class InteractiveWSTester:
                 v2_line += f" — {self._v2_error}"
             f.write(v2_line + "\n\n")
 
-            f.write("## 总体统计\n\n")
+            f.write("## 统计（测试次数为全程，收发数据为最近一次连接）\n\n")
             f.write(f"- 测试总次数: {len(self.test_records)}\n")
             f.write(f"- 总发包数: {self.stats.sent_packets}\n")
             f.write(f"- 总数据量: {self._format_bytes(self.stats.sent_bytes)}\n")
@@ -1168,6 +1251,20 @@ class InteractiveWSTester:
             burst_tests = [r for r in self.test_records if r.test_type == "burst"]
             sweep_tests = [r for r in self.test_records if r.test_type == "sweep"]
             auto_tests = [r for r in self.test_records if r.test_type == "auto"]
+
+            probes = [r for r in self.test_records if r.test_type == "probe"]
+            if probes:
+                f.write("## 原生命令探针（不分片，以 commandResponse 确认）\n\n")
+                f.write("| 时间 | 命令 | commandLine (B) | WS JSON (B) | 耗时 | 结果 |\n")
+                f.write("|---|---|---:|---:|---:|---|\n")
+                for probe in probes:
+                    status = "成功" if probe.result == "success" else probe.error_msg or "失败"
+                    f.write(
+                        f"| {probe.timestamp[11:19]} | {probe.packet_mode} | "
+                        f"{probe.parameters['command']} | {probe.parameters['ws']} | "
+                        f"{probe.duration:.3f}s | {status} |\n"
+                    )
+                f.write("\n")
 
             if burst_tests:
                 f.write("## Burst 测试结果\n\n")
@@ -1372,7 +1469,7 @@ def main() -> None:
     parser.add_argument(
         "--no-fragment",
         action="store_true",
-        help="scriptevent 模式不按 461 字节分片，用于扫描单帧上限",
+        help=f"scriptevent 模式不按 {_COMMAND_BUDGET} 字节分片，用于扫描单帧上限",
     )
     parser.add_argument(
         "--negotiation-timeout",

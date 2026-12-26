@@ -40,6 +40,8 @@ https://github.com/user-attachments/assets/894f823c-8a2e-43f8-8e96-95831ae956b0
 你需要 **Minecraft 基岩版**、**Python 3.11+** 和一个模型服务的 API Key。
 游戏里装 Addon，电脑上运行 Python 服务。下面以同一台电脑和默认的 DeepSeek 为例。
 
+> **从旧版升级？** 先[迁移命令配置](docs/configuration.md#迁移游戏内命令)，并更新自动化脚本。旧的 `AI 对话 list` 现在会把「对话 list」发给模型，查对话请用 `#list`。
+
 ### 1. 准备配套的服务端和 Addon
 
 - **使用正式版**：从[同一次发布](https://github.com/rice-awa/MCBE-AI-Agent/releases)下载 `-src.zip` 和 `.mcaddon`，解压源码。旧版功能和命令以压缩包内的 README 为准。
@@ -96,7 +98,7 @@ python cli.py serve
 
 ```text
 /wsserver 127.0.0.1:8080
-#登录 你的登录密码
+#login 你的登录密码
 @ai 我现在在哪个维度？
 ```
 
@@ -113,16 +115,19 @@ python cli.py serve
 | 想做什么 | 在聊天栏输入 |
 | --- | --- |
 | 向 AI 提问 | `AI 你好` 或 `@ai 你好` |
-| 停止本次请求 | `#stop` |
-| 新建对话 | `AI 对话 new` |
-| 找回旧对话 | `AI 对话 list`，再用 `AI 对话 resume 2` 恢复编号 2 |
-| 查看帮助 | `帮助` |
+| 停止自己的当前和排队请求 | `#stop` |
+| 新建对话，保留历史 | `#new`（`#session new`） |
+| 列出自己的对话 | `#list`（`#session list`） |
+| 恢复编号 2 的对话 | `#resume 2`（`#session resume 2`） |
+| 查看模型实例 | `#models`（`#model list`） |
+| 切换自己的模型 | `#use main`（`#model use main`） |
+| 查看帮助 | `#help` 或 `#help session` |
 
-每位玩家单独登录。重连后默认开始新对话，历史仍可恢复。[全部命令与别名](docs/commands.md)
+每位玩家单独登录。重连后会尝试恢复登录，直接提问会开始新对话。所有已登录玩家都能切换模型，只有管理员能用 `#broadcast global status` 查看广播策略或更改设置。[全部命令](docs/commands.md)
 
 ## 切换模型
 
-在 `.env` 中填写对应密钥，将 `config.json` 的 `providers.default` 改为实例名并重启。游戏里用 `切换模型 list` 查看列表，`切换模型 anthropic` 只切换自己的模型。
+在 `.env` 中填写对应密钥，将 `config.json` 的 `providers.default` 改为实例名并重启。游戏里用 `#use anthropic` 只切换自己的模型，已受理的请求仍由原实例处理。
 
 | 服务 | 示例实例名 | 密钥变量 |
 | --- | --- | --- |
@@ -152,26 +157,26 @@ python cli.py serve
 
 ## 长程任务与断点续做
 
-脚本超时后，回到原对话直接说下一步，例如「改用 fill，把两个角点之间的地面铺成石头」。可以换范围，也可以只问进度，无需先说「继续」。
+Host 不再按整轮或单次流式回复的累计时长中断对话。模型服务商仍可能有自己的时限。单个工具超时，模型会在同一轮收到错误，可以核对现场、调整方案或向你说明情况。想自己叫停，用 `#stop`。
 
 ### 预算
 
-| 项目 | 新默认值 | 说明 |
+| 项目 | 默认值 | 说明 |
 | --- | --- | --- |
-| 整轮时限 | 3600 秒 | 设为 `null` 可关闭，其余限制仍然生效 |
 | 模型请求 / 工具调用 | 300 次 / 1000 次 | 分别计数，任一用到 80% 时模型收到收尾提醒 |
-| 单次请求超时 | 300 秒 | 实例显式配置 `timeout` 时优先，否则用 `agent.request_timeout` |
-| 空闲超时 | 300 秒 | 流式增量和工具进展会刷新，连接心跳不算 |
+| 首次输出与网络等待 | 300 秒 | 实例显式配置 `timeout` 时优先，否则用 `agent.request_timeout` |
+| 模型流空闲 | 300 秒 | `agent.idle_timeout` 限制出流后等待后续内容的时间；工具执行不计入，连接心跳不续期 |
+| 单次工具执行 | 120 秒 | 默认用 `agent.tool_timeout`。模型可用 `timeout_seconds` 单独调整本次等待时间；命令、脚本等工具自身较短的时限仍生效 |
 
-`python cli.py info` 会打印实际生效的整轮、空闲、请求、工具、重试预算（以及编译超时与写锁租约），并在每个 provider 行标注该实例的单次请求超时。
-
-升级不会覆盖已有配置：`config.json` 里显式写过的值继续生效，例如仍写着 `"run_timeout": 180.0` 的旧配置会保持 180 秒。想用新默认值，把 `run_timeout` / `request_limit` / `tool_calls_limit` 从 `config.json` 删掉再重启。旧 provider 没写 `timeout` 时，单次请求超时会从旧的 60 秒默认值变为 `agent.request_timeout`。
+**升级后重启 Host 即可。** 旧的 `agent.run_timeout` 已停用，即使写了 `180` 也不会截断对话，可删除该字段。原有的请求和工具次数上限仍有效。用 `python cli.py info` 查看实际预算和各实例的等待时限。
 
 ### 中断后怎么接着做
 
-断线或服务重启后，用 `AI 对话 list` 找到原对话，再用 `AI 对话 resume <数字>` 切回去。对话历史只保存成功轮次。AI 可以按需用 `todo` 查看计划、补充要求和操作回执。进度默认保存在 `data/conversations_v2/progress.sqlite3`，按世界、玩家和对话隔离；管理员权限变化后不能读取旧进度。
+在原对话里直接说“继续”，也可以改要求，例如“改用 fill，把两个角点之间的地面铺成石头”。AI 能看到中断前的请求、已送达的补充和工具回执，优先按你的新要求处理。
 
-超时表示没收到确定结果，原操作可能已生效。宿主不会自动重发；AI 会根据最新要求和已有证据决定下一步。重复操作可能叠加效果。进度保存失败会单独提示，不改变工具实际返回的结果。
+断线或服务重启后，用 `#list` 找到原对话，再用 `#resume <数字>` 切回去。`#list` 的轮数包含已开始运行的中断轮次。没有回执的操作结果未知，续做前应先核对现场。AI 可以按需用 `todo` 查看计划、补充要求和操作回执。进度默认保存在 `data/conversations_v2/progress.sqlite3`，按世界、玩家和对话隔离；管理员权限变化后不能读取旧进度。
+
+已下发的写操作在回执超时后可能已经生效。宿主不会自动重发；重试前先核对现场，避免重复修改。进度保存失败会单独提示，不改变工具实际返回的结果。
 
 ### 工作区与调度
 
@@ -185,7 +190,7 @@ python cli.py serve
 
 ## 更多文档
 
-[配置与兼容接口](docs/configuration.md) · [Android / Termux](docs/termux.md) · [本地审计](docs/audit-platform.md) · [旧版升级](docs/dev/migration-from-pre-refactor.md)
+[配置与兼容接口](docs/configuration.md) · [Android / Termux](docs/termux.md) · [本地审计](docs/audit-platform.md) · [命令升级与回退](docs/configuration.md#迁移游戏内命令)
 
 欢迎[反馈问题](https://github.com/rice-awa/MCBE-AI-Agent/issues)。参与开发请读[开发指南](docs/dev/development.md)和[贡献规范](AGENTS.md)，PR 提交到 `dev`。
 

@@ -96,6 +96,7 @@ describe("conversation list panel", () => {
     // The numeric id wins over the opaque short token.
     const body = __getLastCustomForm()?.getLabelTexts().join("\n") ?? "";
     expect(body).toContain("#2 · 旅行计划 · 4条 [当前]");
+    expect(body).toContain("新建或切换会话会取消未完成的请求");
     expect(body).toContain("#1 · 默认会话 · 0条");
     expect(body).not.toContain("c-9a3f1b");
   });
@@ -133,6 +134,7 @@ describe("conversation list panel", () => {
 
     const body = __getLastCustomForm()?.getLabelTexts().join("\n") ?? "";
     expect(body).toContain("#1 · 默认会话");
+    expect(body).toContain("#login <password>");
     expect(body).toContain("1条");
   });
 

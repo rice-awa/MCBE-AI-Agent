@@ -85,10 +85,11 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
     return step.id;
   }, [selected]);
 
+  const selectedId = selected?.step.id;
   // Ledger 在提交 DOM 前展开内部父级。时间轴重复单击同一行也要居中，普通选行则
   // 只滚到可见位置。不能依赖 turns：实时数据更新不应把用户拉回选中行。
   useLayoutEffect(() => {
-    const id = state.selectedStepId;
+    const id = selectedId;
     if (!id || !scrollEl) return;
     const row = scrollEl.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`);
     if (!row) return;
@@ -103,9 +104,10 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
       scrollEl.scrollTop += rect.bottom - box.bottom;
     }
     setFollow(false);
-  }, [state.selectedStepId, scrollEl, revealStep, setFollow]);
+  }, [selectedId, scrollEl, revealStep, setFollow]);
 
-  const selectFromStrip = (stepId: string) => {
+  const reveal = (stepId: string) => {
+    if (state.range) actions.setRange(null);
     for (const turn of state.turns) {
       const step = turn.steps.find((item) => item.id === stepId);
       if (!step) continue;
@@ -326,6 +328,8 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
                   session={state.session}
                   target={state.target}
                   turns={state.turns}
+                  currentStepId={state.selectedStepId ?? revealStep?.id ?? null}
+                  onReveal={reveal}
                   follow={follow}
                   onToggleFollow={() => setFollow(!follow)}
                   allCollapsed={allCollapsed}
@@ -343,7 +347,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
                     mode={state.mode}
                     onModeChange={actions.setMode}
                     selectedStepId={stripStepId}
-                    onSelectStep={selectFromStrip}
+                    onSelectStep={reveal}
                     range={state.range}
                     onRangeChange={actions.setRange}
                     now={state.serverTime}
@@ -386,6 +390,8 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
           step={selected?.step ?? null}
           turn={selected?.turn ?? null}
           session={state.session}
+          turns={state.turns}
+          onReveal={reveal}
           onClose={() => actions.selectStep(null)}
           scrim={narrowInspector}
           resize={drawerResize}

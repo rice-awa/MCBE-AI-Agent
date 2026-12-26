@@ -10,8 +10,13 @@
   compact usage `{i,o}` 与新消息；失败时带 `error_code` / `error_message` 与
   `partial_text`（已流出的部分文本）。典型 code：`TIMEOUT`、`USAGE_LIMIT`、
   `LLM_ERROR`、`NO_RESULT`。
-- 失败/超时/取消轮次**不写** JSONL，也不修改内存上下文；`partial_text` 只进入审计
-  （`status=error` + `output_text`），下次成功轮次仍基于上次成功历史。
+- 失败/超时/取消轮次用 `capture_run_messages` 按本次 `run_id` 提取有效消息，
+  `repair_messages` 配对缺失回执并追加 `<turn_aborted>` 提示，只有成功才写最终回答。
+  `partial_text` 只进入审计（`status=error` +
+  `output_text`）。同一玩家在原会话中追问时，通过 `prev_error` 临时提供中断原因；轨迹未保存时才附脱敏的请求和补充。
+  未送达补充由队列处理，不能一边当背景注入一边续跑。
+  回归见 `tests/test_error_feedback.py`：先成功完成 A，再让 B 超时，检查“继续”对应的首次
+  模型请求里能识别 B。只断言有 `TIMEOUT` 或进度表有记录，无法证明模型知道 B 是什么。
 - `host.*` 能力失败返回 `{"ok": false, "error": {"code", "message"}}`，错误 code 稳定、
   面向程序而非用户原文。`host.command.request` 是例外：返回
   `{"ok": false, "reason", "message"}`，因为 `ctx.cmd` 按 `reason` 分支。
@@ -26,8 +31,11 @@
   `config.json` 或环境变量名的 CLI 输出；不要静默使用不完整默认值。
 - Gateway 命令把内部失败转换成中文可行动提示，并通过 tellraw / 事件流发送；不要把
   Python traceback、密钥或内部 HTTP 响应原文发到游戏内。
-- `run_agent` 只把最终 `AgentRunResultEvent` 当作成功。取消、超时、usage limit 和异常
+- `run_agent` 只把最终 `AgentRunResultEvent` 当作成功。取消、模型超时、usage limit 和异常
   分别映射到明确的失败终态；模型流结束但没有最终结果时为 `NO_RESULT`，不得伪造成成功。
+- 工具超时优先保留业务回执。通用超时由工具集返回结构化失败，保持调用 ID 配对、计入
+  工具用量，不消耗参数纠错次数。不能改为从外层钩子抛 `ToolFailed`：框架只在工具集
+  正常返回时增加工具用量，连续超时会绕过 `tool_calls_limit`。参见 `tests/test_tool_timeout.py`。
 - `asyncio.CancelledError` 保持取消语义并执行清理；只有清理阶段的 best-effort 操作才可
   使用 `contextlib.suppress` 或受限的 `except`。
 - 队列满 / 每玩家 pending 超限时返回 `busy`，由 Gateway 告知用户稍后重试；不要无限重试

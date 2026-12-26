@@ -813,6 +813,8 @@ def test_model_row_carries_ttft_tokens_cost_finish_and_tool_names() -> None:
                 "gen_ai.usage.input_tokens": 100,
                 "gen_ai.usage.output_tokens": 20,
                 "gen_ai.usage.details.reasoning_tokens": 7,
+                "gen_ai.usage.cache_creation.input_tokens": 0,
+                "gen_ai.usage.details.cache_read_tokens": 64,
                 "operation.cost": 0.001,
                 "gen_ai.response.finish_reasons": ["tool_call"],
                 "gen_ai.response.id": "resp-1",
@@ -853,7 +855,13 @@ def test_model_row_carries_ttft_tokens_cost_finish_and_tool_names() -> None:
     assert first["model"] == "deepseek-v4-flash"
     assert first["provider"] == "deepseek"
     assert first["ttft"] == 0.42
-    assert first["tokens"] == {"in": 100, "out": 20, "reasoning": 7}
+    assert first["tokens"] == {
+        "in": 100,
+        "out": 20,
+        "reasoning": 7,
+        "cache_read_tokens": 64,
+        "cache_write_tokens": 0,
+    }
     assert first["cost"] == 0.001
     assert first["finish"] == "tool_call"
     assert first["response_id"] == "resp-1"

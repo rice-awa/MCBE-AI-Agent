@@ -43,6 +43,8 @@ function Harness() {
         session={FIXTURE_SESSION}
         target={{ player: FIXTURE_SESSION.player, conversation: FIXTURE_SESSION.conversation }}
         turns={turns}
+        currentStepId={selectedStepId}
+        onReveal={setSelectedStepId}
         follow={follow}
         onToggleFollow={() => setFollow((value) => !value)}
         allCollapsed={allCollapsed}

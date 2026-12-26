@@ -21,7 +21,12 @@ export type StepStatus = "ok" | "error" | "running";
 export type TurnStatus = "running" | "ok" | "error" | "incomplete";
 export type ToolChannel = "server" | "addon" | "http" | "mcp";
 
-export interface TokenUsage {
+export interface CacheUsage {
+  cache_read_tokens?: number | null;
+  cache_write_tokens?: number | null;
+}
+
+export interface TokenUsage extends CacheUsage {
   in: number;
   out: number;
   reasoning: number | null;

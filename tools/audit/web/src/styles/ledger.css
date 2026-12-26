@@ -94,6 +94,22 @@
   color: var(--text-2);
 }
 
+.audit-turn-head__code {
+  max-width: 32cqw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  letter-spacing: normal;
+}
+
+.audit-turn-head__tools {
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.audit-turn-head__tools,
 .audit-turn-head__status--error {
   color: var(--error);
 }
@@ -360,6 +376,12 @@
 
 /* ── 窄列收窄 ───────────────────────────────────────────────────────── */
 /* 容器查询匹配的是容器的后代，所以覆盖写在 `.audit-ledger > *` 上 */
+@container (max-width: 480px) {
+  .audit-turn-head { gap: 6px; padding-inline: 8px; }
+  .audit-turn-head__meta { display: none; }
+  .audit-turn-head__status { margin-left: auto; }
+}
+
 @container (max-width: 620px) {
   .audit-ledger > * {
     --ledger-pad-r: 10px;

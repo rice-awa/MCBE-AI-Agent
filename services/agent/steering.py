@@ -29,12 +29,17 @@ class SteerInbox:
     """有界 FIFO；只在事件循环内读写，不需要锁。"""
 
     def __init__(
-        self, capacity: int, *, checkpoint: Callable[[str], bool] | None = None
+        self, capacity: int, *, provider_name: str | None = None,
+        checkpoint: Callable[[str], bool] | None = None,
     ) -> None:
         if capacity < 1:
             raise ValueError("capacity must be at least 1")
+        self.provider_name = provider_name
+        self.accepting = True
+        self.handoff = asyncio.Event()
         self._capacity = capacity
         self._items: deque[str] = deque()
+        self.delivered: deque[str] = deque(maxlen=5)  # 实际注入的补充摘要，不含排队残留。
         self._checkpoint = checkpoint
         self._unsaved: deque[str] = deque()
         self._writer: asyncio.Task[None] | None = None

@@ -1,6 +1,7 @@
 import { useRef, useState, type ReactNode } from "react";
+import { hiddenPartLabel, nextRequest, requestInput, truncated } from "../../diagnostics";
 import { fmtClock, fmtSeconds, prettyJson, scriptDelivery, TURN_STATUS_LABEL } from "../../format";
-import { reminderBody, reminderText } from "../../reminder";
+import { reminderBody, reminderText, requestText } from "../../reminder";
 import { toolSummary } from "../../summary";
 import { CopyButton, Duration, JsonBlock, KindTag } from "../atoms";
 import { ResizeHandle } from "../ResizeHandle";
@@ -30,6 +31,8 @@ export interface InspectorProps {
   step: TrajectoryStep | null;
   turn: TrajectoryTurn | null;
   session: SessionSummary | null;
+  turns?: TrajectoryTurn[];
+  onReveal?: (id: string) => void;
   onClose: () => void;
   /** true：带遮罩并阻断背后的点击（窄屏）；false：浮动抽屉，背后的账本仍可见可点（宽屏）。 */
   scrim?: boolean;
@@ -388,8 +391,8 @@ function toolCallsOf(step: TrajectoryStep, turn: TrajectoryTurn | null) {
   });
 }
 
-function MessageParts({ message }: { message: unknown }) {
-  if (message && typeof message === "object" && "__truncated__" in message && "omitted" in message && typeof message.omitted === "number") {
+function MessageParts({ message, request = false }: { message: unknown; request?: boolean }) {
+  if (truncated(message) && typeof message.omitted === "number") {
     return <p className="audit-insp-note">记录已截断，末尾 {message.omitted} 条消息不可用。</p>;
   }
   if (!message || typeof message !== "object" || !("parts" in message) || !Array.isArray(message.parts)) {
@@ -397,11 +400,29 @@ function MessageParts({ message }: { message: unknown }) {
   }
   const role = "role" in message ? message.role : null;
   return message.parts.map((part: unknown, index: number) => {
+    const hidden = request && hiddenPartLabel(part);
+    if (hidden) {
+      return (
+        <Fold key={index} title={hidden}>
+          <JsonBlock value={part} maxHeight={BLOCK_MAX_HEIGHT} />
+        </Fold>
+      );
+    }
+    if (truncated(part)) {
+      return <p key={index} className="audit-insp-note">消息已截断，末尾内容不可用。</p>;
+    }
     if (part && typeof part === "object" && "type" in part) {
+      if ("content" in part && truncated(part.content)) {
+        return (
+          <Section key={index} title="正文已截断">
+            <div className="audit-prose">{part.content.preview}</div>
+          </Section>
+        );
+      }
       if ((part.type === "thinking" || part.type === "text") && "content" in part && typeof part.content === "string") {
-        const content = role === "user" || role === "system" ? reminderText(part.content) : part.content;
-        const label = part.type === "thinking" ? "思考" : role === "assistant" ? "回答" :
-          role === "system" ? "系统" : "输入";
+        const { label, content } = part.type === "text" && (role === "user" || role === "system")
+          ? requestText(role, part.content)
+          : { label: part.type === "thinking" ? "思考" : role === "assistant" ? "回答" : "输入", content: part.content };
         return (
           <Section key={index} title={label}>
             <div className="audit-prose">{content}</div>
@@ -431,33 +452,24 @@ function Fold({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-function RequestTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTurn | null }) {
-  const userText = turn?.steps.find((s) => s.kind === "user")?.text ?? null;
+function RequestTab({ step }: { step: TrajectoryStep }) {
   const params =
     step.request_params && typeof step.request_params === "object" && !Array.isArray(step.request_params)
       ? (step.request_params as Record<string, unknown>)
       : {};
   const input = step.input_messages;
-  const last: unknown = Array.isArray(input) ? input.at(-1) : null;
-  // 过长的消息数组以省略标记结尾，不能把截断前的历史当作本次输入。
-  const complete = last && typeof last === "object" && "parts" in last;
+  const { recent, history, note } = requestInput(input);
   return (
     <>
-      {Array.isArray(input) && input.length ? (
-        <>
-          <MessageParts message={last} />
-          {input.length > 1 && (
-            <Fold title={`${complete ? "历史消息" : "此前记录"} · ${input.length - 1}`}>
-              {input.slice(0, -1).map((message, i) => (
-                <MessageParts key={i} message={message} />
-              ))}
-            </Fold>
-          )}
-        </>
-      ) : input != null ? (
-        <Section title="输入消息"><JsonBlock value={input} maxHeight={BLOCK_MAX_HEIGHT} /></Section>
-      ) : (
-        <Section title="仅记录本轮玩家消息"><div className="audit-prose">{text(userText)}</div></Section>
+      {note && <p className="audit-insp-note">{note}。</p>}
+      {recent.map((message, i) => <MessageParts key={i} message={message} request />)}
+      {history.length > 0 && (
+        <Fold title={`${note ? "此前记录" : "历史消息"} · ${history.length}`}>
+          {history.map((message, i) => <MessageParts key={i} message={message} request />)}
+        </Fold>
+      )}
+      {input != null && !Array.isArray(input) && (
+        <Section title="输入记录"><JsonBlock value={input} maxHeight={BLOCK_MAX_HEIGHT} /></Section>
       )}
       {step.system_instructions != null && (
         <Fold title="系统指令">
@@ -483,6 +495,8 @@ function ResponseTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTur
         input_tokens: step.tokens.in,
         output_tokens: step.tokens.out,
         reasoning_tokens: step.tokens.reasoning,
+        cache_read_tokens: step.tokens.cache_read_tokens,
+        cache_write_tokens: step.tokens.cache_write_tokens,
       }
     : null;
   // span 没有 gen_ai.output.messages 时不编一份顶着这个标题：要么明确说没有，
@@ -570,7 +584,7 @@ function TabBody({
         </Section>
       );
     case "req":
-      return <RequestTab step={step} turn={turn} />;
+      return <RequestTab step={step} />;
     case "resp":
       return <ResponseTab step={step} turn={turn} />;
     case "text":
@@ -624,6 +638,8 @@ export function Inspector({
   step,
   turn,
   session,
+  turns,
+  onReveal,
   onClose,
   scrim = false,
   resize,
@@ -651,6 +667,7 @@ export function Inspector({
   const activeTab: InspectorTabId =
     shown && tab.kind === shown.kind && tabs.some((t) => t.id === tab.id) ? tab.id : "sum";
   const open = step !== null;
+  const next = step?.kind === "error" && turns && turn ? nextRequest(turns, turn) : null;
 
   const rootClass = [
     "audit-insp",
@@ -724,6 +741,22 @@ export function Inspector({
                 turn={shownTurn}
                 session={shownSession}
               />
+              {next && onReveal && activeTab === "sum" && (
+                <div className="audit-insp-next">
+                  {next.id ? (
+                    <button
+                      type="button"
+                      className="audit-btn audit-btn--on"
+                      onClick={() => {
+                        setTab({ kind: "model", id: "req" });
+                        onReveal(next.id);
+                      }}
+                    >
+                      查看下一轮首次模型请求 →
+                    </button>
+                  ) : <p className="audit-insp-note">{next.note}</p>}
+                </div>
+              )}
             </div>
           </>
         ) : null}

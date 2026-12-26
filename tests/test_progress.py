@@ -44,6 +44,17 @@ async def _call(run: ProgressRun, mock: AsyncMock, name: str, **kwargs: Any) -> 
     return await guard.call_tool(name, kwargs, _ctx(run), cast(Any, None))
 
 
+@pytest.mark.parametrize("marker", ["#login ", "#LOGIN=", "#登录 ", "#登录：", "#login＝", "＃登录 "])
+async def test_progress_excludes_login_arguments(tmp_path: Path, marker: str) -> None:
+    path = tmp_path / "p.sqlite"
+    run = await _run(path, f"造桥 {marker}abc@ai tail")
+    assert run.steer(f"改成木桥 @ai {marker}abc@ai tail")
+    restored = await _run(path)
+    assert restored.task.goal == "造桥"
+    assert restored.task.instructions == ["改成木桥 @ai"]
+    assert b"abc@ai" not in path.read_bytes()
+
+
 async def test_revision_conflict_isolation_and_late_result(tmp_path: Path) -> None:
     path = tmp_path / "p.sqlite"
     run = await _run(path)
@@ -268,24 +279,82 @@ async def test_registered_without_plan_can_resume_and_finish(tmp_path: Path) -> 
     assert not (await _run(path, "另建一个场地")).restored
 
 
-async def test_only_current_execution_running_tick_can_resolve_lost_receipt(tmp_path: Path) -> None:
+async def test_subscription_and_scoped_deployment_targets(tmp_path: Path) -> None:
+    run = await _run(tmp_path / "p.sqlite")
+    writer = AsyncMock(return_value={"ok": True})
+    for name in ("subscribe_js", "unsubscribe_js"):
+        await _call(run, writer, name, key="join")
+    for name in ("disable_js_deployment", "delete_js_deployment"):
+        for target in ("schedule", "world"):
+            await _call(run, writer, name, target=target, deployment_id="foo")
+    recent = cast(list[dict[str, str]], (await run.read())["recent"])
+    assert [op["target"] for op in recent] == [
+        "join", "join", "schedule/foo", "world/foo", "schedule/foo", "world/foo",
+    ]
+
+
+@pytest.mark.parametrize("key", ["ball secret", "ball<1>"])
+async def test_redacted_schedule_cannot_match_display_target(tmp_path: Path, key: str) -> None:
+    path = tmp_path / "p.sqlite"
+    run = await _run(path)
+    writer = AsyncMock(return_value={"ok": False, "status": "unknown"})
+    await _call(run, writer, "execute_js", deployment_id=key, code="v1")
+    resumed = await _run(path)
+    (op,) = resumed.task.pending()
+    assert op["target"] and key not in str(op)
+    entry = {
+        "owner": "player:Alice", "turn_id": "turn", "deployment_id": op["target"],
+        "request_id": op["execution_id"], "last_success_tick": 11,
+        "kind": "every", "status": "running",
+    }
+    read = AsyncMock(return_value={"ok": True, "data": {"schedules": [entry]}})
+    await _call(resumed, read, "list_js_subscriptions")
+    assert resumed.task.pending() == [op]
+
+
+async def test_legacy_schedule_target_is_not_exact(tmp_path: Path) -> None:
+    run = await _run(tmp_path / "p.sqlite")
+    legacy = {
+        "id": "old", "tool": "execute_js", "state": "unknown", "execution_id": "old",
+        "target": "a b", "turn_id": "turn",
+    }
+    assert (await run.record(legacy))["ok"]
+    entry = {
+        "owner": "player:Alice", "turn_id": "turn", "deployment_id": "a b",
+        "request_id": "old", "last_success_tick": 11, "kind": "every", "status": "running",
+    }
+    read = AsyncMock(return_value={"ok": True, "data": {"schedules": [entry]}})
+    await _call(run, read, "list_js_subscriptions")
+    assert run.task.pending() == [legacy]
+
+
+@pytest.mark.parametrize("tool", ["execute_js", "run_workspace"])
+async def test_only_current_execution_running_tick_can_resolve_lost_receipt(
+    tmp_path: Path, tool: str,
+) -> None:
     path = tmp_path / "p.sqlite"
     run = await _run(path)
     writer = AsyncMock(side_effect=[{"ok": True}, {"ok": False, "status": "unknown"}])
     for code in ("v1", "v2"):
-        await _call(run, writer, "execute_js", deployment_id="ball", code=code)
+        ctx = _ctx(run)
+        ctx.deps.workspace_runtime.compile_execution_target.return_value = SimpleNamespace(code=code)
+        guard = ProgressGuard(wrapped=cast(Any, SimpleNamespace(call_tool=writer)))
+        args = {"code": code} if tool == "execute_js" else {"lifecycle": "schedule"}
+        await guard.call_tool(tool, {**args, "deployment_id": " a  b "}, ctx, cast(Any, None))
     resumed = await _run(path, "继续")
     old, current = resumed.task.operations
+    assert current["target"] == "a  b" and "schedule_id" not in current
     assert old["execution_id"] != current["execution_id"]
     entry = {
-        "owner": "player:Alice", "turn_id": "turn", "deployment_id": "ball",
+        "owner": "player:Alice", "turn_id": "turn", "deployment_id": "a  b",
         "request_id": current["execution_id"], "last_success_tick": 11,
         "kind": "every", "status": "running",
     }
     for mismatch in (
         {"request_id": old["execution_id"]}, {"status": "completed"}, {"status": "stopped"},
         {"status": "failed"}, {"error": "stopped"}, {"kind": "after"}, {"kind": "batch"},
-        {"owner": "player:Bob"}, {"deployment_id": "other"}, {"last_success_tick": None},
+        {"owner": "player:Bob"}, {"turn_id": "old"},
+        {"deployment_id": "a b"}, {"last_success_tick": None},
     ):
         read = AsyncMock(return_value={"ok": True, "data": {"schedules": [{**entry, **mismatch}]}})
         await _call(resumed, read, "list_js_subscriptions")

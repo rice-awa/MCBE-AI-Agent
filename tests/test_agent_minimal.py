@@ -13,11 +13,13 @@ import threading
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
 from pydantic_ai.messages import (
     CompactionPart,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -33,15 +35,18 @@ from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 
 from config.settings import Settings
-from services.agent.agent_core import _tool_args_detail
+from services.agent.agent_core import RunOutcome, _tool_args_detail, prepare_history, run_agent
 from services.agent.application import AgentApplication
 from services.agent.compaction import CompactionOutcome
 from services.agent.context import (
     estimate_tokens,
     split_turns,
+    token_budget,
     trim_history,
 )
 from services.agent.contracts import (
+    DynamicCodeBinding,
+    DynamicCodeOutcome,
     PlayerSnapshotOutcome,
     SnapshotBinding,
     SnapshotStatus,
@@ -49,6 +54,8 @@ from services.agent.contracts import (
 from services.agent.events import Notice, RunCompleted, RunFailed, ToolStatus
 from services.agent.history import ConversationStore
 from services.agent.providers import ModelRegistry
+from services.agent.reminders import Reminder, build_reminder_text
+from services.agent.tools.manager import DYNAMIC_JS_TOOL_NAMES
 from services.agent.workspace_lock import WorkspaceLock
 
 SNAPSHOT_DATA = {"position": "100, 64, 200", "dimension": "主世界", "health": 20}
@@ -431,7 +438,7 @@ async def test_same_player_is_serial_other_players_parallel(tmp_path: Path) -> N
 # 工具注册
 # ---------------------------------------------------------------------------
 
-TOOL_ORDER = [
+DEFAULT_TOOL_ORDER = [
     "get_player_snapshot",
     "get_look_block",
     "get_inventory_snapshot",
@@ -439,20 +446,8 @@ TOOL_ORDER = [
     "run_command",
     "wiki_search",
     "wiki_get_page",
-    "read_skill",
     "todo",
-    "execute_js",
-    "subscribe_js",
-    "unsubscribe_js",
-    "list_js_subscriptions",
-    "workspace_lock",
-    "workspace_unlock",
-    "workspace_status",
 ]
-# ``agent.dynamic_js.enabled`` / ``agent.workspace.enabled`` default to false, so
-# these tools are registered but never offered to the model.
-DEFAULT_TOOL_ORDER = TOOL_ORDER[:9]
-DYNAMIC_JS_TOOLS = TOOL_ORDER[9:13]
 
 
 async def _run_once(
@@ -495,7 +490,7 @@ async def test_default_config_offers_every_tool_in_order(tmp_path: Path) -> None
     assert offered == DEFAULT_TOOL_ORDER
     assert instructions is not None
     assert "本次未启用以下工具" in instructions
-    for name in DYNAMIC_JS_TOOLS:
+    for name in DYNAMIC_JS_TOOL_NAMES:
         assert name in instructions
 
 
@@ -666,7 +661,7 @@ async def test_four_protocol_models_are_constructed_explicitly() -> None:
         assert registry.protocol_for(name) == _PROVIDER_DATA[name]["protocol"]
 
         settings = registry.model_settings(name)
-        assert settings["request_timeout"] == _PROVIDER_DATA[name]["timeout"]
+        assert settings["timeout"] == settings["request_timeout"] == _PROVIDER_DATA[name]["timeout"]
         assert "previous_response_id" not in settings
         assert "openai_previous_response_id" not in settings
         if name in {"chat", "responses"}:
@@ -678,6 +673,36 @@ async def test_four_protocol_models_are_constructed_explicitly() -> None:
     await registry.shutdown()  # 重复关闭安全
     with pytest.raises(RuntimeError):
         registry.get_model("chat")
+
+
+async def test_astra_responses_keeps_static_instructions_in_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = {**_PROVIDER_DATA["responses"], "model": "gpt-6.3-astra"}
+    async with ModelRegistry(_protocol_settings({"main": config})) as registry:
+        model = registry.get_model()
+        assert isinstance(model, OpenAIResponsesModel)
+        create = AsyncMock(side_effect=RuntimeError("offline"))
+        monkeypatch.setattr(model.client.responses, "create", create)
+        params = ModelRequestParameters(
+            instruction_parts=[
+                InstructionPart("固定规则"),
+                InstructionPart("技能目录"),
+                InstructionPart("当前工作区", dynamic=True),
+            ]
+        )
+        with pytest.raises(RuntimeError, match="offline"):
+            await model.request(
+                [ModelRequest(parts=[UserPromptPart("你好")])], registry.model_settings(), params
+            )
+        assert create.await_args is not None
+        body = create.await_args.kwargs
+        assert body["instructions"] == "当前工作区"
+        assert body["input"][:2] == [
+            {"role": "system", "content": "固定规则"},
+            {"role": "system", "content": "技能目录"},
+        ]
+        assert body["input"][2]["role"] == "user"
 
 
 def test_inherited_timeout_and_small_window(tmp_path: Path) -> None:
@@ -707,7 +732,7 @@ async def test_repeated_failure_and_budget_warning_are_request_only(tmp_path: Pa
     gateway = FakeSnapshotGateway(PlayerSnapshotOutcome(
         status=SnapshotStatus.UNAVAILABLE, target="", message="暂不可用"
     ))
-    settings = _settings(tmp_path, request_limit=6, tool_calls_limit=6)
+    settings = _settings(tmp_path, request_limit=6, tool_calls_limit=6, run_timeout=0.001)
     app = AgentApplication(settings, gateway, model_factory=_model_factory(stream))
     collector = Collector()
     try:
@@ -717,6 +742,7 @@ async def test_repeated_failure_and_budget_warning_are_request_only(tmp_path: Pa
         assert isinstance(collector.terminals()[0], RunCompleted)
         assert len(gateway.calls) == 5
         warning = "".join(received[-1])
+        assert "整轮秒数" not in warning
         assert "连续五次相同失败" in warning
         assert "工具调用 5/6" in warning and "模型请求 5/6" in warning
         for path in settings.storage.conversations_dir.rglob("*.jsonl"):
@@ -850,17 +876,18 @@ async def test_legacy_deepseek_vendor_still_selects_provider(model_id: str) -> N
 @pytest.mark.parametrize(
     ("overrides", "code"),
     [
-        ({"run_timeout": 0.05}, "TIMEOUT"),
-        ({"run_timeout": None, "idle_timeout": 0.05}, "IDLE_TIMEOUT"),
-        ({"run_timeout": None, "request_timeout": 0.05}, "REQUEST_TIMEOUT"),
+        ({"idle_timeout": 0.05}, "IDLE_TIMEOUT"),
+        ({"request_timeout": 0.05}, "REQUEST_TIMEOUT"),
     ],
 )
-async def test_run_timeout_emits_timeout_failure(
+async def test_model_timeout_emits_timeout_failure(
     tmp_path: Path, overrides: dict[str, Any], code: str
 ) -> None:
     async def stream(
         messages: list[ModelMessage], info: AgentInfo
     ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        if code == "IDLE_TIMEOUT":
+            yield "开始了"
         await asyncio.sleep(0.5)
         yield "太晚了"
 
@@ -882,16 +909,19 @@ async def test_run_timeout_emits_timeout_failure(
     failed = collector.terminals()[0]
     assert isinstance(failed, RunFailed)
     assert failed.code == code
-    # 超时不是成功：会话头存在但没有任何 turn 行。
+    assert ("首次输出" if code == "REQUEST_TIMEOUT" else "输出停滞") in failed.message
+    # 超时只写轨迹，不写最终答复。
     store = ConversationStore(settings.storage.conversations_dir)
     entries = store.list("Alice")
     assert entries
-    assert all(entry["message_count"] == 0 for entry in entries)
+    assert entries[0]["message_count"] == 1
+    turn = store.recent_turns("Alice", str(entries[0]["conversation_id"]), 1)[0]
+    assert (turn["status"], turn["code"], turn["assistant"]) == ("timeout", code, "")
     await app.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_failed_stream_is_not_written_and_next_turn_uses_last_success(
+async def test_failed_stream_keeps_prompt_without_partial_answer(
     tmp_path: Path,
 ) -> None:
     seen: list[list[str]] = []
@@ -926,17 +956,19 @@ async def test_failed_stream_is_not_written_and_next_turn_uses_last_success(
             assert isinstance(terminal, RunFailed)
             assert terminal.code == "LLM_ERROR"
 
-    # 失败轮次不进入下一次 prompt 的历史，也不写 JSONL；只额外注入一条 volatile 错误提醒。
+    # 失败请求和终态进入历史；提醒仍是临时的。
     history_texts = [
         text for text in seen[-1] if "system-reminder" not in text
     ]
-    assert history_texts == ["A1", "A2"]
+    assert history_texts[:2] == ["A1", "坏"]
+    assert history_texts[2].startswith("<turn_aborted>") and history_texts[3:] == ["A2"]
     assert any("上一轮对话失败(LLM_ERROR)" in text for text in seen[-1])
     conversation = app.active_conversation(connection_id, "Alice")
     assert conversation
     store = ConversationStore(settings.storage.conversations_dir)
-    assert [entry["message_count"] for entry in store.list("Alice")] == [2]
-    assert _user_texts(store.load("Alice", conversation)) == ["A1", "A2"]
+    assert [entry["message_count"] for entry in store.list("Alice")] == [3]
+    assert _user_texts(store.load("Alice", conversation)) == history_texts
+    assert "部分" not in [m.text for m in store.load("Alice", conversation) if isinstance(m, ModelResponse)]
     await app.shutdown()
 
 
@@ -989,7 +1021,7 @@ async def test_append_failure_is_reported_and_not_marked_ok(
 async def test_cancel_during_append_rolls_back_the_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cancelling while the JSONL write is in flight must not leave a turn."""
+    """Cancelling while the JSONL write is in flight must not leave a successful answer."""
 
     async def stream(
         messages: list[ModelMessage], info: AgentInfo
@@ -1039,11 +1071,12 @@ async def test_cancel_during_append_rolls_back_the_turn(
     entries = store.list("Alice")
     assert entries
     conversation = str(entries[0]["conversation_id"])
-    # The turn written after cancellation was removed, and the title recomputed.
-    assert store.recent_turns("Alice", conversation, 10) == []
-    assert [entry["message_count"] for entry in entries] == [0]
+    # 成功行回滚后，只留下同一 run 的中断轨迹。
+    [turn] = store.recent_turns("Alice", conversation, 10)
+    assert turn["status"] == "cancelled" and turn["assistant"] == ""
+    assert turn["run_id"] == submitted.response_id
     meta = store.get_meta("Alice", conversation)
-    assert meta is not None and meta["title"] == ""
+    assert meta is not None and meta["title"] == "A1"
 
     # Audit reflects cancellation, never success, and no completion is emitted.
     assert finished, "a terminal audit record is required"
@@ -1054,7 +1087,7 @@ async def test_cancel_during_append_rolls_back_the_turn(
 
 
 @pytest.mark.asyncio
-async def test_cancel_connection_discards_run_and_history(tmp_path: Path) -> None:
+async def test_cancel_connection_keeps_trace_without_delivery(tmp_path: Path) -> None:
     started = asyncio.Event()
 
     async def stream(
@@ -1080,10 +1113,10 @@ async def test_cancel_connection_discards_run_and_history(tmp_path: Path) -> Non
     await asyncio.wait_for(started.wait(), 5)
     await asyncio.wait_for(app.cancel_connection(connection_id), 5)
 
-    # 被取消的连接不会收到成功或失败事件，也不会写回历史。
+    # 被取消的连接不会收到成功或失败事件，但保留中断轨迹。
     assert collector.terminals() == []
     store = ConversationStore(settings.storage.conversations_dir)
-    assert all(entry["message_count"] == 0 for entry in store.list("Alice"))
+    assert [entry["message_count"] for entry in store.list("Alice")] == [1]
 
     rejected = app.submit(
         connection_id=connection_id,
@@ -1632,6 +1665,107 @@ async def test_compaction_failure_emergency_trims_without_persisting(
 
 
 @pytest.mark.asyncio
+async def test_compaction_discards_stale_summary_and_reloads_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _compaction_settings(tmp_path, context_window=1800, trigger_tokens=10,
+                                    system_prompt_file=_short_prompt(tmp_path))
+    app = AgentApplication(settings, FakeSnapshotGateway())
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart("ok")]))
+    store = app._store
+    for i in (1, 3, 5):
+        store.append_turn("Alice", "c", run_id=str(i), user=str(i), assistant=str(i + 1), usage=None,
+                          messages=[ModelRequest(parts=[UserPromptPart(str(i))], instructions="old"),
+                                    ModelResponse(parts=[TextPart(str(i + 1))])])
+    tail = store.load("Alice", "c")[-2:]
+    pair: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart("probe", {}, tool_call_id="7")]),
+        ModelRequest(parts=[ToolReturnPart("probe", "8", tool_call_id="7")]),
+    ]
+
+    async def compact(history: list[ModelMessage], **kwargs: Any) -> CompactionOutcome:
+        if len(history) == 6:
+            store.append_turn("Alice", "c", run_id="7", user="7", assistant="8", usage=None, messages=pair)
+        summary = ModelRequest(parts=[CompactionPart(content="前四条")])
+        return CompactionOutcome(history=[summary, *history[4:]], status="summarized",
+                                 kept_messages=len(history) - 4, covered_turns=2)
+
+    monkeypatch.setattr("services.agent.application.maybe_compact", compact)
+    try:
+        for attempt in range(2):
+            stored = store.load("Alice", "c")
+            history, needs_budget_check = await app._maybe_compact_history(
+                history=prepare_history(stored, skills={}), stored_history=stored, skills={}, model=model,
+                model_settings=None, config=settings.provider(), provider_label="main",
+                conversation="c", response_id=str(attempt), sink=Collector(), player_name="Alice",
+            )
+            assert needs_budget_check is (attempt == 0)
+            disk = store.load("Alice", "c")
+            assert len(disk) == (8 if attempt == 0 else 5)
+            assert disk[-4:] == [*tail, *pair]
+            assert history == prepare_history(disk, skills={})
+            assert all(disk.count(message) == 1 for message in [*tail, *pair])
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("added_size", "reminder_size", "first_kept"), [
+    (100, 0, 1), (650, 0, 3), (100, 230, 3),
+])
+async def test_compaction_conflict_first_request_budget(
+    tmp_path: Path, added_size: int, reminder_size: int, first_kept: int,
+) -> None:
+    settings = _compaction_settings(tmp_path, context_window=1800, trigger_tokens=900,
+                                    system_prompt_file=_short_prompt(tmp_path))
+    connection = uuid4()
+    store = ConversationStore(settings.storage.conversations_dir)
+    seen: list[list[ModelMessage]] = []
+    reminders = [Reminder("test", "提" * reminder_size, durability="durable")] if reminder_size else []
+    for i in (1, 3, 5):
+        store.append_turn("Alice", "c", run_id=str(i), user=str(i), assistant=str(i + 1), usage=None,
+                          messages=[ModelRequest(parts=[UserPromptPart(str(i))]),
+                                    ModelResponse(parts=[TextPart(str(i + 1) + "答" * 500)])])
+
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        store.append_turn("Alice", "c", run_id="7", user="7", assistant="8", usage=None,
+                          reminders=reminders, messages=[
+                              ModelRequest(parts=[UserPromptPart("7")]),
+                              ModelResponse(parts=[ToolCallPart("probe", {}, tool_call_id="pair")]),
+                              ModelRequest(parts=[ToolReturnPart("probe", "结果", tool_call_id="pair")]),
+                              ModelResponse(parts=[TextPart("8" + "答" * added_size)]),
+                          ])
+        return ModelResponse(parts=[TextPart("过期摘要")])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(list(messages))
+        yield "ok"
+
+    app = AgentApplication(settings, FakeSnapshotGateway(), model_factory=lambda config: FunctionModel(
+        function=summarize, stream_function=stream, model_name=config.model,
+    ))
+    sink = Collector()
+    try:
+        app.submit(connection_id=connection, player_name="Alice", conversation_id="c", text="9", sink=sink)
+        await sink.wait_terminal(1)
+        assert isinstance(sink.terminals()[0], RunCompleted) and len(seen) == 1
+        history = seen[0][:-1]
+        budget = token_budget(context_window=1800, output_reserve=0, instructions="sys",
+                              reserve_text=build_reminder_text(reminders, max_tokens=2048) or "")
+        assert estimate_tokens(history) <= budget
+        disk = store.load("Alice", "c")
+        assert _user_texts(disk) == ["1", "3", "5", "7", "9"]
+        # 当前轮可能另有工具可用性变更消息，按玩家轮次划分历史边界。
+        assert split_turns(history) == split_turns(disk[first_kept - 1:])[:-1]
+        assert [part.tool_call_id for message in history for part in message.parts
+                if isinstance(part, (ToolCallPart, ToolReturnPart))] == ["pair", "pair"]
+        lines = store._conversation_path("Alice", "c").read_text("utf-8").splitlines()
+        assert [json.loads(line)["kind"] for line in lines] == ["meta", *["turn"] * 5]
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_compaction_skipped_closes_audit_cycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1667,7 +1801,7 @@ async def test_compaction_skipped_closes_audit_cycle(
     )
     history = [message for index in range(4) for message in _turn(index)]
     result, emergency = await app._maybe_compact_history(
-        history=history,
+        history=history, stored_history=history, skills={},
         model=app._model_for(settings.provider("main"), "main"),
         model_settings=None,
         config=settings.provider("main"),
@@ -1758,6 +1892,7 @@ async def test_steer_mode_injects_second_message_into_active_run(
         player_name="Alice",
         conversation_id=None,
         text="STEER: 改用另一扇门",
+        provider_name="main",
         sink=steer_sink,
     )
     assert second.accepted is True
@@ -1901,8 +2036,9 @@ async def test_steer_capacity_returns_busy(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [False, True])
 async def test_stop_discards_pending_steer_without_new_turn(
-    tmp_path: Path,
+    tmp_path: Path, disconnect: bool,
 ) -> None:
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -1946,63 +2082,309 @@ async def test_stop_discards_pending_steer_without_new_turn(
     )
     assert steered.reason == "STEERED"
 
-    assert app.request_stop(connection_id, "Alice") is True
-    await collector.wait_terminal(1)
-    terminal = collector.terminals()[0]
-    assert isinstance(terminal, RunFailed)
-    assert terminal.code == "CANCELLED"
+    if disconnect:
+        await app.cancel_connection(connection_id)
+    else:
+        assert app.request_stop(connection_id, "Alice") is True
+        await collector.wait_terminal(1)
+        terminal = collector.terminals()[0]
+        assert isinstance(terminal, RunFailed)
+        assert terminal.code == "CANCELLED"
 
     await _wait_until(lambda: not app._steer_inboxes)
     await asyncio.sleep(0.05)
     # 残留的 steer 消息被丢弃，不会自动开启新一轮。
     assert requests == ["原始任务"]
     store = ConversationStore(settings.storage.conversations_dir)
-    assert all(entry["message_count"] == 0 for entry in store.list("Alice"))
+    assert [entry["message_count"] for entry in store.list("Alice")] == [1]
     await app.shutdown()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("buffered", [False, True])
+async def test_stop_then_immediate_same_provider_submit(tmp_path: Path, buffered: bool) -> None:
+    streaming, release = asyncio.Event(), asyncio.Event()
+    requests: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        requests.append([t for t in _user_texts(messages) if not t.startswith("<system>")][-1])
+        if requests == ["A"]:
+            yield "partial"
+            streaming.set()
+            await release.wait()
+        yield "ok"
+
+    app = AgentApplication(
+        _settings(tmp_path, max_pending_per_player=2), FakeSnapshotGateway(),
+        model_factory=_model_factory(stream),
+    )
+    connection, original, follow_up = uuid4(), Collector(), Collector()
+    try:
+        app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
+                   text="A", sink=original)
+        await asyncio.wait_for(streaming.wait(), 5)
+        if buffered:
+            assert app.submit(
+                connection_id=connection, player_name="Alice", conversation_id=None,
+                text="B", sink=Collector(),
+            ).reason == "STEERED"
+        assert app.request_stop(connection, "Alice")
+        result = app.submit(
+            connection_id=connection, player_name="Alice", conversation_id=None,
+            text="E", provider_name="main", sink=follow_up,
+        )
+        assert result.reason == "ACCEPTED"
+        await original.wait_terminal(1)
+        await follow_up.wait_terminal(1)
+        assert original.terminals()[0].code == "CANCELLED"
+        assert isinstance(follow_up.terminals()[0], RunCompleted)
+        assert follow_up.terminals()[0].response_id == result.response_id
+        assert requests == ["A", "E"]
+    finally:
+        release.set()
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [False, True])
+async def test_queued_provider_order_after_steer_consumed(tmp_path: Path, stop: bool) -> None:
+    first, consumed = asyncio.Event(), asyncio.Event()
+    proceed, release = asyncio.Event(), asyncio.Event()
+    requests: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        prompt = [t for t in _user_texts(messages) if not t.startswith("<system>")][-1]
+        requests.append(prompt)
+        if prompt == "A":
+            first.set()
+            await proceed.wait()
+        elif prompt == "B":
+            consumed.set()
+            await release.wait()
+        yield "ok"
+
+    settings = _settings(tmp_path)
+    settings.providers.instances["other"] = settings.provider().model_copy()
+    app = AgentApplication(settings, FakeSnapshotGateway(), model_factory=_model_factory(stream))
+    connection, sink = uuid4(), Collector()
+
+    def submit(text: str, provider: str = "main") -> str:
+        return app.submit(
+            connection_id=connection, player_name="Alice", conversation_id=None,
+            text=text, provider_name=provider, sink=sink,
+        ).reason
+
+    try:
+        assert submit("A") == "ACCEPTED"
+        await asyncio.wait_for(first.wait(), 5)
+        assert submit("B") == "STEERED"
+        assert submit("C", "other") == "ACCEPTED"
+        proceed.set()
+        await asyncio.wait_for(consumed.wait(), 5)
+        assert submit("D", "other") == "ACCEPTED"
+        if stop:
+            assert app.request_stop(connection, "Alice")
+        release.set()
+        if stop:
+            follow_up = Collector()
+            assert app.submit(
+                connection_id=connection, player_name="Alice", conversation_id=None,
+                text="E", provider_name="other", sink=follow_up,
+            ).accepted
+            await follow_up.wait_terminal(1)
+        else:
+            await sink.wait_terminal(3)
+        assert requests == (["A", "B", "E"] if stop else ["A", "B", "C", "D"])
+    finally:
+        proceed.set()
+        release.set()
+        await asyncio.wait_for(app.shutdown(), 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("window", ["running", "terminal", "append"])
+@pytest.mark.parametrize("capacity", [2, 3])
+async def test_residual_steer_precedes_later_submit(
+    tmp_path: Path, window: str, capacity: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = uuid4()
+    entered, release = asyncio.Event(), asyncio.Event()
+    requests: list[str] = []
+    submissions: list[str] = []
+
+    class FirstSink(Collector):
+        async def __call__(self, event: Any) -> None:
+            if window == "terminal" and isinstance(event, RunFailed):
+                entered.set()
+                await release.wait()
+            await super().__call__(event)
+
+    async def run(agent: Any, *, prompt: str, **kwargs: Any) -> RunOutcome:
+        requests.append(prompt)
+        if prompt == "A":
+            result = app.submit(
+                connection_id=connection, player_name="Alice", conversation_id=None,
+                text="B", provider_name="main", sink=Collector(),
+            )
+            submissions.append(result.reason)
+            if window == "running":
+                entered.set()
+                await release.wait()
+                raise RuntimeError("offline failure")
+            if window == "terminal":
+                return RunOutcome.failed("LLM_ERROR", "offline failure")
+        return RunOutcome(success=True, text="ok")
+
+    monkeypatch.setattr("services.agent.application.run_agent", run)
+    if window == "append":
+        loop = asyncio.get_running_loop()
+        append = ConversationStore.append_turn
+
+        def blocking_append(store: ConversationStore, *args: Any, **kwargs: Any) -> None:
+            if kwargs["user"] == "A":
+                loop.call_soon_threadsafe(entered.set)
+                asyncio.run_coroutine_threadsafe(release.wait(), loop).result(5)
+            append(store, *args, **kwargs)
+
+        monkeypatch.setattr(ConversationStore, "append_turn", blocking_append)
+
+    settings = _settings(tmp_path, max_pending_per_player=capacity)
+    # 同模型的两个命名实例也必须隔离。
+    settings.providers.instances["other"] = settings.provider().model_copy()
+    app = AgentApplication(
+        settings, FakeSnapshotGateway(),
+        model_factory=lambda config: FunctionModel(lambda *_: ModelResponse(parts=[TextPart("ok")])),
+    )
+    first, later = FirstSink(), Collector()
+    try:
+        app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
+                   text="A", sink=first)
+        await asyncio.wait_for(entered.wait(), 5)
+        assert submissions == ["STEERED"]
+        result = app.submit(
+            connection_id=connection, player_name="Alice", conversation_id=None,
+            text="C", provider_name="other" if window == "running" else None, sink=later,
+        )
+        assert result.reason == ("BUSY" if capacity == 2 else "ACCEPTED")
+        release.set()
+        await first.wait_terminal(2)
+        if capacity == 3:
+            await later.wait_terminal(1)
+            assert later.terminals()[0].response_id == result.response_id
+        assert requests == (["A", "B"] if capacity == 2 else ["A", "B", "C"])
+    finally:
+        release.set()
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [False, True], ids=["switch-provider", "stop"])
+async def test_residual_steer_during_slow_cleanup(tmp_path: Path, stop: bool) -> None:
+    cleanup_started, release = asyncio.Event(), asyncio.Event()
+    resumed, continue_run = asyncio.Event(), asyncio.Event()
+    requests: list[tuple[str, list[str]]] = []
+    submissions: list[str] = []
+    connection = uuid4()
+    sink = Collector()
+
+    class SlowCleanup(DynamicCodeBinding):
+        async def cleanup(self, player_name: str, request_id: str) -> DynamicCodeOutcome:
+            if not cleanup_started.is_set():
+                cleanup_started.set()
+                await release.wait()
+            return await super().cleanup(player_name, request_id)
+
+    def factory(config: Any) -> FunctionModel:
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            texts = [t for t in _user_texts(messages) if not t.startswith(("<system>", "<turn_aborted>"))]
+            requests.append((config.model, texts))
+            if texts == ["first"]:
+                result = app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
+                                    text="pending", provider_name="other", sink=sink)
+                submissions.append(result.reason)
+                raise RuntimeError("offline failure")
+            if texts == ["first", "pending"] and not stop:
+                resumed.set()
+                await continue_run.wait()
+            yield "ok"
+
+        return FunctionModel(stream_function=stream, model_name=config.model)
+
+    settings = _settings(tmp_path)
+    settings.providers.instances["other"] = settings.provider().model_copy(update={"model": "other-model"})
+    app = AgentApplication(settings, FakeSnapshotGateway(), dynamic_code=SlowCleanup(), model_factory=factory)
+    try:
+        app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
+                   text="first", provider_name="other", sink=sink)
+        await asyncio.wait_for(cleanup_started.wait(), 5)
+        assert submissions == ["STEERED"]
+        assert isinstance(sink.terminals()[0], RunFailed)
+        if not stop:
+            await asyncio.wait_for(resumed.wait(), 1)
+        second = app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
+                            text="second", sink=Collector())
+        assert second.reason == "ACCEPTED"
+        if stop:
+            assert app.request_stop(connection, "Alice")
+        else:
+            continue_run.set()
+            await _wait_until(lambda: any(model == "test-model" for model, _ in requests), timeout=1)
+        release.set()
+        await _wait_until(lambda: not app._tasks)
+        expected = [("other-model", ["first"])]
+        if not stop:
+            expected.extend([("other-model", ["first", "pending"]), ("test-model", ["first", "pending", "second"])])
+        assert requests == expected
+    finally:
+        release.set()
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
 async def test_residual_steer_is_requeued_after_completion(
-    tmp_path: Path,
+    tmp_path: Path, fail: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     requests: list[str] = []
 
     async def stream(
         messages: list[ModelMessage], info: AgentInfo
     ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
-        requests.append(_last_user_text(messages))
+        texts = _user_texts(messages)
+        requests.append(next(text for text in reversed(texts) if not text.startswith("<system>")))
+        if fail and len(requests) == 1:
+            raise RuntimeError("offline failure")
         yield "ok"
 
+    async def run_with_residual(*args: Any, **kwargs: Any) -> RunOutcome:
+        outcome = await run_agent(*args, **kwargs)
+        if kwargs["prompt"] == "第一轮":
+            # 最后一次模型请求已结束，尚未交还应用层；补充不可能再被本轮取走。
+            result = app.submit(
+                connection_id=connection_id, player_name="Alice", conversation_id=None,
+                text="残留的中途消息", provider_name="other", sink=Collector(),
+            )
+            submissions.append(result.reason)
+        return outcome
+
+    submissions: list[str] = []
+    monkeypatch.setattr("services.agent.application.run_agent", run_with_residual)
+    models: list[str] = []
+
+    def factory(config: Any) -> FunctionModel:
+        models.append(config.model)
+        return _model_factory(stream)(config)
+
     settings = _settings(tmp_path)
-    app = AgentApplication(
-        settings, FakeSnapshotGateway(), model_factory=_model_factory(stream)
-    )
+    settings.providers.instances["other"] = settings.provider().model_copy(update={"model": "other-model"})
+    app = AgentApplication(settings, FakeSnapshotGateway(), model_factory=factory)
     connection_id = uuid4()
-    player_key = (connection_id, "Alice")
 
     class ResidualSink(Collector):
-        """在 RunCompleted 时模拟「收尾窗口里又到达一条消息」。"""
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.inbox: Any = None
-            self.reset_calls = 0
-            self.pushed = False
+        reset_calls = 0
 
         def reset(self) -> None:
             self.reset_calls += 1
-
-        async def __call__(self, event: Any) -> None:
-            if self.inbox is None:
-                self.inbox = app._steer_inboxes.get(player_key)
-            await super().__call__(event)
-            if (
-                isinstance(event, RunCompleted)
-                and self.inbox is not None
-                and not self.pushed
-            ):
-                self.pushed = True
-                self.inbox.push("残留的中途消息")
 
     sink = ResidualSink()
     app.submit(
@@ -2010,21 +2392,23 @@ async def test_residual_steer_is_requeued_after_completion(
         player_name="Alice",
         conversation_id=None,
         text="第一轮",
+        provider_name="other",
         sink=sink,
     )
     await sink.wait_terminal(2)
 
+    assert submissions == ["STEERED"]
     assert requests == ["第一轮", "残留的中途消息"]
-    assert sink.reset_calls >= 1
+    assert models == ["other-model", "other-model"]
+    assert sink.reset_calls == 1
     store = ConversationStore(settings.storage.conversations_dir)
     entries = store.list("Alice")
     assert len(entries) == 1
     assert entries[0]["message_count"] == 2
     conversation = str(entries[0]["conversation_id"])
-    assert _user_texts(store.load("Alice", conversation)) == [
-        "第一轮",
-        "残留的中途消息",
-    ]
+    texts = _user_texts(store.load("Alice", conversation))
+    assert [t for t in texts if not t.startswith("<turn_aborted>")] == requests
+    assert sum(t.startswith("<turn_aborted>") for t in texts) == int(fail)
     assert app._steer_inboxes == {}
     await app.shutdown()
 
@@ -2140,6 +2524,10 @@ def test_jsonl_store_numbers_turns_and_ignores_old_json(
 
     # 损坏/半截行被跳过，不影响同一文件里的有效轮次。
     first_path = root / "Alice" / f"{first['conversation_id']}.jsonl"
+    # 旧版成功行没有终态字段，读取时仍按正常回答展示。
+    meta, legacy = map(json.loads, first_path.read_text(encoding="utf-8").splitlines())
+    del legacy["status"], legacy["code"]
+    first_path.write_text(json.dumps(meta) + "\n" + json.dumps(legacy) + "\n", encoding="utf-8")
     with first_path.open("a", encoding="utf-8") as handle:
         handle.write("not json\n")
         handle.write(
@@ -2155,6 +2543,7 @@ def test_jsonl_store_numbers_turns_and_ignores_old_json(
     assert entries[str(second["conversation_id"])]["numeric_id"] == 2
     recent = store.recent_turns("Alice", str(first["conversation_id"]), 1)
     assert recent[0]["user"] == "第一轮"
+    assert recent[0]["status"] == "ok" and recent[0]["code"] is None
     assert "messages" not in recent[0]
 
     # 路径穿越被编码为单层安全文件名。
@@ -2290,14 +2679,17 @@ async def test_session_actions_manage_conversations(tmp_path: Path) -> None:
     assert missing.ok is False
     assert missing.error_code == "MISSING_CONVERSATION_ID"
 
-    not_found = await app.session(
-        connection_id=connection_id,
-        player_name=player,
-        action="resume",
-        conversation_id="99",
-    )
-    assert not_found.ok is False
-    assert not_found.error_code == "NOT_FOUND"
+    for action in ("resume", "history"):
+        not_found = await app.session(
+            connection_id=connection_id,
+            player_name=player,
+            action=action,
+            conversation_id="99",
+        )
+        assert not_found.ok is False
+        assert not_found.error_code == "NOT_FOUND"
+        assert "#list" in (not_found.error_message or "")
+        assert app.active_conversation(connection_id, player) == third_id
     await app.shutdown()
 
 

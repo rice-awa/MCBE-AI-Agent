@@ -3,6 +3,7 @@
  * 轨迹相关类型来自 src/types.ts（前后端唯一契约），这里只放响应信封。
  */
 import type {
+  CacheUsage,
   RequestRecord,
   SessionDetailResponse,
   SessionSummary,
@@ -22,7 +23,7 @@ export interface StatsResponse {
   output_tokens: number;
 }
 
-export type TokenPair = Pick<StatsResponse, "input_tokens" | "output_tokens">;
+export type TokenPair = CacheUsage & Pick<StatsResponse, "input_tokens" | "output_tokens">;
 export type Ranking = TokenPair & { name: string };
 export interface UsageResponse extends TokenPair {
   reasoning_tokens: number | null;

@@ -1,6 +1,7 @@
 """CLI 配置校验：缺失/非法 config.json 时必须快速失败并给出可操作提示。"""
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,14 @@ def _example(tmp_path: Path) -> dict:
         json.dumps(data, ensure_ascii=False), encoding="utf-8"
     )
     return data
+
+
+def test_command_budget_defaults_and_explicit_override(tmp_path: Path) -> None:
+    assert _example(tmp_path)["flow_control"]["command_line_byte_budget"] == 400
+    assert build_gateway_settings(Settings()).flow.command_line_byte_budget == 400
+    for budget in (320, 461):
+        settings = Settings.model_validate({"flow_control": {"command_line_byte_budget": budget}})
+        assert build_gateway_settings(settings).flow.command_line_byte_budget == budget
 
 
 def test_serve_fails_fast_when_config_json_missing(tmp_path, monkeypatch) -> None:
@@ -188,9 +197,37 @@ def test_info_command_shows_compaction_threshold(
     assert "触发阈值" in result.output
     assert "触发阈值=窗口的 0.75" in result.output
     assert "保留比例=0.6" in result.output
-    assert "单次请求=30s (provider.timeout)" in result.output
-    assert "整轮=3600s / 空闲=300s / 请求=300 / 工具=1000" in result.output
+    assert "首次输出与网络等待=30s (provider.timeout)" in result.output
+    assert "整轮不限时 / 模型流空闲=300s / 单次工具默认=120s / 请求=300 / 工具=1000" in result.output
+    assert "agent.run_timeout" not in result.output
     assert "max_history_turns" not in result.output
+
+
+def test_info_explains_legacy_run_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    data = _example(tmp_path)
+    data["agent"].update(run_timeout=180, tool_timeout=45, request_timeout=90)
+    data["providers"]["main"]["timeout"] = None
+    (tmp_path / "config.json").write_text(json.dumps(data), encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code == 0
+    assert "agent.run_timeout 已停用" in result.output
+    assert "首次输出与网络等待=90s (agent.request_timeout)" in result.output
+    assert "整轮不限时 / 模型流空闲=300s / 单次工具默认=45s" in result.output
+
+
+def test_tool_timeout_defaults_to_two_minutes_when_omitted() -> None:
+    assert Settings().agent.tool_timeout == 120
+
+
+@pytest.mark.parametrize("seconds", [0, -1, float("inf")])
+def test_tool_timeout_must_be_positive_and_finite(seconds: float) -> None:
+    with pytest.raises(ValidationError, match="tool_timeout"):
+        Settings.model_validate({"agent": {"tool_timeout": seconds}})
 
 
 def test_old_flat_provider_config_is_rejected(tmp_path, monkeypatch) -> None:
@@ -210,37 +247,60 @@ def test_old_flat_provider_config_is_rejected(tmp_path, monkeypatch) -> None:
     assert "protocol" in result.output
 
 
-def test_old_flat_minecraft_commands_are_rejected(tmp_path, monkeypatch) -> None:
+def test_init_generates_loadable_config_without_command_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = Path(__file__).resolve().parents[1]
+    for template in ("config.example.json", ".env.example"):
+        shutil.copyfile(root / template, tmp_path / template)
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(cli, ["init"])
+    assert result.exit_code == 0, result.output
+    data = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert not {"command_tree", "chat_mentions", "commands"}.intersection(data["minecraft"])
+    assert load_settings().minecraft == Settings().minecraft
+
+
+@pytest.mark.parametrize("fields", [
+    ("command_tree",), ("chat_mentions",), ("commands",), ("command_tree", "chat_mentions"),
+])
+def test_migrate_minecraft_commands_without_changing_access_or_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fields: tuple[str, ...]
+) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("SECRET_KEY", "test-secret")
     monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
-    get_settings.cache_clear()
     data = _example(tmp_path)
-    data["minecraft"] = {"commands": {"#登录": "login"}}
-    (tmp_path / "config.json").write_text(
-        json.dumps(data, ensure_ascii=False), encoding="utf-8"
-    )
+    data["auth"]["admins"] = ["Alex Wu"]
+    data["agent"]["command_denylist"] = ["op", "deop"]
+    data["agent"]["enabled_tools"] = []
+    data["storage"] = {
+        "conversations_dir": "custom/history",
+        "tokens_file": "custom/tokens.json",
+        "broadcast_file": "custom/broadcast.json",
+    }
+    for field in fields:
+        data["minecraft"][field] = ["private-alias", "${MISSING_OLD_ALIAS}"]
+    path = tmp_path / "config.json"
+    original = json.dumps(data)
+    path.write_text(original, encoding="utf-8")
 
-    result = CliRunner().invoke(cli, ["info"])
+    result = CliRunner().invoke(cli, ["serve"])
+    assert result.exit_code == 1
+    for field in fields:
+        assert f"minecraft.{field}" in result.output
+    assert "备份" in result.output and "删除" in result.output
+    assert "private-alias" not in result.output and "MISSING_OLD_ALIAS" not in result.output
+    assert path.read_text(encoding="utf-8") == original
 
-    assert result.exit_code != 0
-    assert "commands" in result.output
-
-
-def test_example_config_uses_command_tree(tmp_path, monkeypatch) -> None:
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("SECRET_KEY", "test-secret")
-    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
-    get_settings.cache_clear()
-    data = _example(tmp_path)
-
-    assert "command_tree" in data["minecraft"]
-    assert "commands" not in data["minecraft"]
-    assert data["minecraft"]["chat_mentions"] == ["@ai", "＠ai"]
-
-    result = CliRunner().invoke(cli, ["info"])
-
-    assert result.exit_code == 0
+    for field in fields:
+        del data["minecraft"][field]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    migrated = load_settings()
+    assert migrated.auth.admins == data["auth"]["admins"]
+    assert migrated.agent.command_denylist == data["agent"]["command_denylist"]
+    assert migrated.agent.enabled_tools == []
+    assert migrated.storage.model_dump(mode="json") == data["storage"]
 
 
 def test_settings_repr_does_not_leak_secrets() -> None:

@@ -120,7 +120,7 @@ def render_fault_tokens(content: str) -> int:
     try:
         from pydantic_ai._capability_parts import render_capability_part
 
-        rendered = render_capability_part(script_fault_part(content))
+        rendered = render_capability_part(script_fault_part(content), inline_system=False)
         chunks: list[str] = []
         if rendered.note is not None:
             note = getattr(rendered.note, "content", "")
