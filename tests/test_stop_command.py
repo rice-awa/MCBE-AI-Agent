@@ -6,7 +6,7 @@
 * 命令处理器：未认证被拒、没有运行中轮次给 info、有运行中轮次给成功提示，
   且只作用于发起者自己；
 * 真实 ``AgentApplication``：取消后审计落 ``error_code=CANCELLED``、保留已流出的
-  部分文本、不写会话历史、保留 active 会话与排队名额，其他玩家不受影响。
+  部分文本、保留中断轨迹、保留 active 会话与排队名额，其他玩家不受影响。
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -378,9 +379,9 @@ async def test_stop_cancels_running_turn_and_audits_cancelled(
     assert finished[-1]["success"] is False
     assert finished[-1]["code"] == "CANCELLED"
 
-    # 取消的轮次不写会话历史。
+    # 取消的轮次保留中断轨迹。
     store = ConversationStore(settings.storage.conversations_dir)
-    assert all(entry["message_count"] == 0 for entry in store.list("Alice"))
+    assert [entry["message_count"] for entry in store.list("Alice")] == [1]
 
     # 幂等：没有运行中的轮次时返回 False。
     assert app.request_stop(cid, "Alice") is False
@@ -521,7 +522,7 @@ async def test_stop_only_cancels_the_requesting_player(tmp_path: Path) -> None:
     assert alice.terminals()[0].code == "CANCELLED"
 
     store = ConversationStore(settings.storage.conversations_dir)
-    assert all(entry["message_count"] == 0 for entry in store.list("Alice"))
+    assert [entry["message_count"] for entry in store.list("Alice")] == [1]
     assert any(entry["message_count"] == 1 for entry in store.list("Bob"))
     await app.shutdown()
 
@@ -589,7 +590,7 @@ async def test_stop_preserves_active_conversation_and_pending_slot(
 
     store = ConversationStore(settings.storage.conversations_dir)
     entries = store.list("Alice")
-    assert [entry["message_count"] for entry in entries] == [2]
+    assert [entry["message_count"] for entry in entries] == [3]
     await app.shutdown()
 
 
@@ -767,3 +768,80 @@ async def test_forget_task_records_terminal_when_run_never_recorded_one(
     # 登记随任务一起清掉，不会给后续轮次留残留。
     assert "resp-double-cancel" not in app._finished_runs
     await app.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_failed", [True, False], ids=["failure", "success"])
+async def test_double_cancel_during_turn_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_failed: bool
+) -> None:
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str]:
+        yield "部分输出"
+        if model_failed:
+            raise RuntimeError("模型失败")
+
+    app = AgentApplication(
+        _settings(tmp_path), FakeSnapshotGateway(), model_factory=_model_factory(stream)
+    )
+    loop = asyncio.get_running_loop()
+    writing = asyncio.Event()
+    release = threading.Event()
+    append = app._store.append_turn
+    attempts: list[str] = []
+    order: list[str] = []
+    rollback = app._rollback_turn
+
+    async def tracked_rollback(player: str, conversation: str, run_id: str) -> None:
+        order.append("rollback")
+        await rollback(player, conversation, run_id)
+
+    def blocked_append(*args: Any, **kwargs: Any) -> None:
+        attempts.append(kwargs.get("status", "ok"))
+        loop.call_soon_threadsafe(writing.set)
+        assert release.wait(5)
+        append(*args, **kwargs)
+        order.append(kwargs.get("status", "ok"))
+
+    monkeypatch.setattr(app._store, "append_turn", blocked_append)
+    monkeypatch.setattr(app, "_rollback_turn", tracked_rollback)
+    cid = uuid4()
+    key = (cid, "Alice")
+    collector = Collector()
+    finished: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "services.agent.application.record_request_finished",
+        lambda **kwargs: finished.append(kwargs),
+    )
+    submitted = app.submit(
+        connection_id=cid, player_name="Alice", conversation_id=None,
+        text="写入期间停止", sink=collector,
+    )
+    try:
+        await asyncio.wait_for(writing.wait(), 5)
+        conversation = app.active_conversation(*key)
+        assert conversation
+        (task,) = app._tasks[key]
+        assert app.request_stop(*key)
+        await asyncio.sleep(0)
+        task.cancel()  # 模拟断线再次取消正在收尾的轮次。
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)  # 让等待写入的父任务也有机会处理第二次取消。
+        assert app._locks[key].locked()
+        assert order == []
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        status, code = ("failed", "LLM_ERROR") if model_failed else ("cancelled", "CANCELLED")
+        assert attempts == (["failed"] if model_failed else ["ok", "cancelled"])
+        assert order == (["failed"] if model_failed else ["ok", "rollback", "cancelled"])
+        assert [record["code"] for record in finished] == [code]
+        assert [event.code for event in collector.terminals()] == [code]
+        turns = app._store.recent_turns("Alice", conversation, 10)
+        assert [(t["run_id"], t["status"], t["code"]) for t in turns] == [
+            (submitted.response_id, status, code)
+        ]
+    finally:
+        release.set()
+        await app.shutdown()

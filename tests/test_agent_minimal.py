@@ -878,16 +878,18 @@ async def test_model_timeout_emits_timeout_failure(
     assert isinstance(failed, RunFailed)
     assert failed.code == code
     assert ("首次输出" if code == "REQUEST_TIMEOUT" else "输出停滞") in failed.message
-    # 超时不是成功：会话头存在但没有任何 turn 行。
+    # 超时只写轨迹，不写最终答复。
     store = ConversationStore(settings.storage.conversations_dir)
     entries = store.list("Alice")
     assert entries
-    assert all(entry["message_count"] == 0 for entry in entries)
+    assert entries[0]["message_count"] == 1
+    turn = store.recent_turns("Alice", str(entries[0]["conversation_id"]), 1)[0]
+    assert (turn["status"], turn["code"], turn["assistant"]) == ("timeout", code, "")
     await app.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_failed_stream_is_not_written_and_next_turn_uses_last_success(
+async def test_failed_stream_keeps_prompt_without_partial_answer(
     tmp_path: Path,
 ) -> None:
     seen: list[list[str]] = []
@@ -922,17 +924,19 @@ async def test_failed_stream_is_not_written_and_next_turn_uses_last_success(
             assert isinstance(terminal, RunFailed)
             assert terminal.code == "LLM_ERROR"
 
-    # 失败轮次不进入下一次 prompt 的历史，也不写 JSONL；只额外注入一条 volatile 错误提醒。
+    # 失败请求和终态进入历史；提醒仍是临时的。
     history_texts = [
         text for text in seen[-1] if "system-reminder" not in text
     ]
-    assert history_texts == ["A1", "A2"]
+    assert history_texts[:2] == ["A1", "坏"]
+    assert history_texts[2].startswith("<turn_aborted>") and history_texts[3:] == ["A2"]
     assert any("上一轮对话失败(LLM_ERROR)" in text for text in seen[-1])
     conversation = app.active_conversation(connection_id, "Alice")
     assert conversation
     store = ConversationStore(settings.storage.conversations_dir)
-    assert [entry["message_count"] for entry in store.list("Alice")] == [2]
-    assert _user_texts(store.load("Alice", conversation)) == ["A1", "A2"]
+    assert [entry["message_count"] for entry in store.list("Alice")] == [3]
+    assert _user_texts(store.load("Alice", conversation)) == history_texts
+    assert "部分" not in [m.text for m in store.load("Alice", conversation) if isinstance(m, ModelResponse)]
     await app.shutdown()
 
 
@@ -985,7 +989,7 @@ async def test_append_failure_is_reported_and_not_marked_ok(
 async def test_cancel_during_append_rolls_back_the_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cancelling while the JSONL write is in flight must not leave a turn."""
+    """Cancelling while the JSONL write is in flight must not leave a successful answer."""
 
     async def stream(
         messages: list[ModelMessage], info: AgentInfo
@@ -1035,11 +1039,12 @@ async def test_cancel_during_append_rolls_back_the_turn(
     entries = store.list("Alice")
     assert entries
     conversation = str(entries[0]["conversation_id"])
-    # The turn written after cancellation was removed, and the title recomputed.
-    assert store.recent_turns("Alice", conversation, 10) == []
-    assert [entry["message_count"] for entry in entries] == [0]
+    # 成功行回滚后，只留下同一 run 的中断轨迹。
+    [turn] = store.recent_turns("Alice", conversation, 10)
+    assert turn["status"] == "cancelled" and turn["assistant"] == ""
+    assert turn["run_id"] == submitted.response_id
     meta = store.get_meta("Alice", conversation)
-    assert meta is not None and meta["title"] == ""
+    assert meta is not None and meta["title"] == "A1"
 
     # Audit reflects cancellation, never success, and no completion is emitted.
     assert finished, "a terminal audit record is required"
@@ -1050,7 +1055,7 @@ async def test_cancel_during_append_rolls_back_the_turn(
 
 
 @pytest.mark.asyncio
-async def test_cancel_connection_discards_run_and_history(tmp_path: Path) -> None:
+async def test_cancel_connection_keeps_trace_without_delivery(tmp_path: Path) -> None:
     started = asyncio.Event()
 
     async def stream(
@@ -1076,10 +1081,10 @@ async def test_cancel_connection_discards_run_and_history(tmp_path: Path) -> Non
     await asyncio.wait_for(started.wait(), 5)
     await asyncio.wait_for(app.cancel_connection(connection_id), 5)
 
-    # 被取消的连接不会收到成功或失败事件，也不会写回历史。
+    # 被取消的连接不会收到成功或失败事件，但保留中断轨迹。
     assert collector.terminals() == []
     store = ConversationStore(settings.storage.conversations_dir)
-    assert all(entry["message_count"] == 0 for entry in store.list("Alice"))
+    assert [entry["message_count"] for entry in store.list("Alice")] == [1]
 
     rejected = app.submit(
         connection_id=connection_id,
@@ -2058,7 +2063,7 @@ async def test_stop_discards_pending_steer_without_new_turn(
     # 残留的 steer 消息被丢弃，不会自动开启新一轮。
     assert requests == ["原始任务"]
     store = ConversationStore(settings.storage.conversations_dir)
-    assert all(entry["message_count"] == 0 for entry in store.list("Alice"))
+    assert [entry["message_count"] for entry in store.list("Alice")] == [1]
     await app.shutdown()
 
 
@@ -2258,14 +2263,14 @@ async def test_residual_steer_during_slow_cleanup(tmp_path: Path, stop: bool) ->
 
     def factory(config: Any) -> FunctionModel:
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            texts = [t for t in _user_texts(messages) if not t.startswith("<system>")]
+            texts = [t for t in _user_texts(messages) if not t.startswith(("<system>", "<turn_aborted>"))]
             requests.append((config.model, texts))
             if texts == ["first"]:
                 result = app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
                                     text="pending", provider_name="other", sink=sink)
                 submissions.append(result.reason)
                 raise RuntimeError("offline failure")
-            if texts == ["pending"] and not stop:
+            if texts == ["first", "pending"] and not stop:
                 resumed.set()
                 await continue_run.wait()
             yield "ok"
@@ -2295,7 +2300,7 @@ async def test_residual_steer_during_slow_cleanup(tmp_path: Path, stop: bool) ->
         await _wait_until(lambda: not app._tasks)
         expected = [("other-model", ["first"])]
         if not stop:
-            expected.extend([("other-model", ["pending"]), ("test-model", ["pending", "second"])])
+            expected.extend([("other-model", ["first", "pending"]), ("test-model", ["first", "pending", "second"])])
         assert requests == expected
     finally:
         release.set()
@@ -2366,10 +2371,11 @@ async def test_residual_steer_is_requeued_after_completion(
     store = ConversationStore(settings.storage.conversations_dir)
     entries = store.list("Alice")
     assert len(entries) == 1
-    assert entries[0]["message_count"] == (1 if fail else 2)
+    assert entries[0]["message_count"] == 2
     conversation = str(entries[0]["conversation_id"])
-    expected = ["残留的中途消息"] if fail else ["第一轮", "残留的中途消息"]
-    assert _user_texts(store.load("Alice", conversation)) == expected
+    texts = _user_texts(store.load("Alice", conversation))
+    assert [t for t in texts if not t.startswith("<turn_aborted>")] == requests
+    assert sum(t.startswith("<turn_aborted>") for t in texts) == int(fail)
     assert app._steer_inboxes == {}
     await app.shutdown()
 
@@ -2485,6 +2491,10 @@ def test_jsonl_store_numbers_turns_and_ignores_old_json(
 
     # 损坏/半截行被跳过，不影响同一文件里的有效轮次。
     first_path = root / "Alice" / f"{first['conversation_id']}.jsonl"
+    # 旧版成功行没有终态字段，读取时仍按正常回答展示。
+    meta, legacy = map(json.loads, first_path.read_text(encoding="utf-8").splitlines())
+    del legacy["status"], legacy["code"]
+    first_path.write_text(json.dumps(meta) + "\n" + json.dumps(legacy) + "\n", encoding="utf-8")
     with first_path.open("a", encoding="utf-8") as handle:
         handle.write("not json\n")
         handle.write(
@@ -2500,6 +2510,7 @@ def test_jsonl_store_numbers_turns_and_ignores_old_json(
     assert entries[str(second["conversation_id"])]["numeric_id"] == 2
     recent = store.recent_turns("Alice", str(first["conversation_id"]), 1)
     assert recent[0]["user"] == "第一轮"
+    assert recent[0]["status"] == "ok" and recent[0]["code"] is None
     assert "messages" not in recent[0]
 
     # 路径穿越被编码为单层安全文件名。

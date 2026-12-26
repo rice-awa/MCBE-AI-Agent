@@ -242,8 +242,8 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   `step.reminder`；轨迹里 system 消息是独立的 `remind` 行，不并进 `user` 行。
 - 错误反馈：`services/agent/error_feedback.py` 把每玩家上一轮的终态
   （`ok` / `failed` / `cancelled` / `timeout`）缓存为 `LastOutcome`；下一轮组装时若上轮非
-  `ok`，追加一条 `volatile` 的 `prev_error` 提醒（一次性，取出即消费）。除中断原因外，
-  预算允许时附上脱敏的玩家请求与已送达补充，作为背景而非新指令。续做前应核对可能已生效的
+  `ok`，追加一条 `volatile` 的 `prev_error` 提醒（一次性，取出即消费）。中断轨迹未能保存时，
+  预算允许才附上脱敏的玩家请求与已送达补充，作为背景而非新指令。续做前应核对可能已生效的
   操作，不自动重放。成功轮次清空错误标记和中断线索。缓存键沿用
   `(connection_id, player_name)`，只同连接内有效；断线重连或切换对话会重置运行时、提醒
   丢失。提醒不写 JSONL、不计轮次；审计记录 `step.error_feedback`。
@@ -251,7 +251,8 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   实例 `thinking` 省略或为 `null` 时继承 `agent.thinking`，显式 `false` 请求关闭。
   `agent.thinking_summary` 控制摘要请求，默认 `null` 交给框架处理；`agent.show_thinking`
   默认关闭，开启时只追加灰色 tellraw，不发布 `host.events` 思考事件，也不改变 JSONL 中的思考消息。
-- 只有成功轮次追加 JSONL；失败、超时、取消不写历史，中断线索只通过请求级提醒传递。
+- 已运行的聊天在原会话追加 JSONL，`status` / `code` 单独记录终态。中断保留有效消息与
+  `<turn_aborted>`，缺失工具回执按 `interrupted` 配对。只有成功才写最终回答并广播。
   失败时保留 `partial_text` 并写入审计（状态 `error`）。
 - 成功只来自 `AgentRunResultEvent`；超时、取消、usage limit、异常都转成明确的终止状态。
 - 离线测试用 `FunctionModel`，不要请求真实付费 API。

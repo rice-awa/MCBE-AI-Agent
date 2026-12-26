@@ -179,9 +179,9 @@ Restart the host after upgrading. You can remove `agent.run_timeout`: even an ex
 
 ### Picking up after an interruption
 
-In the same conversation, say “continue” or give new directions, such as “Use fill to lay stone between the two corners instead.” The next turn gets a summary of the interrupted request and any follow-ups that reached the model. Your latest instructions take priority.
+In the same conversation, say “continue” or give new directions, such as “Use fill to lay stone between the two corners instead.” The assistant can see the interrupted request, delivered follow-ups, and tool results. Your latest instructions take priority.
 
-After reconnecting or restarting the service, use `#list` to find your conversation and `#resume <number>` to reopen it. Conversation history contains only successful turns. The assistant can use `todo` to look up plans, follow-up instructions, and tool receipts as needed. Progress defaults to `data/conversations_v2/progress.sqlite3` and is scoped to the world, player, and conversation. A change in admin privileges blocks access to the old progress record.
+After reconnecting or restarting the service, use `#list` to find your conversation and `#resume <number>` to reopen it. `#list` counts interrupted turns that started running. A missing tool result means the outcome is unknown. The assistant can use `todo` to look up plans, follow-up instructions, and tool receipts as needed. Progress defaults to `data/conversations_v2/progress.sqlite3` and is scoped to the world, player, and conversation. A change in admin privileges blocks access to the old progress record.
 
 A write may already have taken effect if the receipt times out. The host never resends it automatically. Check the world before retrying to avoid duplicate changes. A failure to save progress is reported separately and does not change the tool result.
 

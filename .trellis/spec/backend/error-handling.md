@@ -10,9 +10,11 @@
   compact usage `{i,o}` 与新消息；失败时带 `error_code` / `error_message` 与
   `partial_text`（已流出的部分文本）。典型 code：`TIMEOUT`、`USAGE_LIMIT`、
   `LLM_ERROR`、`NO_RESULT`。
-- 失败/超时/取消轮次**不写** JSONL，`partial_text` 只进入审计（`status=error` +
-  `output_text`）。同一玩家在原会话中追问时，通过 `prev_error` 临时提供中断原因、脱敏的请求
-  和已送达补充，不把它们拼回成功历史。未送达补充由队列处理，不能一边当背景注入一边续跑。
+- 失败/超时/取消轮次用 `capture_run_messages` 按本次 `run_id` 提取有效消息，
+  `repair_messages` 配对缺失回执并追加 `<turn_aborted>` 提示，只有成功才写最终回答。
+  `partial_text` 只进入审计（`status=error` +
+  `output_text`）。同一玩家在原会话中追问时，通过 `prev_error` 临时提供中断原因；轨迹未保存时才附脱敏的请求和补充。
+  未送达补充由队列处理，不能一边当背景注入一边续跑。
   回归见 `tests/test_error_feedback.py`：先成功完成 A，再让 B 超时，检查“继续”对应的首次
   模型请求里能识别 B。只断言有 `TIMEOUT` 或进度表有记录，无法证明模型知道 B 是什么。
 - `host.*` 能力失败返回 `{"ok": false, "error": {"code", "message"}}`，错误 code 稳定、

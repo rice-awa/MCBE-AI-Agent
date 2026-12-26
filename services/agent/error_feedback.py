@@ -1,6 +1,6 @@
 """上一轮失败 / 取消的 ``volatile`` 提醒。
 
-失败、超时与取消的轮次不写 JSONL，模型在下一轮上下文里看不到这些反馈。宿主把每轮的
+中断轨迹单独进入 JSONL。宿主把每轮的
 终态记成 :class:`LastOutcome`，下一轮组装时转成一条 :class:`Reminder`，交给
 ``services/agent/reminders.py`` 的注入通道渲染成 ``<system-reminder>``。
 
@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass, replace
 from typing import Literal
 
-from config.redaction import before_sensitive_field
+from config.redaction import before_sensitive_field, redact_login
 from services.agent.context import estimate_text_tokens
 from services.agent.progress.store import summary
 from services.agent.reminders import Reminder, build_reminder_text
@@ -32,11 +32,23 @@ ERROR_FEEDBACK_PRIORITY = 10
 _MAX_MESSAGE_CHARS = 200
 
 
+_TOKEN_UNIT = re.compile(r"(?i)(?<![\w-])tokens?[ \t]+(?=消耗|用量|预算|开销|上限|费用)")
+_CREDENTIAL = re.compile(r"密码|密钥|凭据|口令|bearer\s|sk-[\w-]+|eyJ[\w-]+\.[\w-]+\.", re.I)
+
+
+def interrupted_prompt(text: str) -> str:
+    """保留原文和格式；凭据字段之后的内容不进入中断历史。"""
+    safe = redact_login(text)
+    # 等长遮住计量单位，避免误删“token 消耗”之后的玩家指令。
+    masked = _TOKEN_UNIT.sub(lambda m: " " * len(m[0]), safe)
+    prefix = before_sensitive_field(_CREDENTIAL.split(masked, maxsplit=1)[0])
+    return safe[:len(prefix)] + "[REDACTED]" if len(prefix) < len(safe) else safe
+
+
 def request_hint(text: str) -> str:
     """沿用进度摘要的凭据、代码过滤；省略号也标明整条无法引用的情况。"""
 
-    # 区分模型计量单位与凭据；不推广到 access_token 或 token=... 等写法。
-    text = re.sub(r"(?i)(?<![\w-])tokens?[ \t]+(?=消耗|用量|预算|开销|上限|费用)", "词元", text)
+    text = _TOKEN_UNIT.sub("词元", text)
     safe = summary(before_sensitive_field(text), limit=192)
     normalized = " ".join(text.split()).replace("<", "＜").replace(">", "＞")
     return safe if safe and safe == normalized else safe + "…"
@@ -125,6 +137,8 @@ def feedback_reminder(
     )
 
     if not outcome.hints:
+        if can_read_progress:
+            return replace(reason, text=text + " 续做前可用 todo(read) 核对相关回执。")
         return reason
     check = "现场或 todo(read) 中的相关回执" if can_read_progress else "现场"
     guidance = (
@@ -153,5 +167,6 @@ __all__ = [
     "OutcomeKind",
     "feedback_reminder",
     "render_outcome",
+    "interrupted_prompt",
     "request_hint",
 ]

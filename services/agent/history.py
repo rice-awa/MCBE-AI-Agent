@@ -9,9 +9,9 @@
     {"kind":"meta","version":1,"player_name":...,"conversation_id":...,
      "numeric_id":1,"title":"","created_at":...,"updated_at":...}
 
-之后每个成功轮次追加一行::
+之后每个已运行的聊天轮次追加一行::
 
-    {"kind":"turn","version":1,"run_id":...,"timestamp":...,
+    {"kind":"turn","version":1,"run_id":...,"timestamp":...,"status":"ok","code":null,
      "user":"...","assistant":"...","usage":{"i":0,"o":0},
      "messages":[<ModelMessagesTypeAdapter JSON>]}
 
@@ -218,8 +218,10 @@ class ConversationStore:
         usage: dict[str, int] | None,
         messages: Sequence[ModelMessage],
         reminders: Sequence[Reminder] | None = None,
+        status: str = "ok",
+        code: str | None = None,
     ) -> None:
-        """Append one successful turn; failures never call this method.
+        """在同一行原子保存轨迹与独立终态。
 
         ``reminders`` 只写入结构化 durable 条目（``key`` / ``text`` / ``priority``）；
         volatile 条目被忽略。不写渲染后的 ``<system-reminder>`` 文本，也不混进
@@ -248,6 +250,8 @@ class ConversationStore:
                 "version": _FORMAT_VERSION,
                 "run_id": run_id,
                 "timestamp": now,
+                "status": status,
+                "code": code,
                 "user": user,
                 "assistant": assistant,
                 "usage": {
@@ -659,6 +663,8 @@ class ConversationStore:
                 {
                     "run_id": raw.get("run_id"),
                     "timestamp": raw.get("timestamp"),
+                    "status": raw.get("status", "ok"),
+                    "code": raw.get("code"),
                     "user": str(raw.get("user") or ""),
                     "assistant": str(raw.get("assistant") or ""),
                     "usage": raw.get("usage"),

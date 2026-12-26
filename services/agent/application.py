@@ -7,7 +7,7 @@ DTO、DDUI 类型或分片逻辑。
 会话生命周期：
 
 * 新连接的玩家初始没有 active 会话；第一次聊天或 ``new`` 时创建。
-* 每轮只有 ``outcome.success`` 才追加到 JSONL，失败/超时/取消不写。
+* 已运行的聊天轮次按原会话保存轨迹，只有成功轮次写最终答复。
 * 上下文从会话历史加载：启用压缩时超阈值才摘要最旧整轮并按 ``keep_tokens`` 保留
   尾部原文；压缩失败、超时或摘要过期时只在内存内按预算裁剪，不改变本轮终态，也不落盘。
 """
@@ -25,7 +25,7 @@ from types import TracebackType
 from typing import Any
 from uuid import UUID, uuid4
 
-from pydantic_ai import Agent, ModelSettings
+from pydantic_ai import Agent, ModelSettings, capture_run_messages
 from pydantic_ai.messages import ModelMessage, ModelRequest
 from pydantic_ai.models import Model
 from pydantic_ai_harness.skills import SkillCatalog
@@ -41,6 +41,7 @@ from config.settings import ProviderConfig, Settings
 from services.agent.agent_core import (
     RunOutcome,
     build_agent,
+    interrupted_history,
     prepare_history,
     run_agent,
     sanitize_error,
@@ -55,7 +56,7 @@ from services.agent.contracts import (
     WorldBinding,
     WorldGateway,
 )
-from services.agent.error_feedback import LastOutcome, feedback_reminder
+from services.agent.error_feedback import LastOutcome, feedback_reminder, interrupted_prompt
 from services.agent.events import (
     EventSink,
     Notice,
@@ -108,6 +109,20 @@ _DIAGNOSIS_INSTRUCTIONS = (
     "请直接告知发布者故障位置、已停止的任务范围和下一步排查建议。"
     "不要声称已修改脚本或世界，不要重放原操作，也不要要求玩家重新描述问题。"
 )
+
+
+async def _wait_for_write(task: asyncio.Task[None]) -> asyncio.CancelledError | None:
+    """线程写入无法撤销。延后传播取消，由调用方读取 task.result() 并结算。"""
+    cancellation = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+        except Exception:
+            # 写入异常留给调用方处理，不能覆盖已收到的取消。
+            break
+    return cancellation
 
 
 class AgentApplication:
@@ -430,13 +445,14 @@ class AgentApplication:
         player_key: PlayerKey = (connection_id, player_name)
         audit_finished = False
         terminal_sent = False
+        failure_event: RunFailed | None = None
         # 本轮进入历史后才算成功；在此之前的所有退出路径都记成非 ok 终态。
         recorded_outcome = False
         succeeded = False
 
         # ---- 内部函数 ----
 
-        def _record_outcome(outcome: LastOutcome) -> None:
+        def _record_outcome(outcome: LastOutcome, *, persisted: bool = False) -> None:
             """写下本轮的上一轮终态：成功清空，失败/取消/超时留待下一轮注入。"""
 
             nonlocal recorded_outcome
@@ -448,9 +464,39 @@ class AgentApplication:
             ):
                 return
             delivered = tuple(steer_inbox.delivered) if steer_inbox is not None else ()
-            self._last_outcome[player_key] = outcome.with_request(previous, text, delivered)
+            self._last_outcome[player_key] = (
+                outcome if persisted else outcome.with_request(previous, text, delivered)
+            )
 
-        def record_interruption(
+        captured: list[ModelMessage] | None = None
+
+        async def save_interruption(outcome: LastOutcome) -> None:
+            if captured is None:
+                _record_outcome(outcome)
+                return
+            # 即使断线或切换会话，也只写最初绑定的对话。先完成写入再交出玩家锁。
+            cancellation: asyncio.CancelledError | None = None
+            try:
+                user = interrupted_prompt(text)
+                messages = interrupted_history(captured, response_id, user, outcome.code or "LLM_ERROR")
+                write = asyncio.to_thread(
+                    self._store.append_turn, player_name, conversation, run_id=response_id,
+                    user=user, assistant="", usage=None, messages=messages,
+                    reminders=reminder_items, status=outcome.kind, code=outcome.code,
+                )
+                append_task = asyncio.create_task(write)
+                cancellation = await _wait_for_write(append_task)
+                append_task.result()
+            except Exception as exc:
+                logger.warning("interrupted_history_failed", response_id=response_id,
+                               error_type=type(exc).__name__)
+                _record_outcome(outcome)
+            else:
+                _record_outcome(outcome, persisted=True)
+            if cancellation is not None:
+                raise cancellation
+
+        async def record_interruption(
             exc_type: type[BaseException] | None, exc: BaseException | None,
             traceback: TracebackType | None,
         ) -> None:
@@ -458,10 +504,10 @@ class AgentApplication:
             if recorded_outcome:
                 return
             if isinstance(exc, asyncio.CancelledError):
-                _record_outcome(LastOutcome.cancelled())
+                await save_interruption(LastOutcome.cancelled())
             else:
                 message = sanitize_error(exc) if exc else "本轮运行异常中断"
-                _record_outcome(LastOutcome.from_error("LLM_ERROR", message))
+                await save_interruption(LastOutcome.from_error("LLM_ERROR", message))
 
         def finish(**kwargs: Any) -> None:
             # 记终态的同时登记：``_forget_task`` 靠它判断「这一轮是否已经有终态」。
@@ -577,7 +623,7 @@ class AgentApplication:
                     self._last_outcome.pop(player_key, None)
                     if self._active.get(player_key) == conversation_id else None
                 )
-                handoff.push(record_interruption)
+                handoff.push_async_exit(record_interruption)
                 # 会话文件可能尚未落盘（submit 只分配了 id），运行前确保 meta 头存在。
                 conversation = await self.ensure_session(
                     connection_id, player_name
@@ -755,6 +801,7 @@ class AgentApplication:
                     workspace_persist_allowed="put_js_deployment" in available_tools,
                     skills=run_skills,
                 )
+                captured = handoff.enter_context(capture_run_messages())
                 outcome: RunOutcome = await run_agent(
                     binding.agent if binding else self._agent,
                     instructions=run_instructions,
@@ -790,24 +837,21 @@ class AgentApplication:
                         message=outcome.error_message,
                     )
                     audit_finished = True
-                    _record_outcome(
+                    failure_event = RunFailed(
+                        player_name=player_name,
+                        conversation_id=conversation,
+                        response_id=response_id,
+                        code=outcome.error_code or "LLM_ERROR",
+                        message=outcome.error_message or "模型调用失败",
+                    )
+                    await save_interruption(
                         LastOutcome.from_error(
                             outcome.error_code, outcome.error_message
                         )
                     )
-                    # 断线/取消/切换会话后旧结果不得再发事件。
-                    if self._is_stale(player_key, generation):
-                        return
-                    await self._emit(
-                        sink,
-                        RunFailed(
-                            player_name=player_name,
-                            conversation_id=conversation,
-                            response_id=response_id,
-                            code=outcome.error_code or "LLM_ERROR",
-                            message=outcome.error_message or "模型调用失败",
-                        ),
-                    )
+                    if not self._is_stale(player_key, generation):
+                        await self._emit(sink, failure_event)
+                        terminal_sent = True
                     return
 
                 # 成功文本在写盘成功前不算完成：切换会话/取消后不得落盘。
@@ -820,10 +864,10 @@ class AgentApplication:
                         message="本次请求已取消",
                     )
                     audit_finished = True
-                    _record_outcome(LastOutcome.cancelled())
+                    await save_interruption(LastOutcome.cancelled())
                     return
 
-                # 只有成功的整轮才追加 JSONL；失败不修改历史。
+                # 成功答复与运行轨迹一起提交。
                 committed, append_error = await self._commit_turn(
                     player_name=player_name,
                     conversation_id=conversation,
@@ -879,7 +923,7 @@ class AgentApplication:
                         message="本次请求已取消",
                     )
                     audit_finished = True
-                    _record_outcome(LastOutcome.cancelled())
+                    await save_interruption(LastOutcome.cancelled())
                     return
 
                 # JSONL 已提交后才把审计标成成功，成功只记录这一次。
@@ -925,7 +969,7 @@ class AgentApplication:
                 terminal_sent = True
                 await self._emit(
                     sink,
-                    RunFailed(
+                    failure_event or RunFailed(
                         player_name=player_name,
                         conversation_id=self._active.get(
                             player_key, conversation
@@ -1232,22 +1276,19 @@ class AgentApplication:
                 reminders=reminders,
             )
         )
+        cancellation = await _wait_for_write(append_task)
         try:
-            # ``shield`` keeps the worker alive when this task is cancelled; we
-            # observe it below and undo the write instead of losing track of it.
-            await asyncio.shield(append_task)
-        except asyncio.CancelledError:
-            try:
-                await append_task
-            except Exception:  # noqa: BLE001 - append failure still needs rollback
-                pass
-            finally:
-                await self._rollback_turn(
-                    player_name, conversation_id, run_id
-                )
-            raise
-        except Exception as exc:  # noqa: BLE001 - persist failure is explicit
-            return False, sanitize_error(exc)
+            append_task.result()
+        except Exception as exc:  # 即使写入失败，取消时仍需回滚可能已写入的记录。
+            if cancellation is None:
+                return False, sanitize_error(exc)
+        if cancellation is not None:
+            rollback = asyncio.create_task(
+                self._rollback_turn(player_name, conversation_id, run_id)
+            )
+            await _wait_for_write(rollback)
+            rollback.result()
+            raise cancellation
         return True, None
 
     async def _rollback_turn(
@@ -1347,7 +1388,7 @@ class AgentApplication:
                 )
 
             if action in {"new", "clear"}:
-                # 切换会丢弃旧任务结果；旧会话文件保持不变。
+                # 切换前先在原会话收尾。
                 await self.cancel_player(connection_id, player)
                 async with self._session_lock_for(player_key):
                     info = await asyncio.to_thread(
@@ -1429,6 +1470,8 @@ class AgentApplication:
                     user = str(turn.get("user") or "")
                     assistant = str(turn.get("assistant") or "")
                     timestamp = turn.get("timestamp")
+                    if turn["status"] != "ok":
+                        user = f"[本轮中断：{turn['code']}] {user}"
                     if user:
                         messages.append(
                             {"role": "user", "content": user, "created_at": timestamp}

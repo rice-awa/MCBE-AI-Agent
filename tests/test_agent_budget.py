@@ -2,7 +2,7 @@
 
 覆盖 ``services/agent/budgets.py`` 与 ``run_agent`` 的三条运行期契约：
 
-* 请求 / 工具上调耗尽 → ``USAGE_LIMIT``，归因与玩家文案可区分，失败轮不写历史；
+* 请求 / 工具上调耗尽 → ``USAGE_LIMIT``，归因与玩家文案可区分，失败轮保留历史；
 * ``RunBudget.before_model_request`` 的轮内压缩分支（超阈值才压缩、关闭时不压）；
 * ``maintain_lease`` 在整轮运行期间后台续租，退出后停止。
 
@@ -134,10 +134,10 @@ def _always_calls_tool(messages: list[ModelMessage], info: AgentInfo) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_request_limit_exhaustion_is_attributed_and_not_persisted(
+async def test_request_limit_exhaustion_is_attributed_and_persisted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """请求次数耗尽：终态 USAGE_LIMIT、文案指向模型请求、审计归因 request_limit、不写历史。
+    """请求次数耗尽：终态 USAGE_LIMIT、文案指向模型请求、审计归因 request_limit、保留历史。
 
     只验证 1～2 次的上限行为；真实 300 次上限的墙钟与真实 provider 行为未验证。
     """
@@ -176,14 +176,20 @@ async def test_request_limit_exhaustion_is_attributed_and_not_persisted(
         assert limits == ["request_limit"]
 
         entries = ConversationStore(settings.storage.conversations_dir).list("Alice")
-        assert entries and all(entry["message_count"] == 0 for entry in entries)
+        assert [entry["message_count"] for entry in entries] == [1]
+        [turn] = app._store.recent_turns("Alice", str(entries[0]["conversation_id"]), 1)
+        assert (turn["status"], turn["code"]) == ("failed", "USAGE_LIMIT")
+        history = app._store.load("Alice", str(entries[0]["conversation_id"]))
+        parts = [part for message in history for part in message.parts]
+        assert sum(isinstance(p, ToolCallPart) for p in parts) == 2
+        assert [p.outcome for p in parts if isinstance(p, ToolReturnPart)] == ["success", "success"]
     finally:
         audit.close()
         await app.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_tool_call_limit_exhaustion_is_attributed_and_not_persisted(
+async def test_tool_call_limit_exhaustion_is_attributed_and_persisted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """工具调用耗尽：终态 USAGE_LIMIT、文案指向工具调用、审计归因 tool_calls_limit。"""
@@ -222,7 +228,13 @@ async def test_tool_call_limit_exhaustion_is_attributed_and_not_persisted(
         assert limits == ["tool_calls_limit"]
 
         entries = ConversationStore(settings.storage.conversations_dir).list("Alice")
-        assert entries and all(entry["message_count"] == 0 for entry in entries)
+        assert [entry["message_count"] for entry in entries] == [1]
+        [turn] = app._store.recent_turns("Alice", str(entries[0]["conversation_id"]), 1)
+        assert (turn["status"], turn["code"]) == ("failed", "USAGE_LIMIT")
+        history = app._store.load("Alice", str(entries[0]["conversation_id"]))
+        parts = [part for message in history for part in message.parts]
+        assert sum(isinstance(p, ToolCallPart) for p in parts) == 2
+        assert [p.outcome for p in parts if isinstance(p, ToolReturnPart)] == ["success", "success"]
     finally:
         audit.close()
         await app.shutdown()

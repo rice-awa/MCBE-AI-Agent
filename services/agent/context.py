@@ -25,6 +25,7 @@ from typing import Any
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
+    RetryPromptPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -119,10 +120,13 @@ def token_budget(
 # ---------------------------------------------------------------------------
 
 
-def _is_user_request(message: ModelMessage) -> bool:
+def is_user_request(message: ModelMessage) -> bool:
     if not isinstance(message, ModelRequest):
         return False
-    return any(isinstance(part, UserPromptPart) for part in message.parts)
+    # 修复后的工具回执可能与补充或中断标记合并，不能在调用与回执之间切开。
+    return any(isinstance(part, UserPromptPart) for part in message.parts) and not any(
+        isinstance(part, (ToolReturnPart, RetryPromptPart)) for part in message.parts
+    )
 
 
 def split_turns(messages: Sequence[ModelMessage]) -> list[list[ModelMessage]]:
@@ -131,7 +135,7 @@ def split_turns(messages: Sequence[ModelMessage]) -> list[list[ModelMessage]]:
     turns: list[list[ModelMessage]] = []
     current: list[ModelMessage] = []
     for message in messages:
-        if _is_user_request(message):
+        if is_user_request(message):
             if current:
                 turns.append(current)
             current = [message]
