@@ -17,7 +17,8 @@ import {
 } from "@minecraft/core-build-tasks";
 import path from "path";
 
-// Setup env variables
+// dotenv keeps the first value: process environment > local overrides > project defaults.
+setupEnvironment(path.resolve(__dirname, ".env.local"));
 setupEnvironment(path.resolve(__dirname, ".env"));
 const projectName = getOrThrowFromProcess("PROJECT_NAME");
 

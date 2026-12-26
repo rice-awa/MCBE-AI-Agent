@@ -39,11 +39,18 @@ pnpm build:production
 # 打包为 .mcaddon
 pnpm mcaddon:production
 
-# 本地部署到 Minecraft 开发目录（需要 .env 配置）
+# 本地部署到 Minecraft 开发目录（本机路径配置在 .env.local）
 pnpm local-deploy
 ```
 
 `local-deploy` 支持 `--watch` 模式监听变更自动编译部署。
+
+自定义部署目录时，在本目录新建 Git 已忽略的 `.env.local`，保留 `.env` 中的项目默认值。构建工具会自动追加开发包子目录。
+
+```dotenv
+MINECRAFT_PRODUCT="Custom"
+CUSTOM_DEPLOYMENT_PATH="/absolute/path/to/games/com.mojang"
+```
 
 先验证 SDK wheel 与同版本的 TS 源，再发布 Host 和产品 Addon。产品版本由根目录的
 `_version.py` 决定，在根目录运行 `bash scripts/sync-version.sh` 同步包版本和清单。
