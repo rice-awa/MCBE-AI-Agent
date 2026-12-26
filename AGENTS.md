@@ -263,7 +263,7 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 
 `config.json` → `flow_control`：
 
-- `command_line_byte_budget`（默认 461；项目实测兼容预算，不是官方 API 上限）
+- `command_line_byte_budget`（默认 400；项目实测兼容预算，不是官方 API 上限）
 - `max_chunk_content_length`（默认 400）
 - `chunk_sentence_mode`（默认 true）
 - `chunk_delays.tellraw / scriptevent`
@@ -397,7 +397,7 @@ JSON 路径和变量名。唯一例外是 `providers.<name>.api_key`：整串为
 真实 MCBE smoke 必须检查：`READY_V2` 后业务才执行、事件 `sender` 与 ScriptEvent
 source 可信、两名玩家各自的认证与 `AI` / `@ai` 聊天、`#session` 与 `#model` 的完整命令和五个简写、
 DDUI 会话同步、本人停止、管理员与普通玩家的广播权限
-与每次连接的新空会话、CJK/emoji 与 461 字节预算、长 session 响应单帧或结构化超限错误、
+与每次连接的新空会话、CJK/emoji 与 400 字节预算、长 session 响应单帧或结构化超限错误、
 断线后 pending/task cleanup、旧 Addon/无 Addon 被拒绝。重连后第一条消息应自动恢复登录。
 自动化测试不等于实机通过；未验证项必须如实标注"未实机验证"。
 

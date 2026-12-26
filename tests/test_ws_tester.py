@@ -78,3 +78,27 @@ async def test_disconnect_during_probe_is_not_an_ack_timeout(tmp_path: Path) -> 
     record, = tester.test_records
     assert record.error_msg == "连接断开，未收到回执"
     assert "超时" not in tester.log_file.read_text(encoding="utf-8")
+
+
+async def test_v2_tester_fragments_with_host_budget(tmp_path: Path) -> None:
+    tester = InteractiveWSTester("127.0.0.1", 0, str(tmp_path))
+    tester._v2_state = "ready"
+    tester._v2_epoch = "test"
+    sizes = []
+
+    async def respond(payload: str) -> None:
+        request = json.loads(payload)
+        line = request["body"]["commandLine"]
+        sizes.append(len(line.encode()))
+        tester._handle_command_response(request["header"], {"statusCode": 0})
+        index, count = line.split("|", 3)[2].split("/")
+        if index == count:
+            future, = tester._v2_responses.values()
+            future.set_result({"result": {}})
+
+    client = AsyncMock(spec=ServerConnection)
+    client.send.side_effect = respond
+    tester.client = client
+    outcome = await tester._send_v2_request("中文😀" * 100, timeout=1)
+    assert outcome.success and len(sizes) > 1
+    assert max(sizes) <= 400

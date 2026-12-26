@@ -62,7 +62,7 @@ python tools/smoke/run_smoke.py --keep-server --phase serve,connect
 | `serve` | 启动 `cli.py serve`，轮询端口与 `server_listening` | 是 |
 | `connect` | `/wsserver` → READY_V2 → 按模式核对错误/正确密码 → `AI 你好` 首条聊天 → 流式增量 | 登录自动断言；聊天内容和流式事件 MANUAL |
 | `commands` | 聊天触发、会话、模型、帮助、空闲停止 | 命令逐条核验专属 tellraw 回执；聊天终态 MANUAL |
-| `flow` | CJK+emoji、text.done/usage、461 字节分片、text.failed | 出站字节自动断言；渲染与 DDUI 终态 MANUAL |
+| `flow` | CJK+emoji、text.done/usage、400 字节分片、text.failed | 出站字节自动断言；渲染与 DDUI 终态 MANUAL |
 | `abnormal` | 断线、重连、快照往返、无 Addon、服务端重启 | 部分；破坏性 UI 步骤 MANUAL/SKIP |
 | `report` | 写 `results.json` 与 `report-auto.md` | 是 |
 

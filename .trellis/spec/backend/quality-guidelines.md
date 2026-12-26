@@ -37,8 +37,8 @@
 - SDK 依赖契约必须在 wheel 安装后的隔离环境验证，使用
   [`tools/check_sdk_wheel.py`](../../../tools/check_sdk_wheel.py)；不得让 editable source 掩盖
   public API 漂移。
-- `command_line_byte_budget=461` 是 empirical 兼容预算；Unicode 分片测试应覆盖 CJK、emoji
-  和 wrapper 完整 UTF-8 字节数，而不是把 461 写成官方 API 上限。
+- `command_line_byte_budget=400` 是 empirical 兼容预算；Unicode 分片测试应覆盖 CJK、emoji
+  和 wrapper 完整 UTF-8 字节数，而不是把 400 写成官方 API 上限。
 - 不提交 `.env`、`config.json`、`data/`、`logs/`、密钥、缓存、编译产物或真实服务输出。
 - 模块与函数的 docstring 描述当前行为与契约，不写重构史：不写"把旧 X / Y 收敛为 Z"、
   "只保留两个入口"、"不再暴露给模型"、"已删除 / 已移除"一类表述。历史变更记录在
