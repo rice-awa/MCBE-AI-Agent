@@ -38,6 +38,8 @@ test_logs/
 data/
 .firecrawl/
 smoke-evidence/
+/tools/smoke/desktop_smoke.py
+/tools/smoke/desktop.local.md
 
 # ── 本地 checkout / 发布产物 ────────────────────────────────
 mcbe-ws-sdk/
