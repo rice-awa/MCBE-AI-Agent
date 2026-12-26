@@ -6,7 +6,8 @@
 
 - Python 3.11+，建议使用虚拟环境
 - 依赖安装：`pip install -r requirements.txt`
-- [requirements.txt](../../requirements.txt) 中的 `pydantic-ai` 与 `pydantic-ai-harness` 要配套升级。
+- [requirements.txt](../../requirements.txt) 中的 `pydantic-ai` 与 `pydantic-ai-harness` 按各自声明的
+  `pydantic-ai-slim` 依赖配对，升级时确认两者要求的版本一致。
   Harness 提供上下文压缩、系统提醒、技能加载和工作区文件工具。许可见 [NOTICE](../../NOTICE)。
 - 升级 `mcbe-ws-sdk` 时只改 `requirements.txt` 的固定版本。先确认对应的 SDK 标签和 wheel 已发布，
   再按[构建指南](../build-addon.md)检出同版源码。CI、发布构建和 wheel 契约检查共用这个版本。
@@ -198,7 +199,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   LLM 调用。
 - **保留尾部**：`keep_tokens = max(1, floor(threshold × keep_ratio) - summary_max_tokens)`，
   压缩后总量约为 `threshold × keep_ratio`，严格小于阈值，保证下一轮不会立刻再次触发。
-  harness 的 `find_token_cutoff` 保证工具调用/结果配对完整；尾部可以从中途消息开始，
+  Harness 在选择尾部时保证工具调用/结果配对完整；尾部可以从中途消息开始，
   不强制对齐用户轮次。
 - **失败处理**：摘要失败 / 超时时本轮在内存内按硬预算（含提醒文本）做一次紧急裁剪，
   本轮照常运行，不会变成 `LLM_ERROR` / `TIMEOUT`；游戏内提示「会话压缩失败，本轮已回退为

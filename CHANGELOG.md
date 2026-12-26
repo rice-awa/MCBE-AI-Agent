@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- Host 升级到 Pydantic AI 2.84.0 和 Pydantic AI Harness 1.0.0，请按 `requirements.txt` 更新依赖。
 - `gpt-6.3-astra` 使用 Responses 协议时，固定系统指令和技能目录放在输入开头，可随对话前缀一起命中缓存。
 - 下行完整命令的默认预算从 461 B 调至 400 B，避免部分客户端收到长 `#help` 或脚本事件时断线。已有配置请将 `flow_control.command_line_byte_budget` 改为 `400` 或删除该字段后重启 Host。
 
