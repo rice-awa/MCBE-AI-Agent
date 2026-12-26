@@ -384,4 +384,4 @@ python tools/audit_viewer.py         # 单独启动查看器
   `ci-python.yml` 跑 `ruff check` 与 `pytest`。
 - 真实 MCBE 验证必须在目标世界单独进行。自动化测试不等于实机通过，未验证项要如实标注。
 - 涉及 Addon 时，在 `MCBE-AI-Agent-addon/` 运行 `pnpm test`、`pnpm protocol:check`、
-  `pnpm build`；实机冒烟脚本见 [`tools/smoke/README.md`](../../tools/smoke/README.md)。
+  `pnpm build`

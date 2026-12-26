@@ -1,7 +1,7 @@
 # Core dependencies
 click>=8.0
 # MCBEWS/2 transport; consume the released wheel, not a nested editable checkout.
-mcbe-ws-sdk==0.4.4
+mcbe-ws-sdk==0.4.5
 pydantic>=2.0
 # Pydantic AI 与 Harness 应依赖同一版本的 pydantic-ai-slim。
 pydantic-ai==2.84.0
