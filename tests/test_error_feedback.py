@@ -272,6 +272,11 @@ async def test_stop_then_next_turn_injects_cancel_feedback_once(
     assert isinstance(await first.wait_terminal(), RunFailed)
     assert app._last_outcome[(cid, "Alice")].kind == "cancelled"
 
+    panel = await app.session(connection_id=cid, player_name="Alice", action="history")
+    assert panel.ok and panel.data
+    [item] = panel.data["messages"]
+    assert item["role"] == "user" and item["content"] == "[本轮中断：CANCELLED] 长任务"
+
     # 第二轮：模型请求里出现取消提醒。
     second = Collector()
     app.submit(
@@ -296,12 +301,13 @@ async def test_stop_then_next_turn_injects_cancel_feedback_once(
     assert feedback and feedback[-1]["kind"] == "cancelled"
     assert feedback[-1]["injected"] is True
 
-    # 提醒不进入 JSONL：只有成功轮次，且不含提醒文本。
+    # 提醒不进入 JSONL：中断轨迹与提醒分开。
     rows = _turn_rows(_conversation_file(tmp_path))
-    assert [row["user"] for row in rows] == ["继续", "再说一次"]
+    assert [row["user"] for row in rows] == ["长任务", "继续", "再说一次"]
+    assert rows[0]["status"] == "cancelled"
     assert all("system-reminder" not in json.dumps(row) for row in rows)
     store = ConversationStore(tmp_path / "conversations")
-    assert store.list("Alice")[0]["message_count"] == 2
+    assert store.list("Alice")[0]["message_count"] == 3
     await app.shutdown()
 
 
@@ -363,8 +369,8 @@ async def test_failed_turn_feedback_reaches_next_request(tmp_path: Path) -> None
     assert isinstance(await second.wait_terminal(), RunCompleted)
     assert "上一轮对话失败(LLM_ERROR)" in captured[-1]
 
-    # 失败轮次不写 JSONL：只有一条成功 turn。
-    assert [row["user"] for row in _turn_rows(_conversation_file(tmp_path))] == ["再试"]
+    # 失败和重试各保留一次。
+    assert [row["user"] for row in _turn_rows(_conversation_file(tmp_path))] == ["会失败", "再试"]
     await app.shutdown()
 
 
@@ -400,10 +406,10 @@ async def test_resume_interrupted_build_without_progress(tmp_path: Path) -> None
         assert "调到白天" in request
         assert "核对" in request and "现场" in request and "todo" not in request
         assert "半截回答" not in request
-        assert "中式建筑群" not in captured[3] and "TIMEOUT" not in captured[3]
+        assert "中式建筑群" in captured[3] and "system-reminder" not in captured[3]
         rows = _turn_rows(_conversation_file(tmp_path))
-        assert [row["user"] for row in rows] == ["造小木屋", "继续", "你好"]
-        assert "中式建筑群" not in json.dumps(rows, ensure_ascii=False)
+        assert [row["user"] for row in rows] == ["造小木屋", goal, "继续", "你好"]
+        assert "半截回答" not in json.dumps(rows, ensure_ascii=False)
     finally:
         await app.shutdown()
 
@@ -563,11 +569,11 @@ async def test_progress_is_only_a_scoped_verification_option(
         assert "旧目标" not in requests[-1] and "旧操作" not in requests[-1]
         assert ("todo" in requests[-1]) == same_permission
         rows = _turn_rows(_conversation_file(tmp_path))
-        assert [row["user"] for row in rows] == ["继续"]
-        assert all(
-            "tool_call_id" not in part
-            for message in rows[0]["messages"] for part in message["parts"]
-        )
+        assert [row["user"] for row in rows] == ["建新城", "继续"]
+        parts = [p for msg in rows[0]["messages"] for p in msg["parts"] if p.get("tool_call_id") == "snap"]
+        assert [p["part_kind"] for p in parts] == ["tool-call", "tool-return"]
+        assert parts[1]["content"]["target"] == "Alice"
+        assert not any(p.get("tool_call_id") for m in rows[1]["messages"] for p in m["parts"])
     finally:
         await app.shutdown()
 

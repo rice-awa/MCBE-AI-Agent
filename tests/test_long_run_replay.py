@@ -104,7 +104,7 @@ async def test_reconnect_after_court(tmp_path: Path, lost: bool) -> None:
         assert not any("修改当前世界" in text for text in notices)
         assert any("尚未收到确切结果" in text for text in notices) == lost
         await app.cancel_connection(connection)
-        assert not app._store.load("Admin", conversation)
+        assert app._store.recent_turns("Admin", conversation, 1)[0]["status"] == "cancelled"
     finally:
         await app.shutdown()
 
@@ -118,8 +118,9 @@ async def test_reconnect_after_court(tmp_path: Path, lost: bool) -> None:
                    text="继续刚才的游戏", sink=sink)
         await sink.wait_terminal(1)
         assert isinstance(sink.terminals()[0], RunCompleted)
-        # 调用 todo 后才能看到中断轮的目标；只查询运行证据不会触发重注册。
-        assert "搭乒乓球场" not in messages_seen[3]
+        # 重连恢复时已有目标与工具回执；只查询运行证据不会触发重注册。
+        assert "搭乒乓球场" in messages_seen[3] and "<turn_aborted>" in messages_seen[3]
+        assert "execute_js" in messages_seen[3] and "ToolReturnPart" in messages_seen[3]
         assert "搭乒乓球场" in messages_seen[4]
         assert "last_success_tick" in messages_seen[5]
         assert len(calls) == 2

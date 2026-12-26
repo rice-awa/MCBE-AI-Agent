@@ -50,6 +50,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    repair_messages,
 )
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.tools import RunContext
@@ -62,7 +63,7 @@ from config.settings import Settings
 from services.agent.budgets import ModelIdleTimeout, RunBudget, maintain_lease
 from services.agent.context import estimate_tokens, token_budget
 from services.agent.dynamic_js.public import LIST_TOOLS, list_history
-from services.agent.error_feedback import request_hint
+from services.agent.error_feedback import interrupted_prompt, request_hint
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
 from services.agent.reminders import (
     ScriptFaultPart,
@@ -129,6 +130,77 @@ _LEGACY_PROGRESS_DENIALS = {
     "请先只读核实当前世界和同键部署，仅补缺口。",
     "当前世界与对话没有可续做的任务，请先确认目标。",
 }
+
+
+def _valid_tool_args(call: ToolCallPart) -> bool:
+    # repair_messages 会原样保留截断的参数并补回执，必须在配对前排除。
+    if not isinstance(call.args, str):
+        return call.args is None or isinstance(call.args, dict)
+
+    def reject_constant(value: str) -> None:
+        raise ValueError(value)  # json.loads 默认接受 NaN 和 Infinity。
+
+    try:
+        return isinstance(json.loads(call.args, parse_constant=reject_constant), dict)
+    except (ValueError, RecursionError):
+        return False
+
+
+def interrupted_history(
+    captured: Sequence[ModelMessage], run_id: str, prompt: str, code: str,
+) -> list[ModelMessage]:
+    """只取本次运行的完整消息，补齐未决调用，不让下一轮重放它们。"""
+    trace: list[ModelMessage] = []
+    for message in captured:
+        if message.run_id != run_id:
+            continue
+        if isinstance(message, ModelResponse):
+            if message.state != "complete":
+                continue
+            response_parts = []
+            for response_part in message.parts:
+                if isinstance(response_part, ToolCallPart):
+                    # 框架按无参调用执行空字符串，保留其真实回执。
+                    if response_part.args == "":
+                        response_part = replace(response_part, args="{}")
+                    elif not _valid_tool_args(response_part):
+                        continue
+                response_parts.append(response_part)
+            if response_parts:
+                trace.append(replace(message, parts=response_parts, failed_attempts=None))
+        else:
+            parts: list[UserPromptPart | ToolReturnPart | RetryPromptPart] = []
+            for part in message.parts:
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                    parts.append(replace(part, content=interrupted_prompt(part.content)))
+                elif isinstance(part, (ToolReturnPart, RetryPromptPart)):
+                    parts.append(part)
+            if parts:
+                trace.append(replace(message, parts=parts, instructions=None, state="complete"))
+
+    # 首次请求就失败时，框架可能还没有登记输入。
+    if not trace or not isinstance(trace[0], ModelRequest):
+        trace.insert(0, ModelRequest(parts=[UserPromptPart(prompt)], run_id=run_id))
+    if isinstance(trace[-1], ModelResponse):
+        # 工具配额在整批执行前检查，拒绝时 capture 以空的 interrupted 请求收尾。
+        # 请求配额耗尽时末条是实际回执；普通取消即使无回执也要保留待核实调用。
+        tail = captured[-1]
+        rejected_batch = (
+            code == "USAGE_LIMIT"
+            and tail.run_id == run_id
+            and isinstance(tail, ModelRequest)
+            and tail.state == "interrupted"
+            and not tail.parts
+        )
+        # 最终回答在提交前被取消，不作为成功答复保留。
+        if rejected_batch or not trace[-1].tool_calls:
+            trace.pop()
+    marker = UserPromptPart(
+        f"<turn_aborted>本轮中断（{code}）。未收到回执的操作结果未知，可能已部分生效。"
+        "以新消息为准，新问题不要续做旧任务；续做前先核对现场，不要盲目重放。</turn_aborted>"
+    )
+    trace.append(ModelRequest(parts=[marker], run_id=run_id))
+    return _history_messages(repair_messages(trace))
 
 
 def _historical_result(part: ToolReturnPart, skills: Mapping[str, str]) -> ToolReturnPart:
@@ -800,6 +872,7 @@ __all__ = [
     "AuditStepSink",
     "RunOutcome",
     "build_agent",
+    "interrupted_history",
     "prepare_history",
     "run_agent",
     "sanitize_error",

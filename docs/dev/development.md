@@ -41,7 +41,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 - 认证按玩家隔离；命令与 `host.*` 业务共用
   [`services/gateway/auth.py`](../../services/gateway/auth.py) 的 `ensure_authenticated`。
 - 会话由 `AgentApplication` 拥有：每次新连接从空 active 会话开始，第一次交互才创建会话，
-  成功轮次追加到 JSONL。
+  已进入 Agent 的聊天按终态追加到 JSONL。
 - Agent 不导入 SDK DTO、DDUI 类型或分片逻辑。
 - 线协议只有 MCBEWS/2；不保留 V1 双栈、V1 fallback 或旧 Addon 兼容。
 
@@ -155,14 +155,16 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 {"kind":"meta","version":1,"player_name":"Alice","conversation_id":"c-1a2b3c4d","numeric_id":1,"title":"你好","created_at":"...","updated_at":"..."}
 ```
 
-每个成功轮次追加一行：
+每个已运行的聊天轮次追加一行：
 
 ```json
-{"kind":"turn","version":1,"run_id":"...","timestamp":"...","user":"你好","assistant":"你好！","usage":{"i":12,"o":8},"messages":[...]}
+{"kind":"turn","version":1,"run_id":"...","timestamp":"...","status":"ok","code":null,"user":"你好","assistant":"你好！","usage":{"i":12,"o":8},"messages":[...]}
 ```
 
-- 只有 `outcome.success` 时追加；失败、超时、取消不写 JSONL。中断线索经
-  [上一轮错误反馈](#上一轮错误反馈)临时传递。
+- `status` 为 `ok`（旧行默认）、`failed`、`timeout` 或 `cancelled`，`code` 记录错误码。
+  失败、超时和取消保留本次 `run_id` 的有效消息，`assistant` 留空，列表计一轮。
+  工具调用缺少回执时由 `repair_messages` 补 `interrupted`，不代表工具未执行。
+  `<turn_aborted>` 提醒核对现场。半截回答仅供审计；未运行的排队请求不生成轮次。
 - 加载时跳过损坏或半截行，按顺序拼接 `turn.messages`；确定性裁剪只在内存 / prompt 中执行。
   压缩摘要以 `summary` 行追加，详见下文「上下文压缩」。
 - 旧的 `data/conversations_v2/**/*.json` 不读取、不迁移。
@@ -208,7 +210,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   `{"kind":"summary","version":1,"messages":[...],"covered_messages":10,"kept_messages":12,"covered_turns":8,...}`。
   `load()` 应用最后一条 summary 行 = 摘要前缀 + `turn` 消息流中 `covered_messages` 之后的
   原文（旧行无该字段时回退为末 `kept_messages` 条）；`#list` 轮次计数不变。
-  摘要只在成功后写入，失败 / 超时 / 取消不写任何行。
+  压缩成功才写入摘要行；压缩失败、超时或取消不写摘要。
 - **并发写入**：`append_summary` 在存储锁内核对压缩前读取的原始有效历史。若另一连接已更新
   同一会话，丢弃旧摘要，用本轮权限重新处理最新历史，计入提醒和故障预留后按整轮裁剪请求副本。
 - **审计**：产生 `step.compaction_started` / `step.compaction_finished` /
@@ -264,11 +266,11 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 
 ## 上一轮错误反馈
 
-玩家先建好小屋，再要求建一个中式建筑群。如果第二轮超时，成功历史只包含小屋。
+玩家先建好小屋，再要求建一个中式建筑群。如果第二轮超时，原对话会保留建筑群的建造请求和已收到的工具回执。
 玩家说“继续”时，下一轮的首次模型请求还会带上 `prev_error` 提醒，说明中断原因，
-并引用建造建筑群的请求。旧消息只作背景，以当前问题为准。
+不重复引用已保存的请求。旧消息只作背景，以当前问题为准。
 
-- **线索来源**：`services/agent/error_feedback.py` 的 `LastOutcome` 保存终态和脱敏摘录。
+- **轨迹未保存时的后备线索**：`services/agent/error_feedback.py` 的 `LastOutcome` 保存终态和脱敏摘录。
   失败（含 `SESSION_ERROR`）、超时或 `#stop` 时，记录本轮请求和 `EnqueuedMessagesEvent`
   已确认注入的玩家补充。仍在排队的补充由交接逻辑处理，不从进度表推断送达情况。
   摘录沿用进度摘要的脱敏规则，并在凭据字段前截断（包括 `API key`、`Token是…` 等写法）。
@@ -279,11 +281,11 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   有省略或目标、授权不清时，应先向玩家确认再续做。
 - **核对效果**：操作可能已部分生效，续做前先核对现场。同世界、玩家、会话和权限下恢复了
   进度、且 `todo` 可用时，也可读取相关回执。提醒不包含进度表内容，不触发重试或重放。
-- **保留范围**：只在当前连接、玩家、对话内有效。成功后清空，切换对话或断线时丢弃。
+- **临时提醒的保留范围**：只在当前连接、玩家、对话内有效。成功后清空，切换对话或断线时丢弃。
   提醒不写入 `turn` 或 `messages`，也不增加 `#list` 轮次。
 - **审计**：`step.error_feedback` 记录来源终态；`step.reminder` 的预览不复制玩家摘录。
   核对实际注入内容时，查看下一轮首次模型请求的输入实录。
-- **未实机验证**：`tests/test_error_feedback.py` 用 `FunctionModel` 检查请求内容与成功历史；
+- **未实机验证**：`tests/test_error_feedback.py` 用 `FunctionModel` 检查请求内容、中断轨迹和成功历史；
   真实模型如何续做、游戏内的最终效果仍需实机确认。
 
 ## 回合中途消息（steering / queue）

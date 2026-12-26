@@ -79,14 +79,14 @@ usage 只出现在完成帧。
   {"kind":"meta","version":1,"player_name":"Alice","conversation_id":"c-1a2b3c4d","numeric_id":1,"title":"你好","created_at":"...","updated_at":"..."}
   ```
 
-- 每个**成功**轮次追加一行：
+- 每个已进入 Agent 的聊天轮次追加一行：
 
   ```json
-  {"kind":"turn","version":1,"run_id":"...","timestamp":"...","user":"...","assistant":"...","usage":{"i":0,"o":0},"messages":[<ModelMessagesTypeAdapter JSON>]}
+  {"kind":"turn","version":1,"run_id":"...","timestamp":"...","status":"ok","code":null,"user":"...","assistant":"...","usage":{"i":0,"o":0},"messages":[<ModelMessagesTypeAdapter JSON>]}
   ```
 
-- 只有 `outcome.success` 追加；失败、超时、取消不写。历史保持上次成功状态，
-  [中断线索](./error-handling.md#结构化结果)只在当前连接、玩家和对话内传递。
+- `turn.status` 为 `ok`（旧行默认）、`failed`、`timeout` 或 `cancelled`，`code` 记录错误码。
+  [中断轨迹](./error-handling.md#结构化结果)只写原会话，计入列表；未启动的排队任务不落盘。
 - 加载时跳过损坏/半截行，按最后一条 `summary.covered_messages` 拼接摘要和未覆盖的
   `turn.messages`。写摘要时在存储锁内比较 `expected_history` 和当前有效历史，不能用
   脱敏后的模型副本比较。冲突时返回最新历史，不写旧摘要，也不覆盖任何 `turn` 行。

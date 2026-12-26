@@ -27,7 +27,6 @@ from pydantic_ai.messages import (
     ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.models import Model
 from pydantic_ai.usage import RunUsage
@@ -39,7 +38,12 @@ from pydantic_ai_harness.compaction import (
 
 from config.logging import get_logger
 from config.settings import CompactionConfig
-from services.agent.context import estimate_text_tokens, estimate_tokens, token_budget
+from services.agent.context import (
+    estimate_text_tokens,
+    estimate_tokens,
+    is_user_request,
+    token_budget,
+)
 
 logger = get_logger(__name__)
 
@@ -123,18 +127,8 @@ def resolve_keep_tokens(*, threshold: int, config: CompactionConfig) -> int:
 
 
 def count_user_turns(messages: Sequence[ModelMessage]) -> int:
-    """含 ``UserPromptPart`` 的 ``ModelRequest`` 数，即真实用户轮次数。
-
-    摘要消息（``CompactionPart``）不是用户轮次，因此审计轮次口径必须用它而不是
-    ``split_turns`` 的长度。
-    """
-
-    return sum(
-        1
-        for message in messages
-        if isinstance(message, ModelRequest)
-        and any(isinstance(part, UserPromptPart) for part in message.parts)
-    )
+    """只计真实用户请求，不把摘要或回执后的中断标记计成新轮次。"""
+    return sum(is_user_request(message) for message in messages)
 
 
 # ---------------------------------------------------------------------------
