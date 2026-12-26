@@ -699,8 +699,8 @@ async def test_astra_responses_keeps_static_instructions_in_input(
         body = create.await_args.kwargs
         assert body["instructions"] == "当前工作区"
         assert body["input"][:2] == [
-            {"role": "developer", "content": "固定规则"},
-            {"role": "developer", "content": "技能目录"},
+            {"role": "system", "content": "固定规则"},
+            {"role": "system", "content": "技能目录"},
         ]
         assert body["input"][2]["role"] == "user"
 
