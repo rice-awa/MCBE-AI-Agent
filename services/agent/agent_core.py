@@ -14,6 +14,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
+import httpx2
 from pydantic_ai import (
     Agent,
     AgentRunResult,
@@ -58,9 +59,10 @@ from pydantic_ai_harness.system_reminders import SystemReminders
 
 from config.logging import get_logger
 from config.settings import Settings
-from services.agent.budgets import RunBudget, maintain_lease
+from services.agent.budgets import ModelIdleTimeout, RunBudget, maintain_lease
 from services.agent.context import estimate_tokens, token_budget
 from services.agent.dynamic_js.public import LIST_TOOLS, list_history
+from services.agent.error_feedback import request_hint
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
 from services.agent.reminders import (
     ScriptFaultPart,
@@ -69,6 +71,7 @@ from services.agent.reminders import (
 )
 from services.agent.steering import SteeringCapability
 from services.agent.tool_feedback import ToolTiming, result_failed
+from services.agent.tool_timeout import ToolTimeout
 from services.agent.tools import AgentDeps, ToolManager
 from services.agent.tools.manager import DYNAMIC_JS_TOOL_NAMES
 
@@ -494,13 +497,16 @@ async def run_agent(
     provider = settings.provider(provider_name or None)
     budget = RunBudget(settings.agent, provider.context_window, instructions,
                        reserve_tokens=deps.script_inbox.budget if deps.script_inbox else 0)
+    timeout = settings.request_timeout_for(provider_name or None)
     request_settings: ModelSettings = {
-        "request_timeout": settings.request_timeout_for(provider_name or None),
         **(model_settings or {}),
+        "timeout": timeout,
+        "first_event_timeout": timeout,
     }
-    idle = asyncio.timeout(settings.agent.idle_timeout)
+    # request_timeout 会覆盖整条流（含消费耗时），只用于非流式请求。
+    request_settings.pop("request_timeout", None)
     try:
-        async with maintain_lease(deps), idle, agent.run_stream_events(
+        async with maintain_lease(deps), agent.run_stream_events(
             prompt,
             message_history=list(history),
             instructions=skill_catalog or None,
@@ -509,6 +515,7 @@ async def run_agent(
             model_settings=request_settings,
             capabilities=[
                 budget,
+                ToolTimeout(settings.agent.tool_timeout),
                 SystemReminders(dynamic_reminders=[budget.reminder]),
                 ScriptFeedbackCapability(token_budget(
                     context_window=provider.context_window,
@@ -524,12 +531,9 @@ async def run_agent(
                 request_limit=request_limit if request_limit is not None else settings.agent.request_limit,
                 tool_calls_limit=settings.agent.tool_calls_limit,
             ),
-            timeout=settings.agent.run_timeout,
             workspace=workspace,
         ) as events:
             async for event in events:
-                if isinstance(event, (PartStartEvent, PartDeltaEvent, FunctionToolCallEvent, FunctionToolResultEvent)):
-                    idle.reschedule(asyncio.get_running_loop().time() + settings.agent.idle_timeout)
                 if isinstance(event, PartStartEvent):
                     # 每次模型响应从 part 0 开始；无正文的工具调用不占 answer 序号。
                     if event.index == 0 and has_answer:
@@ -701,6 +705,8 @@ async def run_agent(
                     # SystemReminders 也使用 enqueue；系统提醒不是玩家补充指令。
                     if not prompts:
                         continue
+                    if deps.steering is not None:
+                        deps.steering.delivered.extend(request_hint(item) for item in prompts)
                     _audit_emit(
                         audit,
                         "step.steered",
@@ -718,15 +724,20 @@ async def run_agent(
         text_buffer.flush()
         _audit_error("CANCELLED", "本次请求已取消")
         raise
-    except (ModelRequestTimeout, ModelTimeoutError):
+    except (ModelRequestTimeout, ModelTimeoutError, httpx2.TimeoutException) as exc:
         text_buffer.flush()
-        _audit_error("REQUEST_TIMEOUT", "单次模型请求超时")
-        return RunOutcome.failed("REQUEST_TIMEOUT", "单次模型请求超时", "".join(streamed))
+        message = "模型网络请求超时"
+        if isinstance(exc, ModelRequestTimeout) and exc.setting == "first_event_timeout":
+            message = "等待模型首次输出超时"
+        _audit_error("REQUEST_TIMEOUT", message)
+        return RunOutcome.failed("REQUEST_TIMEOUT", message, "".join(streamed))
+    except ModelIdleTimeout:
+        text_buffer.flush()
+        message = "模型输出停滞，等待后续内容超时"
+        _audit_error("IDLE_TIMEOUT", message)
+        return RunOutcome.failed("IDLE_TIMEOUT", message, "".join(streamed))
     except TimeoutError:
         text_buffer.flush()
-        if idle.expired():
-            _audit_error("IDLE_TIMEOUT", "本轮长时间无有效进展")
-            return RunOutcome.failed("IDLE_TIMEOUT", "本轮长时间无有效进展", "".join(streamed))
         _audit_error("TIMEOUT", "本次运行超时")
         return RunOutcome.failed("TIMEOUT", "本次运行超时", "".join(streamed))
     except UsageLimitExceeded as exc:

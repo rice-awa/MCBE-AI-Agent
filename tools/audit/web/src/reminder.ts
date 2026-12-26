@@ -15,7 +15,13 @@ export function reminderBody(text: string): string {
   return unwrap(text) ?? text;
 }
 
-export function reminderText(text: string): string {
+/** 同一条 user 消息内也可能同时有玩家原文和框架注入的提醒。 */
+export function requestText(role: "user" | "system", text: string) {
   const body = unwrap(text);
-  return body === null ? text : `<system-reminder>\n${body}\n</system-reminder>`;
+  if (body !== null) return { label: "系统提醒", content: `<system-reminder>\n${body}\n</system-reminder>` };
+  return { label: role === "user" ? "玩家输入" : "系统", content: text };
+}
+
+export function reminderText(text: string): string {
+  return requestText("system", text).content;
 }

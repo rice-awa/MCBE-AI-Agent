@@ -36,6 +36,19 @@ _WORLD = {
 _FILE_VERSION = re.compile(r"\[hash:([a-fA-F0-9]+)\]$")
 
 
+def is_read_only(
+    name: str, tool_args: dict[str, Any], tool: ToolsetTool[AgentDeps],
+) -> bool:
+    """不需要记录外部写入意图的查询与本地工具。"""
+    metadata = getattr(getattr(tool, "tool_def", None), "metadata", None) or {}
+    annotations = metadata.get("annotations") or {}
+    return (
+        name in _READS
+        or (name == "run_workspace" and tool_args.get("check_only") is True)
+        or (isinstance(annotations, dict) and annotations.get("readOnlyHint") is True)
+    )
+
+
 def _intent(name: str, args: dict[str, Any]) -> dict[str, str]:
     deployment_id = str(args.get("deployment_id") or "").strip()
     if name in ("subscribe_js", "unsubscribe_js"):
@@ -152,13 +165,7 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
         run = ctx.deps.progress
         if run is None:
             return await super().call_tool(name, tool_args, ctx, tool)
-        metadata = getattr(getattr(tool, "tool_def", None), "metadata", None) or {}
-        annotations = metadata.get("annotations") or {}
-        if (
-            name in _READS
-            or (name == "run_workspace" and tool_args.get("check_only") is True)
-            or (isinstance(annotations, dict) and annotations.get("readOnlyHint") is True)
-        ):
+        if is_read_only(name, tool_args, tool):
             result = await super().call_tool(name, tool_args, ctx, tool)
             if name == "list_js_subscriptions" and isinstance(result, dict) and result.get("ok") is True:
                 async with run.dispatch_lock:

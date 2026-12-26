@@ -164,26 +164,26 @@ Before playing, have an admin [enable Dynamic JS in a copy of the world](docs/dy
 
 ## Long-running tasks and recovery
 
-After a script times out, tell the assistant what to do next in the same conversation. For example: “Use fill instead to lay stone between these two corners.” You can change the area or ask for a progress report without saying “continue” first.
+The host sets no total time limit on a turn or a streaming response. Model providers may have their own limits. If a tool times out, the model receives the error in the same turn and can check the world, adjust its approach, or explain what happened. Use `#stop` to interrupt a turn.
 
 ### Budgets
 
-| Setting | New default | Notes |
+| Setting | Default | Notes |
 | --- | --- | --- |
-| Whole-run limit | 3600 s | Set to `null` to disable it; other limits still apply |
 | Model requests / tool calls | 300 / 1000 | Counted separately; at 80% of either, the model is told to verify and wrap up |
-| Single-request timeout | 300 s | A provider-level `timeout` wins; otherwise `agent.request_timeout` |
-| Idle timeout | 300 s | Refreshed by stream deltas and tool progress, not by connection heartbeats |
+| First output and network waits | 300 s | A provider-level `timeout` wins; otherwise `agent.request_timeout` |
+| Idle model stream | 300 s | `agent.idle_timeout` limits gaps after streaming starts. Tool execution does not count, and heartbeats do not reset it. |
+| Individual tool execution | 120 s | The model can override `agent.tool_timeout` for one call with `timeout_seconds`. Shorter limits on commands and scripts still apply. |
 
-`python cli.py info` prints the budgets that are actually in effect (whole run, idle, requests, tool calls, retries, plus compile timeout and lock lease) and each provider's single-request timeout.
-
-Upgrades do not overwrite your config: explicit values in `config.json` keep working, so a config that still says `"run_timeout": 180.0` stays at 180 seconds. To use the new defaults, delete `run_timeout` / `request_limit` / `tool_calls_limit` from `config.json` and restart. For a provider with no `timeout`, the single-request timeout moves from the old 60-second default to `agent.request_timeout`.
+Restart the host after upgrading. You can remove `agent.run_timeout`: even an explicit value of `180` no longer cuts a turn short. Existing request and tool call limits still apply. Run `python cli.py info` to check the effective budgets and per-provider timeouts.
 
 ### Picking up after an interruption
 
+In the same conversation, say “continue” or give new directions, such as “Use fill to lay stone between the two corners instead.” The next turn gets a summary of the interrupted request and any follow-ups that reached the model. Your latest instructions take priority.
+
 After reconnecting or restarting the service, use `#list` to find your conversation and `#resume <number>` to reopen it. Conversation history contains only successful turns. The assistant can use `todo` to look up plans, follow-up instructions, and tool receipts as needed. Progress defaults to `data/conversations_v2/progress.sqlite3` and is scoped to the world, player, and conversation. A change in admin privileges blocks access to the old progress record.
 
-A timeout means the result is unknown. The operation may already have taken effect. The host never resends it automatically. The assistant chooses the next step based on your latest instructions and the available evidence. Repeating an operation can duplicate its effects. A failure to save progress is reported separately and does not change the tool result.
+A write may already have taken effect if the receipt times out. The host never resends it automatically. Check the world before retrying to avoid duplicate changes. A failure to save progress is reported separately and does not change the tool result.
 
 ### Workspaces and scheduling
 

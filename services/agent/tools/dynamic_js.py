@@ -47,6 +47,7 @@ async def execute_js(
             ``@minecraft/server`` 导出、``player``、``dimension`` 与 ``ctx``。
             用 ``return`` 返回结果，可 ``await``；不支持 ``import`` / ``export``、
             ``eval`` / ``Function``、``while`` / ``do``。计数循环如 ``for(let i=0;i<8;i++){}``，
+            循环体必须加花括号，不嵌入 ``for...of`` 或调用参数中的回调。
             限十进制安全整数边界、同一 let 计数器逐次加减 1，体内不改计数器，
             各层循环体累计最多进入 256 次。也可用
             ``for...of`` / ``ctx.repeat(n, fn)``；延时、周期和分批分别用

@@ -659,7 +659,7 @@ async def test_four_protocol_models_are_constructed_explicitly() -> None:
         assert registry.protocol_for(name) == _PROVIDER_DATA[name]["protocol"]
 
         settings = registry.model_settings(name)
-        assert settings["request_timeout"] == _PROVIDER_DATA[name]["timeout"]
+        assert settings["timeout"] == settings["request_timeout"] == _PROVIDER_DATA[name]["timeout"]
         assert "previous_response_id" not in settings
         assert "openai_previous_response_id" not in settings
         if name in {"chat", "responses"}:
@@ -700,7 +700,7 @@ async def test_repeated_failure_and_budget_warning_are_request_only(tmp_path: Pa
     gateway = FakeSnapshotGateway(PlayerSnapshotOutcome(
         status=SnapshotStatus.UNAVAILABLE, target="", message="暂不可用"
     ))
-    settings = _settings(tmp_path, request_limit=6, tool_calls_limit=6)
+    settings = _settings(tmp_path, request_limit=6, tool_calls_limit=6, run_timeout=0.001)
     app = AgentApplication(settings, gateway, model_factory=_model_factory(stream))
     collector = Collector()
     try:
@@ -710,6 +710,7 @@ async def test_repeated_failure_and_budget_warning_are_request_only(tmp_path: Pa
         assert isinstance(collector.terminals()[0], RunCompleted)
         assert len(gateway.calls) == 5
         warning = "".join(received[-1])
+        assert "整轮秒数" not in warning
         assert "连续五次相同失败" in warning
         assert "工具调用 5/6" in warning and "模型请求 5/6" in warning
         for path in settings.storage.conversations_dir.rglob("*.jsonl"):
@@ -843,17 +844,18 @@ async def test_legacy_deepseek_vendor_still_selects_provider(model_id: str) -> N
 @pytest.mark.parametrize(
     ("overrides", "code"),
     [
-        ({"run_timeout": 0.05}, "TIMEOUT"),
-        ({"run_timeout": None, "idle_timeout": 0.05}, "IDLE_TIMEOUT"),
-        ({"run_timeout": None, "request_timeout": 0.05}, "REQUEST_TIMEOUT"),
+        ({"idle_timeout": 0.05}, "IDLE_TIMEOUT"),
+        ({"request_timeout": 0.05}, "REQUEST_TIMEOUT"),
     ],
 )
-async def test_run_timeout_emits_timeout_failure(
+async def test_model_timeout_emits_timeout_failure(
     tmp_path: Path, overrides: dict[str, Any], code: str
 ) -> None:
     async def stream(
         messages: list[ModelMessage], info: AgentInfo
     ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        if code == "IDLE_TIMEOUT":
+            yield "开始了"
         await asyncio.sleep(0.5)
         yield "太晚了"
 
@@ -875,6 +877,7 @@ async def test_run_timeout_emits_timeout_failure(
     failed = collector.terminals()[0]
     assert isinstance(failed, RunFailed)
     assert failed.code == code
+    assert ("首次输出" if code == "REQUEST_TIMEOUT" else "输出停滞") in failed.message
     # 超时不是成功：会话头存在但没有任何 turn 行。
     store = ConversationStore(settings.storage.conversations_dir)
     entries = store.list("Alice")

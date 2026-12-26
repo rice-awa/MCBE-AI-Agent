@@ -71,11 +71,12 @@
 
 | 字段 | 默认 | 约束与语义 |
 |---|---|---|
-| `agent.run_timeout` | `3600.0` | 允许显式 `null` 关闭整轮时限，其余预算仍生效 |
+| `agent.run_timeout` | `null` | 仅兼容旧配置，不对整轮计时 |
 | `agent.request_limit` | `300` | 每轮新建 `UsageLimits`，不跨轮累计 |
 | `agent.tool_calls_limit` | `1000` | 同上；超限时整批未执行 |
-| `agent.request_timeout` | `300.0` | provider 未写 `timeout` 时的单次请求超时 |
-| `agent.idle_timeout` | `300.0` | 只有流式增量与工具事件刷新，连接心跳不刷新 |
+| `agent.request_timeout` | `300.0` | 实例未指定 `timeout` 时，限制聊天的首个模型事件与每次网络等待 |
+| `agent.idle_timeout` | `300.0` | 模型出流后等待后续增量的时限，连接心跳不刷新，工具执行不计入 |
+| `agent.tool_timeout` | `120.0` | 单次工具等待的默认秒数，须为有限正数；模型可传 `timeout_seconds` 覆盖本次调用，较短的内部超时照常生效 |
 | `agent.agent_retries` | `5` | 传给 `Agent(retries=...)` |
 | `agent.context_output_reserve_tokens` | `16384` | 运行时与 `context_window // 4` 取小 |
 | `agent.reminder_max_tokens` | `2048` | `<system-reminder>` 注入预算，与裁剪同一估算口径 |
@@ -85,9 +86,8 @@
   `Settings.request_timeout_for(name)` 是唯一解析点，`run_agent`、`cli.py info` 与
   `ModelRegistry` 都从这里取。为什么：以前 provider 的 60 秒默认值会盖住 Agent 级设置。
   违反：两处各算一次会出现"info 显示 300 秒、实际 60 秒"。
-- 升级保留显式值：`config.json` 写死的 `run_timeout` / `request_limit` /
-  `tool_calls_limit` 不会因为模板变化而失效，只有缺失字段才用新默认。为什么：静默放大预算
-  会让已有部署的成本与延迟突变。违反：用模板覆盖用户配置，长轮行为无法复现。
+- 保留显式的 `request_limit` / `tool_calls_limit`，不要用模板覆盖用户的用量限制。
+  旧 `run_timeout` 即使为 `180` 也不再生效。`serve` 与 `info` 提示非空旧值可删除。
 - 压缩默认值随长程调整：`agent.compaction.trigger_ratio` 未显式配置时取 `0.75`，
   `keep_ratio` 默认 `0.6`；`trigger_tokens` 与 `trigger_ratio` 仍互斥。
 - 进度检查点没有独立开关，路径由 `storage.conversations_dir` 派生

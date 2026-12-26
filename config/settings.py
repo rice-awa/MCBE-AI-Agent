@@ -773,9 +773,11 @@ class AgentConfig(BaseModel):
     mid_turn: MidTurnConfig = Field(default_factory=MidTurnConfig)
     request_limit: int = Field(default=300, ge=1)
     tool_calls_limit: int = Field(default=1000, ge=1)
-    run_timeout: float | None = Field(default=3600.0, gt=0)
+    # 旧配置仍可加载；仅供 CLI 提示迁移，不参与运行计时。
+    run_timeout: float | None = Field(default=None, gt=0)
     request_timeout: float = Field(default=300.0, gt=0)
     idle_timeout: float = Field(default=300.0, gt=0)
+    tool_timeout: float = Field(default=120.0, gt=0, allow_inf_nan=False)
     agent_retries: int = Field(default=5, ge=0)
     max_pending_per_player: int = Field(default=4, ge=1)
     wiki_base_url: str = "https://mcwiki.rice-awa.top"

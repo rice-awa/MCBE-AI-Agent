@@ -153,7 +153,10 @@ class ModelRegistry:
             OpenAIChatModelSettings(openai_store=False)
             if config.is_openai_compatible else ModelSettings()
         )
-        settings["request_timeout"] = self._settings.request_timeout_for(provider_name)
+        timeout = self._settings.request_timeout_for(provider_name)
+        settings["timeout"] = timeout
+        # 非流式探测与摘要保留请求总期限；聊天在 run_agent 中换成首事件期限。
+        settings["request_timeout"] = timeout
         settings["thinking"] = self._settings.thinking_for(provider_name)
         summary = self._settings.agent.thinking_summary
         if summary is not None:

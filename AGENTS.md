@@ -242,15 +242,16 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   `step.reminder`；轨迹里 system 消息是独立的 `remind` 行，不并进 `user` 行。
 - 错误反馈：`services/agent/error_feedback.py` 把每玩家上一轮的终态
   （`ok` / `failed` / `cancelled` / `timeout`）缓存为 `LastOutcome`；下一轮组装时若上轮非
-  `ok`，追加一条 `volatile` 的 `prev_error` 提醒（一次性，取出即消费），渲染文案为
-  「上一轮对话被中断/超时/失败…」。成功轮次清空错误标记、不注入。缓存键沿用
+  `ok`，追加一条 `volatile` 的 `prev_error` 提醒（一次性，取出即消费）。除中断原因外，
+  预算允许时附上脱敏的玩家请求与已送达补充，作为背景而非新指令。续做前应核对可能已生效的
+  操作，不自动重放。成功轮次清空错误标记和中断线索。缓存键沿用
   `(connection_id, player_name)`，只同连接内有效；断线重连或切换对话会重置运行时、提醒
   丢失。提醒不写 JSONL、不计轮次；审计记录 `step.error_feedback`。
 - `Settings.thinking_for(name)` 统一解析思考强度，映射到 Pydantic AI 的 `ModelSettings.thinking`。
   实例 `thinking` 省略或为 `null` 时继承 `agent.thinking`，显式 `false` 请求关闭。
   `agent.thinking_summary` 控制摘要请求，默认 `null` 交给框架处理；`agent.show_thinking`
   默认关闭，开启时只追加灰色 tellraw，不发布 `host.events` 思考事件，也不改变 JSONL 中的思考消息。
-- 只有成功轮次追加 JSONL；失败、超时、取消不写历史，也不改变下一次成功轮次的上下文。
+- 只有成功轮次追加 JSONL；失败、超时、取消不写历史，中断线索只通过请求级提醒传递。
   失败时保留 `partial_text` 并写入审计（状态 `error`）。
 - 成功只来自 `AgentRunResultEvent`；超时、取消、usage limit、异常都转成明确的终止状态。
 - 离线测试用 `FunctionModel`，不要请求真实付费 API。
@@ -324,14 +325,16 @@ OpenAI 兼容协议按模型 ID 选择适配器，不按实例名或 `base_url` 
 `python cli.py init` 从示例生成本地配置。新增字段同步更新示例、[配置表](docs/configuration.md)
 和相邻配置测试。密钥只写变量名。
 
-- `agent.run_timeout` / `agent.request_limit` / `agent.tool_calls_limit`：整轮时限默认
-  `3600.0`（显式 `null` 关闭，其余预算仍生效）与每轮用量上限默认 `300` / `1000`。三者
-  各自计数、各自归因，超时与超限的终态分别是 `TIMEOUT` / `IDLE_TIMEOUT` /
-  `REQUEST_TIMEOUT` / `USAGE_LIMIT`，不得合并成 `LLM_ERROR`。显式旧值（如 `180.0`）
-  继续生效，`python cli.py info` 的「单轮预算」行打印实际生效值。
-- `agent.request_timeout` / `agent.idle_timeout` / `agent.agent_retries`：单次请求超时默认
-  `300`（`providers.<name>.timeout` 显式配置时优先，默认 `null` 表示继承），空闲超时
-  默认 `300`（只有流式增量与工具事件刷新，连接心跳不刷新），模型重试默认 `5`。
+- 整轮和单次流式回复均不设总时限。旧 `agent.run_timeout` 只供 CLI 提示迁移，不参与计时。
+  每轮 `agent.request_limit` / `agent.tool_calls_limit` 默认 `300` / `1000`，分别计数，
+  超限返回 `USAGE_LIMIT` 并注明原因。`python cli.py info` 打印实际生效值。
+- `agent.request_timeout` 默认 `300` 秒（实例 `timeout` 优先），聊天时限制模型首次输出和
+  单次网络等待（`REQUEST_TIMEOUT`）。`agent.idle_timeout` 默认 `300` 秒，仅限制出流后等待
+  模型继续输出的时间（`IDLE_TIMEOUT`），不计工具执行，连接心跳不续期。模型重试
+  `agent.agent_retries` 默认 `5`。
+- `agent.tool_timeout` 默认 `120` 秒。模型可传 `timeout_seconds` 调整单次异步工具的等待时间，
+  省略则使用配置值。该参数由 Host 消费，不传入业务工具。超时以失败回执交给模型，
+  不终止整轮，不自动重放；优先保留工具自己的结构化回执。取消原样传播。
 - `agent.context_output_reserve_tokens`：输出预留默认 `16384`，实际取
   `min(该值, context_window // 4)`。
 - `agent.compaction.trigger_tokens` 与 `trigger_ratio` 互斥。关闭压缩仍应用已有摘要。

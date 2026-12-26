@@ -85,7 +85,8 @@ usage 只出现在完成帧。
   {"kind":"turn","version":1,"run_id":"...","timestamp":"...","user":"...","assistant":"...","usage":{"i":0,"o":0},"messages":[<ModelMessagesTypeAdapter JSON>]}
   ```
 
-- 只有 `outcome.success` 追加；失败、超时、取消不写，内存上下文保持上次成功状态。
+- 只有 `outcome.success` 追加；失败、超时、取消不写。历史保持上次成功状态，
+  [中断线索](./error-handling.md#结构化结果)只在当前连接、玩家和对话内传递。
 - 加载时跳过损坏/半截行，按最后一条 `summary.covered_messages` 拼接摘要和未覆盖的
   `turn.messages`。写摘要时在存储锁内比较 `expected_history` 和当前有效历史，不能用
   脱敏后的模型副本比较。冲突时返回最新历史，不写旧摘要，也不覆盖任何 `turn` 行。

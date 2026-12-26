@@ -163,6 +163,11 @@
   color: var(--text-3);
 }
 
+.audit-insp-next,
+.audit-insp-note + .audit-insp-sec {
+  margin-top: 14px;
+}
+
 .audit-insp-note {
   margin: 0;
   font-size: 12px;

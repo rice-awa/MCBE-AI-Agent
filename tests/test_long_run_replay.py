@@ -32,6 +32,9 @@ from services.agent.contracts import CommandExecutor, CommandOutcome, CommandSta
 from services.agent.events import Notice, RunCompleted, RunFailed
 from services.gateway.agent_gateway import V2SnapshotGateway
 
+# 真实 TS 预检允许 15 秒冷启动；回放等待不能先于预检本身失败。
+_PREFLIGHT_WAIT = 20
+
 
 @pytest.mark.parametrize("lost", [True, False])
 async def test_reconnect_after_court(tmp_path: Path, lost: bool) -> None:
@@ -95,7 +98,7 @@ async def test_reconnect_after_court(tmp_path: Path, lost: bool) -> None:
     app.submit(connection_id=connection, player_name="Admin", conversation_id=conversation,
                text="搭乒乓球场并启动游戏", sink=sink)
     try:
-        await asyncio.wait_for(reached.wait(), 8)
+        await asyncio.wait_for(reached.wait(), _PREFLIGHT_WAIT)
         assert len(calls) == 2, messages_seen[-1][-1800:]
         notices = [e.text for e in sink.events if isinstance(e, Notice)]
         assert not any("修改当前世界" in text for text in notices)
@@ -194,7 +197,7 @@ async def test_new_model_call_after_lost_or_malformed_receipt(
     try:
         app.submit(connection_id=uuid4(), player_name="Admin", conversation_id=None,
                    text="搭球场", sink=sink)
-        await sink.wait_terminal(1)
+        await sink.wait_terminal(1, timeout=_PREFLIGHT_WAIT)
         assert isinstance(sink.terminals()[0], RunCompleted)
         assert "unknown" in seen[1] and "blocked" not in seen[2]
         assert len(calls) == 2 and calls[0]["request_id"] != calls[1]["request_id"]
@@ -269,7 +272,7 @@ async def test_session_25_timeout_then_fill(
         sink = Collector()
         app.submit(connection_id=connection, player_name="Admin", conversation_id=conversation,
                    text=text, sink=sink)
-        await sink.wait_terminal(1)
+        await sink.wait_terminal(1, timeout=_PREFLIGHT_WAIT)
         assert isinstance(sink.terminals()[0], RunCompleted)
 
     app = start()
@@ -449,7 +452,7 @@ async def test_session_31_temporary_binding_recovers_before_reply(tmp_path: Path
     try:
         app.submit(connection_id=connection, player_name="Admin", conversation_id=None,
                    text="绑定钻石召唤苦力怕，我收到回复后测试", sink=sink)
-        await sink.wait_terminal(1)
+        await sink.wait_terminal(1, timeout=_PREFLIGHT_WAIT)
         terminal = sink.terminals()[0]
         assert isinstance(terminal, RunCompleted)
         assert "未验证" in terminal.text and "绑定好了" not in terminal.text
@@ -555,7 +558,7 @@ async def test_unverified_deployment_receipt_is_not_reported_as_playing(
     try:
         app.submit(connection_id=uuid4(), player_name="Admin", conversation_id=None,
                    text="部署打砖块并确认已经能玩", sink=sink)
-        await sink.wait_terminal(1)
+        await sink.wait_terminal(1, timeout=_PREFLIGHT_WAIT)
         terminal = sink.terminals()[0]
         assert isinstance(terminal, RunCompleted)
         methods = [method for method, _ in calls]
@@ -651,17 +654,7 @@ async def test_temporary_test_schedule_is_cleaned_without_global_wipe(
 
     overrides: dict[str, Any] = {"dynamic_js": {"enabled": True}}
     if ending == "timeout":
-        # Keep checker startup out of this timeout scenario, while leaving a
-        # finite Agent deadline that expires during the model's follow-up wait.
-        overrides["run_timeout"] = 3.0
-        from services.agent.script_preflight import check_js
-
-        for code, mode, signal in (
-            ('if (!__ev.source) { return; } ctx.log("used");', "function", "world.afterEvents.itemUse"),
-            (finite, "function", None),
-        ):
-            checked = await check_js(code, mode=mode, signal=signal, grants=["world_write"])
-            assert checked.get("typecheck_status") == "passed", checked
+        overrides["request_timeout"] = 0.3
     settings = _settings(tmp_path, **overrides)
     settings.auth.admins = ["Admin"]
     bridge: Any = FakeBridge()
@@ -676,15 +669,15 @@ async def test_temporary_test_schedule_is_cleaned_without_global_wipe(
         app.submit(connection_id=connection, player_name="Admin", conversation_id=None,
                    text="先用临时诊断确认循环，再保留正式游戏", sink=sink)
         if ending == "cancelled":
-            await asyncio.wait_for(started.wait(), 5)
+            await asyncio.wait_for(started.wait(), _PREFLIGHT_WAIT)
             assert app.request_stop(connection, "Admin")
-        await sink.wait_terminal(1, timeout=8)
+        await sink.wait_terminal(1, timeout=_PREFLIGHT_WAIT)
         terminal = sink.terminals()[0]
         assert isinstance(terminal, (RunCompleted, RunFailed))
         if ending == "completed":
             assert isinstance(terminal, RunCompleted)
         elif ending == "timeout":
-            assert isinstance(terminal, RunFailed) and terminal.code == "TIMEOUT"
+            assert isinstance(terminal, RunFailed) and terminal.code == "REQUEST_TIMEOUT"
         else:
             assert isinstance(terminal, RunFailed) and terminal.code == "CANCELLED"
         await _wait_until(
@@ -772,7 +765,7 @@ async def test_timeout_with_failed_queries_reports_unknown_without_new_ids(
     try:
         app.submit(connection_id=uuid4(), player_name="Admin", conversation_id=None,
                    text="打砖块还是没起来，再试试", sink=sink)
-        await sink.wait_terminal(1)
+        await sink.wait_terminal(1, timeout=_PREFLIGHT_WAIT)
         terminal = sink.terminals()[0]
         assert isinstance(terminal, RunCompleted)
         methods = [method for method, _ in calls]

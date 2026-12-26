@@ -137,14 +137,22 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
 
 | 层 | 配置 | 默认 | 落点 |
 |---|---|---|---|
-| 整轮 | `agent.run_timeout`（`null` 关闭） | 3600 秒 | `run_stream_events(timeout=...)` |
-| 单次请求 | `provider.timeout` → `agent.request_timeout` | 300 秒 | `ModelSettings.request_timeout` |
-| 空闲 | `agent.idle_timeout` | 300 秒 | `asyncio.timeout(...)`，由 part 与工具事件重排 |
+| 模型首个事件和网络等待 | `provider.timeout` → `agent.request_timeout` | 300 秒 | 流式请求的 `ModelSettings.first_event_timeout` 和 `timeout` |
+| 模型流空闲 | `agent.idle_timeout` | 300 秒 | `RunBudget.wrap_run_event_stream` 仅在出流后等待后续事件时计时 |
+| 单工具执行 | 调用级 `timeout_seconds` → `agent.tool_timeout` | 120 秒 | `ToolTimeout` 为每次异步工具调用单独计时 |
 | 用量 | `agent.request_limit` / `agent.tool_calls_limit` | 300 / 1000 | 每轮新建 `UsageLimits` |
 
+- 不给 `run_stream_events` 设置总时限，也不把非流式探测或摘要的 `ModelSettings.request_timeout`
+  带入聊天。后者会限制整条流，连消费耗时都计入。首个事件后，文本、思考与工具参数增量
+  刷新空闲时限；工具执行、下一次模型请求与宿主交付不计入本次模型流空闲。
+- `timeout_seconds` 是可选的模型调用参数，省略或传 `null` 时使用配置值。只扩展可计时工具的定义副本，
+  在原参数校验及工具执行前分离该字段，保留审计中的原始调用。已有同名参数的工具保留原义。
+- `ToolTimeout` 的工具集包在 `ProgressGuard` 内层，等待派发锁和保存回执不占执行预算。
+  本地工作区写文件、建目录和 `todo(update)` 不施加该期限。取消等待不能取消写线程，
+  若提前释放锁，下一次修改可能与未完成的写入交错。
 - `RunBudget.before_model_request` 更新失败计数，紧随其后的 `SystemReminders` 通过
   `budget.reminder` 将预算警告与回合提醒合并为一个 request-scoped 的 `<system-reminder>` 块。
-  任一有限预算用到 80%，或同一工具连续 5 次相同失败时触发警告。提醒只对本次模型请求
+  任一用量上限用到 80%，或同一工具连续 5 次相同失败时触发警告。提醒只对本次模型请求
   可见，持久化前剔除，不写 JSONL。为什么：预算
   耗尽的收尾不能依赖"再请求一次模型"，但模型必须提前知道该收尾。违反：写进历史会在后续
   轮次重复注入；把收尾说明放到终态之后则玩家永远看不到。
@@ -156,10 +164,9 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
   启动后台续租，周期为 `lease_seconds / 3`，结束、取消或异常时取消该任务；释放仍由
   `AgentApplication` 的收尾路径按 token 完成。为什么：长轮会超过 300 秒租约，但不持锁的
   轮次不能替别人续租。违反：无条件续租会把别人的锁一直续下去；漏掉取消会留下后台任务。
-- 终态必须区分 `TIMEOUT` / `IDLE_TIMEOUT` / `REQUEST_TIMEOUT` / `USAGE_LIMIT`；
-  `USAGE_LIMIT` 还要按 `request_limit` / `tool_calls_limit` 给出不同说明，不得合并成
-  `LLM_ERROR`。为什么：三者对玩家意味着不同的可恢复程度。违反：合并后无法判断是模型慢、
-  连接慢还是预算用尽。
+- 终态区分模型等待超时（`REQUEST_TIMEOUT`）、模型流停滞（`IDLE_TIMEOUT`）、其他未分类
+  超时（`TIMEOUT`）与用量耗尽（`USAGE_LIMIT`）。用量还要按 `request_limit` / `tool_calls_limit`
+  给出不同说明。单工具超时是失败回执，不是整轮终态。
 
 ## SDK 适配边界
 

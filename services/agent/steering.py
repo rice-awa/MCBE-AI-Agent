@@ -39,6 +39,7 @@ class SteerInbox:
         self.handoff = asyncio.Event()
         self._capacity = capacity
         self._items: deque[str] = deque()
+        self.delivered: deque[str] = deque(maxlen=5)  # 实际注入的补充摘要，不含排队残留。
         self._checkpoint = checkpoint
         self._unsaved: deque[str] = deque()
         self._writer: asyncio.Task[None] | None = None

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import time
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterable, AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any, TypeGuard
 
-from pydantic_ai import RunContext
+from pydantic_ai import AgentStreamEvent, PartDeltaEvent, PartStartEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
     ModelMessage,
@@ -104,6 +104,10 @@ def _model_view(message: ModelMessage) -> ModelMessage:
     return replace(message, parts=parts) if parts is not None else message
 
 
+class ModelIdleTimeout(TimeoutError):
+    """模型已经出流，但未在空闲期内继续输出。"""
+
+
 class RunBudget(AbstractCapability[AgentDeps]):
     """只改本次模型看到的副本；历史、工具结果及进度存储均保留原文。"""
 
@@ -116,7 +120,6 @@ class RunBudget(AbstractCapability[AgentDeps]):
         reserve_tokens: int = 0,
     ) -> None:
         self.config = config
-        self.started = time.monotonic()
         self.threshold = resolve_threshold(
             config=config.compaction,
             context_window=window,
@@ -127,13 +130,41 @@ class RunBudget(AbstractCapability[AgentDeps]):
         self.failure: tuple[str | None, str] | None = None
         self.streak = 0
 
+    async def wrap_run_event_stream(
+        self, ctx: RunContext[AgentDeps], *, stream: AsyncIterable[AgentStreamEvent]
+    ) -> AsyncIterator[AgentStreamEvent]:
+        # 框架按节点分别包装流。工具节点和下次模型请求不会继承上一次出流的计时。
+        remaining: float | None = None
+        loop = asyncio.get_running_loop()
+        events = aiter(stream)
+        try:
+            while True:
+                wait = asyncio.timeout(remaining)
+                start = loop.time()
+                try:
+                    async with wait:
+                        event = await anext(events, None)
+                except TimeoutError as exc:
+                    if wait.expired():
+                        raise ModelIdleTimeout from exc
+                    raise
+                if event is None:
+                    return
+                if isinstance(event, (PartStartEvent, PartDeltaEvent)):
+                    remaining = self.config.idle_timeout
+                elif remaining is not None:
+                    remaining -= loop.time() - start
+                # 交付期间不计时；入队提醒等非模型事件也不能续期。
+                yield event
+        finally:
+            if close := getattr(events, "aclose", None):
+                await close()
+
     def _warning(self, ctx: RunContext[AgentDeps]) -> str:
         limits: list[tuple[str, float, float]] = [
             ("模型请求", ctx.usage.requests, self.config.request_limit),
             ("工具调用", ctx.usage.tool_calls, self.config.tool_calls_limit),
         ]
-        if self.config.run_timeout is not None:
-            limits.append(("整轮秒数", time.monotonic() - self.started, self.config.run_timeout))
         near = [f"{name} {used:g}/{cap:g}" for name, used, cap in limits if used >= cap * 0.8]
         warning = "、".join(near) + "，请优先验证并收尾。" if near else ""
         if self.streak >= 5:
