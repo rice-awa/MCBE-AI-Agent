@@ -161,8 +161,8 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 {"kind":"turn","version":1,"run_id":"...","timestamp":"...","user":"你好","assistant":"你好！","usage":{"i":12,"o":8},"messages":[...]}
 ```
 
-- 只有 `outcome.success` 时追加；失败、超时、取消不写 JSONL，也不修改下一次成功轮次使用
-  的上下文。
+- 只有 `outcome.success` 时追加；失败、超时、取消不写 JSONL。中断线索经
+  [上一轮错误反馈](#上一轮错误反馈)临时传递。
 - 加载时跳过损坏或半截行，按顺序拼接 `turn.messages`；确定性裁剪只在内存 / prompt 中执行。
   压缩摘要以 `summary` 行追加，详见下文「上下文压缩」。
 - 旧的 `data/conversations_v2/**/*.json` 不读取、不迁移。
@@ -249,30 +249,28 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 
 ## 上一轮错误反馈
 
-失败 / 超时 / 取消的轮次不写 JSONL，模型在下一轮上下文里看不到这些结果。
-`services/agent/error_feedback.py` 把每轮终态转成一条 `volatile` 提醒，由上面的注入通道
-在本轮组装时带上，让模型知道上一轮发生了什么。
+玩家先建好小屋，再要求建一个中式建筑群。如果第二轮超时，成功历史只包含小屋。
+玩家说“继续”时，下一轮的首次模型请求还会带上 `prev_error` 提醒，说明中断原因，
+并引用建造建筑群的请求。旧消息只作背景，以当前问题为准。
 
-- **状态缓存**：`AgentApplication` 以 `(connection_id, player_name)` 为键保存
-  `LastOutcome(kind, code, message)`，`kind` 为 `ok` / `failed` / `cancelled` / `timeout`。
-  成功轮次记 `ok`；失败（含 `SESSION_ERROR`）、超时、`#stop` 取消分别记对应 kind。
-- **一次性**：下一轮组装时若上轮非 `ok`，插入 `Reminder(key="prev_error",
-  durability="volatile")` 并在取出时消费；随后再下一轮不再注入。成功轮次不注入。
-- **渲染**：`上一轮对话被中断(#stop/CANCELLED)，未完成。` /
-  `上一轮对话因超时(TIMEOUT)中断。` / `上一轮对话失败(<code>)：<message>。`。文案由通道
-  统一包进 `<system-reminder>`。
-- **不落盘**：提醒是 `volatile`，不写 `turn` 行、不进入 `messages`，也不计入
-  `#list` 的轮次；失败轮次仍不补写成成功历史。
-- **保留范围**：只在同连接的玩家运行时内有效。断线重连会重置运行时，提醒随之丢失；
-  跨重连或跨重启不做持久化（需要时另存独立文件，本实现未做）。会话切换（`#new`、`#resume` 或面板的等效操作）
-  会先 `cancel_player` 并清理运行时，因此切换对话也会丢弃待注入的错误反馈——提醒不跨对话
-  继续。
-- **审计**：由通道产生 `step.reminder`，另记 `step.error_feedback`
-  （`kind` / `code` / `message` / `injected`）说明来源终态；审计关闭时 no-op。注入的
-  system 消息在轨迹里是独立的 `remind` 行（`<system-reminder>`，`visible=False` 的历史残留
-  不画），不会被拼进 `user` 行。
-- **未实机验证**：真实客户端下 `#stop` / 断线后重连的错误提醒表现尚未实机验证，离线测试
-  使用 `FunctionModel`。
+- **线索来源**：`services/agent/error_feedback.py` 的 `LastOutcome` 保存终态和脱敏摘录。
+  失败（含 `SESSION_ERROR`）、超时或 `#stop` 时，记录本轮请求和 `EnqueuedMessagesEvent`
+  已确认注入的玩家补充。仍在排队的补充由交接逻辑处理，不从进度表推断送达情况。
+  摘录沿用进度摘要的脱敏规则，并在凭据字段前截断（包括 `API key`、`Token是…` 等写法）。
+  不引用半截回答、工具调用或思考内容。
+- **一次性与预算**：`AgentApplication` 在玩家锁内取走上轮终态，按 `volatile` 提醒注入。
+  连续中断时按时间顺序记录，合并相邻重复摘录，每条最多摘录 192 字。超过五条时只保留
+  最近四条，并标明有省略。超出 `agent.reminder_max_tokens` 时先缩短摘录，再退回原错误提示。
+  有省略或目标、授权不清时，应先向玩家确认再续做。
+- **核对效果**：操作可能已部分生效，续做前先核对现场。同世界、玩家、会话和权限下恢复了
+  进度、且 `todo` 可用时，也可读取相关回执。提醒不包含进度表内容，不触发重试或重放。
+- **保留范围**：只在当前连接、玩家、对话内有效。成功后清空，切换对话或断线时丢弃。
+  提醒不写入 `turn` 或 `messages`，也不增加 `#list` 轮次。
+- **审计**：`step.error_feedback` 记录来源终态；`step.reminder` 的预览不复制玩家摘录。
+  核对实际注入内容时，查看下一轮首次模型请求的输入实录。
+- **未实机验证**：`tests/test_error_feedback.py` 用 `FunctionModel` 检查请求内容与成功历史；
+  真实模型如何续做、游戏内的最终效果仍需实机确认。
+
 ## 回合中途消息（steering / queue）
 
 玩家在 Agent 执行途中再发一条消息时，默认以 `steer` 注入当前 run：实现位于

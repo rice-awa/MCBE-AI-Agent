@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { reminderBody, reminderText } from "../src/reminder.ts";
+import { reminderBody, reminderText, requestText } from "../src/reminder.ts";
 
 test("提醒与模型请求共用单层展示，兼容历史框架包装与旧拼写", () => {
   const body = "- 提醒一\n- 提醒二";
@@ -17,4 +17,13 @@ test("普通系统消息、引用或不完整片段不改写", () => {
     assert.equal(reminderText(text), text);
     assert.equal(reminderBody(text), text);
   }
+});
+
+test("同一条 user 消息中的玩家原文和完整提醒按 part 区分", () => {
+  const parts = ["继续", "<system><system-reminder>请核实现场</system-reminder></system>"];
+  assert.deepEqual(parts.map(text => requestText("user", text)), [
+    { label: "玩家输入", content: "继续" },
+    { label: "系统提醒", content: "<system-reminder>\n请核实现场\n</system-reminder>" },
+  ]);
+  assert.equal(requestText("user", "示例：<system-reminder>提醒</system-reminder>").label, "玩家输入");
 });

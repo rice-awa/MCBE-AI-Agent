@@ -61,6 +61,7 @@ from config.settings import Settings
 from services.agent.budgets import RunBudget, maintain_lease
 from services.agent.context import estimate_tokens, token_budget
 from services.agent.dynamic_js.public import LIST_TOOLS, list_history
+from services.agent.error_feedback import request_hint
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
 from services.agent.reminders import (
     ScriptFaultPart,
@@ -701,6 +702,8 @@ async def run_agent(
                     # SystemReminders 也使用 enqueue；系统提醒不是玩家补充指令。
                     if not prompts:
                         continue
+                    if deps.steering is not None:
+                        deps.steering.delivered.extend(request_hint(item) for item in prompts)
                     _audit_emit(
                         audit,
                         "step.steered",

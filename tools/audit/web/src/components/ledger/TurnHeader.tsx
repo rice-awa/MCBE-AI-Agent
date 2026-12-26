@@ -1,4 +1,5 @@
 import { memo } from "react";
+import { toolFailures } from "../../diagnostics";
 import { TURN_STATUS_LABEL } from "../../format";
 import type { TrajectoryTurn } from "../../types";
 import { Duration, StatusDot } from "../atoms";
@@ -17,6 +18,8 @@ interface TurnHeaderProps {
  */
 function TurnHeaderImpl({ turn, turnNo, collapsed, onToggle }: TurnHeaderProps) {
   const title = turn.steps.find(step => step.kind === "user")?.text;
+  const failures = toolFailures(turn).length;
+  const code = turn.status === "error" ? turn.error_code ?? turn.steps.find(step => step.kind === "error")?.code : null;
   return (
     <button
       type="button"
@@ -44,9 +47,11 @@ function TurnHeaderImpl({ turn, turnNo, collapsed, onToggle }: TurnHeaderProps) 
         {/* 运行中 duration_ms 为 null → `—`，不伪造递增耗时 */}
         <Duration ms={turn.duration_ms} />
       </span>
+      {failures > 0 && <span className="audit-turn-head__tools">工具失败 {failures}</span>}
       <span className={`audit-turn-head__status audit-turn-head__status--${turn.status}`}>
         <StatusDot status={turn.status} />
         {TURN_STATUS_LABEL[turn.status]}
+        {code && <span className="audit-turn-head__code" title={code}>{code}</span>}
       </span>
     </button>
   );

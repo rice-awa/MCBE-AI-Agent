@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { failureTargets, nextTarget } from "../diagnostics";
 import { sessionStats } from "../stats";
 import type { SessionSummary, TrajectoryTurn } from "../types";
 
@@ -6,6 +7,8 @@ interface SessionHeaderProps {
   session: SessionSummary | null;
   target: { player: string; conversation: string } | null;
   turns: TrajectoryTurn[];
+  currentStepId: string | null;
+  onReveal: (id: string) => void;
   follow: boolean;
   onToggleFollow: () => void;
   allCollapsed: boolean;
@@ -18,6 +21,8 @@ export function SessionHeader({
   session,
   target,
   turns,
+  currentStepId,
+  onReveal,
   follow,
   onToggleFollow,
   allCollapsed,
@@ -29,6 +34,28 @@ export function SessionHeader({
   const conversation = session?.conversation ?? target?.conversation ?? "";
   const stats = useMemo(() => sessionStats(turns), [turns]);
 
+  const { errors, tools } = useMemo(() => failureTargets(turns), [turns]);
+
+  function shortcut(label: string, ids: string[], count = ids.length) {
+    if (!count) return null;
+    const index = currentStepId ? ids.indexOf(currentStepId) : -1;
+    const missing = count - ids.length;
+    const title = (ids.length > 1 ? "点击依次定位" : "定位") + label +
+      (missing ? `（${missing} 轮缺少错误步骤）` : "");
+    return (
+      <button
+        type="button"
+        className="audit-chip bad"
+        title={title}
+        disabled={!ids.length}
+        onClick={() => onReveal(nextTarget(ids, currentStepId))}
+      >
+        {label} {index >= 0 && count > 1 && !missing ? `${index + 1}/` : ""}{count}
+        {ids.length > 0 && <span aria-hidden="true"> ↓</span>}
+      </button>
+    );
+  }
+
   return (
     <div className="audit-sess-head">
       <div className="audit-sess-head__main">
@@ -38,9 +65,8 @@ export function SessionHeader({
         </h2>
         <div className="audit-chips">
           <span className="audit-chip mono">{stats.turnCount} 轮</span>
-          {stats.errorCount > 0 ? (
-            <span className="audit-chip mono bad">{stats.errorCount} 失败</span>
-          ) : null}
+          {shortcut("轮次失败", errors, stats.errorCount)}
+          {shortcut("工具失败", tools)}
           {stats.runningCount > 0 ? (
             <span className="audit-chip mono run">{stats.runningCount} 运行中</span>
           ) : null}

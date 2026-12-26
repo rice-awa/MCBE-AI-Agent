@@ -42,10 +42,17 @@ _SENSITIVE_KEYS = frozenset({
     "private_key",
     "credential",
 })
-_SENSITIVE_KEY_PATTERN = "|".join(
-    r"[-_]?".join(re.escape(part) for part in key.replace("-", "_").split("_"))
-    for key in _SENSITIVE_KEYS
-)
+
+
+def _sensitive_key_pattern(separator: str) -> str:
+    return "|".join(
+        separator.join(re.escape(part) for part in key.replace("-", "_").split("_"))
+        for key in _SENSITIVE_KEYS
+    )
+
+
+_SENSITIVE_KEY_PATTERN = _sensitive_key_pattern(r"[-_]?")
+_PROMPT_FIELD = re.compile(_sensitive_key_pattern(r"[-_\s]*"), re.IGNORECASE)
 
 _SENSITIVE_QUERY_KEYS = frozenset(
     {
@@ -62,6 +69,12 @@ _SENSITIVE_QUERY_KEYS = frozenset(
         "authorization",
     }
 )
+
+
+def before_sensitive_field(text: str) -> str:
+    """玩家摘录只取凭据字段之前的文字；兼容 API key 和中文紧邻字段的写法。"""
+    match = _PROMPT_FIELD.search(text)
+    return text[:match.start()] if match else text
 
 
 def is_sensitive_key(key: Any) -> bool:
