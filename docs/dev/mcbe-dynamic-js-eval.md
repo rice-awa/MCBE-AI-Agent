@@ -164,7 +164,7 @@ mcbe-ai-agent/                            # Host（Python）+ 产品 Addon（TS�
 | 能力 | 位置 |
 |---|---|
 | 消息校验与序列化 | `bridge/v2/codec.ts`（`encode`/`decode`/`validate`） |
-| 分片（461 B / 256 cp / 1024 B） | `bridge/v2/transport.ts` `fragment()` |
+| 分片（默认 400 B / 256 cp / 1024 B） | `bridge/v2/transport.ts` `fragment()` |
 | 重组（TTL / 缓冲 / 墓碑 / 冲突） | `bridge/reassembly.ts` + `v2/transport.ts` `ReassemblyPool` |
 | 协商（H/N/C/R/X） | `bridge/router.ts` `enqueueOrHandle()` |
 | 能力注册与派发 | `bridge/capabilityRegistry.ts` `CapabilityRegistry` |
@@ -253,7 +253,7 @@ JSON 约束：数字只能是安全整数（`|x| ≤ 2^53-1`），不允许 NaN/
 
 预算（`transport._fits`）：
 
-- 下行：`"scriptevent mcbews:packet_v2 "`（29 B，含末尾空格）+ 整帧 ≤ `command_bytes` = 461 B
+- 下行：`"scriptevent mcbews:packet_v2 "`（29 B，含末尾空格）+ 整帧 ≤ Host 默认预算 400 B
 - 上行：整帧 ≤ `upstream_code_points` = 256 code point **且** ≤ `upstream_bytes` = 1024 B
 
 编码细节（`transport.fragment`）：
@@ -292,7 +292,7 @@ WS_TRANSPORT_CONNECTED → NEGOTIATING → READY_V2 | REJECTED → CLOSING → C
 
 | 键 | 值 | 对 eval 的含义 |
 |---|---|---|
-| `command_bytes` | 461 | 下行每帧整行 |
+| `command_bytes` | 461 | 下行整行协议上限；Host 默认使用 400 B |
 | `upstream_code_points` / `upstream_bytes` | 256 cp / 1024 B | 上行每帧 |
 | `chunks` | 1024 | 单条消息最多 1024 帧 |
 | `message_bytes` | 65536 | 单条消息编码后 64 KiB |
@@ -908,7 +908,7 @@ subscribe("diamond_hold", "world.afterEvents.itemUse", `
 ## 9. 传输与体积
 
 - 分片由 `transport.fragment()` 负责，应用层不要把代码再切一刀，也不许自己实现"按字节切代码"。Agent 侧只管把 `code` 放进 `params`，SDK 负责切。
-- 下行每帧 461 B：`"scriptevent mcbews:packet_v2 "` 29 B + 帧头（`MCBEWS2|p.epoch1.7|12/12|` 约 26 B）+ JSON 转义开销
+- 下行每帧默认 400 B：`"scriptevent mcbews:packet_v2 "` 29 B + 帧头（`MCBEWS2|p.epoch1.7|12/12|` 约 26 B）+ JSON 转义开销
 - 代码里的换行在 JSON 是 `\n`（2 B），切分按**编码后**字节，不是原文
 - 中文必须 `ensure_ascii=False`，否则膨胀 3 倍；`@` 必须转义成 `@`（SDK 已做，自己实现承载层时别漏）
 - 不要 base64：膨胀 33%，还会让 `\n` 白花一倍预算
@@ -919,7 +919,7 @@ subscribe("diamond_hold", "world.afterEvents.itemUse", `
 |---|---|---|
 | `message_bytes` | 65536 | 整条 request 编码后 64 KiB |
 | `source_bytes` | 131072 | 重组缓冲 128 KiB（不卡在这一层） |
-| `chunks` | 1024 | 1024 × ~430 B ≈ 440 KiB（不卡） |
+| `chunks` | 1024 | 1024 × ~345 B ≈ 345 KiB（不卡） |
 
 理论上代码可以到 ~60 KiB，但**工程上定 16 KiB 软上限**：16 KiB 的中文/换行混合代码大约 60–90 帧，按 SDK 的分片节流节奏可接受；更大的代码应该走文件或 `server-net`，塞进聊天通道对 tick 有害。超 16 KiB 直接 `LIMIT_EXCEEDED` + `CODE_TOO_LARGE`，让 Host 换路径。
 
@@ -1079,7 +1079,7 @@ script-watchdog-memory-limit=250         # 脚本总内存上限 MB
 - [ ] 协商失败还想降级回 v1（协议明确 no fallback）
 - [ ] `new Function` 体里写 `import` / `export`
 - [ ] eval 里裸 `await`（要用 async IIFE）
-- [ ] `scriptevent` 整行 461 B，忘了含命令名
+- [ ] `scriptevent` 整行默认 400 B，忘了含命令名
 - [ ] `ItemStartUse` 对钻石不触发
 - [x] `beforeEvents` 改世界抛错（离线 mock 验证；受限阶段写操作抛错，`system.run` 延后成功）
 - [ ] `/reload` 后订阅全失效

@@ -846,7 +846,7 @@ class FlowControlConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    command_line_byte_budget: int = Field(default=461, gt=0)
+    command_line_byte_budget: int = Field(default=400, gt=0)
     max_chunk_content_length: int = Field(default=400, gt=0)
     chunk_sentence_mode: bool = True
     chunk_delays: dict[str, float] = Field(

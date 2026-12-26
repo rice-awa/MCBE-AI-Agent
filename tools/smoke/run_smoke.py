@@ -1098,19 +1098,20 @@ def phase_flow(r: Runner) -> None:
     r.start("flow.usage", "flow")
     r.manual("请核对 text.done 携带 usage")
 
-    r.start("flow.budget_461", "flow")
+    budget = r.json_config.get("flow_control", {}).get("command_line_byte_budget", 400)
+    r.start(f"flow.budget_{budget}", "flow")
     long_mark = r.logs.mark()
     try:
         _chat(r, "AI 请写一段约400字的基岩版世界介绍，不要使用emoji，分成几段。")
         shot = r.shot("flow", "long_reply")
         sizes = [item["command_line_bytes"] for item in _responses(r, long_mark)
                  if item.get("command_type") == "tellraw" and item.get("command_line_bytes")]
-        if any(size > 461 for size in sizes):
-            r.fail(f"存在超预算分片，最大 {max(sizes)} 字节")
+        if any(size > budget for size in sizes):
+            r.fail(f"存在超过 {budget} 字节的分片，最大 {max(sizes)} 字节")
         elif len(sizes) < 2:
             r.manual(f"仅观察到 {len(sizes)} 帧，未证实多分片", shot)
         else:
-            r.ok(f"已观察到 {len(sizes)} 帧，最大 {max(sizes)} 字节 ≤ 461")
+            r.ok(f"已观察到 {len(sizes)} 帧，最大 {max(sizes)} 字节 ≤ {budget}")
         (r.evidence / "flow").mkdir(parents=True, exist_ok=True)
         (r.evidence / "flow" / "sizes.json").write_text(
             json.dumps({"command_line_bytes": sizes}, indent=2), encoding="utf-8")

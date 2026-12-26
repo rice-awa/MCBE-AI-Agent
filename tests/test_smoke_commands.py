@@ -49,7 +49,7 @@ def test_commands_through_gateway_and_sdk(
     )
 
     async def send(payload: str) -> None:
-        assert len(json.loads(payload)["body"]["commandLine"].encode()) <= 461
+        assert len(json.loads(payload)["body"]["commandLine"].encode()) <= 400
 
     state = ConnectionState(id=uuid4(), send_payload=send, send_bulk=send)
     runner.connection_id = str(state.id)

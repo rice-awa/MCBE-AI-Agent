@@ -47,6 +47,7 @@ _CONFIRM_PREFIX = str(_NEGOTIATION["confirm_prefix"])
 _REFRESH_PREFIX = str(_NEGOTIATION["refresh_prefix"])
 _VERSION_TOKEN = str(_NEGOTIATION["version_number"])
 _CONNECTION_KEY = "tester"
+_COMMAND_BUDGET = 400
 
 # 这些错误码表示 Addon 没有成功接收/解码载体帧；其余错误（如
 # UNSUPPORTED_METHOD）说明请求已经到达 Addon，只是没有对应能力。
@@ -571,7 +572,9 @@ class InteractiveWSTester:
                 wire = logical_wire.replace("@", "\\u0040")
                 frames = [f"{PREFIX}|{transport_id}|1/1|{wire}"]
             else:
-                frames = fragment(message, transport_id, "down")
+                frames = fragment(
+                    message, transport_id, "down", overrides={"command_bytes": _COMMAND_BUDGET}
+                )
         except Exception as exc:
             return SendOutcome(False, error=f"V2 编码失败: {exc}")
 
@@ -750,7 +753,7 @@ class InteractiveWSTester:
             "  report                            生成测试报告\n"
             "  quit                              退出\n"
             "说明: scriptevent 模式中 size 是逻辑 request 的 text 长度，\n"
-            "      工具会按 461 字节预算自动分片；--no-fragment 可关闭分片扫描单帧上限。\n"
+            f"      工具会按 {_COMMAND_BUDGET} 字节预算自动分片；--no-fragment 可关闭分片扫描单帧上限。\n"
         )
         print(help_text)
         while not self._stop.is_set():
@@ -1466,7 +1469,7 @@ def main() -> None:
     parser.add_argument(
         "--no-fragment",
         action="store_true",
-        help="scriptevent 模式不按 461 字节分片，用于扫描单帧上限",
+        help=f"scriptevent 模式不按 {_COMMAND_BUDGET} 字节分片，用于扫描单帧上限",
     )
     parser.add_argument(
         "--negotiation-timeout",

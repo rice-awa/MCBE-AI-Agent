@@ -39,6 +39,14 @@ def _example(tmp_path: Path) -> dict:
     return data
 
 
+def test_command_budget_defaults_and_explicit_override(tmp_path: Path) -> None:
+    assert _example(tmp_path)["flow_control"]["command_line_byte_budget"] == 400
+    assert build_gateway_settings(Settings()).flow.command_line_byte_budget == 400
+    for budget in (320, 461):
+        settings = Settings.model_validate({"flow_control": {"command_line_byte_budget": budget}})
+        assert build_gateway_settings(settings).flow.command_line_byte_budget == budget
+
+
 def test_serve_fails_fast_when_config_json_missing(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     get_settings.cache_clear()

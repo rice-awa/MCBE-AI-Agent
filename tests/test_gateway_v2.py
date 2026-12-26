@@ -1494,7 +1494,7 @@ async def test_help_groups_shortcuts_with_their_actions_and_filters_permissions(
         assert f"{shortcut} / {action}" in output
     lines = _command_lines(chat.sent)
     assert len(lines) > 1
-    assert all(line.startswith("tellraw Alice ") and len(line.encode()) <= 461 for line in lines)
+    assert all(line.startswith("tellraw Alice ") and len(line.encode()) <= 400 for line in lines)
     group = await chat.send("#help session")
     assert "#session resume" in group and "#model" not in group and "#stop" not in group
     assert "取消未完成的请求" in group

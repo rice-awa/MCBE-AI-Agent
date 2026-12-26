@@ -104,7 +104,9 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 | `agent.dynamic_js.fault_feedback.enabled` | 活动实例在末次请求后报错时，额外发起一次受限诊断。关闭后仍可在原对话的后续请求中读取故障 | `true` |
 | `agent.dynamic_js.fault_feedback.reserve_tokens` | 故障诊断独立预留的 token（按实际渲染含标签计算，不从提醒预算扣） | `512` |
 | `agent.dynamic_js.fault_feedback.cooldown_seconds` | 同一玩家故障唤醒的冷却期，期间到达的故障合并处理 | `30` |
-| `flow_control.*` | 出站长文本分片与刷新节奏 | 见示例 |
+| `flow_control.command_line_byte_budget` | 完整 `commandLine` 的 UTF-8 字节预算，含命令名、目标和转义开销。旧配置显式填写的值仍然生效 | `400` |
+| `flow_control.max_chunk_content_length` | 每片正文字符数上限，仍须满足整条命令的字节预算 | `400` |
+| `flow_control.chunk_sentence_mode` / `flow_control.chunk_delays` | 按句分片与发送间隔 | 见示例 |
 | `websocket.*` | ping / 队列 / 大小限制 | 见示例 |
 | `minecraft.welcome_message_template` | 连接欢迎语；`{login_hint}` 提示首次使用 `#login <密码>`，开发模式下提示已自动登录；`{help_command}` 显示为 `#help` | 见示例 |
 | `storage.conversations_dir` | JSONL 对话历史根目录 | `data/conversations_v2` |

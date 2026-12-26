@@ -175,7 +175,7 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
 
 - 长文本发送统一经过 `services/gateway/delivery.py` 或 SDK `McbeOutboundDelivery`。
 - 不在调用点重新计算 `commandLine` 字节预算，不复制 tellraw / scriptevent 分片逻辑。
-- `command_line_byte_budget=461` 是 empirical 兼容预算，不是官方上限。
+- `command_line_byte_budget=400` 是 empirical 兼容预算，不是官方上限。
 - 不直接修改安装的 SDK 源码；SDK 契约不足时在独立 SDK 仓库形成变更并发布，再升级主仓库依赖。
 
 ## 世界工具链路

@@ -142,7 +142,7 @@
     "disabled_tools": []
   },
   "flow_control": {
-    "command_line_byte_budget": 461,
+    "command_line_byte_budget": 400,
     "max_chunk_content_length": 400,
     "chunk_sentence_mode": true,
     "chunk_delays": {
