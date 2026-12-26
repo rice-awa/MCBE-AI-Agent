@@ -13,11 +13,13 @@ import threading
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
 from pydantic_ai.messages import (
     CompactionPart,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -671,6 +673,36 @@ async def test_four_protocol_models_are_constructed_explicitly() -> None:
     await registry.shutdown()  # 重复关闭安全
     with pytest.raises(RuntimeError):
         registry.get_model("chat")
+
+
+async def test_astra_responses_keeps_static_instructions_in_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = {**_PROVIDER_DATA["responses"], "model": "gpt-6.3-astra"}
+    async with ModelRegistry(_protocol_settings({"main": config})) as registry:
+        model = registry.get_model()
+        assert isinstance(model, OpenAIResponsesModel)
+        create = AsyncMock(side_effect=RuntimeError("offline"))
+        monkeypatch.setattr(model.client.responses, "create", create)
+        params = ModelRequestParameters(
+            instruction_parts=[
+                InstructionPart("固定规则"),
+                InstructionPart("技能目录"),
+                InstructionPart("当前工作区", dynamic=True),
+            ]
+        )
+        with pytest.raises(RuntimeError, match="offline"):
+            await model.request(
+                [ModelRequest(parts=[UserPromptPart("你好")])], registry.model_settings(), params
+            )
+        assert create.await_args is not None
+        body = create.await_args.kwargs
+        assert body["instructions"] == "当前工作区"
+        assert body["input"][:2] == [
+            {"role": "developer", "content": "固定规则"},
+            {"role": "developer", "content": "技能目录"},
+        ]
+        assert body["input"][2]["role"] == "user"
 
 
 def test_inherited_timeout_and_small_window(tmp_path: Path) -> None:
