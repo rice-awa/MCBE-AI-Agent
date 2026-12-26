@@ -38,6 +38,8 @@ In 45 seconds: ask `@ai` about your inventory, identify the block under your cro
 
 You'll need **Minecraft Bedrock Edition**, **Python 3.11+**, and a model API key. The Addon runs in Minecraft and the Python service runs on your computer. This walkthrough uses DeepSeek and runs both on one machine.
 
+> **Upgrading?** [Migrate your command settings](#upgrading-from-custom-commands) before starting the service. Both `AI conv list` and `AI 对话 list` now send the words after `AI` to the model. Use `#list` instead.
+
 ### 1. Get a matching service and Addon
 
 - **Stable release:** Download both the `-src.zip` and `.mcaddon` from [the same release](https://github.com/rice-awa/MCBE-AI-Agent/releases). Extract the source and follow its README for version-specific features and commands.
@@ -90,11 +92,11 @@ python cli.py serve
 
 ### 4. Ask your first question
 
-Leave the terminal running. Join your world and send these lines one at a time. Wait for the connection message before logging in. Copy `#登录` exactly and use your password from step 3.
+Leave the terminal running. Join your world and send these lines one at a time. Wait for the connection message before logging in. Use your password from step 3.
 
 ```text
 /wsserver 127.0.0.1:8080
-#登录 your-own-login-password
+#login your-own-login-password
 @ai Which dimension am I in?
 ```
 
@@ -111,16 +113,31 @@ Once you get a reply, try asking two related questions in chat or the in-game pa
 | Action | Type in chat |
 | --- | --- |
 | Ask a question | `AI Hello` or `@ai Hello` |
-| Cancel the current request | `#stop` |
-| Start a conversation | `AI conv new` |
-| Return to a conversation | `AI conv list`, then `AI conv resume 2` for conversation 2 |
-| Show help | `帮助` |
+| Cancel your running and queued requests | `#stop` |
+| Start a conversation without deleting history | `#new` or `#session new` |
+| List your conversations | `#list` or `#session list` |
+| Resume conversation 2 | `#resume 2` or `#session resume 2` |
+| List model instances | `#models` or `#model list` |
+| Switch your model | `#use main` or `#model use main` |
+| Show help | `#help` or `#help session` |
 
-Each player logs in separately. Reconnecting starts a new conversation without deleting previous ones.
+Each player signs in separately with `#login <password>`. After you reconnect, your first message restores a valid login. Asking a question starts a new conversation unless you resume one first.
+
+Starting or resuming a conversation cancels your running and queued requests. Saved history stays available. If `#list` shows `#2`, type `#resume 2` without the extra `#`.
+
+Use uppercase `AI` followed by a space, or mention `@ai` anywhere (any case, including `＠AI`). A mention takes precedence over commands: `@ai #new` sends `#new` to the model. A password containing `@ai` stays part of the login. Invalid arguments such as `#new hello` show usage instead of starting a chat.
+
+Any signed-in player can switch models. Only admins can view or change broadcasts. Use `#broadcast global status` to check the switch and player list, `#broadcast global player "Alex Wu" on` to share that player’s successful exchanges with everyone, or `#broadcast global all on` for everyone’s exchanges. Replace `on` with `off` to undo that setting. Use `#broadcast global reset` to turn off both and clear the list.
+
+### Upgrading from custom commands
+
+1. Back up `config.json`. Check whether any commands you previously removed will become available again. Update welcome text and automation before upgrading. Custom aliases, `Assistant`, `#登录` and the text command `clear` no longer work. Use `#login` to sign in and `#new` for a fresh conversation.
+2. Remove `minecraft.command_tree`, `minecraft.chat_mentions` and any older `minecraft.commands`. The service rejects these fields at startup. Keep `auth.admins`, `agent.command_denylist`, tool settings, secrets and storage paths unchanged.
+3. Upgrade the Host and Addon together. Run `python cli.py info`, then restart and check `#help` as a player and as an admin. To roll back, restore the previous Host, Addon, config and scripts together and restart. Keep conversation history, login tokens and broadcast data in place.
 
 ## Switch models
 
-Set the corresponding key in `.env`, change `providers.default` in `config.json` to the instance name, and restart. In chat, use `切换模型 list` to list instances or `切换模型 anthropic` to switch just your own model.
+Set the corresponding key in `.env`, change `providers.default` in `config.json` to the instance name, and restart. In chat, `#use anthropic` changes only your model. Requests already accepted stay with the previous instance.
 
 | Service | Instance | Key in `.env` |
 | --- | --- | --- |
@@ -164,7 +181,7 @@ Upgrades do not overwrite your config: explicit values in `config.json` keep wor
 
 ### Picking up after an interruption
 
-After reconnecting or restarting the service, use `AI 对话 list` to find your conversation and `AI 对话 resume <number>` to reopen it. Conversation history contains only successful turns. The assistant can use `todo` to look up plans, follow-up instructions, and tool receipts as needed. Progress defaults to `data/conversations_v2/progress.sqlite3` and is scoped to the world, player, and conversation. A change in admin privileges blocks access to the old progress record.
+After reconnecting or restarting the service, use `#list` to find your conversation and `#resume <number>` to reopen it. Conversation history contains only successful turns. The assistant can use `todo` to look up plans, follow-up instructions, and tool receipts as needed. Progress defaults to `data/conversations_v2/progress.sqlite3` and is scoped to the world, player, and conversation. A change in admin privileges blocks access to the old progress record.
 
 A timeout means the result is unknown. The operation may already have taken effect. The host never resends it automatically. The assistant chooses the next step based on your latest instructions and the available evidence. Repeating an operation can duplicate its effects. A failure to save progress is reported separately and does not change the tool result.
 
@@ -182,7 +199,7 @@ Dynamic JS can also let the game framework handle timing while the model writes 
 
 [Dynamic JS guide](docs/dynamic-js.en.md) · [Build the Addon](docs/build-addon.md)
 
-In Chinese: [Commands](docs/commands.md) · [Configuration](docs/configuration.md) · [Troubleshooting](docs/troubleshooting.md) · [Android / Termux](docs/termux.md) · [Local audit](docs/audit-platform.md) · [Migration](docs/dev/migration-from-pre-refactor.md)
+In Chinese: [Commands](docs/commands.md) · [Configuration](docs/configuration.md) · [Troubleshooting](docs/troubleshooting.md) · [Android / Termux](docs/termux.md) · [Local audit](docs/audit-platform.md) · [Migration](docs/configuration.md#迁移游戏内命令)
 
 [Report an issue](https://github.com/rice-awa/MCBE-AI-Agent/issues) or see the [developer guide](docs/dev/development.md) and [contribution guidelines](AGENTS.md). Target `dev` for pull requests.
 

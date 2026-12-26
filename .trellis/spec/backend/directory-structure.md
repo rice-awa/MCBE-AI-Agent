@@ -53,7 +53,7 @@ README 的结构说明不能替代这个目录清单；新增模块时以文件�
   - `server.py` 组装 `McbeServer` 与宿主协作者；
   - `hook.py` 实现五个连接钩子；
   - `business.py` 注册 `host.chat.submit` / `host.session.request` / `host.events`；
-  - `command_handlers.py` 处理游戏内命令；
+  - `commands/` 定义命令、首词索引、用法和访问条件；`command_handlers.py` 执行业务动作；
   - `delivery.py` 合并文本流增量并发送 tellraw；
   - `sink.py` 实现 `ResponseSink`；`session_store.py` 管理登录态与玩家桶；
   - `agent_gateway.py` 是 `get_player_snapshot` 的 `SnapshotGateway` 适配；

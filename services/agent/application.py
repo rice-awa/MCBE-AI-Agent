@@ -1361,7 +1361,7 @@ class AgentApplication:
                     return self._session_error(
                         action,
                         "NOT_FOUND",
-                        "对话不存在，请用 AI 对话 list 查看",
+                        "对话不存在，请用 #list 查看",
                     )
                 await self.cancel_player(connection_id, player)
                 self._active[player_key] = resolved
@@ -1396,7 +1396,7 @@ class AgentApplication:
                     return self._session_error(
                         action,
                         "NOT_FOUND",
-                        "对话不存在，请用 AI 对话 list 查看",
+                        "对话不存在，请用 #list 查看",
                     )
                 meta = await asyncio.to_thread(
                     self._store.get_meta, player, conversation

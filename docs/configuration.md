@@ -103,8 +103,7 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 | `agent.dynamic_js.fault_feedback.cooldown_seconds` | 同一玩家故障唤醒的冷却期，期间到达的故障合并处理 | `30` |
 | `flow_control.*` | 出站长文本分片与刷新节奏 | 见示例 |
 | `websocket.*` | ping / 队列 / 大小限制 | 见示例 |
-| `minecraft.command_tree` | 层级命令树：稳定节点 ID + `aliases` / `type` / `children` | 见示例 |
-| `minecraft.chat_mentions` | 触发聊天的提及标记（大小写不敏感） | `["@ai", "＠ai"]` |
+| `minecraft.welcome_message_template` | 连接欢迎语；`{login_hint}` 提示首次使用 `#login <密码>`，开发模式下提示已自动登录；`{help_command}` 显示为 `#help` | 见示例 |
 | `storage.conversations_dir` | JSONL 对话历史根目录 | `data/conversations_v2` |
 | `storage.tokens_file` | 按玩家持久化的 JWT 文件 | `data/tokens.json` |
 | `storage.broadcast_file` | AI 广播策略文件（原子写入，启动时加载一次） | `data/broadcast.json` |
@@ -119,7 +118,17 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 只有显式 `lifecycle="persistent"` 且提供合法 `deployment_id` 才保存为世界部署。持久化沿用
 `put_js_deployment` 的工具开关，禁用该工具时持久路径也会拒绝；`check_only=true` 不写世界、不分配版本。
 世界部署记录保存在同一动态属性中（事件与工作区联合记录，共用 24 KiB 预算）。
-旧配置请参阅[升级指南](dev/migration-from-pre-refactor.md)。
+
+## 迁移游戏内命令
+
+[游戏内命令](commands.md)与提及标记由 Host 内置。**旧的 `AI 对话 list` 会变成聊天请求**，不会列出会话；自动化脚本若继续使用它，可能产生模型费用。
+
+1. 备份 `config.json`，留好当前 Host、Addon 与脚本版本。核对自定义别名、提及和删掉的入口。如果曾通过删除命令限制功能，先确认能否重新开放：例如现在所有已登录玩家都可以切换模型，广播仍仅管理员可用。
+2. 删除 `minecraft` 下的 `command_tree`、`chat_mentions` 和更早版本的 `commands`（如有）。即使是默认值或空值也要删除整个字段。残留字段会让服务在监听前报错，程序不会自动改写配置。保留 `auth.admins`、`agent.command_denylist`、工具开关、密钥和 `storage` 路径。
+3. 已有的欢迎语不会自动更新。建议将 `minecraft.welcome_message_template` 的末行改为 `{login_hint}  ·  查看命令：{help_command}`。上线前通知玩家并[更新脚本中的旧命令](commands.md#从旧命令切换)，尤其是登录、会话和广播。无需创建额外的命令或权限文件。
+4. 使用配套的 Host 与 Addon，运行 `python cli.py info` 核对设置后重启。分别用普通玩家和管理员登录，检查 `#help`、`#list`、`#models`，确认只有管理员能查询 `#broadcast global status`。
+
+**回退**：停服，恢复备份的 Host、Addon、`config.json` 和对应脚本，再启动。会话历史、JWT 和广播文件原地保留，无需格式转换或还原旧数据。
 
 ## 启用游戏连接 WSS
 
@@ -150,7 +159,7 @@ WSS 加密传输，不认证连接方，也不实现游戏的 `enableencryption`
 
 `SECRET_KEY` 用于签发 JWT，不能留空或使用示例值：`python cli.py init` 会自动生成，
 手动创建时可用 `python -c "import secrets; print(secrets.token_urlsafe(48))"` 生成。
-更换密钥会让所有已签发的登录令牌失效，玩家需要重新 `#登录`。
+更换密钥会让所有已签发的登录令牌失效，玩家需要重新使用 `#login` 登录。
 
 只保留敏感变量：`SECRET_KEY`、`WEBSOCKET_PASSWORD`、`DEEPSEEK_API_KEY`、
 `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GOOGLE_API_KEY`、`LOGFIRE_TOKEN`。

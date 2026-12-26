@@ -33,7 +33,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ADDON_DIR = REPO_ROOT / "MCBE-AI-Agent-addon"
@@ -193,22 +193,24 @@ def load_json_config() -> dict[str, Any]:
         return {}
 
 
+_T = TypeVar("_T")
+
+
 def poll_until(
-    predicate: Callable[[], Any],
+    predicate: Callable[[], _T | None],
     timeout: float,
     *,
     interval: float = 0.5,
     description: str = "",
-) -> Any:
+) -> _T | None:
     """轮询直到 predicate 返回真值或超时；返回真值或 None。"""
     deadline = time.monotonic() + timeout
-    last: Any = None
     while time.monotonic() < deadline:
         last = predicate()
         if last:
             return last
         time.sleep(interval)
-    return last if last else None
+    return None
 
 
 def port_open(port: int, host: str = "127.0.0.1") -> bool:
@@ -368,15 +370,6 @@ class LogBuffer:
                 out.append(item)
         return out
 
-    @staticmethod
-    def line_blob(item: dict[str, Any]) -> str:
-        parts = []
-        for key in ("event", "command_line", "payload", "message", "reason"):
-            value = item.get(key)
-            if isinstance(value, str):
-                parts.append(value)
-        return "\n".join(parts)
-
     def wait(
         self,
         mark: int,
@@ -414,6 +407,8 @@ class Runner:
         self._current: Check | None = None
         self._ime_before: str | None = None
         self.game = GameInput(self)
+        self.login_sent = False
+        self.connection_id: str | None = None
 
     # -- 结果记录 ---------------------------------------------------------
 
@@ -461,7 +456,10 @@ class Runner:
     def skip(self, detail: str) -> None:
         self._finish(STATUS_SKIP, detail)
 
-    def shot(self, phase: str, name: str) -> Path:
+    def shot(self, phase: str, name: str) -> Path | None:
+        # 登录后再次打开聊天面板，历史里仍可能有口令。
+        if self.login_sent:
+            return None
         path = self.evidence / phase / f"{name}.png"
         return self.adb.screencap(path)
 
@@ -655,9 +653,9 @@ def phase_env(r: Runner) -> None:
     r.start("env.raw_log", "env")
     enabled = bool((r.json_config.get("logging") or {}).get("enable_ws_raw_log"))
     if enabled:
-        r.ok("enable_ws_raw_log=true（可断言 tellraw 字节与 text.done）")
+        r.ok("enable_ws_raw_log=true（可断言 tellraw 字节与命令回执）")
     else:
-        r.skip("enable_ws_raw_log=false；flow/commands 的日志断言会 SKIP")
+        r.skip("enable_ws_raw_log=false；无法自动核验 tellraw 回执")
 
     r.start("env.reverse", "env")
     try:
@@ -823,22 +821,63 @@ def _tellraw_text(item: dict[str, Any]) -> str:
     return "".join(texts)
 
 
-def _collect_tellraw(r: Runner, mark: int) -> str:
-    parts: list[str] = []
+def _responses(r: Runner, mark: int, *, source: str = "agent") -> list[dict[str, Any]]:
+    # websocket.raw 同时写到 stdout 和独立文件，同一分片只统计一次。
+    seen = set()
+    responses = []
     for item in r.logs.since(mark):
         if item.get("event") != "websocket_response_sent":
             continue
-        text = _tellraw_text(item)
-        if text:
-            parts.append(text)
-    return "".join(parts)
+        if r.connection_id and item.get("connection_id") != r.connection_id:
+            continue
+        if item.get("source") not in {source, f"{source}_chunked"}:
+            continue
+        key = (item.get("connection_id"), item.get("request_id"))
+        if key[1] and key in seen:
+            continue
+        seen.add(key)
+        responses.append(item)
+    return responses
 
 
-def wait_tellraw(r: Runner, mark: int, needle: str, timeout: float = 15) -> str | None:
+def _chat(r: Runner, message: str) -> str:
+    """等到有回答且连续 2.5 秒没有新分片。静默不证明 DDUI 已收到终态。"""
+    mark = r.logs.mark()
+    r.game.submit(message)
+    mc = r.json_config.get("minecraft", {})
+    color = mc.get("agent_color", "§a")
+    previous = ""
+    changed = time.monotonic()
+
     def probe() -> str | None:
-        for item in r.logs.since(mark):
-            if item.get("event") != "websocket_response_sent":
+        nonlocal previous, changed
+        if _responses(r, mark, source="agent_error"):
+            raise SmokeError("收到 Host 错误提示")
+        parts = []
+        for item in _responses(r, mark):
+            text = _tellraw_text(item)
+            if not text:
                 continue
+            parts.append(text.removeprefix(color))
+        reply = "".join(parts)
+        if reply != previous:
+            previous = reply
+            changed = time.monotonic()
+        if reply and time.monotonic() - changed >= 2.5:
+            return reply
+        return None
+
+    answer = poll_until(probe, r.cfg.timeout)
+    if not answer:
+        raise SmokeError("等待聊天 tellraw 超时")
+    return answer
+
+
+def wait_tellraw(
+    r: Runner, mark: int, needle: str, *, source: str, timeout: float = 15,
+) -> str | None:
+    def probe() -> str | None:
+        for item in _responses(r, mark, source=source):
             text = _tellraw_text(item)
             if needle in text:
                 return text
@@ -848,19 +887,61 @@ def wait_tellraw(r: Runner, mark: int, needle: str, timeout: float = 15) -> str 
 
 
 def send_and_expect(
-    r: Runner,
-    command: str,
-    needle: str,
-    *,
-    slash: bool = False,
-    timeout: float = 20,
+    r: Runner, command: str, pattern: str, *, level: str = "info", timeout: float = 20,
 ) -> str:
+    """匹配 Host 命令回执的样式和正文；聊天流与任意含关键词的文本不算成功。"""
+    colors = {"success": "§a", "info": "§b", "error": "§c"}
+    prefixes = {"success": "✅ ", "info": "ℹ ", "error": "❌ 错误: "}
+    mc = r.json_config.get("minecraft", {})
+    color = mc.get(f"{level}_color", colors[level])
+    prefix = mc.get(f"{level}_prefix", prefixes[level])
     mark = r.logs.mark()
-    r.game.submit(command, slash=slash)
-    text = wait_tellraw(r, mark, needle, timeout)
-    if text is None:
-        raise SmokeError(f"发送 {command!r} 后 {timeout:.0f}s 内未见 {needle!r}")
-    return text
+    try:
+        r.game.submit(command)
+    except Exception:
+        # adb 错误可能含完整的 Base64 输入。
+        raise SmokeError("发送命令失败") from None
+
+    def probe() -> str | None:
+        chunks = []
+        for item in _responses(r, mark, source="command_reply"):
+            if (item.get("command_line") or "").startswith("tellraw @a "):
+                continue
+            text = _tellraw_text(item)
+            if text.startswith(color):
+                chunks.append(text.removeprefix(color))
+        body = "".join(chunks)
+        if body.startswith(prefix):
+            reply = body.removeprefix(prefix)
+            if re.fullmatch(pattern, reply, re.DOTALL):
+                return reply
+        return None
+
+    reply = poll_until(probe, timeout, interval=0.4)
+    if reply is None:
+        raise SmokeError(f"{timeout:.0f}s 内未见预期的命令回执")
+    return reply
+
+
+def check_login(r: Runner) -> None:
+    r.start("connect.login_wrong", "connect")
+    if r.cfg.dev_mode:
+        r.skip("--dev 已自动认证，跳过密码校验")
+        r.start("connect.login_ok", "connect")
+        r.skip("--dev 不发送口令")
+        return
+    try:
+        send_and_expect(r, "#login smoke-wrong@ai-password", "密码错误", level="error")
+        r.ok("错误密码被拒绝")
+    except SmokeError as exc:
+        r.fail("未验证错误密码；请使用没有缓存令牌的测试玩家", str(exc))
+        raise
+    r.start("connect.login_ok", "connect")
+    if not r.password:
+        raise SmokeError("缺少 WEBSOCKET_PASSWORD")
+    r.login_sent = True
+    send_and_expect(r, f"#login {r.password}", "登录成功", level="success")
+    r.ok("登录成功")
 
 
 def phase_connect(r: Runner) -> None:
@@ -887,14 +968,15 @@ def phase_connect(r: Runner) -> None:
         result = poll_until(outcome, r.cfg.timeout, interval=0.5)
         if result is None:
             shot = r.shot("connect", "wsserver_no_ready")
-            r.fail("未进入 READY_V2", f"{r.cfg.timeout:.0f}s 内无协商事件", [str(shot)])
+            r.fail("未进入 READY_V2", f"{r.cfg.timeout:.0f}s 内无协商事件", [str(shot)] if shot else [])
+            return
         elif result[0] == "rejected":
             shot = r.shot("connect", "wsserver_rejected")
             reason = result[1].get("reason")
             r.fail(
                 "协商被拒绝，Addon 未响应",
                 f"{reason}; 检查世界是否启用 MCBE AI Agent 行为包与资源包",
-                [str(shot)],
+                [str(shot)] if shot else [],
             )
             for check_id in (
                 "connect.ready_before_business", "connect.welcome", "connect.login_wrong",
@@ -905,21 +987,22 @@ def phase_connect(r: Runner) -> None:
             return
         else:
             ready = result[1]
+            r.connection_id = ready.get("connection_id")
             r.ok(f"admission_ready protocol={ready.get('protocol')}")
     except Exception as exc:
         r.fail("/wsserver 失败", str(exc))
         return
 
     r.start("connect.welcome", "connect")
-    welcome = wait_tellraw(r, mark, "成功连接 MCBE AI Agent", timeout=15)
+    welcome = wait_tellraw(r, mark, "成功连接 MCBE AI Agent", source="welcome")
     if welcome is None:
         shot = r.shot("connect", "welcome_missing")
-        r.fail("连接后未收到欢迎消息", "on_connected 未执行或 tellraw 失败", [str(shot)])
+        r.fail("连接后未收到欢迎消息", "on_connected 未执行或 tellraw 失败", [str(shot)] if shot else [])
     else:
         r.ok(welcome.splitlines()[0][:80])
 
     r.start("connect.ready_before_business", "connect")
-    items = r.logs.since(mark)
+    items = [i for i in r.logs.since(mark) if i.get("connection_id") == r.connection_id]
     ready_idx = next((i for i, item in enumerate(items)
                       if item.get("event") == "admission_ready"), None)
     conn_idx = next((i for i, item in enumerate(items)
@@ -929,217 +1012,124 @@ def phase_connect(r: Runner) -> None:
     else:
         r.fail("READY_V2 顺序异常", f"ready_idx={ready_idx}, connected_idx={conn_idx}")
 
-    r.start("connect.login_wrong", "connect")
-    try:
-        text = send_and_expect(r, "#登录 smoke-wrong-password", "密码错误", timeout=15)
-        r.ok(text)
-    except Exception as exc:
-        r.fail("错误密码未得到明确提示", str(exc))
+    check_login(r)
 
-    r.start("connect.login_ok", "connect")
-    try:
-        text = send_and_expect(r, f"#登录 {r.password}", "登录成功", timeout=20)
-        # 不截图：避免密码出现在证据中。日志是机器证据。
-        r.ok(text)
-    except Exception as exc:
-        r.fail("正确密码登录失败", str(exc))
-
-    r.start("connect.chat_hello", "connect")
-    chat_mark = r.logs.mark()
-    try:
-        r.game.submit("AI 你好")
-        done = r.logs.wait(
-            chat_mark,
-            lambda i: i.get("event") == "websocket_response_sent"
-            and "text.done" in LogBuffer.line_blob(i),
-            timeout=r.cfg.timeout,
-        )
-        if done is None:
-            raise SmokeError("未见 text.done")
-        texts = _collect_tellraw(r, chat_mark)
-        shot = r.shot("connect", "chat_hello")
-        r.ok((texts or "text.done")[:100].replace("\n", " | "), [str(shot)])
-    except Exception as exc:
-        shot = r.shot("connect", "chat_hello_failed")
-        r.fail("聊天无回复", str(exc), [str(shot)])
-
+    _expect_chat(r, "connect.chat_hello", "AI 你好")
     r.start("connect.streaming", "connect")
-    deltas = [
-        item for item in r.logs.since(chat_mark)
-        if item.get("event") == "websocket_response_sent"
-        and "text.delta" in LogBuffer.line_blob(item)
-    ]
-    if len(deltas) >= 2:
-        r.ok(f"观察到 {len(deltas)} 个 text.delta 增量帧")
-    elif deltas:
-        r.manual(f"仅 {len(deltas)} 个增量帧，流式证据较弱")
-    else:
-        r.skip("未捕获 text.delta（可能未开启 raw log 或回复走非流式路径）")
+    r.manual("请在 DDUI 核对 text.delta；tellraw 分片数量不能证明流式增量")
 
 
 # -- Phase 2: 命令矩阵 -------------------------------------------------------
 
 
-def _expect(r: Runner, check_id: str, command: str, needle: str,
-            *, timeout: float = 20, slash: bool = False) -> None:
+def _expect(r: Runner, check_id: str, command: str, pattern: str,
+            *, level: str = "info") -> str | None:
     r.start(check_id, "commands")
     try:
-        text = send_and_expect(r, command, needle, slash=slash, timeout=timeout)
-        r.ok(text[:100].replace("\n", " | "))
+        text = send_and_expect(r, command, pattern, level=level)
+        r.ok(f"{command}: {text.splitlines()[0]}")
+        return text
     except Exception as exc:
         shot = r.shot("commands", check_id)
-        r.fail(f"{command} 未得到预期响应", str(exc), [str(shot)])
+        r.fail(f"{command} 未得到预期响应", str(exc), [str(shot)] if shot else [])
+        return None
 
 
-def _expect_chat(r: Runner, check_id: str, command: str, *,
-                 timeout: float | None = None) -> None:
-    """Submit a chat trigger and require a terminal ``text.done`` frame."""
-    r.start(check_id, "commands")
-    mark = r.logs.mark()
+def _expect_chat(r: Runner, check_id: str, command: str) -> None:
+    phase = check_id.split(".")[0]
+    r.start(check_id, phase)
     try:
-        r.game.submit(command)
-        done = r.logs.wait(
-            mark,
-            lambda i: i.get("event") == "websocket_response_sent"
-            and "text.done" in LogBuffer.line_blob(i),
-            timeout=timeout or r.cfg.timeout,
-        )
-        if done is None:
-            raise SmokeError("未见 text.done")
-        texts = _collect_tellraw(r, mark)
-        r.ok((texts or "text.done")[:100].replace("\n", " | "))
+        _chat(r, command)
+        r.manual(f"{command} 已收到 tellraw，请核对回答与 DDUI 终态", r.shot(phase, check_id))
     except Exception as exc:
-        shot = r.shot("commands", check_id)
-        r.fail(f"{command} 未得到聊天回复", str(exc), [str(shot)])
+        r.fail(f"{command} 未得到聊天回复", str(exc))
 
 
 def phase_commands(r: Runner) -> None:
-    # Chat trigger forms: root prefix, explicit chat action, and @ai mention.
     _expect_chat(r, "commands.chat_root", "AI 你好")
-    _expect_chat(r, "commands.chat_action", "AI 聊天 你好")
     _expect_chat(r, "commands.chat_mention", "@ai 你好")
+    _check_commands(r)
 
-    # Session commands use per-player numeric IDs starting at 1.
-    r.start("commands.conv_new", "commands")
-    numeric_id: str | None = None
-    try:
-        mark = r.logs.mark()
-        r.game.submit("AI 对话 new")
-        text = wait_tellraw(r, mark, "已新建对话", 20)
-        if text is None:
-            raise SmokeError("未见“已新建对话”")
-        match = re.search(r"#(\d+)", _collect_tellraw(r, mark))
-        numeric_id = match.group(1) if match else None
-        r.ok(f"新对话 #{numeric_id or '<未解析>'}")
-    except Exception as exc:
-        r.fail("AI 对话 new 失败", str(exc))
 
-    _expect(r, "commands.conv_list", "AI 对话 list", "对话列表")
-    _expect(r, "commands.conv_list_alias", "Assistant conv list", "对话列表")
-    if numeric_id:
-        _expect(r, "commands.conv_resume", f"AI 对话 resume {numeric_id}", "已切换到对话")
-        _expect(r, "commands.conv_resume_alias", f"AI 对话 切换 {numeric_id}", "已切换到对话")
-    else:
-        for check_id in ("commands.conv_resume", "commands.conv_resume_alias"):
-            r.start(check_id, "commands")
-            r.skip("未解析到数字编号")
-    _expect(r, "commands.conv_clear", "AI 对话 clear", "已清空当前对话")
+def _check_commands(r: Runner) -> None:
+    _expect(r, "commands.help", "#help", r"可用命令:.*#new.*#session new.*#stop.*")
+    _expect(r, "commands.help_session", "#help session", r"可用命令:.*#resume.*#session resume.*")
 
-    _expect(r, "commands.model_list", "切换模型 list", "可用模型实例")
-    _expect(r, "commands.model_main", "切换模型 main", "已切换到模型实例: main")
-    _expect(r, "commands.help", "帮助", "可用命令")
+    # 每次恢复都要真正切换到另一份会话，不能只确认重复选择当前项。
+    first = _expect(r, "commands.conv_new", "#session new",
+                    r"已新建对话: #[1-9][0-9]*", level="success")
+    first_id = first.split("#")[-1] if first else None
+    second = _expect(r, "commands.conv_new_alias", "#new",
+                     rf"已新建对话: #(?!{first_id}$)[1-9][0-9]*", level="success")
+    second_id = second.split("#")[-1] if second else None
+    for suffix, root, target in (("", "#session ", first_id), ("_alias", "#", second_id)):
+        if target is None:
+            r.start("commands.conv_resume" + suffix, "commands")
+            r.skip("新建会话失败，缺少目标编号")
+            continue
+        _expect(r, "commands.conv_resume" + suffix, f"{root}resume {target}",
+                f"已切换到对话: #{target}", level="success")
+        _expect(r, "commands.conv_list" + suffix, f"{root}list",
+                rf"对话列表:.*• #{target} \[当前\].*")
+
+    for suffix, use, listing in (("", "#model use main", "#model list"),
+                                 ("_alias", "#use main", "#models")):
+        _expect(r, "commands.model_main" + suffix, use, "已切换到模型实例: main", level="success")
+        _expect(r, "commands.model_list" + suffix, listing, r"可用模型实例:.*• main \(当前\).*")
+    _expect(r, "commands.stop_idle", "#stop", "当前没有正在运行的请求")
 
 
 # -- Phase 4: 文本与流控 -----------------------------------------------------
 
 
-def _stream_items(r: Runner, mark: int, item_type: str) -> list[dict[str, Any]]:
-    found: list[dict[str, Any]] = []
-    needle = item_type
-    for item in r.logs.since(mark):
-        if item.get("event") != "websocket_response_sent":
-            continue
-        blob = LogBuffer.line_blob(item)
-        if needle in blob:
-            found.append(item)
-    return found
-
-
 def phase_flow(r: Runner) -> None:
     r.start("flow.cjk_emoji", "flow")
-    mark = r.logs.mark()
     try:
-        message = "AI 聊天 请原样重复这句，不要省略：你好世界😀🎮 中文与表情测试"
-        r.game.submit(message)
-        done = r.logs.wait(mark, lambda i: "text.done" in LogBuffer.line_blob(i),
-                           timeout=r.cfg.timeout)
-        shot = r.shot("flow", "cjk_emoji")
-        if done is None:
-            r.fail("CJK/emoji 请求未完成", "未见 text.done", [str(shot)])
+        reply = _chat(r, "AI 请原样重复这句，不要省略：你好世界😀🎮 中文与表情测试")
+        if "你好世界😀🎮" in reply:
+            r.manual("已收到中文与 emoji，请核对游戏内渲染", r.shot("flow", "cjk_emoji"))
         else:
-            r.ok("text.done 已出现", [str(shot)])
+            r.fail("未收到预期中文与 emoji")
     except Exception as exc:
         r.fail("CJK/emoji 发送失败", str(exc))
 
     r.start("flow.text_done_once", "flow")
-    items = _stream_items(r, mark, "text.done")
-    if len(items) == 1:
-        r.ok("text.done 出现 1 次")
-    elif not items:
-        r.skip("未捕获 text.done（可能未开启 raw log）")
-    else:
-        r.fail(f"text.done 出现 {len(items)} 次", "预期恰好 1 次")
-
+    r.manual("请在 DDUI 事件流核对每轮只有一个 text.done")
     r.start("flow.usage", "flow")
-    if items and any('"usage"' in LogBuffer.line_blob(i) or "usage" in LogBuffer.line_blob(i)
-                     for i in items):
-        r.ok("text.done 携带 usage")
-    elif items:
-        r.fail("text.done 未携带 usage")
-    else:
-        r.skip("无 text.done 可检查")
+    r.manual("请核对 text.done 携带 usage")
 
     r.start("flow.budget_461", "flow")
     long_mark = r.logs.mark()
     try:
-        r.game.submit("AI 聊天 请写一段约400字的基岩版世界介绍，不要使用emoji，分成几段。")
-        done = r.logs.wait(long_mark, lambda i: "text.done" in LogBuffer.line_blob(i),
-                           timeout=r.cfg.timeout)
+        _chat(r, "AI 请写一段约400字的基岩版世界介绍，不要使用emoji，分成几段。")
         shot = r.shot("flow", "long_reply")
-        if done is None:
-            r.fail("长回复未完成", "未见 text.done", [str(shot)])
+        sizes = [item["command_line_bytes"] for item in _responses(r, long_mark)
+                 if item.get("command_type") == "tellraw" and item.get("command_line_bytes")]
+        if any(size > 461 for size in sizes):
+            r.fail(f"存在超预算分片，最大 {max(sizes)} 字节")
+        elif len(sizes) < 2:
+            r.manual(f"仅观察到 {len(sizes)} 帧，未证实多分片", shot)
         else:
-            sizes: list[int] = []
-            for item in r.logs.since(long_mark):
-                if item.get("event") != "websocket_response_sent":
-                    continue
-                size = item.get("command_line_bytes")
-                if isinstance(size, int) and size > 0:
-                    sizes.append(size)
-            oversized = [s for s in sizes if s > 461]
-            if oversized:
-                r.fail(f"存在超预算分片: {oversized[:5]}", evidence=[str(shot)])
-            elif len(sizes) < 2:
-                r.manual(f"仅观察到 {len(sizes)} 个出站帧；未触发多分片，需人工确认", shot)
-            else:
-                r.ok(f"{len(sizes)} 帧，最大 {max(sizes)} 字节 ≤ 461", [str(shot)])
-            (r.evidence / "flow" / "sizes.json").write_text(
-                json.dumps({"command_line_bytes": sizes}, indent=2), encoding="utf-8")
+            r.ok(f"已观察到 {len(sizes)} 帧，最大 {max(sizes)} 字节 ≤ 461")
+        (r.evidence / "flow").mkdir(parents=True, exist_ok=True)
+        (r.evidence / "flow" / "sizes.json").write_text(
+            json.dumps({"command_line_bytes": sizes}, indent=2), encoding="utf-8")
     except Exception as exc:
         r.fail("长文本请求发送失败", str(exc))
 
     r.start("flow.text_failed", "flow")
     try:
-        send_and_expect(r, "切换模型 broken", "已切换到模型实例: broken", timeout=15)
-        failed_mark = r.logs.mark()
-        r.game.submit("AI 聊天 触发一次失败")
-        failed = r.logs.wait(failed_mark, lambda i: "text.failed" in LogBuffer.line_blob(i),
-                             timeout=r.cfg.timeout)
-        if failed is None:
-            r.fail("不可达 provider 未产生 text.failed", "检查 broken provider 配置")
-        else:
-            r.ok("text.failed 已出现")
-        send_and_expect(r, "切换模型 main", "已切换到模型实例: main", timeout=15)
+        send_and_expect(r, "#use broken", "已切换到模型实例: broken", level="success", timeout=15)
+        try:
+            failed_mark = r.logs.mark()
+            r.game.submit("AI 触发一次失败")
+            failed = wait_tellraw(r, failed_mark, "（", source="agent_error", timeout=r.cfg.timeout)
+            if failed is None or not re.search(r"（[A-Z_]+）$", failed):
+                r.fail("不可达 provider 未返回错误码", "检查 broken provider 配置")
+            else:
+                r.manual("已收到失败提示，请核对 DDUI text.failed")
+        finally:
+            send_and_expect(r, "#model use main", "已切换到模型实例: main", level="success", timeout=15)
     except Exception as exc:
         r.fail("异常路径测试失败", str(exc))
 
@@ -1170,8 +1160,12 @@ def phase_abnormal(r: Runner) -> None:
     try:
         mark = r.logs.mark()
         r.adb.shell("am", "force-stop", MCBE_PACKAGE)
-        closed = r.logs.wait(mark, lambda i: i.get("event") == "client_disconnected",
-                             timeout=30)
+        closed = r.logs.wait(
+            mark,
+            lambda i: i.get("event") == "client_disconnected"
+            and (not r.connection_id or i.get("connection_id") == r.connection_id),
+            timeout=30,
+        )
         if closed is None:
             r.fail("强制断线后未见 client_disconnected")
         else:
@@ -1179,37 +1173,7 @@ def phase_abnormal(r: Runner) -> None:
     except Exception as exc:
         r.fail("断线测试失败", str(exc))
 
-    r.start("abnormal.reconnect", "abnormal")
-    try:
-        r.adb.shell("monkey", "-p", MCBE_PACKAGE, "-c", "android.intent.category.LAUNCHER", "1",
-                    check=False)
-        shot = r.shot("abnormal", "relaunch")
-        r.manual("已重新拉起 MCBE；需人工/子代理进入世界并重新 /wsserver", shot)
-    except Exception as exc:
-        r.fail("重新拉起 MCBE 失败", str(exc))
-
-    r.start("abnormal.snapshot", "abnormal")
-    if not r.game.ensure_foreground():
-        r.skip("Minecraft 未回到前台，跳过快照往返")
-    else:
-        try:
-            mark = r.logs.mark()
-            r.game.submit("AI 聊天 我现在在什么维度？坐标和玩家名是什么？")
-            notice = r.logs.wait(
-                mark,
-                lambda i: "🔧 get_player_snapshot" in LogBuffer.line_blob(i),
-                timeout=r.cfg.timeout,
-            )
-            done = r.logs.wait(mark, lambda i: "text.done" in LogBuffer.line_blob(i),
-                               timeout=r.cfg.timeout)
-            shot = r.shot("abnormal", "snapshot")
-            if notice is None or done is None:
-                r.fail("快照往返未完成", f"notice={bool(notice)}, done={bool(done)}",
-                       [str(shot)])
-            else:
-                r.manual("工具已调用并完成；返回内容与游戏内是否一致需人工判读", shot)
-        except Exception as exc:
-            r.fail("快照往返失败", str(exc))
+    _check_reconnect(r)
 
     r.start("abnormal.raw_ws_rejected", "abnormal")
     try:
@@ -1248,6 +1212,46 @@ def phase_abnormal(r: Runner) -> None:
             r.fail("服务端重启测试失败", str(exc))
     else:
         r.skip("--keep-server")
+
+
+def _check_reconnect(r: Runner) -> None:
+    r.start("abnormal.reconnect", "abnormal")
+    previous = r.connection_id
+    r.connection_id = None
+    try:
+        mark = r.logs.mark()
+        r.adb.shell("monkey", "-p", MCBE_PACKAGE, "-c", "android.intent.category.LAUNCHER", "1",
+                    check=False)
+        print(f"请进入世界并重新发送 /wsserver 127.0.0.1:{r.cfg.port}", flush=True)
+        ready = r.logs.wait(
+            mark,
+            lambda i: i.get("event") == "admission_ready" and bool(i.get("connection_id"))
+            and i.get("connection_id") != previous,
+            timeout=r.cfg.timeout,
+        )
+        if ready:
+            r.connection_id = ready["connection_id"]
+            r.ok("已观察到新的 READY_V2")
+        else:
+            r.manual("未看到新的 READY_V2；请手动进世界并重连 /wsserver")
+    except Exception as exc:
+        r.fail("重新拉起 MCBE 失败", str(exc))
+
+    r.start("abnormal.snapshot", "abnormal")
+    if not r.connection_id or not r.game.ensure_foreground():
+        r.manual("待重连并回到游戏前台后，人工核对首条聊天恢复登录与快照结果")
+    else:
+        try:
+            mark = r.logs.mark()
+            _chat(r, "AI 我现在在什么维度？坐标和玩家名是什么？")
+            notice = any("🔧 get_player_snapshot" in _tellraw_text(item)
+                         for item in _responses(r, mark, source="agent_notice"))
+            if not notice:
+                r.fail("未看到快照调用提示")
+            else:
+                r.manual("已看到工具提示与回复，请核对实际位置", r.shot("abnormal", "snapshot"))
+        except Exception as exc:
+            r.fail("快照往返失败", str(exc))
 
 
 # -- Phase 6: 报告 -----------------------------------------------------------
@@ -1347,6 +1351,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\n=== Phase: {phase} ===", flush=True)
             try:
                 PHASE_FUNCS[phase](runner)
+                if phase == "connect" and not runner.connection_id:
+                    break
             except EnvBlocked as exc:
                 print(f"[BLOCKED] {phase} — {exc}", file=sys.stderr)
                 exit_code = 2
@@ -1366,7 +1372,7 @@ def main(argv: list[str] | None = None) -> int:
         if not any(item.status == STATUS_FAIL for item in runner.checks) and exit_code != 2:
             exit_code = 0
     finally:
-        if "report" not in cfg.phases:
+        if not any(check.phase == "report" for check in runner.checks):
             with contextlib.suppress(Exception):
                 phase_report(runner)
         runner.cleanup()

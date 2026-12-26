@@ -265,7 +265,7 @@ pytest
 - `tests/test_audit_integration.py`：产品启动配置下真实 span 落库，
   `AgentApplication` 受理即写 `running`、结束写终态，以及运行期间的 step 事件；
 - `tests/test_observability.py`：审计默认开启、环境变量覆盖、关闭开关、失败降级、step 事件限长；
-- `tests/test_stop_command.py`：游戏内 `stop` 的命令树、认证、取消语义与审计 `CANCELLED`。
+- `tests/test_stop_command.py`：游戏内 `#stop` 的命令匹配、认证、取消语义与审计 `CANCELLED`。
 
 涉及前端源码时额外运行：
 

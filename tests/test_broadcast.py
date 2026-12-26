@@ -7,14 +7,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from mcbe_ws_sdk import ConnectionState, FlowControlSettings
+from mcbe_ws_sdk.protocol.minecraft import PlayerMessageEvent
 
-from config.settings import MinecraftConfig, Settings
+from config.settings import Settings
 from services.agent.events import (
     Notice,
     RunCompleted,
@@ -34,6 +36,7 @@ from services.gateway.broadcast import (
 from services.gateway.command_handlers import HostCommandHandlers
 from services.gateway.delivery import TextDelivery
 from services.gateway.events import EventBusRegistry
+from services.gateway.hook import HostConnectionHook
 from services.gateway.session_store import HostSessionStore
 from services.gateway.settings_map import build_gateway_settings
 
@@ -44,12 +47,12 @@ class RecordingSender:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
 
-    async def __call__(self, text: str, color: str = "") -> None:
+    async def __call__(self, text: str, color: str = "", source: str = "agent") -> None:
         self.calls.append((text, color))
 
 
 class FailingSender(RecordingSender):
-    async def __call__(self, text: str, color: str = "") -> None:
+    async def __call__(self, text: str, color: str = "", source: str = "agent") -> None:
         raise RuntimeError("outbound failure")
 
 
@@ -373,25 +376,6 @@ class _State:
         return lines
 
 
-def _handlers(
-    settings: Settings,
-    policy: BroadcastPolicy,
-    *,
-    agent_app: FakeAgentApp | None = None,
-) -> tuple[HostCommandHandlers, HostSessionStore]:
-    sessions = HostSessionStore(dev_mode=settings.dev_mode)
-    handlers = HostCommandHandlers(
-        settings=settings,
-        jwt_handler=JWTHandler(settings),
-        sessions=sessions,
-        buses=EventBusRegistry(),
-        agent_app=agent_app or FakeAgentApp(),
-        flow=_flow(settings),
-        broadcast_policy=policy,
-    )
-    return handlers, sessions
-
-
 def _flow(settings: Settings) -> FlowControlSettings:
     return build_gateway_settings(settings).flow
 
@@ -401,112 +385,121 @@ def _prepared(
     policy: BroadcastPolicy,
     *,
     agent_app: FakeAgentApp | None = None,
-) -> tuple[HostCommandHandlers, _State, HostSessionStore]:
-    handlers, sessions = _handlers(settings, policy, agent_app=agent_app)
-    recorder = _State()
+    recorder: _State | None = None,
+) -> Callable[[str, str], Awaitable[str]]:
+    settings.storage.tokens_file = policy.store.path.with_name("tokens.json")
+    sessions = HostSessionStore(dev_mode=settings.dev_mode)
+    buses = EventBusRegistry()
+    app = agent_app or FakeAgentApp()
+    handlers = HostCommandHandlers(
+        settings=settings, jwt_handler=JWTHandler(settings), sessions=sessions,
+        buses=buses, agent_app=app, flow=_flow(settings), broadcast_policy=policy,
+    )
+    hook = HostConnectionHook(
+        settings=settings, sessions=sessions, buses=buses, handlers=handlers,
+        agent_app=app, snapshots=None, flow=_flow(settings),  # type: ignore[arg-type]
+    )
+    recorder = recorder or _State()
     sessions.create(recorder.state.id)
-    sessions.player(recorder.state.id, "Alice").authenticated = True
-    sessions.player(recorder.state.id, "Bob").authenticated = True
-    return handlers, recorder, sessions
+    for player in ("Alice", "Bob"):
+        sessions.player(recorder.state.id, player).authenticated = True
+
+    async def send(sender: str, message: str) -> str:
+        recorder.sent.clear()
+        event = PlayerMessageEvent(sender=sender, message=message)
+        parsed = handlers.commands.registry.resolve_parsed(message)
+        await hook.on_player_message(recorder.state, event, parsed)
+        return "\n".join(recorder.lines())
+
+    return send
 
 
 @pytest.mark.asyncio
-async def test_non_admin_broadcast_is_rejected_without_state_change(
-    tmp_path: Path,
-) -> None:
-    settings = _settings(dev_mode=False, admins=["Alice"])
+async def test_non_admin_cannot_see_broadcast_help_or_access_policy(tmp_path: Path) -> None:
+    settings = _settings(admins=["Alice"])
     policy = _policy(tmp_path)
-    handlers, recorder, _ = _prepared(settings, policy)
+    send = _prepared(settings, policy)
+    original = BroadcastState(players=["PrivateName"])
+    await policy.update(lambda state: original)
 
-    await handlers.handle_command(
-        recorder.state, "broadcast", "全服 on", player_name="Bob"
-    )
-
-    assert any("无权限" in line for line in recorder.lines())
-    assert policy.state == BroadcastState()
+    assert "#broadcast global" in await send("Alice", "#help broadcast")
+    for message in (
+        "#help", "#help broadcast", "#broadcast", "#broadcast global status",
+        "#broadcast global all on", "#broadcast global reset",
+    ):
+        output = await send("Bob", message)
+        assert output and "PrivateName" not in output and "#broadcast global" not in output
+        assert "全服=" not in output
+        if message.startswith("#broadcast"):
+            assert "无权限" in output
+        assert policy.state == original
 
 
 @pytest.mark.asyncio
 async def test_admin_toggles_all_scope(tmp_path: Path) -> None:
-    settings = _settings(dev_mode=False, admins=["alice"])
+    settings = _settings(admins=["alice"])
     policy = _policy(tmp_path)
-    handlers, recorder, _ = _prepared(settings, policy)
+    send = _prepared(settings, policy)
 
-    for content in ("全服 on", "全服 开", "全服 true"):
-        await handlers.handle_command(
-            recorder.state, "broadcast", content, player_name="Alice"
-        )
+    assert "已开启" in await send("Alice", "#broadcast global all on")
     assert policy.state.all is True
-    assert any("已开启" in line for line in recorder.lines())
-
-    await handlers.handle_command(
-        recorder.state, "broadcast", "全服 off", player_name="Alice"
-    )
+    assert _policy(tmp_path).state.all is True
+    await send("Alice", "#broadcast global all off")
     assert policy.state.all is False
-
-    # 落盘可重载。
     assert _policy(tmp_path).state.all is False
 
 
 @pytest.mark.asyncio
 async def test_admin_manages_player_list_idempotently(tmp_path: Path) -> None:
-    settings = _settings(dev_mode=True)
     policy = _policy(tmp_path)
-    handlers, recorder, _ = _prepared(settings, policy)
+    send = _prepared(_settings(dev_mode=True), policy)
 
-    await handlers.handle_command(
-        recorder.state, "broadcast", "玩家 Bob on", player_name="Alice"
-    )
-    await handlers.handle_command(
-        recorder.state, "broadcast", "玩家 bob on", player_name="Alice"
-    )
-    assert policy.state.players == ["Bob"]
+    await send("Alice", '#broadcast global player "Bob Jr" on')
+    await send("Alice", '#broadcast global player "bob jr" on')
+    await send("Alice", "#broadcast global player Steve on")
+    assert policy.state.players == ["Bob Jr", "Steve"]
+    assert policy.mode_for("BOB JR") == "player"
 
-    await handlers.handle_command(
-        recorder.state, "broadcast", "玩家 BOB off", player_name="Alice"
-    )
-    assert policy.state.players == []
+    await send("Alice", "#broadcast global all on")
+    reply = await send("Alice", '#broadcast global player "BOB JR" off')
+    assert "该玩家的问答仍会广播" in reply
+    assert policy.state == BroadcastState(all=True, players=["Steve"])
+    assert policy.mode_for("Bob Jr") == "all"
+    await send("Alice", "#broadcast global all off")
+    assert "仍会广播" not in await send("Alice", "#broadcast global player Steve off")
 
 
 @pytest.mark.asyncio
 async def test_invalid_input_replies_usage_and_keeps_state(tmp_path: Path) -> None:
-    settings = _settings(dev_mode=True)
     policy = _policy(tmp_path)
-    handlers, recorder, _ = _prepared(settings, policy)
-    await policy.update(lambda state: BroadcastState(all=True, players=["Alice"]))
+    send = _prepared(_settings(dev_mode=True), policy)
+    original = BroadcastState(all=True, players=["Alice"])
+    await policy.update(lambda state: original)
 
-    for content in ("全服 maybe", "玩家 Bob", "玩家 on", "未知", "状态 extra"):
-        recorder.sent.clear()
-        await handlers.handle_command(
-            recorder.state, "broadcast", content, player_name="Alice"
-        )
-        assert any("#广播" in line for line in recorder.lines()), content
-
-    assert policy.state == BroadcastState(all=True, players=["Alice"])
+    for content in (
+        "", "world reset", "all off", "reset", "global", "global all false",
+        "global player Bob", "global player on", "global player Bob Jr on",
+        'global player "" on', 'global player "Bob Jr on', 'global player Bob" on',
+        "global status extra", "global reset extra", "global player Bob on extra",
+    ):
+        output = await send("Alice", f"#broadcast {content}")
+        assert "#broadcast" in output, content
+        assert policy.state == original, content
+    assert _policy(tmp_path).state == original
 
 
 @pytest.mark.asyncio
 async def test_status_list_and_reset(tmp_path: Path) -> None:
-    settings = _settings(dev_mode=True)
     policy = _policy(tmp_path)
-    handlers, recorder, _ = _prepared(settings, policy)
+    send = _prepared(_settings(dev_mode=True), policy)
     await policy.update(lambda state: BroadcastState(all=True, players=["Alice", "Bob"]))
 
-    await handlers.handle_command(recorder.state, "broadcast", "", player_name="Alice")
-    output = "\n".join(recorder.lines())
+    output = await send("Alice", "#broadcast global status")
     assert "全服=开启" in output
     assert "Alice、Bob" in output
 
-    recorder.sent.clear()
-    await handlers.handle_command(
-        recorder.state, "broadcast", "列表", player_name="Alice"
-    )
-    assert any("Alice、Bob" in line for line in recorder.lines())
-
-    await handlers.handle_command(
-        recorder.state, "broadcast", "重置", player_name="Alice"
-    )
-    assert policy.state == BroadcastState()
+    await send("Alice", "#broadcast global reset")
+    assert policy.state == _policy(tmp_path).state == BroadcastState()
 
 
 @pytest.mark.asyncio
@@ -515,18 +508,14 @@ async def test_write_failure_reports_error_and_keeps_state(
 ) -> None:
     settings = _settings(dev_mode=True)
     policy = _policy(tmp_path)
-    handlers, recorder, _ = _prepared(settings, policy)
+    send = _prepared(settings, policy)
 
     def boom(state: BroadcastState) -> None:
         raise OSError("disk full")
 
     monkeypatch.setattr(policy.store, "save", boom)
 
-    await handlers.handle_command(
-        recorder.state, "broadcast", "全服 on", player_name="Alice"
-    )
-
-    assert any("保存失败" in line for line in recorder.lines())
+    assert "保存失败" in await send("Alice", "#broadcast global all on")
     assert policy.state == BroadcastState()
 
 
@@ -540,25 +529,25 @@ async def test_command_chat_wraps_sink_only_when_policy_matches(
     tmp_path: Path,
 ) -> None:
     settings = _settings(dev_mode=True)
-    settings.minecraft = MinecraftConfig()
     policy = _policy(tmp_path)
     app = FakeAgentApp()
-    handlers, recorder, sessions = _prepared(
-        settings, policy, agent_app=app
-    )
+    recorder = _State()
+    send = _prepared(settings, policy, agent_app=app, recorder=recorder)
 
-    await handlers.handle_command(
-        recorder.state, "chat", "你好", player_name="Alice"
-    )
+    await send("Alice", "AI 你好")
+    await send("Alice", "#broadcast global all on")
+    assert "Secret" not in await send("Alice", "@ai #login Secret")
+    await send("Alice", "AI 再问一次")
+    await send("Alice", "#broadcast global all off")
 
-    await policy.update(lambda state: BroadcastState(all=True, players=[]))
-    await handlers.handle_command(
-        recorder.state, "chat", "再问一次", player_name="Alice"
-    )
-
-    sinks = [call["sink"] for call in app.submits]
-    assert not isinstance(sinks[0], BroadcastSink)
-    assert isinstance(sinks[1], BroadcastSink)
+    assert [call["text"] for call in app.submits] == ["你好", "再问一次"]
+    first, second = (call["sink"] for call in app.submits)
+    assert callable(first) and callable(second)
+    await first(_completed("私人回答"))
+    await second(_completed("公开回答"))
+    broadcast = "\n".join(line for line in recorder.lines() if line.startswith("tellraw @a "))
+    assert "再问一次" in broadcast and "公开回答" in broadcast
+    assert "私人回答" not in broadcast and "Secret" not in broadcast
 
 
 @pytest.mark.asyncio
@@ -573,6 +562,7 @@ async def test_ddui_chat_wraps_sink_only_when_policy_matches(
     settings = _settings(dev_mode=True)
     policy = _policy(tmp_path)
     app = FakeAgentApp()
+    settings.storage.tokens_file = tmp_path / "tokens.json"
     sessions = HostSessionStore(dev_mode=True)
     cid = uuid4()
     sessions.create(cid)

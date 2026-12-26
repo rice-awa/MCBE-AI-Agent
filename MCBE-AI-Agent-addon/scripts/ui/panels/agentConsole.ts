@@ -1,6 +1,6 @@
 import type { Player } from "@minecraft/server";
 
-import { formatHostError, parseNumericId, requestSession, submitChat } from "../../bridge/hostClient";
+import { formatHostError, LOGIN_HINT, parseNumericId, requestSession, submitChat } from "../../bridge/hostClient";
 import { createHistoryId, getRecentTurns } from "../history";
 import type { AgentUiStateV2 } from "../state";
 import { bucketDisplayId, getActiveBucket } from "../state";
@@ -27,12 +27,13 @@ export async function showAgentConsole(player: Player, uiState: AgentUiStateV2):
     const statusLine = createDduiObservable(buildStatusLine(uiState));
     const conversationBody = createDduiObservable(buildConversationBody(uiState));
     const messageValue = createDduiObservable("");
+    let loginRequired = false;
     let nextRoute: AgentPanelRoute = MAIN_ROUTE;
 
     // ── Refresh function (injected into uiState for external calls) ──
     const refreshConversation = () => {
       titleLine.setData(buildTitleLine(uiState));
-      statusLine.setData(buildStatusLine(uiState));
+      statusLine.setData(loginRequired ? LOGIN_HINT : buildStatusLine(uiState));
       conversationBody.setData(buildConversationBody(uiState));
     };
     uiState.refreshConversation = refreshConversation;
@@ -75,6 +76,7 @@ export async function showAgentConsole(player: Player, uiState: AgentUiStateV2):
           return;
         }
 
+        loginRequired = false;
         uiState.bridgeStatus.setData("connecting");
         messageValue.setData("");
         refreshConversation();
@@ -102,6 +104,7 @@ export async function showAgentConsole(player: Player, uiState: AgentUiStateV2):
             uiState.bridgeStatus.setData("sent");
             player.sendMessage("MCBE AI Agent: 消息已发送至 AI 服务。");
           } else {
+            loginRequired = result.reason === "UNAUTHORIZED";
             uiState.bridgeStatus.setData("error");
             // Restore the text so the player can retry without retyping.
             messageValue.setData(message);
@@ -217,7 +220,7 @@ function describeReason(reason: string): string {
     case "CONNECTION_CLOSED":
       return "连接已断开，请重新连接";
     case "UNAUTHORIZED":
-      return "尚未登录，请先在聊天框发送 #登录";
+      return LOGIN_HINT;
     case "INVALID_PLAYER":
       return "无法识别玩家身份";
     case "EMPTY_MESSAGE":
@@ -245,7 +248,7 @@ function buildTitleLine(uiState: AgentUiStateV2): string {
 function buildStatusLine(uiState: AgentUiStateV2): string {
   if (uiState.isStreaming) {
     const chars = uiState.streamingChars ?? 0;
-    return `⏳ 生成中… (${chars} chars)`;
+    return `⏳ 生成中… (${chars} chars) · 新建或切换会话会取消未完成的请求`;
   }
 
   const stats = uiState.stats;

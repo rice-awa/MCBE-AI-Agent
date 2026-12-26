@@ -16,7 +16,7 @@ dictionaries are published.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Protocol
 
 from mcbe_ws_sdk import FlowControlSettings
 from mcbe_ws_sdk.gateway.connection import ConnectionState
@@ -37,6 +37,11 @@ from services.gateway.sink import build_outbound_delivery
 logger = get_logger(__name__)
 
 TellrawSender = Callable[[str, str], Awaitable[None]]
+
+
+class DeliverySender(Protocol):
+    async def __call__(self, text: str, color: str, source: str = ..., /) -> None: ...
+
 
 _SENTENCE_BOUNDARIES = frozenset("。！？!?\n")
 _FLUSH_THRESHOLD = 80
@@ -75,12 +80,13 @@ def make_tellraw_sender(
     flow: FlowControlSettings,
     *,
     target: str,
+    source: str = "agent",
     log_raw: bool = False,
     require_submission: bool = False,
-) -> TellrawSender:
-    """Build an async ``(text, color)`` tellraw sender for one player."""
+) -> DeliverySender:
+    """Use the caller's source unless a delivery event supplies a more specific one."""
 
-    async def send(text: str, color: str = "") -> None:
+    async def send(text: str, color: str = "", event_source: str = source) -> None:
         delivery = build_outbound_delivery(state, flow, log_raw=log_raw) if state is not None else None
         if state is None or delivery is None:
             if require_submission:
@@ -90,7 +96,7 @@ def make_tellraw_sender(
             count = await delivery.send_tellraw(
                 text,
                 color=color,
-                source="agent",
+                source=event_source,
                 target=target,
             )
             if require_submission and not count:
@@ -116,7 +122,7 @@ class TextDelivery:
         player_name: str,
         conversation_id: str,
         bus: ConnectionEventBus | None = None,
-        tellraw: TellrawSender | None = None,
+        tellraw: Callable[[str, str, str], Awaitable[None]] | None = None,
         agent_color: str = _DEFAULT_AGENT_COLOR,
         error_color: str = _DEFAULT_ERROR_COLOR,
     ) -> None:
@@ -204,7 +210,7 @@ class TextDelivery:
         if not self._has_text and event.text:
             # Some non-streaming paths only surface the text on the final
             # result; make sure the in-game answer is not lost.
-            await self._send_tellraw(event.text, self._agent_color)
+            await self._send_tellraw(event.text, self._agent_color, "agent")
         self._publish(
             {
                 "type": "text.done",
@@ -231,7 +237,7 @@ class TextDelivery:
             }
         )
         await self._send_tellraw(
-            f"{event.message}（{event.code}）", self._error_color
+            f"{event.message}（{event.code}）", self._error_color, "agent_error"
         )
 
     async def _on_notice(self, event: Notice) -> None:
@@ -248,7 +254,7 @@ class TextDelivery:
         if not self._pending:
             return
         text, self._pending = self._pending, ""
-        await self._send_tellraw(text, self._agent_color)
+        await self._send_tellraw(text, self._agent_color, "agent")
 
     async def _flush_thinking(self) -> None:
         if not self._thinking_pending:
@@ -267,10 +273,10 @@ class TextDelivery:
         self._thinking_open = False
         await self._send_tellraw(_THINKING_END, _THINKING_COLOR)
 
-    async def _send_tellraw(self, text: str, color: str) -> None:
+    async def _send_tellraw(self, text: str, color: str, source: str = "agent_notice") -> None:
         if self._tellraw is None:
             return
-        await self._tellraw(text, color)
+        await self._tellraw(text, color, source)
 
     def _publish(self, item: dict[str, object]) -> None:
         if self._bus is not None:

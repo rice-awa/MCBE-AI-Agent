@@ -243,7 +243,7 @@ def _echo_weak_jwt_secret(settings: Settings) -> None:
         'print(secrets.token_urlsafe(48))"，写入 .env 的 SECRET_KEY。',
         err=True,
     )
-    click.echo("   更换密钥后，已登录玩家需要重新 #登录。", err=True)
+    click.echo("   更换密钥后，已登录玩家需要重新 #login。", err=True)
 
 
 def _echo_dynamic_js_warning(settings: Settings) -> None:

@@ -39,6 +39,7 @@ from services.gateway.broadcast import (
     BroadcastSink,
     make_broadcast_sender,
 )
+from services.gateway.commands import LOGIN_USAGE, contains_login
 from services.gateway.delivery import TextDelivery, make_tellraw_sender
 from services.gateway.events import EventBusRegistry
 from services.gateway.session_store import HostSessionStore
@@ -235,6 +236,9 @@ class HostBusiness:
             player_name=player_name,
         ):
             return _error("UNAUTHORIZED", "login required")
+
+        if contains_login(message):
+            return _error("INVALID_PARAMS", f"请在游戏聊天栏使用 {LOGIN_USAGE} 登录")
 
         # The host owns the active session; a client-supplied conversation_id
         # is advisory only and must never select the conversation bucket.  The
