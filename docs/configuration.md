@@ -103,7 +103,7 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 | `agent.dynamic_js.fault_feedback.cooldown_seconds` | 同一玩家故障唤醒的冷却期，期间到达的故障合并处理 | `30` |
 | `flow_control.*` | 出站长文本分片与刷新节奏 | 见示例 |
 | `websocket.*` | ping / 队列 / 大小限制 | 见示例 |
-| `minecraft.welcome_message_template` | 连接欢迎语；`{help_command}` 显示为 `#help` | 见示例 |
+| `minecraft.welcome_message_template` | 连接欢迎语；`{login_hint}` 提示首次使用 `#login <密码>`，开发模式下提示已自动登录；`{help_command}` 显示为 `#help` | 见示例 |
 | `storage.conversations_dir` | JSONL 对话历史根目录 | `data/conversations_v2` |
 | `storage.tokens_file` | 按玩家持久化的 JWT 文件 | `data/tokens.json` |
 | `storage.broadcast_file` | AI 广播策略文件（原子写入，启动时加载一次） | `data/broadcast.json` |
@@ -125,7 +125,7 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 
 1. 备份 `config.json`，留好当前 Host、Addon 与脚本版本。核对自定义别名、提及和删掉的入口。如果曾通过删除命令限制功能，先确认能否重新开放：例如现在所有已登录玩家都可以切换模型，广播仍仅管理员可用。
 2. 删除 `minecraft` 下的 `command_tree`、`chat_mentions` 和更早版本的 `commands`（如有）。即使是默认值或空值也要删除整个字段。残留字段会让服务在监听前报错，程序不会自动改写配置。保留 `auth.admins`、`agent.command_denylist`、工具开关、密钥和 `storage` 路径。
-3. 检查 `minecraft.welcome_message_template`，将写死的帮助词改成 `{help_command}`。上线前通知玩家并[更新脚本中的旧命令](commands.md#从旧命令切换)，尤其是登录、会话和广播。无需创建额外的命令或权限文件。
+3. 已有的欢迎语不会自动更新。建议将 `minecraft.welcome_message_template` 的末行改为 `{login_hint}  ·  查看命令：{help_command}`。上线前通知玩家并[更新脚本中的旧命令](commands.md#从旧命令切换)，尤其是登录、会话和广播。无需创建额外的命令或权限文件。
 4. 使用配套的 Host 与 Addon，运行 `python cli.py info` 核对设置后重启。分别用普通玩家和管理员登录，检查 `#help`、`#list`、`#models`，确认只有管理员能查询 `#broadcast global status`。
 
 **回退**：停服，恢复备份的 Host、Addon、`config.json` 和对应脚本，再启动。会话历史、JWT 和广播文件原地保留，无需格式转换或还原旧数据。

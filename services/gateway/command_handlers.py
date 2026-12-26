@@ -90,7 +90,10 @@ class HostCommandHandlers:
             return
         arguments = command.args.parse(remainder)
         if arguments is None:
-            await self._reply(state, player_name, f"用法: {command.usage}", level="error")
+            if public:
+                await self.reply_login_usage(state, player_name=player_name)
+                return
+            await self._reply(state, player_name, command.usage_error, level="error")
             return
         await command.callback(state, player_name=player_name, **arguments)
 
@@ -158,6 +161,7 @@ class HostCommandHandlers:
         await self._reply(state, player_name, f"请先登录: {LOGIN_USAGE}", level="error")
 
     async def reply_login_usage(self, state: ConnectionState, *, player_name: str) -> None:
+        self.check_auth(state, player_name)
         await self._reply(state, player_name, f"用法: {LOGIN_USAGE}", level="error")
 
     # -- chat -----------------------------------------------------------------
@@ -391,8 +395,11 @@ class HostCommandHandlers:
         )
         if updated is not None:
             action = "加入" if enabled else "移出"
+            reply = f"已{action}广播名单: {name}"
+            if not enabled and updated.all:
+                reply += "\n全服广播已开启，该玩家的问答仍会广播。"
             await self._reply(
-                state, player_name, f"已{action}广播名单: {name}\n" + format_broadcast_state(updated),
+                state, player_name, f"{reply}\n" + format_broadcast_state(updated),
                 level="success",
             )
 

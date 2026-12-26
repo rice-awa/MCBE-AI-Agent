@@ -415,7 +415,7 @@ async def test_text_delivery_orders_events_and_settles_usage_once():
 
     told: list[str] = []
 
-    async def tellraw(text: str, color: str = "") -> None:
+    async def tellraw(text: str, color: str, source: str) -> None:
         told.append(text)
 
     delivery = TextDelivery(
@@ -449,10 +449,10 @@ async def test_text_delivery_reports_tool_and_failure():
     task = asyncio.create_task(consume())
     await asyncio.sleep(0)
 
-    told: list[tuple[str, str]] = []
+    told: list[tuple[str, str, str]] = []
 
-    async def tellraw(text: str, color: str = "") -> None:
-        told.append((text, color))
+    async def tellraw(text: str, color: str, source: str) -> None:
+        told.append((text, color, source))
 
     delivery = TextDelivery(
         player_name="Alice", conversation_id="c1", bus=bus, tellraw=tellraw
@@ -477,8 +477,8 @@ async def test_text_delivery_reports_tool_and_failure():
     assert items[0]["detail"] == '{"command": "say hi"}'
     assert items[1]["code"] == "TIMEOUT"
     assert told == [
-        ('🔧 run_command {"command": "say hi"}', "§e"),
-        ("请求超时（TIMEOUT）", "§c"),
+        ('🔧 run_command {"command": "say hi"}', "§e", "agent_notice"),
+        ("请求超时（TIMEOUT）", "§c", "agent_error"),
     ]
 
 
@@ -498,7 +498,7 @@ async def test_text_delivery_notice_is_tellraw_only():
 
     told: list[tuple[str, str]] = []
 
-    async def tellraw(text: str, color: str = "") -> None:
+    async def tellraw(text: str, color: str, source: str) -> None:
         told.append((text, color))
 
     delivery = TextDelivery(
@@ -531,7 +531,7 @@ async def test_text_delivery_completion_without_deltas_reaches_chat():
 
     told: list[str] = []
 
-    async def tellraw(text: str, color: str = "") -> None:
+    async def tellraw(text: str, color: str, source: str) -> None:
         told.append(text)
 
     delivery = TextDelivery(
@@ -552,7 +552,7 @@ async def test_text_delivery_completion_without_deltas_reaches_chat():
 async def test_text_delivery_reset_keeps_non_streaming_follow_up_visible() -> None:
     told: list[str] = []
 
-    async def tellraw(text: str, color: str) -> None:
+    async def tellraw(text: str, color: str, source: str) -> None:
         told.append(text)
 
     delivery = TextDelivery(player_name="Alice", conversation_id="c1", tellraw=tellraw)
@@ -578,7 +578,7 @@ async def test_text_delivery_streams_thinking_without_bus_items():
 
     sent: list[tuple[str, str]] = []
 
-    async def tellraw(text: str, color: str = "") -> None:
+    async def tellraw(text: str, color: str, source: str) -> None:
         sent.append((text, color))
 
     delivery = TextDelivery(
@@ -607,7 +607,7 @@ async def test_text_delivery_streams_thinking_without_bus_items():
 async def test_text_delivery_flushes_thinking_before_failure():
     sent: list[tuple[str, str]] = []
 
-    async def tellraw(text: str, color: str = "") -> None:
+    async def tellraw(text: str, color: str, source: str) -> None:
         sent.append((text, color))
 
     delivery = TextDelivery(
@@ -628,7 +628,7 @@ async def test_text_delivery_flushes_thinking_before_failure():
 async def test_text_delivery_closes_thinking_block_before_answer():
     sent: list[tuple[str, str]] = []
 
-    async def tellraw(text: str, color: str = "") -> None:
+    async def tellraw(text: str, color: str, source: str) -> None:
         sent.append((text, color))
 
     delivery = TextDelivery(
@@ -650,7 +650,7 @@ async def test_text_delivery_closes_thinking_block_before_answer():
 async def test_text_delivery_uses_configured_answer_and_error_colors():
     sent: list[tuple[str, str]] = []
 
-    async def tellraw(text: str, color: str = "") -> None:
+    async def tellraw(text: str, color: str, source: str) -> None:
         sent.append((text, color))
 
     streaming = TextDelivery(
@@ -1491,12 +1491,13 @@ async def test_help_groups_shortcuts_with_their_actions_and_filters_permissions(
         ("#model use <name>", "#use <name>"),
     ):
         assert output.count(action) == output.count(shortcut) == 1
-        assert any(action in row and shortcut in row for row in output.split("•"))
+        assert f"{shortcut} / {action}" in output
     lines = _command_lines(chat.sent)
     assert len(lines) > 1
     assert all(line.startswith("tellraw Alice ") and len(line.encode()) <= 461 for line in lines)
     group = await chat.send("#help session")
     assert "#session resume" in group and "#model" not in group and "#stop" not in group
+    assert "取消未完成的请求" in group
 
 
 @pytest.mark.asyncio
@@ -1586,6 +1587,9 @@ async def test_bad_arguments_only_show_usage() -> None:
     ):
         output = await chat.send(message)
         assert "用法" in output and "AI 对话" not in output, message
+    assert "例如 #resume 2" in await chat.send("#resume #2")
+    assert "例如 #help session" in await chat.send("#help #session")
+    assert "双引号" in await chat.send("#broadcast global player Alex Wu on")
     assert not app.ensured and not app.submits and not app.session_calls
     assert alice.active_conversation_id is alice.current_provider is None
     bus.close()
@@ -1610,6 +1614,22 @@ async def test_chat_and_mentions_submit_once_without_executing_commands(
     assert await chat.send(message, "Bob") == ""
     assert [(call["player_name"], call["text"]) for call in app.submits] == [("Bob", expected)]
     assert app.session_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["#login", "#登录 fake", "@ai #login fake"])
+async def test_login_usage_restores_only_the_senders_existing_token(message: str) -> None:
+    jwt = FakeJWT()
+    jwt.issue("Alice")
+    app = FakeAgentApp()
+    chat = ChatConnection(Settings(dev_mode=False), app, jwt)
+    for player in ("Bob", "Alice"):
+        output = await chat.send(message, player)
+        assert "用法" in output and "fake" not in output
+    assert chat.runtime.player("Alice").authenticated
+    assert not chat.runtime.player("Bob").authenticated
+    assert jwt.refreshed == jwt.issued == ["Alice"]
+    assert not app.ensured and not app.submits and not app.session_calls
 
 
 @pytest.mark.asyncio
@@ -1805,9 +1825,10 @@ async def test_disconnect_cancels_agent_and_clears_state():
 
 
 @pytest.mark.asyncio
-async def test_connected_creates_state_and_notifies_addon():
-    settings = Settings(dev_mode=True)
-    sessions = HostSessionStore(dev_mode=True)
+@pytest.mark.parametrize("dev_mode", [True, False])
+async def test_connected_creates_state_and_notifies_addon(dev_mode: bool) -> None:
+    settings = Settings(dev_mode=dev_mode)
+    sessions = HostSessionStore(dev_mode=dev_mode)
     buses = EventBusRegistry()
     cid = uuid4()
     sent: list[str] = []
@@ -1831,7 +1852,10 @@ async def test_connected_creates_state_and_notifies_addon():
     assert buses.get(cid) is not None
     assert snapshots.notified == [cid]
     assert any("成功连接" in line for line in _command_lines(sent))
-    assert "#help" in "\n".join(_command_lines(sent))
+    welcome = "\n".join(_command_lines(sent))
+    assert "#help" in welcome
+    assert ("#login <密码>" in welcome) is not dev_mode
+    assert ("自动登录" in welcome) is dev_mode
     assert cid in hook._renewal_tasks
 
     await hook.on_disconnected(state)

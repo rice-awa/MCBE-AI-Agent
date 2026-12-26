@@ -3,6 +3,7 @@
 import asyncio
 import json
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -107,6 +108,32 @@ def test_login_errors_hide_input(runner: run_smoke.Runner, monkeypatch: pytest.M
     monkeypatch.setattr(runner.game, "submit", fail)
     with pytest.raises(run_smoke.SmokeError, match="^发送命令失败$"):
         run_smoke.send_and_expect(runner, "#login fake-password", "登录成功")
+
+
+@pytest.mark.parametrize(("source", "message", "detail"), [
+    ("agent_error", "§c模型调用失败（LLM_ERROR）", "Host 返回错误"),
+    ("agent_error_chunked", "§a发生错误", "Host 返回错误"),
+    ("command_reply", "§c请先登录", "#login"),
+])
+def test_device_chat_failure_never_counts_as_an_answer(
+    source: str, message: str, detail: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def event(kind: str, text: str) -> dict[str, str]:
+        payload = json.dumps({"rawtext": [{"text": text}]})
+        return {
+            "event": "websocket_response_sent", "command_type": "tellraw",
+            "connection_id": "A", "source": kind, "command_line": f"tellraw Alice {payload}",
+            "timestamp": "2026-12-06T00:00:01.000000Z",
+        }
+
+    events = [event("agent", "部分回答"), event(source, message)]
+    monkeypatch.setattr(device_smoke, "_events_since", lambda *_: events)
+    monkeypatch.setattr(device_smoke, "load_json_config", lambda: {})
+    game = Mock(connection_id="A", adb_keyboard=True)
+    game.submit.return_value = 0.0
+    result = device_smoke.run_case(Mock(), game, Mock(reply_timeout=1), "AI 你好")
+    assert result["status"] == "FAIL" and detail in result["detail"]
+    assert "first_token_ms" not in result
 
 
 @pytest.mark.parametrize("separator", [" ", ":", "=", "：", "＝"])

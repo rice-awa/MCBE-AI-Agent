@@ -80,7 +80,12 @@ export async function showConversationListPanel(player: Player, uiState: AgentUi
 
     const form = createCustomForm(player, "会话列表")
       .closeButton()
-      .label(pageInfo)
+      .label(pageInfo);
+    if (resp.error?.code === "UNAUTHORIZED") {
+      form.label(formatHostError(resp.error));
+    }
+    form
+      .label("新建或切换会话会取消未完成的请求。")
       .spacer()
       .divider()
       .spacer()
@@ -179,6 +184,8 @@ export async function showConversationListPanel(player: Player, uiState: AgentUi
                 uiState.conversationOrder.unshift(data.conversation_id);
               }
             }
+          } else {
+            player.sendMessage(`MCBE AI Agent: 新建会话失败: ${formatHostError(newResp.error)}`);
           }
           saveAgentUiState(player, uiState);
           form.close();

@@ -158,7 +158,7 @@
     "max_queue": 32
   },
   "minecraft": {
-    "welcome_message_template": "-----------\n成功连接 MCBE AI Agent v{version}\n连接 ID: {connection_id}...\n当前模型: {provider}/{model}\n-----------\n使用 \"{help_command}\" 查看可用命令",
+    "welcome_message_template": "-----------\n成功连接 MCBE AI Agent v{version}\n连接 ID: {connection_id}...\n当前模型: {provider}/{model}\n-----------\n{login_hint}  ·  查看命令：{help_command}",
     "error_prefix": "❌ 错误: ",
     "info_prefix": "ℹ ",
     "success_prefix": "✅ ",

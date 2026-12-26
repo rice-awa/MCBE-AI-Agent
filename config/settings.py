@@ -880,7 +880,7 @@ class MinecraftConfig(BaseModel):
         "连接 ID: {connection_id}...\n"
         "当前模型: {provider}/{model}\n"
         "-----------\n"
-        '使用 "{help_command}" 查看可用命令'
+        "{login_hint}  ·  查看命令：{help_command}"
     )
     error_prefix: str = "❌ 错误: "
     info_prefix: str = "ℹ "

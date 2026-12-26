@@ -34,7 +34,9 @@ logger.info(
 DEBUG 帧片段可能只有密码后半段，保持服务端帧日志至少为 INFO。用假口令验证异常与
 日志文件，同时核对 SDK 下行帮助中的固定用法 `#login <password>` 仍能由 smoke 解析。
 
-原生命令回复用 `make_tellraw_sender(..., source="command_reply")`，聊天沿用 `agent`。
+原生命令回复用 `make_tellraw_sender(..., source="command_reply")`，回答正文用 `agent`。
+失败用 `agent_error`；工具、思考和压缩提示用 `agent_notice`，欢迎语和广播分别用
+`welcome` 与 `broadcast`。颜色可自定义，不能靠颜色判断消息种类。
 SDK 对多帧来源追加 `_chunked`。自动验收按连接和来源筛选 `websocket_response_sent`，
 按 `request_id` 去重后再拼接；即使聊天正文、颜色与命令成功提示完全一致，也不算命令成功。
 见 [命令冒烟回归](../../../tests/test_smoke_commands.py)。仅收到 tellraw 不能证明 DDUI 收到终态。

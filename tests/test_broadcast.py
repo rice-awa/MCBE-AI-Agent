@@ -47,12 +47,12 @@ class RecordingSender:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
 
-    async def __call__(self, text: str, color: str = "") -> None:
+    async def __call__(self, text: str, color: str = "", source: str = "agent") -> None:
         self.calls.append((text, color))
 
 
 class FailingSender(RecordingSender):
-    async def __call__(self, text: str, color: str = "") -> None:
+    async def __call__(self, text: str, color: str = "", source: str = "agent") -> None:
         raise RuntimeError("outbound failure")
 
 
@@ -461,9 +461,12 @@ async def test_admin_manages_player_list_idempotently(tmp_path: Path) -> None:
     assert policy.mode_for("BOB JR") == "player"
 
     await send("Alice", "#broadcast global all on")
-    await send("Alice", '#broadcast global player "BOB JR" off')
+    reply = await send("Alice", '#broadcast global player "BOB JR" off')
+    assert "该玩家的问答仍会广播" in reply
     assert policy.state == BroadcastState(all=True, players=["Steve"])
     assert policy.mode_for("Bob Jr") == "all"
+    await send("Alice", "#broadcast global all off")
+    assert "仍会广播" not in await send("Alice", "#broadcast global player Steve off")
 
 
 @pytest.mark.asyncio

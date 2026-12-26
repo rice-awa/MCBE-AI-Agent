@@ -175,8 +175,9 @@ python tools/smoke/device_smoke.py --serial 192.168.41.119:5555 --in-world \
 5. 启动 Host、点「游戏」→ 世界卡片、发 `/wsserver <host>:<port>`；用设备
    `/proc/net/tcp` 的 ESTABLISHED 连接判断已连上，不靠截图。
 6. 发送 `AI 你好` / `@ai 你好`，从 `logs/websocket.log` 的 tellraw 时间戳计算首字与总耗时。
-   首字从「回车键按下」起算；日志按本轮 `connection_id` 过滤，避免共享日志里其他玩家
-   的回复干扰。检测到 `请先登录` 时判 FAIL，而不是把登录提示当成 AI 回复。
+   首字从「回车键按下」起算。请使用配套 Host，同一连接只让测试玩家发言。脚本按
+   `connection_id` 过滤，只计入 `agent` 回答正文及其分片，排除工具提示、思考、广播和欢迎语。
+   收到 `agent_error` 或要求登录的命令回执时判 FAIL，即使此前已收到部分正文。
 
 ### 热重启
 

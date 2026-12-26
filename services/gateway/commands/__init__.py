@@ -86,12 +86,21 @@ class Command:
 
     @property
     def usage(self) -> str:
-        paths = [self.path]
-        if self.shortcut:
-            paths.append(self.shortcut)
+        paths = [self.shortcut, self.path] if self.shortcut else [self.path]
         if self.path == CHAT:
             paths.append(MENTION)
         return " / ".join(f"{path} {self.args.value}".rstrip() for path in paths)
+
+    @property
+    def usage_error(self) -> str:
+        path = self.shortcut or self.path
+        if self.args is Arguments.ID:
+            return f"用法: 只输入正整数编号，不带 #，例如 {path} 2"
+        if self.args is Arguments.GROUP:
+            return f"用法: {self.usage}，组名不带 #，例如 {path} session"
+        if self.args is Arguments.PLAYER:
+            return f'用法: {self.usage}，名字含空格时用双引号，例如 {path} "Alex Wu" on'
+        return f"用法: {self.usage}"
 
 
 class Commands:
@@ -142,10 +151,10 @@ def build_commands(handlers: HostCommandHandlers) -> Commands:
         (
             Command(LOGIN, "登录", Access.PUBLIC, handlers.handle_login, Arguments.PASSWORD),
             Command(CHAT, "发送消息", player, handlers.handle_chat, Arguments.TEXT),
-            Command(HELP, "查看全部或分组帮助", player, handlers.handle_help, Arguments.GROUP),
+            Command(HELP, "查看命令，例如 #help session", player, handlers.handle_help, Arguments.GROUP),
             Command(
                 "#session new",
-                "新建对话，保留历史",
+                "新建对话，保留历史，取消未完成的请求",
                 player,
                 partial(session, action="new"),
                 shortcut="#new",
@@ -159,7 +168,7 @@ def build_commands(handlers: HostCommandHandlers) -> Commands:
             ),
             Command(
                 "#session resume",
-                "按编号恢复对话",
+                "按编号恢复对话，取消未完成的请求",
                 player,
                 partial(session, action="resume"),
                 Arguments.ID,

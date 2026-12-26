@@ -69,7 +69,11 @@ describe("agent console panel", () => {
   ])("explains %s without echoing the rejected user line", async (reason, hint) => {
     resetHostClientForTests();
     bind({
-      request: async () => envelope({ ok: true, accepted: false, reason, response_id: null }),
+      request: async () => envelope(
+        reason === "UNAUTHORIZED"
+          ? { ok: false, error: { code: "UNAUTHORIZED", message: "login required" } }
+          : { ok: true, accepted: false, reason, response_id: null }
+      ),
       stream: async () => ({
         [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
       }),
@@ -84,8 +88,19 @@ describe("agent console panel", () => {
     expect(uiState.conversations.default.history).toHaveLength(0);
     expect(uiState.bridgeStatus.getData()).toBe("error");
     expect(player.messages.join("\n")).toContain(hint);
+    if (reason === "UNAUTHORIZED") {
+      expect(__getLastCustomForm()?.getLabelTexts().join("\n")).toContain(hint);
+      expect(player.messages.join("\n")).not.toContain("login required");
+    }
     // The text is restored for retry.
     expect(__getLastCustomForm()?.getFieldData("消息内容")).toBe("你好");
+  });
+
+  it("warns about cancellation while generating", async () => {
+    const uiState = createAgentUiStateV2();
+    uiState.isStreaming = true;
+    await showAgentConsole(createFakePlayer(), uiState);
+    expect(__getLastCustomForm()?.getLabelTexts().join("\n")).toContain("切换会话会取消未完成的请求");
   });
 
   it("shows the numeric conversation id in the title line", async () => {

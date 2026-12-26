@@ -93,7 +93,7 @@ class HostConnectionHook(NoOpHook):
         await self._snapshots.notify_addon_ready(state.id)
 
         sender = make_tellraw_sender(
-            state, self._flow, target="@a", log_raw=self._log_raw
+            state, self._flow, target="@a", source="welcome", log_raw=self._log_raw
         )
         await sender(self._welcome_text(state), self._settings.minecraft.info_color)
 
@@ -207,6 +207,7 @@ class HostConnectionHook(NoOpHook):
                 connection_id=str(state.id)[:8],
                 provider=provider,
                 model=model,
+                login_hint="开发模式已自动登录" if self._settings.dev_mode else f"首次登录：{LOGIN} <密码>",
                 help_command=HELP,
             )
         except (KeyError, IndexError, ValueError):

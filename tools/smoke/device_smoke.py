@@ -61,6 +61,7 @@ from run_smoke import (  # noqa: E402 - 同目录工具复用
     Adb,
     EnvBlocked,
     SmokeError,
+    _tellraw_text,
     load_json_config,
     poll_until,
     port_open,
@@ -1212,7 +1213,7 @@ def wait_reply(since: str, timeout: float,
 
     原始 websocket 日志只记录 outbound tellraw，没有 ``text.done``。首字用第一条
     tellraw，总耗时用最后一个 chunk；连续 ``quiet`` 秒没有新 chunk 视为本轮结束。
-    传入 ``connection_id`` 时只统计该连接，避免把共享日志里其他玩家的回复算进来。
+    只统计指定连接的回答分片。同一连接内仅允许测试玩家发言。
     """
     path = _raw_log_path()
     start = time.monotonic()
@@ -1222,25 +1223,29 @@ def wait_reply(since: str, timeout: float,
     text = ""
     chunk_count = 0
     while time.monotonic() - start < timeout:
-        tellraws = [event for event in _events_since(path, since)
-                    if event.get("event") == "websocket_response_sent"
-                    and event.get("command_type") == "tellraw"
-                    and (event.get("source") in {"agent", "agent_chunked"}
-                         or "请先登录" in (event.get("command_line") or ""))
-                    and (connection_id is None
-                         or event.get("connection_id") == connection_id)]
-        if tellraws:
-            stamps = [event.get("timestamp") for event in tellraws]
-            if all(isinstance(stamp, str) for stamp in stamps):
-                parsed = [datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
-                          for stamp in stamps]  # type: ignore[union-attr]
-                text = "".join(str(event.get("command_line") or "") for event in tellraws)
-                chunk_count = max(chunk_count, len(tellraws))
-                if first_ts is None:
-                    first_ts = parsed[0]
-                if last_ts is None or parsed[-1] > last_ts:
-                    last_ts = parsed[-1]
-                    last_change = time.monotonic()
+        stamps: list[float] = []
+        parts: list[str] = []
+        for event in _events_since(path, since):
+            if event.get("event") != "websocket_response_sent" or event.get("command_type") != "tellraw":
+                continue
+            if connection_id is not None and event.get("connection_id") != connection_id:
+                continue
+            source = str(event.get("source")).removesuffix("_chunked")
+            if source == "agent_error":
+                raise SmokeError("Host 返回错误，未获得完整回答")
+            if source == "command_reply" and "请先登录" in _tellraw_text(event):
+                raise SmokeError("请先在聊天框发送 #login <password>，或使用 --dev Host")
+            if source == "agent" and (part := _tellraw_text(event)):
+                stamps.append(datetime.fromisoformat(event["timestamp"]).timestamp())
+                parts.append(part)
+        if stamps:
+            text = "".join(parts)
+            chunk_count = max(chunk_count, len(parts))
+            if first_ts is None:
+                first_ts = stamps[0]
+            if last_ts is None or stamps[-1] > last_ts:
+                last_ts = stamps[-1]
+                last_change = time.monotonic()
         if (first_ts is not None and last_ts is not None
                 and time.monotonic() - last_change >= quiet):
             return first_ts, last_ts, text, chunk_count
@@ -1265,16 +1270,17 @@ def run_case(device: Device, game: Game, cfg: Config, case: str) -> dict[str, An
         return out
     since = _iso_now()
     t0 = game.submit(case[1:] if slash else case, slash=slash)
-    reply = wait_reply(since, cfg.reply_timeout, connection_id=game.connection_id)
+    try:
+        reply = wait_reply(since, cfg.reply_timeout, connection_id=game.connection_id)
+    except SmokeError as exc:
+        out["detail"] = str(exc)
+        print(f"[FAIL] {case} — {exc}")
+        return out
     if reply is None:
         out["detail"] = f"{cfg.reply_timeout:.0f}s 内没有 tellraw 回复"
         print(f"[FAIL] {case} — {out['detail']}")
         return out
-    first_ts, last_ts, text, chunks = reply
-    if "请先登录" in text:
-        out["detail"] = "Host 返回未登录提示；换 --dev Host 或先在聊天框发送 #login <password>"
-        print(f"[FAIL] {case} — {out['detail']}")
-        return out
+    first_ts, last_ts, _, chunks = reply
     first_ms = max(0.0, (first_ts - t0) * 1000)
     total_ms = max(first_ms, (last_ts - t0) * 1000)
     out.update({

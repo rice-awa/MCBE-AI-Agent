@@ -123,6 +123,8 @@ Once you get a reply, try asking two related questions in chat or the in-game pa
 
 Each player signs in separately with `#login <password>`. After you reconnect, your first message restores a valid login. Asking a question starts a new conversation unless you resume one first.
 
+Starting or resuming a conversation cancels your running and queued requests. Saved history stays available. If `#list` shows `#2`, type `#resume 2` without the extra `#`.
+
 Use uppercase `AI` followed by a space, or mention `@ai` anywhere (any case, including `＠AI`). A mention takes precedence over commands: `@ai #new` sends `#new` to the model. A password containing `@ai` stays part of the login. Invalid arguments such as `#new hello` show usage instead of starting a chat.
 
 Any signed-in player can switch models. Only admins can view or change broadcasts. Use `#broadcast global status` to check the switch and player list, `#broadcast global player "Alex Wu" on` to share that player’s successful exchanges with everyone, or `#broadcast global all on` for everyone’s exchanges. Replace `on` with `off` to undo that setting. Use `#broadcast global reset` to turn off both and clear the list.

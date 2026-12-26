@@ -207,7 +207,7 @@ async def test_text_delivery_reset_drops_buffered_text() -> None:
         def publish(self, item: dict[str, Any]) -> None:
             published.append(item)
 
-    async def tellraw(text: str, color: str) -> None:
+    async def tellraw(text: str, color: str, source: str) -> None:
         sent.append((text, color))
 
     delivery = TextDelivery(

@@ -846,21 +846,19 @@ def _chat(r: Runner, message: str) -> str:
     r.game.submit(message)
     mc = r.json_config.get("minecraft", {})
     color = mc.get("agent_color", "§a")
-    error_color = mc.get("error_color", "§c")
     previous = ""
     changed = time.monotonic()
 
     def probe() -> str | None:
         nonlocal previous, changed
+        if _responses(r, mark, source="agent_error"):
+            raise SmokeError("收到 Host 错误提示")
         parts = []
         for item in _responses(r, mark):
             text = _tellraw_text(item)
             if not text:
                 continue
-            if text.startswith(error_color) and error_color != color:
-                raise SmokeError("收到 Host 错误提示")
-            if text.startswith(color):
-                parts.append(text.removeprefix(color))
+            parts.append(text.removeprefix(color))
         reply = "".join(parts)
         if reply != previous:
             previous = reply
@@ -875,9 +873,11 @@ def _chat(r: Runner, message: str) -> str:
     return answer
 
 
-def wait_tellraw(r: Runner, mark: int, needle: str, timeout: float = 15) -> str | None:
+def wait_tellraw(
+    r: Runner, mark: int, needle: str, *, source: str, timeout: float = 15,
+) -> str | None:
     def probe() -> str | None:
-        for item in _responses(r, mark):
+        for item in _responses(r, mark, source=source):
             text = _tellraw_text(item)
             if needle in text:
                 return text
@@ -994,7 +994,7 @@ def phase_connect(r: Runner) -> None:
         return
 
     r.start("connect.welcome", "connect")
-    welcome = wait_tellraw(r, mark, "成功连接 MCBE AI Agent", timeout=15)
+    welcome = wait_tellraw(r, mark, "成功连接 MCBE AI Agent", source="welcome")
     if welcome is None:
         shot = r.shot("connect", "welcome_missing")
         r.fail("连接后未收到欢迎消息", "on_connected 未执行或 tellraw 失败", [str(shot)] if shot else [])
@@ -1052,8 +1052,8 @@ def phase_commands(r: Runner) -> None:
 
 
 def _check_commands(r: Runner) -> None:
-    _expect(r, "commands.help", "#help", r"可用命令:.*#session new.*#new.*#stop.*")
-    _expect(r, "commands.help_session", "#help session", r"可用命令:.*#session resume.*#resume.*")
+    _expect(r, "commands.help", "#help", r"可用命令:.*#new.*#session new.*#stop.*")
+    _expect(r, "commands.help_session", "#help session", r"可用命令:.*#resume.*#session resume.*")
 
     # 每次恢复都要真正切换到另一份会话，不能只确认重复选择当前项。
     first = _expect(r, "commands.conv_new", "#session new",
@@ -1123,7 +1123,7 @@ def phase_flow(r: Runner) -> None:
         try:
             failed_mark = r.logs.mark()
             r.game.submit("AI 触发一次失败")
-            failed = wait_tellraw(r, failed_mark, "（", timeout=r.cfg.timeout)
+            failed = wait_tellraw(r, failed_mark, "（", source="agent_error", timeout=r.cfg.timeout)
             if failed is None or not re.search(r"（[A-Z_]+）$", failed):
                 r.fail("不可达 provider 未返回错误码", "检查 broken provider 配置")
             else:
@@ -1245,7 +1245,7 @@ def _check_reconnect(r: Runner) -> None:
             mark = r.logs.mark()
             _chat(r, "AI 我现在在什么维度？坐标和玩家名是什么？")
             notice = any("🔧 get_player_snapshot" in _tellraw_text(item)
-                         for item in _responses(r, mark))
+                         for item in _responses(r, mark, source="agent_notice"))
             if not notice:
                 r.fail("未看到快照调用提示")
             else:
