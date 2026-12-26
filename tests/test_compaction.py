@@ -286,6 +286,7 @@ async def test_compaction_summarizes_old_turns_keeps_tail() -> None:
     # 摘要前缀 + 满足 keep_tokens 的尾部：harness 按内容 token 取最短后缀，
     # 尾部可以是「上一条回答 + 最后一轮」，不强制对齐用户轮次。
     assert outcome.kept_messages == 3
+    assert outcome.history[1:] == history[-outcome.kept_messages :]
     assert _user_texts(outcome.history) == ["user-5"]
     # 摘要消息在首位。
     assert isinstance(outcome.history[0], ModelRequest)

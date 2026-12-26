@@ -18,7 +18,6 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings, OpenAIResponsesModel
-from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.providers.google import GoogleProvider
@@ -125,14 +124,7 @@ class ModelRegistry:
         if config.is_openai_compatible:
             provider = _openai_provider(name, config, client)
             if config.protocol == "openai-responses":
-                profile = None
-                if config.model == "gpt-6.3-astra" and isinstance(provider, OpenAIProvider):
-                    # Astra 的顶层 instructions 位于缓存边界之后，仅保留每次请求可变的指令。
-                    profile = OpenAIModelProfile(
-                        openai_responses_stable_instructions_as_input=True,
-                        openai_system_prompt_role="developer",
-                    )
-                return OpenAIResponsesModel(config.model, provider=provider, profile=profile)
+                return OpenAIResponsesModel(config.model, provider=provider)
             return OpenAIChatModel(config.model, provider=provider)
         if config.protocol == "anthropic-messages":
             anthropic_provider = AnthropicProvider(

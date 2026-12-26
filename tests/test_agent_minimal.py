@@ -699,8 +699,8 @@ async def test_astra_responses_keeps_static_instructions_in_input(
         body = create.await_args.kwargs
         assert body["instructions"] == "当前工作区"
         assert body["input"][:2] == [
-            {"role": "developer", "content": "固定规则"},
-            {"role": "developer", "content": "技能目录"},
+            {"role": "system", "content": "固定规则"},
+            {"role": "system", "content": "技能目录"},
         ]
         assert body["input"][2]["role"] == "user"
 
@@ -1755,7 +1755,8 @@ async def test_compaction_conflict_first_request_budget(
         assert estimate_tokens(history) <= budget
         disk = store.load("Alice", "c")
         assert _user_texts(disk) == ["1", "3", "5", "7", "9"]
-        assert history == disk[first_kept - 1:-2]
+        # 当前轮可能另有工具可用性变更消息，按玩家轮次划分历史边界。
+        assert split_turns(history) == split_turns(disk[first_kept - 1:])[:-1]
         assert [part.tool_call_id for message in history for part in message.parts
                 if isinstance(part, (ToolCallPart, ToolReturnPart))] == ["pair", "pair"]
         lines = store._conversation_path("Alice", "c").read_text("utf-8").splitlines()

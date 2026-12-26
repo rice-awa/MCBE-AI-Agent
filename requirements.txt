@@ -3,9 +3,9 @@ click>=8.0
 # MCBEWS/2 transport; consume the released wheel, not a nested editable checkout.
 mcbe-ws-sdk==0.4.4
 pydantic>=2.0
-# Pydantic AI 与 Harness 配套升级，保持次版本号与补丁号一致。
-pydantic-ai==2.77.0
-pydantic-ai-harness==0.77.0
+# Pydantic AI 与 Harness 应依赖同一版本的 pydantic-ai-slim。
+pydantic-ai==2.84.0
+pydantic-ai-harness==1.0.0
 # MCP：pydantic-ai 的 MCPToolset 依赖 fastmcp client（HTTP streamable 与 stdio）。
 # pydantic-ai-slim[mcp] 的等价显式声明；版本与本仓库测试过的安装一致。
 fastmcp==3.4.2
