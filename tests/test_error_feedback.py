@@ -213,7 +213,7 @@ async def test_timeout_is_recorded_as_timeout(tmp_path: Path) -> None:
         yield "never"
 
     app = AgentApplication(
-        _settings(tmp_path, run_timeout=0.05),
+        _settings(tmp_path, request_timeout=0.05),
         FakeSnapshotGateway(),
         model_factory=_model_factory(stream),
     )
@@ -225,7 +225,7 @@ async def test_timeout_is_recorded_as_timeout(tmp_path: Path) -> None:
     )
     terminal = await sink.wait_terminal()
     assert isinstance(terminal, RunFailed)
-    assert terminal.code == "TIMEOUT"
+    assert terminal.code == "REQUEST_TIMEOUT"
     assert app._last_outcome[(cid, "Alice")].kind == "timeout"
     await app.shutdown()
 
@@ -380,7 +380,7 @@ async def test_resume_interrupted_build_without_progress(tmp_path: Path) -> None
         yield "完成"
 
     app = AgentApplication(
-        _settings(tmp_path, run_timeout=0.25), FakeSnapshotGateway(),
+        _settings(tmp_path, idle_timeout=0.25), FakeSnapshotGateway(),
         model_factory=_model_factory(stream),
     )
     cid = uuid4()
@@ -391,12 +391,12 @@ async def test_resume_interrupted_build_without_progress(tmp_path: Path) -> None
                        text=prompt, sink=sink)
             result = await sink.wait_terminal()
             if prompt == goal:
-                assert isinstance(result, RunFailed) and result.code == "TIMEOUT"
+                assert isinstance(result, RunFailed) and result.code == "IDLE_TIMEOUT"
             else:
                 assert isinstance(result, RunCompleted)
         request = captured[2]
         assert "造小木屋" in request and "继续" in request
-        assert "TIMEOUT" in request and request.count("中式建筑群") == 1
+        assert "IDLE_TIMEOUT" in request and request.count("中式建筑群") == 1
         assert "调到白天" in request
         assert "核对" in request and "现场" in request and "todo" not in request
         assert "半截回答" not in request

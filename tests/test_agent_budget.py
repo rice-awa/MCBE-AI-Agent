@@ -6,7 +6,7 @@
 * ``RunBudget.before_model_request`` 的轮内压缩分支（超阈值才压缩、关闭时不压）；
 * ``maintain_lease`` 在整轮运行期间后台续租，退出后停止。
 
-设置 MCBE_LONG_REPLAY=1 可用默认预算实际跨过 180 秒旧时限。
+设置 MCBE_LONG_REPLAY=1 可用旧配置实际跨过 180 秒旧时限。
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaThinkingPart, DeltaToolCall, FunctionModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 
@@ -45,8 +45,9 @@ from services.agent.contracts import (
     SnapshotStatus,
     WorldBinding,
 )
-from services.agent.events import RunCompleted, RunFailed
+from services.agent.events import RunCompleted, RunFailed, TextDelta
 from services.agent.history import ConversationStore
+from services.agent.providers import ModelRegistry
 from services.agent.tools import AgentDeps
 from services.agent.wiki import UnavailableWikiGateway
 from services.agent.workspace_lock import WorkspaceLock
@@ -443,7 +444,7 @@ async def test_maintain_lease_renews_in_background_and_stops_after_exit() -> Non
 
 @pytest.mark.asyncio
 async def test_continuous_progress_survives_idle_timeout(tmp_path: Path) -> None:
-    """快速模式验证空闲续期；长时模式使用缺省配置，每 18.1 秒输出一个增量。"""
+    """快速模式验证空闲续期；长时模式使用旧配置，每 18.1 秒输出一个增量。"""
     long_run = os.environ.get("MCBE_LONG_REPLAY") == "1"
 
     async def stream(
@@ -453,8 +454,8 @@ async def test_continuous_progress_survives_idle_timeout(tmp_path: Path) -> None
             await asyncio.sleep(18.1 if long_run else 0.05)
             yield f"片段{index}"
 
-    settings = _settings(tmp_path) if long_run else _settings(
-        tmp_path, run_timeout=None, idle_timeout=0.2
+    settings = _settings(tmp_path, run_timeout=180) if long_run else _settings(
+        tmp_path, run_timeout=0.1, request_timeout=0.2, idle_timeout=0.2
     )
     app = AgentApplication(
         settings,
@@ -478,5 +479,57 @@ async def test_continuous_progress_survives_idle_timeout(tmp_path: Path) -> None
         assert isinstance(terminal, RunCompleted)
         assert "片段9" in terminal.text
         assert elapsed >= (180 if long_run else 0.4)
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_idle_tracks_thinking_and_tool_arguments_not_tool_or_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class SlowSnapshots(_Snapshots):
+        async def fetch_player_snapshot(
+            self, connection_id: Any, player_name: str
+        ) -> PlayerSnapshotOutcome:
+            await asyncio.sleep(0.2)
+            return await super().fetch_player_snapshot(connection_id, player_name)
+
+    requests = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[Any]:
+        nonlocal requests
+        requests += 1
+        # 每次首个输出都慢于 idle_timeout；每次出流都长于实例 timeout。
+        await asyncio.sleep(0.2)
+        if requests <= 2:
+            yield {0: DeltaToolCall(name="get_player_snapshot", json_args="{", tool_call_id=str(requests))}
+            for chunk in (" ", " ", " ", " ", "}"):
+                await asyncio.sleep(0.04)
+                yield {0: DeltaToolCall(json_args=chunk)}
+        else:
+            assert str(messages).count("0, 64, 0") == 2
+            for word in ("核对", "两次", "获取", "的", "快照"):
+                yield {0: DeltaThinkingPart(content=word)}
+                await asyncio.sleep(0.04)
+            yield "已核对"
+
+    settings = _settings(tmp_path, run_timeout=0.05, request_timeout=0.1, idle_timeout=0.12)
+    settings.provider().timeout = 0.35
+    # 只替换模型，保留真实 registry 为非流式辅助任务生成的 request_timeout。
+    monkeypatch.setattr(ModelRegistry, "get_model", lambda self, name: FunctionModel(stream_function=stream))
+    app = AgentApplication(settings, SlowSnapshots())
+    collector = _Collector()
+
+    async def slow_sink(event: Any) -> None:
+        if isinstance(event, TextDelta):
+            await asyncio.sleep(0.2)
+        await collector(event)
+
+    try:
+        app.submit(connection_id=uuid4(), player_name="Alice", conversation_id=None,
+                   text="核对位置", sink=slow_sink)
+        terminal = await collector.wait_terminal()
+        assert isinstance(terminal, RunCompleted) and terminal.text == "已核对"
+        assert requests == 3
     finally:
         await app.shutdown()

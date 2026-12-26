@@ -1332,7 +1332,7 @@ async def test_diagnosis_timeout_releases_claim_without_retry(tmp_path, monkeypa
         await asyncio.Event().wait()
         yield "不应送达"
     settings = _admin_settings(tmp_path)
-    settings.agent.idle_timeout = .3
+    settings.agent.request_timeout = .3
     app = AgentApplication(settings, _Snapshots(), dynamic_code=gateway,
                            model_factory=lambda config: FunctionModel(stream_function=stream))
     private = _Collector()

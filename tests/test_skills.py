@@ -78,6 +78,8 @@ async def test_skill_body_covers_constraints() -> None:
         "ctx.repeat",
         "ctx.after",
         "GUARD_REJECTED",
+        "execution_phase=not_started",
+        "明确计数范围后再提交",
         "UNKNOWN",
         "playerLeave",
         "sapi-docs",
@@ -98,6 +100,7 @@ def test_dynamic_js_tool_descriptions_match_skill_contract() -> None:
 
     assert "与当前版本匹配的可靠示例" in execute_doc
     assert "可直接复用" in execute_doc
+    assert "循环体必须加花括号" in execute_doc
     assert "不确定且会改变实现" in execute_doc
     assert "能识别为当前玩家的事件" in subscribe_doc
     assert "持久部署不会自动过滤玩家" in (put_js_deployment.__doc__ or "")
@@ -110,6 +113,15 @@ def test_dynamic_js_tool_descriptions_match_skill_contract() -> None:
     assert "缺失的计数表示未知" in (list_js_deployments.__doc__ or "")
     assert "hits`` 表示事件派发次数" in list_doc
     assert "不代表回调成功或业务效果已发生" in list_doc
+
+
+def test_loop_diagnostic_can_be_fixed_without_relaxing_guards() -> None:
+    rules = load_guard_rules(RULES_FILE)
+    invalid = "for (const x of [0,1,2]) for (let z=-5;z<=0;z++) ctx.log(x+z);"
+    violation = check_code(invalid, rules)
+    assert violation is not None and "for 边界不明" in violation.detail
+    corrected = "for(let x=0;x<3;x++){for(let z=-5;z<=0;z++){ctx.log(x+z);}}"
+    assert check_code(corrected, rules) is None
 
 
 def test_skill_has_at_least_four_examples() -> None:

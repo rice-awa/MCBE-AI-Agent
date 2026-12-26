@@ -1,3 +1,5 @@
 {"file":".trellis/spec/backend/session-and-identity.md","reason":"玩家隔离、成功历史与任务回执边界"}
 {"file":"docs/audit-platform.md","reason":"轨迹、请求实录与单文件审计页面契约"}
 {"file":".trellis/spec/backend/error-handling.md","reason":"终态、未知副作用与取消语义"}
+{"file":".trellis/spec/backend/runtime-architecture.md","reason":"区分流式模型、单次工具执行和用量限制"}
+{"file":".trellis/spec/backend/configuration-and-secrets.md","reason":"旧超时字段迁移与实例配置优先级"}

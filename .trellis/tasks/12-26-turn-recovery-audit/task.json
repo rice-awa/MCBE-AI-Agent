@@ -2,7 +2,7 @@
   "id": "turn-recovery-audit",
   "name": "turn-recovery-audit",
   "title": "中断后续接任务与审计排障体验",
-  "description": "让玩家能接着做中断的任务，并在审计会话页快速定位失败与核对模型实际输入。",
+  "description": "活跃对话不按累计时间中断，单工具超时交回模型；中断后能续接任务，审计可定位异常并核对后续请求。",
   "status": "completed",
   "dev_type": null,
   "scope": null,

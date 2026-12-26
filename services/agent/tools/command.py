@@ -72,6 +72,13 @@ async def run_command(
             command=text,
             executor=channel,
         )
+    except TimeoutError:
+        outcome = CommandOutcome(
+            status=CommandStatus.UNKNOWN,
+            executor=channel,
+            command=text,
+            message="命令回执超时，结果未知。请先核实实际效果，不要直接重放。",
+        )
     except Exception as exc:  # noqa: BLE001 - 世界能力异常转为结构化结果
         outcome = CommandOutcome(
             status=CommandStatus.FAILED,

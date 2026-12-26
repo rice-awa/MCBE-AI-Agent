@@ -247,6 +247,17 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 - **未实机验证**：`<system-reminder>` 在四个真实 provider 协议上的渲染与接受度、真实 MCBE
   客户端下的端到端注入与多轮压缩组合尚未实机验证；离线测试使用 `FunctionModel`。
 
+## 区分模型等待和工具超时
+
+一轮可以持续输出、思考和调用工具，不设累计时限。`run_agent` 只限制等待模型首次输出
+和网络响应的时间。`RunBudget` 从出流后开始计算相邻增量间的空闲时间，不把工具执行和
+消息交付算进去。用 `MCBE_LONG_REPLAY=1 pytest tests/test_agent_budget.py::test_continuous_progress_survives_idle_timeout`
+可验证旧配置 `run_timeout=180` 下的持续输出。
+
+单次工具超时看审计中的工具结果和同轮下一次模型请求。`services/agent/tool_timeout.py`
+在工具集内返回结构化失败，保留调用 ID 和用量计数。查询超时没有可用数据，已发出的写入
+则可能生效，不能自动重放。若模型随后正常作答，这一轮仍成功，不产生 `prev_error`。
+
 ## 上一轮错误反馈
 
 玩家先建好小屋，再要求建一个中式建筑群。如果第二轮超时，成功历史只包含小屋。

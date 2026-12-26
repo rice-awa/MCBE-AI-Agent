@@ -29,8 +29,11 @@
   `config.json` 或环境变量名的 CLI 输出；不要静默使用不完整默认值。
 - Gateway 命令把内部失败转换成中文可行动提示，并通过 tellraw / 事件流发送；不要把
   Python traceback、密钥或内部 HTTP 响应原文发到游戏内。
-- `run_agent` 只把最终 `AgentRunResultEvent` 当作成功。取消、超时、usage limit 和异常
+- `run_agent` 只把最终 `AgentRunResultEvent` 当作成功。取消、模型超时、usage limit 和异常
   分别映射到明确的失败终态；模型流结束但没有最终结果时为 `NO_RESULT`，不得伪造成成功。
+- 工具超时优先保留业务回执。通用超时由工具集返回结构化失败，保持调用 ID 配对、计入
+  工具用量，不消耗参数纠错次数。不能改为从外层钩子抛 `ToolFailed`：框架只在工具集
+  正常返回时增加工具用量，连续超时会绕过 `tool_calls_limit`。参见 `tests/test_tool_timeout.py`。
 - `asyncio.CancelledError` 保持取消语义并执行清理；只有清理阶段的 best-effort 操作才可
   使用 `contextlib.suppress` 或受限的 `except`。
 - 队列满 / 每玩家 pending 超限时返回 `busy`，由 Gateway 告知用户稍后重试；不要无限重试

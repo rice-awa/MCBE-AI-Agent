@@ -189,9 +189,32 @@ def test_info_command_shows_compaction_threshold(
     assert "触发阈值" in result.output
     assert "触发阈值=窗口的 0.75" in result.output
     assert "保留比例=0.6" in result.output
-    assert "单次请求=30s (provider.timeout)" in result.output
-    assert "整轮=3600s / 空闲=300s / 请求=300 / 工具=1000" in result.output
+    assert "首次输出与网络等待=30s (provider.timeout)" in result.output
+    assert "整轮不限时 / 模型流空闲=300s / 单次工具=300s / 请求=300 / 工具=1000" in result.output
+    assert "agent.run_timeout" not in result.output
     assert "max_history_turns" not in result.output
+
+
+def test_info_explains_legacy_run_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    data = _example(tmp_path)
+    data["agent"].update(run_timeout=180, tool_timeout=45, request_timeout=90)
+    data["providers"]["main"]["timeout"] = None
+    (tmp_path / "config.json").write_text(json.dumps(data), encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["info"])
+
+    assert result.exit_code == 0
+    assert "agent.run_timeout 已停用" in result.output
+    assert "首次输出与网络等待=90s (agent.request_timeout)" in result.output
+    assert "整轮不限时 / 模型流空闲=300s / 单次工具=45s" in result.output
+
+
+def test_tool_timeout_must_be_positive() -> None:
+    with pytest.raises(ValidationError, match="tool_timeout"):
+        Settings.model_validate({"agent": {"tool_timeout": 0}})
 
 
 def test_old_flat_provider_config_is_rejected(tmp_path, monkeypatch) -> None:

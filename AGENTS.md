@@ -325,14 +325,15 @@ OpenAI 兼容协议按模型 ID 选择适配器，不按实例名或 `base_url` 
 `python cli.py init` 从示例生成本地配置。新增字段同步更新示例、[配置表](docs/configuration.md)
 和相邻配置测试。密钥只写变量名。
 
-- `agent.run_timeout` / `agent.request_limit` / `agent.tool_calls_limit`：整轮时限默认
-  `3600.0`（显式 `null` 关闭，其余预算仍生效）与每轮用量上限默认 `300` / `1000`。三者
-  各自计数、各自归因，超时与超限的终态分别是 `TIMEOUT` / `IDLE_TIMEOUT` /
-  `REQUEST_TIMEOUT` / `USAGE_LIMIT`，不得合并成 `LLM_ERROR`。显式旧值（如 `180.0`）
-  继续生效，`python cli.py info` 的「单轮预算」行打印实际生效值。
-- `agent.request_timeout` / `agent.idle_timeout` / `agent.agent_retries`：单次请求超时默认
-  `300`（`providers.<name>.timeout` 显式配置时优先，默认 `null` 表示继承），空闲超时
-  默认 `300`（只有流式增量与工具事件刷新，连接心跳不刷新），模型重试默认 `5`。
+- 整轮和单次流式回复均不设总时限。旧 `agent.run_timeout` 只供 CLI 提示迁移，不参与计时。
+  每轮 `agent.request_limit` / `agent.tool_calls_limit` 默认 `300` / `1000`，分别计数，
+  超限返回 `USAGE_LIMIT` 并注明原因。`python cli.py info` 打印实际生效值。
+- `agent.request_timeout` 默认 `300` 秒（实例 `timeout` 优先），聊天时限制模型首次输出和
+  单次网络等待（`REQUEST_TIMEOUT`）。`agent.idle_timeout` 默认 `300` 秒，仅限制出流后等待
+  模型继续输出的时间（`IDLE_TIMEOUT`），不计工具执行，连接心跳不续期。模型重试
+  `agent.agent_retries` 默认 `5`。
+- `agent.tool_timeout` 默认 `300` 秒，每次可取消的异步工具执行单独计时。超时以失败回执交给模型，
+  不终止整轮，不自动重放；优先保留工具自己的结构化回执。取消原样传播。
 - `agent.context_output_reserve_tokens`：输出预留默认 `16384`，实际取
   `min(该值, context_window // 4)`。
 - `agent.compaction.trigger_tokens` 与 `trigger_ratio` 互斥。关闭压缩仍应用已有摘要。

@@ -246,6 +246,11 @@ def _echo_weak_jwt_secret(settings: Settings) -> None:
     click.echo("   更换密钥后，已登录玩家需要重新 #login。", err=True)
 
 
+def _echo_legacy_run_timeout(settings: Settings) -> None:
+    if settings.agent.run_timeout is not None:
+        click.echo("提示：agent.run_timeout 已停用，可删除该字段。整轮不再按总时长中断。")
+
+
 def _echo_dynamic_js_warning(settings: Settings) -> None:
     """Enabled dynamic-JS execution is an explicit administrator risk gate."""
 
@@ -413,6 +418,7 @@ def serve(
 
     _echo_missing_provider_keys(settings)
     _echo_weak_jwt_secret(settings)
+    _echo_legacy_run_timeout(settings)
     _echo_dynamic_js_warning(settings)
 
     os.environ.setdefault("LOG_LEVEL", settings.logging.level)
@@ -482,9 +488,9 @@ def info() -> None:
     click.echo(f"WebSocket 传输: {'WSS (TLS)' if settings.server.tls.enabled else 'WS (明文)'}")
     click.echo(f"默认 provider: {settings.default_provider}")
     agent = settings.agent
-    run_limit = f"{agent.run_timeout:g}s" if agent.run_timeout is not None else "不限"
+    _echo_legacy_run_timeout(settings)
     click.echo(
-        f"单轮预算: 整轮={run_limit} / 空闲={agent.idle_timeout:g}s"
+        f"单轮预算: 整轮不限时 / 模型流空闲={agent.idle_timeout:g}s / 单次工具={agent.tool_timeout:g}s"
         f" / 请求={agent.request_limit} / 工具={agent.tool_calls_limit}"
         f" / 重试={agent.agent_retries} / 编译={agent.workspace.export.compile_timeout_seconds:g}s"
         f" / 租约={agent.workspace.lock_lease_seconds:g}s"
@@ -503,7 +509,7 @@ def info() -> None:
         click.echo(
             f"  - {name}: {provider.protocol} / {provider.model}"
             f" / base_url={provider.base_url or '<default>'}{key_state}"
-            f" / 单次请求={settings.request_timeout_for(name):g}s"
+            f" / 首次输出与网络等待={settings.request_timeout_for(name):g}s"
             f" ({'provider.timeout' if provider.timeout is not None else 'agent.request_timeout'})"
             f" / 思考={effort} ({'provider.thinking' if provider.thinking is not None else 'agent.thinking'})"
             f" / 输出预留={agent.output_reserve_for(provider.context_window)} tokens"
