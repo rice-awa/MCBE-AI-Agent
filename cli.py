@@ -490,7 +490,7 @@ def info() -> None:
     agent = settings.agent
     _echo_legacy_run_timeout(settings)
     click.echo(
-        f"单轮预算: 整轮不限时 / 模型流空闲={agent.idle_timeout:g}s / 单次工具={agent.tool_timeout:g}s"
+        f"单轮预算: 整轮不限时 / 模型流空闲={agent.idle_timeout:g}s / 单次工具默认={agent.tool_timeout:g}s"
         f" / 请求={agent.request_limit} / 工具={agent.tool_calls_limit}"
         f" / 重试={agent.agent_retries} / 编译={agent.workspace.export.compile_timeout_seconds:g}s"
         f" / 租约={agent.workspace.lock_lease_seconds:g}s"

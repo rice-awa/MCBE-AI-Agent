@@ -85,7 +85,7 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 | `agent.request_limit` / `agent.tool_calls_limit` | 每轮模型请求 / 工具调用上限，分别计数 | `300` / `1000` |
 | `agent.request_timeout` | 等待模型首次输出及单次网络等待的时限（秒），实例 `timeout` 优先；不限制流式回复总时长 | `300` |
 | `agent.idle_timeout` | 模型出流后等待后续内容的时限（秒），工具执行不计入，心跳不续期 | `300` |
-| `agent.tool_timeout` | 单次异步工具执行时限（正数，秒），超时把错误交回模型。工具自己的较短时限仍有效；本地文件写入和计划更新不强制中断 | `300` |
+| `agent.tool_timeout` | 单次异步工具默认等待时间（正数，秒）。模型可传 `timeout_seconds` 调整本次等待时间，省略或传 `null` 时用配置值。工具自身较短的时限仍有效；本地文件写入和计划更新不强制中断 | `120` |
 | `agent.run_timeout` | 已停用，整轮不限时；旧值仍可读取，重启后不生效，可删除 | 无 |
 | `agent.reminder_max_tokens` | 每轮 `<system-reminder>` 注入文本的 token 预算。已有配置中的显式值（如 `400`）优先于默认值 | `2048` |
 | `agent.agent_retries` | Agent 重试次数 | `5` |

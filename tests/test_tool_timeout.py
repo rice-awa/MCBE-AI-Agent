@@ -13,14 +13,22 @@ from uuid import uuid4
 
 import httpx2
 import pytest
-from pydantic_ai import Agent, Tool
-from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturnPart
+from pydantic_ai import Agent, RunContext, Tool
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.toolsets import FunctionToolset
 
 from config.settings import Settings
 from services.agent.agent_core import run_agent
 from services.agent.contracts import CommandExecutor, CommandOutcome, CommandStatus, SnapshotBinding
 from services.agent.progress import ProgressCapability, ProgressStore
+from services.agent.tool_timeout import ToolTimeout
 from services.agent.tools import AgentDeps, run_command
 from services.agent.wiki import UnavailableWikiGateway
 
@@ -209,6 +217,8 @@ async def test_local_writes_finish_before_returning(name: str, tmp_path: Path) -
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[Any]:
         result = next((p for p in messages[-1].parts if isinstance(p, ToolReturnPart)), None)
         if result is None:
+            properties = info.function_tools[0].parameters_json_schema["properties"]
+            assert ("timeout_seconds" in properties) is (name == "todo")
             yield {0: DeltaToolCall(name, '{"action":"update"}', tool_call_id="save")}
         else:
             assert result.content == "已写入"
@@ -221,3 +231,118 @@ async def test_local_writes_finish_before_returning(name: str, tmp_path: Path) -
         prompt="测试", history=[], deps=_deps(), settings=settings, sink=None,
     )
     assert result.success, result
+
+
+async def test_model_timeout_applies_to_one_call_only() -> None:
+    settings = Settings.model_validate({"agent": {"tool_timeout": 0.05}})
+    validated: list[str] = []
+    seen: dict[str, Any] = {}
+
+    async def validate(ctx: RunContext[AgentDeps], mode: str) -> None:
+        validated.append(mode)
+
+    async def wiki_search(mode: str) -> str:
+        await asyncio.sleep(0.15)
+        return mode
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[Any]:
+        for part in messages[-1].parts:
+            if isinstance(part, ToolReturnPart):
+                seen[part.tool_call_id] = part.content
+        if not seen:
+            schema = info.function_tools[0].parameters_json_schema
+            assert schema["required"] == ["mode"]
+            option = schema["properties"]["timeout_seconds"]
+            assert "0.05" in option["description"]
+            assert {"type": "null"} in option["anyOf"]
+            yield {
+                0: DeltaToolCall("wiki_search", '{"mode":"slow","timeout_seconds":1}', tool_call_id="slow"),
+                1: DeltaToolCall("wiki_search", '{"mode":"fast","timeout_seconds":0.01}', tool_call_id="fast"),
+                2: DeltaToolCall("wiki_search", '{"mode":"null","timeout_seconds":null}', tool_call_id="null"),
+            }
+        elif "later" not in seen:
+            yield {0: DeltaToolCall("wiki_search", '{"mode":"later"}', tool_call_id="later")}
+        else:
+            yield "完成"
+
+    result = await run_agent(
+        Agent(deps_type=AgentDeps, tools=[Tool(wiki_search, args_validator=validate, strict=True)]),
+        model=FunctionModel(stream_function=stream), model_settings=None,
+        prompt="测试", history=[], deps=_deps(), settings=settings, sink=None,
+    )
+    assert result.success, result
+    assert sorted(validated) == ["fast", "later", "null", "slow"]
+    assert seen["slow"] == "slow"
+    assert "0.01 秒" in seen["fast"]["message"]
+    assert "0.05 秒" in seen["null"]["message"]
+    assert seen["later"] == seen["null"]
+    assert settings.agent.tool_timeout == 0.05
+
+
+async def test_prefixed_toolset_keeps_native_timeout_and_business_args() -> None:
+    called: list[str] = []
+
+    async def search(query: str) -> str:
+        called.append(query)
+        return "命中"
+
+    async def native(timeout_seconds: str) -> str:
+        called.append(timeout_seconds)
+        return "原生"
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            schemas = {t.name: t.parameters_json_schema for t in info.function_tools}
+            assert "timeout_seconds" in schemas["mcp_search"]["properties"]
+            native_schema = schemas["mcp_native"]
+            assert native_schema["properties"]["timeout_seconds"]["type"] == "string"
+            assert native_schema["required"] == ["timeout_seconds"]
+            return ModelResponse(parts=[
+                ToolCallPart("mcp_search", {"query": "stone", "timeout_seconds": 3}),
+                ToolCallPart("mcp_native", {"timeout_seconds": "原值"}),
+            ])
+        return ModelResponse(parts=[TextPart("完成")])
+
+    agent = Agent(
+        deps_type=AgentDeps, capabilities=[ToolTimeout(120)],
+        toolsets=[FunctionToolset([search, native]).prefixed("mcp")],
+    )
+    await agent.run("测试", model=FunctionModel(function=model), deps=_deps())
+    assert sorted(called) == ["stone", "原值"]
+
+
+@pytest.mark.parametrize(("name", "arguments", "field"), [
+    *(("read_file", {"path": "main.ts", "timeout_seconds": value}, "timeout_seconds")
+      for value in (0, -1, True, "2", float("inf"), float("nan"))),
+    ("read_file", {"timeout_seconds": 1}, "path"),
+    ("todo", {"action": "update", "timeout_seconds": 1}, "timeout_seconds"),
+])
+async def test_invalid_tool_arguments_do_not_dispatch(
+    name: str, arguments: dict[str, Any], field: str,
+) -> None:
+    called = False
+    errors: list[Any] = []
+
+    async def read_file(path: str) -> str:
+        nonlocal called
+        called = True
+        return path
+
+    async def todo(action: str) -> str:
+        nonlocal called
+        called = True
+        return action
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(name, arguments)])
+        errors.extend(
+            p.content for p in messages[-1].parts
+            if isinstance(p, ToolReturnPart) and p.outcome == "retried"
+        )
+        return ModelResponse(parts=[TextPart("结束")])
+
+    agent = Agent(deps_type=AgentDeps, tools=[read_file, todo], capabilities=[ToolTimeout(120)])
+    await agent.run("测试", model=FunctionModel(function=model), deps=_deps())
+    assert not called
+    assert len(errors) == 1 and field in str(errors[0])

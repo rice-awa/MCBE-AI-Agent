@@ -254,6 +254,10 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 消息交付算进去。用 `MCBE_LONG_REPLAY=1 pytest tests/test_agent_budget.py::test_continuous_progress_survives_idle_timeout`
 可验证旧配置 `run_timeout=180` 下的持续输出。
 
+若 `agent.tool_timeout` 配为 60，模型调用 `get_player_snapshot` 时传
+`{"timeout_seconds": 2}`，Host 只为这一次查询等待最多 2 秒。下一次传 `{}` 则仍用 60 秒，
+并受网关自身时限约束。未配置时默认 120 秒。
+
 单次工具超时看审计中的工具结果和同轮下一次模型请求。`services/agent/tool_timeout.py`
 在工具集内返回结构化失败，保留调用 ID 和用量计数。查询超时没有可用数据，已发出的写入
 则可能生效，不能自动重放。若模型随后正常作答，这一轮仍成功，不产生 `prev_error`。

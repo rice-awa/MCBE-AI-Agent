@@ -190,7 +190,7 @@ def test_info_command_shows_compaction_threshold(
     assert "触发阈值=窗口的 0.75" in result.output
     assert "保留比例=0.6" in result.output
     assert "首次输出与网络等待=30s (provider.timeout)" in result.output
-    assert "整轮不限时 / 模型流空闲=300s / 单次工具=300s / 请求=300 / 工具=1000" in result.output
+    assert "整轮不限时 / 模型流空闲=300s / 单次工具默认=120s / 请求=300 / 工具=1000" in result.output
     assert "agent.run_timeout" not in result.output
     assert "max_history_turns" not in result.output
 
@@ -209,12 +209,17 @@ def test_info_explains_legacy_run_timeout(tmp_path: Path, monkeypatch: pytest.Mo
     assert result.exit_code == 0
     assert "agent.run_timeout 已停用" in result.output
     assert "首次输出与网络等待=90s (agent.request_timeout)" in result.output
-    assert "整轮不限时 / 模型流空闲=300s / 单次工具=45s" in result.output
+    assert "整轮不限时 / 模型流空闲=300s / 单次工具默认=45s" in result.output
 
 
-def test_tool_timeout_must_be_positive() -> None:
+def test_tool_timeout_defaults_to_two_minutes_when_omitted() -> None:
+    assert Settings().agent.tool_timeout == 120
+
+
+@pytest.mark.parametrize("seconds", [0, -1, float("inf")])
+def test_tool_timeout_must_be_positive_and_finite(seconds: float) -> None:
     with pytest.raises(ValidationError, match="tool_timeout"):
-        Settings.model_validate({"agent": {"tool_timeout": 0}})
+        Settings.model_validate({"agent": {"tool_timeout": seconds}})
 
 
 def test_old_flat_provider_config_is_rejected(tmp_path, monkeypatch) -> None:

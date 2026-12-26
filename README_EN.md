@@ -173,7 +173,7 @@ The host sets no total time limit on a turn or a streaming response. Model provi
 | Model requests / tool calls | 300 / 1000 | Counted separately; at 80% of either, the model is told to verify and wrap up |
 | First output and network waits | 300 s | A provider-level `timeout` wins; otherwise `agent.request_timeout` |
 | Idle model stream | 300 s | `agent.idle_timeout` limits gaps after streaming starts. Tool execution does not count, and heartbeats do not reset it. |
-| Individual tool execution | 300 s | `agent.tool_timeout`; shorter limits on individual operations, such as commands and scripts, still apply |
+| Individual tool execution | 120 s | The model can override `agent.tool_timeout` for one call with `timeout_seconds`. Shorter limits on commands and scripts still apply. |
 
 Restart the host after upgrading. You can remove `agent.run_timeout`: even an explicit value of `180` no longer cuts a turn short. Existing request and tool call limits still apply. Run `python cli.py info` to check the effective budgets and per-provider timeouts.
 

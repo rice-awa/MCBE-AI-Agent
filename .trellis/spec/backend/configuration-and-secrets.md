@@ -76,7 +76,7 @@
 | `agent.tool_calls_limit` | `1000` | 同上；超限时整批未执行 |
 | `agent.request_timeout` | `300.0` | 实例未指定 `timeout` 时，限制聊天的首个模型事件与每次网络等待 |
 | `agent.idle_timeout` | `300.0` | 模型出流后等待后续增量的时限，连接心跳不刷新，工具执行不计入 |
-| `agent.tool_timeout` | `300.0` | 每次异步工具执行独立计时，必须大于 0；较短的内部超时照常生效 |
+| `agent.tool_timeout` | `120.0` | 单次工具等待的默认秒数，须为有限正数；模型可传 `timeout_seconds` 覆盖本次调用，较短的内部超时照常生效 |
 | `agent.agent_retries` | `5` | 传给 `Agent(retries=...)` |
 | `agent.context_output_reserve_tokens` | `16384` | 运行时与 `context_window // 4` 取小 |
 | `agent.reminder_max_tokens` | `2048` | `<system-reminder>` 注入预算，与裁剪同一估算口径 |

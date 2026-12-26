@@ -72,7 +72,7 @@
     "tool_calls_limit": 1000,
     "request_timeout": 300.0,
     "idle_timeout": 300.0,
-    "tool_timeout": 300.0,
+    "tool_timeout": 120.0,
     "agent_retries": 5,
     "max_pending_per_player": 4,
     "wiki_base_url": "https://mcwiki.rice-awa.top",

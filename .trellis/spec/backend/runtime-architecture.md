@@ -139,12 +139,14 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
 |---|---|---|---|
 | 模型首个事件和网络等待 | `provider.timeout` → `agent.request_timeout` | 300 秒 | 流式请求的 `ModelSettings.first_event_timeout` 和 `timeout` |
 | 模型流空闲 | `agent.idle_timeout` | 300 秒 | `RunBudget.wrap_run_event_stream` 仅在出流后等待后续事件时计时 |
-| 单工具执行 | `agent.tool_timeout` | 300 秒 | `ToolTimeout` 为每次异步工具调用单独计时 |
+| 单工具执行 | 调用级 `timeout_seconds` → `agent.tool_timeout` | 120 秒 | `ToolTimeout` 为每次异步工具调用单独计时 |
 | 用量 | `agent.request_limit` / `agent.tool_calls_limit` | 300 / 1000 | 每轮新建 `UsageLimits` |
 
 - 不给 `run_stream_events` 设置总时限，也不把非流式探测或摘要的 `ModelSettings.request_timeout`
   带入聊天。后者会限制整条流，连消费耗时都计入。首个事件后，文本、思考与工具参数增量
   刷新空闲时限；工具执行、下一次模型请求与宿主交付不计入本次模型流空闲。
+- `timeout_seconds` 是可选的模型调用参数，省略或传 `null` 时使用配置值。只扩展可计时工具的定义副本，
+  在原参数校验及工具执行前分离该字段，保留审计中的原始调用。已有同名参数的工具保留原义。
 - `ToolTimeout` 的工具集包在 `ProgressGuard` 内层，等待派发锁和保存回执不占执行预算。
   本地工作区写文件、建目录和 `todo(update)` 不施加该期限。取消等待不能取消写线程，
   若提前释放锁，下一次修改可能与未完成的写入交错。

@@ -332,7 +332,8 @@ OpenAI 兼容协议按模型 ID 选择适配器，不按实例名或 `base_url` 
   单次网络等待（`REQUEST_TIMEOUT`）。`agent.idle_timeout` 默认 `300` 秒，仅限制出流后等待
   模型继续输出的时间（`IDLE_TIMEOUT`），不计工具执行，连接心跳不续期。模型重试
   `agent.agent_retries` 默认 `5`。
-- `agent.tool_timeout` 默认 `300` 秒，每次可取消的异步工具执行单独计时。超时以失败回执交给模型，
+- `agent.tool_timeout` 默认 `120` 秒。模型可传 `timeout_seconds` 调整单次异步工具的等待时间，
+  省略则使用配置值。该参数由 Host 消费，不传入业务工具。超时以失败回执交给模型，
   不终止整轮，不自动重放；优先保留工具自己的结构化回执。取消原样传播。
 - `agent.context_output_reserve_tokens`：输出预留默认 `16384`，实际取
   `min(该值, context_window // 4)`。
