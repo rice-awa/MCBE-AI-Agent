@@ -2,9 +2,9 @@
 
 ## 基线入口（b5df508）
 
-- [docs/dynamic-js.md:1](../../../docs/dynamic-js.md#L1)
-- [docs/build-addon.md:1](../../../docs/build-addon.md#L1)
-- [AGENTS.md:1](../../../AGENTS.md#L1)
+- [docs/dynamic-js.md:1](../../../../../docs/dynamic-js.md#L1)
+- [docs/build-addon.md:1](../../../../../docs/build-addon.md#L1)
+- [AGENTS.md:1](../../../../../AGENTS.md#L1)
 
 ## 处理原则与约束
 

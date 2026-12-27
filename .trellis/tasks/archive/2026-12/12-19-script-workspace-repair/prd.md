@@ -2,7 +2,7 @@
 
 **目标**：玩家停用后脚本确实停止，部署换版后故障只回正确的发布者，导出成功后能拿到与当前工程一致、可独立使用的产物。
 
-依据：[正式审查](../../../docs/dev/review/dynamic-js-workspace-review-20261219.md) · [报告原文](../../../docs/dev/review/dynamic-js-workspace-review-20261219-original.md)。审查基线 dev / b5df508，报告收录于 7eb1086。原有 Host 379 项、Addon 172 项通过，仅说明审查时的离线基线。额外反例须进入相邻测试。
+依据：[正式审查](../../../../../docs/dev/review/dynamic-js-workspace-review-20261219.md) · [报告原文](../../../../../docs/dev/review/dynamic-js-workspace-review-20261219-original.md)。审查基线 dev / b5df508，报告收录于 7eb1086。原有 Host 379 项、Addon 172 项通过，仅说明审查时的离线基线。额外反例须进入相邻测试。
 
 ## 需求归属
 
@@ -10,10 +10,10 @@ T01–T12 是原审查项的追踪编号。具体反例、报告章节和验收�
 
 | 子任务 | 优先级 | 审查项 | 前置 |
 | --- | --- | --- | --- |
-| [工作区写锁、构建与导出](../archive/2026-12/12-19-workspace-export/prd.md) | P1 | T01、T05、T06、T09 | 无 |
-| [脚本执行、停用与回执](../archive/2026-12/12-19-script-lifecycle/prd.md) | P1 | T02、T03、T04 | 无 |
-| [个人订阅、查询与工具提示](../archive/2026-12/12-19-script-subscriptions/prd.md) | P2 | T07、T08、T10 | 脚本停用回执（T04） |
-| [Gateway 与进度层职责重构](../archive/2026-12/12-19-script-boundaries/prd.md) | P3 | T11 | 前三项修复 |
+| [工作区写锁、构建与导出](../12-19-workspace-export/prd.md) | P1 | T01、T05、T06、T09 | 无 |
+| [脚本执行、停用与回执](../12-19-script-lifecycle/prd.md) | P1 | T02、T03、T04 | 无 |
+| [个人订阅、查询与工具提示](../12-19-script-subscriptions/prd.md) | P2 | T07、T08、T10 | 脚本停用回执（T04） |
+| [Gateway 与进度层职责重构](../12-19-script-boundaries/prd.md) | P3 | T11 | 前三项修复 |
 | [双玩家实机、重载与独立双包验收](../12-19-script-world-acceptance/prd.md) | P1 | T12 | 前三项修复及职责重构 |
 
 ## 跨任务验收（Acceptance Criteria）
@@ -28,4 +28,4 @@ T01–T12 是原审查项的追踪编号。具体反例、报告章节和验收�
 
 不开放新权限，不改默认开关，不添加 V1、自动重放或新的存储系统。工作区编辑不要求动态 JS；运行仍需双开关，导出不新增运行预检前提。先修反例，缓存去留由数据支持，不能把未完成的优化写成已交付功能。
 
-旧任务 [12-17](../archive/2026-12/12-17-script-reliability-fixes/evidence.md) 和 [12-18](../archive/2026-12/12-18-script-reliability-followup/evidence.md) 仅归档，保留原状态、空完成时间与未勾选项。历史未逐批先红后改的事实不追认。
+旧任务 [12-17](../12-17-script-reliability-fixes/evidence.md) 和 [12-18](../12-18-script-reliability-followup/evidence.md) 仅归档，保留原状态、空完成时间与未勾选项。历史未逐批先红后改的事实不追认。

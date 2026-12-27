@@ -1,6 +1,6 @@
 # B · 两个玩家同时开发，独立运行，按需合包
 
-[父任务](../12-27-harness-audit/prd.md) · [审计原文一、二](../../../docs/dev/review/harness-audit-20261227-original.md) · [既有整包约定](../12-27-gameplay-workspace-routing/prd.md)
+[父任务](../12-27-harness-audit/prd.md) · [审计原文一、二](../../../docs/dev/review/harness-audit-20261227-original.md) · [既有整包约定](../archive/2026-12/12-27-gameplay-workspace-routing/prd.md)
 
 ## 要求
 

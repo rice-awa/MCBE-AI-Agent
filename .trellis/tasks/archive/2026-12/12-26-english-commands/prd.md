@@ -4,7 +4,7 @@
 
 玩家可以用 `#new` 开始新对话，用 `#list` 和 `#resume 2` 找回旧对话。服主不再抄写命令树；开发者新增一个动作时只维护一份定义，帮助、参数提示和可用性与执行保持一致。
 
-[命令设计](../../../docs/dev/command-design.md)分两期。本任务交付第一期，保持现有登录、管理员和工具权限不变。
+[命令设计](../../../../../docs/dev/command-design.md)分两期。本任务交付第一期，保持现有登录、管理员和工具权限不变。
 
 ## 背景
 
@@ -41,4 +41,4 @@
 
 ## 本轮不做
 
-不实现[节点权限](../../../docs/dev/permissions.md)、权限文件和热重载、`#perms`、世界级广播、命令语言包或别名配置。不迁移 `auth.admins` 和 `agent.command_denylist`，不改 MCBEWS/2、SDK、会话存储及 Agent 工具策略。
+不实现[节点权限](../../../../../docs/dev/permissions.md)、权限文件和热重载、`#perms`、世界级广播、命令语言包或别名配置。不迁移 `auth.admins` 和 `agent.command_denylist`，不改 MCBEWS/2、SDK、会话存储及 Agent 工具策略。

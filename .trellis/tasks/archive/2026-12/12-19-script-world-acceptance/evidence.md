@@ -9,6 +9,6 @@
 | 同一工程顶层计数、40 tick 循环和事件，启用重进、停用关 Host 重进、删除重进 | 启用每次只初始化一次，后两次三种效果都停止；满额停用后迟到发布不复活 | 三个计数、存储回执与重进顺序 |
 | 首拍故障，同进程重连后直接 resume；换版、换会话、撤权 | 仅有效发布者原会话收一次，旁人零次；Host 重启不要求还原内存故障 | 分列模型消费请求、私聊提交及两端实际可见次数 |
 | 清理异常后再次执行；干净世界导入 runtime 双包，另在独立目录构建并加载 dev | 新执行可启动；两种包均呈现最新玩法和 UI | 构建输出、包版本、客户端截图 |
-| 发布 smoke：READY_V2、两人 AI 和 @ai、会话操作、长文本与断线重连、旧端和无包 | 按 [AGENTS.md](../../../AGENTS.md#发布与实机验收) 核对 sender、认证恢复、461 B 预算、长响应与 pending 清理 | 脱敏帧元数据和双端显示 |
+| 发布 smoke：READY_V2、两人 AI 和 @ai、会话操作、长文本与断线重连、旧端和无包 | 按 [AGENTS.md](../../../../../AGENTS.md#发布与实机验收) 核对 sender、认证恢复、461 B 预算、长响应与 pending 清理 | 脱敏帧元数据和双端显示 |
 
-承接 [12-17 实机三项](../archive/2026-12/12-17-script-reliability-fixes/implement.md#L109) 和 [12-18 实机项](../archive/2026-12/12-18-script-reliability-followup/implement.md#L44)。遇到未知写入保留现场，勿自动重放；只清理本次测试资源。
+承接 [12-17 实机三项](../12-17-script-reliability-fixes/implement.md#L109) 和 [12-18 实机项](../12-18-script-reliability-followup/implement.md#L44)。遇到未知写入保留现场，勿自动重放；只清理本次测试资源。

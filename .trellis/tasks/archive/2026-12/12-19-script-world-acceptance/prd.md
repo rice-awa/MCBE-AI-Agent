@@ -1,6 +1,6 @@
 # T12 · 双玩家、离线重载与独立双包交付验收
 
-[父任务](../12-19-script-workspace-repair/prd.md) · [审查依据：§5 与 12-17、12-18 遗留实机项](../../../docs/dev/review/dynamic-js-workspace-review-20261219.md) · 前置：[工作区写锁、构建与导出](../archive/2026-12/12-19-workspace-export/prd.md)、[脚本执行、停用与回执](../archive/2026-12/12-19-script-lifecycle/prd.md)、[个人订阅、查询与工具提示](../archive/2026-12/12-19-script-subscriptions/prd.md)、[Gateway 与进度层职责重构](../archive/2026-12/12-19-script-boundaries/prd.md)
+[父任务](../12-19-script-workspace-repair/prd.md) · [审查依据：§5 与 12-17、12-18 遗留实机项](../../../../../docs/dev/review/dynamic-js-workspace-review-20261219.md) · 前置：[工作区写锁、构建与导出](../12-19-workspace-export/prd.md)、[脚本执行、停用与回执](../12-19-script-lifecycle/prd.md)、[个人订阅、查询与工具提示](../12-19-script-subscriptions/prd.md)、[Gateway 与进度层职责重构](../12-19-script-boundaries/prd.md)
 
 ## 目标与证据
 
@@ -13,4 +13,4 @@
 - [ ] 首拍故障后同进程重连直接 resume 原会话，仅发布者收到一次；同 ID 换版、切会话、撤权及另一玩家均不串发。记录模型消费、私聊提交与实际可见三类证据。（未实机验证，缺授权存档和双玩家）
 - [ ] 异常清理后可再执行；将 runtime 双包导入干净世界验证 UI 与玩法，再将 dev 在独立目录构建并加载。保留客户端截图或脱敏记录及失败现场。（未实机验证，缺授权存档和双玩家）
 
-**未实机验证**：需授权的独立存档与双玩家。衔接 [12-17](../archive/2026-12/12-17-script-reliability-fixes/implement.md) 和 [12-18](../archive/2026-12/12-18-script-reliability-followup/implement.md) 的未验收场景，不把归档视为通过。
+**未实机验证**：需授权的独立存档与双玩家。衔接 [12-17](../12-17-script-reliability-fixes/implement.md) 和 [12-18](../12-18-script-reliability-followup/implement.md) 的未验收场景，不把归档视为通过。
