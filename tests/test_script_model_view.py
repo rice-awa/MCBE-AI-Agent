@@ -155,7 +155,7 @@ async def test_script_view_across_requests(
     assert checked["execution_phase"] == "not_started" and checked["side_effects"] == "none"
     assert saved["status"] == "failed" and saved["side_effects"] == "possible"
     assert saved["remote_receipt"] and saved["persistent"] and saved["version"] == 2
-    assert "list_js_deployments" not in saved["message"] and "未确认运行" in saved["message"]
+    assert saved["message"] == "ENTRY_FAILED 新版本已保存。"
     assert "remote_receipt" not in saved["data"] and "compile_status" not in saved
     gateway.put_workspace_deployment.assert_awaited_once()
     op, = run.task.operations

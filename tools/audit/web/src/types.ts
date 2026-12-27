@@ -73,6 +73,8 @@ export interface TrajectoryStep extends ToolFeedback {
   request_params?: unknown;
   /** `gen_ai.input.messages`（含历史）。后端按字段限长。 */
   input_messages?: unknown;
+  /** 合并消息中的旧宿主标记：消息下标 → part 下标。 */
+  legacy_abort_parts?: Record<number, number>;
   /** `gen_ai.output.messages`。后端按字段限长。 */
   output_messages?: unknown;
   /** `gen_ai.system_instructions`。后端按字段限长。 */

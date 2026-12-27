@@ -160,7 +160,7 @@ class ProgressRun:
                 ).fetchone()
                 if row:
                     if row[0] != self.owner:
-                        return error("任务已有新的运行，请重读进度。")
+                        return error("任务已有新的运行。")
                     task = Task(**json.loads(row[1]))
                 elif self.restored or self.touched:
                     return error("原任务已结束。")
@@ -243,11 +243,11 @@ class ProgressRun:
 
     async def finish(self, *, success: bool) -> str | None:
         if self.record_failed:
-            return "本轮部分进度未能保存。"
+            return "进度保存失败。"
         if not self.touched:
             return None
         if self.blocked:
-            return self.blocked
+            return "进度保存失败。"
         task = self.task
         unresolved = task.pending()
         if task.steps:
@@ -256,12 +256,7 @@ class ProgressRun:
             # 无需计划的普通单次操作照常收尾；注册回执本身不能证明游戏已运行。
             complete = not any(op.get("execution_phase") == "registered" for op in task.operations)
         if success and not unresolved and complete:
-            await asyncio.to_thread(self._change, lambda _: {"ok": True}, close=True)
-            return self.blocked or None
-        if success:
-            return None
-        done = [s["title"] for s in task.steps if s["status"] == "done"]
-        text = f"计划已完成：{'、'.join(done[-2:])}。" if done and not unresolved else ""
-        if unresolved:
-            text += f"有 {len(unresolved)} 项操作尚未确认效果。"
-        return text + "进度已保存。"
+            result = await asyncio.to_thread(self._change, lambda _: {"ok": True}, close=True)
+            if not result["ok"]:
+                return "进度保存失败。"
+        return None

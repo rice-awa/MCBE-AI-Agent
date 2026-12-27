@@ -39,7 +39,7 @@ export function Execution({ step }: { step: TrajectoryStep }) {
       {step.bridge_ready.features.join("、") || "无"}</p>}
     {script && <p>Addon 构建、Guard 版本、脚本能力：未知（本次请求未记录）。</p>}
     {script && oldGuard && <p className="audit-guard">远端拒绝文案与当前规则不同。此分支已在 93cc9c7 移除；请核对世界启用的双包和加载日志，不能据此确定安装版本。</p>}
-    {step.result == null ? "未记录原始回执" : <JsonBlock value={step.result} />}
+    {step.result == null ? "无回执" : <JsonBlock value={step.result} />}
   </div>;
 }
 

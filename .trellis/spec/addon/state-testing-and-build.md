@@ -59,7 +59,7 @@ text framing；不要把 persistence `2` 写成已接入官方 DDUI API。
 - Host 可达但没有 active 会话（新连接首次交互前）：显示空的「新对话」视图，不把上次
   连接的旧会话当作当前会话；旧会话仍可从列表 `resume`。
 - `session.changed` 更新 active 并异步重新拉取 history；`text.done` / `text.failed`
-  后也重新拉取。失败轮次不在 Host history 中，Addon 保留本地错误行。
+  后也重新拉取。失败轮次的玩家输入由 Host 提供，Addon 仅保留一条本地终态通知。
 - 数字 ID 只用于展示（`#<numeric_id>`）；会话身份始终使用完整 `conversation_id`。
 
 ## 测试

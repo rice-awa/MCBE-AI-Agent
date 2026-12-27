@@ -165,7 +165,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 - `status` 为 `ok`（旧行默认）、`failed`、`timeout` 或 `cancelled`，`code` 记录错误码。
   失败、超时和取消保留本次 `run_id` 的有效消息，`assistant` 留空，列表计一轮。
   工具调用缺少回执时由 `repair_messages` 补 `interrupted`，不代表工具未执行。
-  `<turn_aborted>` 提醒核对现场。半截回答仅供审计；未运行的排队请求不生成轮次。
+  中断说明不写入玩家输入，旧轮次的宿主标记在载入时过滤。半截回答仅供审计；未运行的排队请求不生成轮次。
 - 加载时跳过损坏或半截行，按顺序拼接 `turn.messages`；确定性裁剪只在内存 / prompt 中执行。
   压缩摘要以 `summary` 行追加，详见下文「上下文压缩」。
 - 旧的 `data/conversations_v2/**/*.json` 不读取、不迁移。
@@ -257,6 +257,10 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 消息交付算进去。用 `MCBE_LONG_REPLAY=1 pytest tests/test_agent_budget.py::test_continuous_progress_survives_idle_timeout`
 可验证旧配置 `run_timeout=180` 下的持续输出。
 
+OpenAI Chat Completions 和 Responses 在收到 502、503、504 时使用 SDK 的短退避，
+最多重试两次。首次输出时限包含退避和重试，实例 `timeout` 优先于 `agent.request_timeout`。
+429 仍遵循限流策略。停止请求会取消等待；已经出流后断开，不重放输出或工具调用。
+
 若 `agent.tool_timeout` 配为 60，模型调用 `get_player_snapshot` 时传
 `{"timeout_seconds": 2}`，Host 只为这一次查询等待最多 2 秒。下一次传 `{}` 则仍用 60 秒，
 并受网关自身时限约束。未配置时默认 120 秒。
@@ -279,9 +283,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 - **一次性与预算**：`AgentApplication` 在玩家锁内取走上轮终态，按 `volatile` 提醒注入。
   连续中断时按时间顺序记录，合并相邻重复摘录，每条最多摘录 192 字。超过五条时只保留
   最近四条，并标明有省略。超出 `agent.reminder_max_tokens` 时先缩短摘录，再退回原错误提示。
-  有省略或目标、授权不清时，应先向玩家确认再续做。
-- **核对效果**：操作可能已部分生效，续做前先核对现场。同世界、玩家、会话和权限下恢复了
-  进度、且 `todo` 可用时，也可读取相关回执。提醒不包含进度表内容，不触发重试或重放。
+- **提醒内容**：例如 `上一轮请求超时（REQUEST_TIMEOUT）。`。是否续做、查询回执或重试工具由模型决定。
 - **临时提醒的保留范围**：只在当前连接、玩家、对话内有效。成功后清空，切换对话或断线时丢弃。
   提醒不写入 `turn` 或 `messages`，也不增加 `#list` 轮次。
 - **审计**：`step.error_feedback` 记录来源终态；`step.reminder` 的预览不复制玩家摘录。

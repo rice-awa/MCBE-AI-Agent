@@ -11,7 +11,7 @@
    ``think`` 行（有 ``step.think_*`` 事件时用真实块时钟），``tool_call`` → ``tool`` 行，
    ``tool_call_response`` 并入对应 ``tool`` 行（按 ``tool_call.id``），assistant ``text``
    每次模型响应拼成一条 ``answer`` 行；system ``text``（request-scoped 系统提示，如
-   ``<system-reminder>``）→ ``remind`` 行，一条消息一行，不并进 ``user`` 行。
+   ``<system-reminder>``）→ ``remind`` 行，优先取各次 chat 输入，不并进 ``user`` 行。
 3. ``chat`` span → ``model`` 行；``execute_tool`` span → ``tool`` 行；
    ``opentelemetry.instrumentation.httpx`` 子 span → ``sub`` 行。``sub`` 的父行按三级
    顺序判定：最近的 ``execute_tool`` / ``chat`` 祖先；MCP 请求匹配唯一的工具窗口；
@@ -43,6 +43,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -345,6 +346,70 @@ def _part_text(part: Any) -> str:
         return ""
     content = part.get("content")
     return content if isinstance(content, str) else ""
+
+
+_LEGACY_ABORT = re.compile(
+    r"<turn_aborted>本轮中断（[A-Z0-9_]+）。未收到回执的操作结果未知，可能已部分生效。"
+    r"以新消息为准，新问题不要续做旧任务；续做前先核对现场，不要盲目重放。</turn_aborted>"
+)
+
+
+def _legacy_abort_index(message: Any, preview: Any) -> int | None:
+    """旧回执、宿主中断标记与本轮输入可能合并成一条 user 消息。"""
+    if not isinstance(message, dict) or message.get("role") != "user" or not preview:
+        return None
+    parts = message.get("parts")
+    if not isinstance(parts, list):
+        return None
+    for i, part in enumerate(parts):
+        if isinstance(part, dict) and part.get("type") == "tool_call_response":
+            continue
+        if (i > 0 and i + 1 < len(parts) and _LEGACY_ABORT.fullmatch(_part_text(part))
+                and _part_text(parts[i + 1]) == preview):
+            return i
+        break
+    return None
+
+
+def _matches_before_failed_chat(
+    assistants: list[dict[str, Any]], chats: list[dict[str, Any]],
+) -> bool:
+    """仅末次请求失败且没有输出时，逐条核对之前的响应，避免按数量猜测归属。"""
+    if not assistants or len(chats) != len(assistants) + 1 or _span_status(chats[-1]) != "error":
+        return False
+    raw = _attributes(chats[-1]).get("gen_ai.output.messages")
+    if raw is not None:
+        outputs = parse_messages(raw)
+        if outputs is None or any(
+            not isinstance(m, dict) or m.get("role") != "assistant" or m.get("parts") != []
+            for m in outputs
+        ):
+            return False
+    return all(
+        message.get("parts") and parse_messages(_attributes(span).get("gen_ai.output.messages")) == [message]
+        for message, span in zip(assistants, chats[:-1], strict=True)
+    )
+
+
+def _request_reminders(span: dict[str, Any], index: int | None) -> list[str] | None:
+    """只取本次请求新增的 system 文本；历史和前一次工具调用之前的提醒不重画。"""
+    messages = parse_messages(_attributes(span).get("gen_ai.input.messages"))
+    if messages is None:
+        return None
+    current = []
+    for message in reversed(_turn_messages(messages, index)):
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "assistant":
+            break
+        if message.get("role") == "system" and isinstance(message.get("parts"), list):
+            current.append(message)
+    return [
+        text
+        for message in reversed(current)
+        for part in message["parts"]
+        if (text := _part_text(part)) and part.get("visible") is not False
+    ]
 
 
 def _step(
@@ -668,7 +733,7 @@ def limit_field(
     return value
 
 
-def model_payload(attributes: dict[str, Any]) -> dict[str, Any]:
+def model_payload(attributes: dict[str, Any], preview: Any = None) -> dict[str, Any]:
     """model 行的真实请求 / 响应属性；属性缺失的字段直接省略。"""
 
     payload: dict[str, Any] = {}
@@ -681,6 +746,13 @@ def model_payload(attributes: dict[str, Any]) -> dict[str, Any]:
             parsed = parse_json_value(value)
             value = parsed
         payload[field] = limit_field(value)
+        if field == "input_messages" and isinstance(payload[field], list):
+            markers = {
+                str(i): marker for i, message in enumerate(payload[field])
+                if (marker := _legacy_abort_index(message, preview)) is not None
+            }
+            if markers:
+                payload["legacy_abort_parts"] = markers
     return payload
 
 
@@ -746,13 +818,15 @@ def build_trajectory(
 
     spans_by_id = {str(span.get("span_id") or ""): span for span in span_rows}
 
-    # 展开本轮 part；assistant 消息与 chat span 按顺序一一对应（数量不等时不对齐）。
+    # 展开本轮 part；assistant 消息与 chat span 按顺序一一对应（末次空响应失败需额外核对）。
     assistant_messages = [
         message
         for message in turn_messages
         if isinstance(message, dict) and message.get("role") == "assistant"
     ]
-    aligned = len(assistant_messages) == len(chat_spans)
+    aligned = len(assistant_messages) == len(chat_spans) or _matches_before_failed_chat(
+        assistant_messages, chat_spans
+    )
     round_spans: dict[int, dict[str, Any]] = {}
     if aligned:
         round_spans = dict(enumerate(chat_spans))
@@ -761,7 +835,8 @@ def build_trajectory(
     answer_parts: dict[int, list[str]] = {}
     user_parts: list[str] = []
     think_index = 0
-    remind_index = 0
+    reminders = [_request_reminders(span, index) for span in chat_spans]
+    root_reminders: dict[int | None, list[str]] = {}
     round_tool_names: dict[int, list[str]] = {}
     pending_tool_calls: dict[str, dict[str, Any]] = {}
 
@@ -777,30 +852,21 @@ def build_trajectory(
             return None
         return round_spans.get(message_index)
 
-    assistant_order = {
-        id(message): position for position, message in enumerate(assistant_messages)
-    }
-
-    def _round_span_after(start: int) -> dict[str, Any] | None:
-        """system 消息没有自己的时间轴：挂到它后面那一次模型请求上。"""
-
-        for later in turn_messages[start + 1 :]:
-            if not isinstance(later, dict):
-                continue
-            later_index = assistant_order.get(id(later))
-            if later_index is None:
-                continue
-            return _round_span(later_index)
-        return None
-
+    preview = request.get("input_preview")
+    next_call = 0
     for position, message in enumerate(turn_messages):
         if not isinstance(message, dict):
             continue
         role = message.get("role")
+        round_index = next_call if role == "assistant" else None
+        if round_index is not None:
+            next_call += 1
         parts = message.get("parts")
         if not isinstance(parts, list):
             continue
-        round_index = assistant_order.get(id(message)) if role == "assistant" else None
+        if position == 0 and (marker := _legacy_abort_index(message, preview)) is not None:
+            # 仅改变本轮投影，原请求里的历史回执和标记留给详情查看。
+            parts = parts[marker + 1:]
         round_span = _round_span(round_index)
         for part in parts:
             if not isinstance(part, dict):
@@ -813,31 +879,9 @@ def build_trajectory(
                 if round_index is not None:
                     answer_parts.setdefault(round_index, []).append(text)
                 elif role == "system":
-                    # request-scoped 系统提示（``<system-reminder>`` 走这条路）。``visible=False``
-                    # 表示是更早一次请求的残留，模型这次看不到，不画行。
-                    if part.get("visible") is False:
-                        continue
-                    span = _round_span_after(position)
-                    if span is not None:
-                        t0, _ = _span_time(span)
-                        status = _span_status(span)
-                        t1 = None if status == "running" else t0
-                    else:
-                        t0, t1, status = _fallback_time()
-                    steps.append(
-                        _step(
-                            request_id=request_id,
-                            kind="remind",
-                            key=str(remind_index),
-                            t0=t0,
-                            t1=t1,
-                            status=status,
-                            text=text,
-                            span_id=span.get("span_id") if span else None,
-                            parent_span_id=span.get("parent_id") if span else None,
-                        )
-                    )
-                    remind_index += 1
+                    if part.get("visible") is not False:
+                        root_call_index = next_call if aligned and next_call < len(chat_spans) else None
+                        root_reminders.setdefault(root_call_index, []).append(text)
                 else:
                     user_parts.append(text)
             elif part_type == "thinking":
@@ -906,6 +950,31 @@ def build_trajectory(
                     {"name": part.get("name"), "args": None, "result": None},
                 )
                 entry["result"] = part.get("result")
+
+    # 根消息仅补缺失的请求记录；未对齐时不把同一条提醒再画成无归属行。
+    observed_texts = {text for group in reminders if group for text in group}
+    unlinked = [t for t in root_reminders.get(None, []) if t not in observed_texts]
+    remind_index = 0
+    for chat_index, span in enumerate([*chat_spans, None]):
+        reminder_texts = reminders[chat_index] if span is not None else unlinked
+        if reminder_texts is None:
+            reminder_texts = root_reminders.get(chat_index)
+        if not reminder_texts:
+            continue
+        if span is not None:
+            t0, _ = _span_time(span)
+            status = _span_status(span)
+            t1 = None if status == "running" else t0
+        else:
+            t0, t1, status = _fallback_time()
+        for text in dict.fromkeys(reminder_texts):
+            steps.append(_step(
+                request_id=request_id, kind="remind", key=str(remind_index),
+                t0=t0, t1=t1, status=status, text=text,
+                span_id=span.get("span_id") if span else None,
+                parent_span_id=span.get("parent_id") if span else None,
+            ))
+            remind_index += 1
 
     # 每个 span 独立保留。一个 ID 不能唯一关联时，不拼接其他尝试的事件或消息。
     tool_spans_by_call: dict[str, list[dict[str, Any]]] = {}
@@ -1062,7 +1131,7 @@ def build_trajectory(
                 span_id=span.get("span_id"),
                 parent_span_id=span.get("parent_id"),
                 **({"auxiliary": True} if position >= len(chat_spans) else {}),
-                **model_payload(attributes),
+                **model_payload(attributes, preview),
             )
         )
 
@@ -1186,7 +1255,6 @@ def build_trajectory(
     user_parts = user_parts[:1] + user_parts[next_part:]
     user_text = "\n".join(part for part in user_parts if part)
     if not user_text:
-        preview = request.get("input_preview")
         user_text = preview if isinstance(preview, str) else ""
     if user_text:
         t0, t1, status = _fallback_time()

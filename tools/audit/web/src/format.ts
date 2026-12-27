@@ -89,11 +89,24 @@ export const TURN_STATUS_LABEL: Record<TurnStatus, string> = {
   incomplete: "INCOMPLETE",
 };
 
+export function stepStatus(step: TrajectoryStep): string {
+  if (step.status === "running") return "运行中";
+  if (step.kind === "tool" && step.business_status === "unknown") return "无回执";
+  return step.status === "error" ? "失败" : "成功";
+}
+
+export function missingModelResult(step: TrajectoryStep, view: "ledger" | "detail"): string {
+  if (view === "ledger") return "未记录送达";
+  if (step.model_source === "ambiguous") return "调用 ID 缺失或重复，无法关联";
+  if (step.status === "running") return "运行中…";
+  return step.result == null ? "无回执" : "已生成";
+}
+
 export function scriptDelivery(step: TrajectoryStep): string {
   switch (step.script?.status) {
     case "delivered": return "已送达模型";
-    case "selected": return "已选中，未确认送达";
-    default: return "已收到，未送达模型";
+    case "selected": return "已选中";
+    default: return "未记录送达";
   }
 }
 

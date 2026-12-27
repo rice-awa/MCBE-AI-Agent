@@ -184,16 +184,12 @@ def _persistent_result(
         result["persistent"] = saved
         result["restore_on_reload"] = saved
         message = outcome.message or outcome.reason
-        if outcome.status is DynamicCodeStatus.UNKNOWN or saved == "unknown":
-            message += " 结果未知。"
-        elif saved is True:
-            message += " 新版本已保存，但未确认运行。"
-        else:
+        if saved is True:
+            message += " 新版本已保存。"
+        elif saved is False:
             message += " 本次发布未保存新版本。"
             if data.get("previous_verified") is True:
                 message += " 旧存储值已回读确认。"
-        if outcome.side_effects == "possible":
-            message += " 入口可能已改动世界。"
         result["message"] = message.strip()
     return result
 

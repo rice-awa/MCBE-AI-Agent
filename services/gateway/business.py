@@ -438,7 +438,7 @@ class HostBusiness:
                     executor=CommandExecutor.ADDON,
                 )
         except TimeoutError:
-            return _command_failure("TIMEOUT", "命令请求超时，未重试。")
+            return _command_failure("TIMEOUT", "命令请求超时。")
         except Exception as exc:  # noqa: BLE001 - nested request is best effort
             logger.warning(
                 "host_command_request_failed",

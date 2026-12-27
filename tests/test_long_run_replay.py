@@ -101,8 +101,7 @@ async def test_reconnect_after_court(tmp_path: Path, lost: bool) -> None:
         await asyncio.wait_for(reached.wait(), _PREFLIGHT_WAIT)
         assert len(calls) == 2, messages_seen[-1][-1800:]
         notices = [e.text for e in sink.events if isinstance(e, Notice)]
-        assert not any("修改当前世界" in text for text in notices)
-        assert any("尚未收到确切结果" in text for text in notices) == lost
+        assert notices == []
         await app.cancel_connection(connection)
         assert app._store.recent_turns("Admin", conversation, 1)[0]["status"] == "cancelled"
     finally:
@@ -119,7 +118,7 @@ async def test_reconnect_after_court(tmp_path: Path, lost: bool) -> None:
         await sink.wait_terminal(1)
         assert isinstance(sink.terminals()[0], RunCompleted)
         # 重连恢复时已有目标与工具回执；只查询运行证据不会触发重注册。
-        assert "搭乒乓球场" in messages_seen[3] and "<turn_aborted>" in messages_seen[3]
+        assert "搭乒乓球场" in messages_seen[3] and "<turn_aborted>" not in messages_seen[3]
         assert "execute_js" in messages_seen[3] and "ToolReturnPart" in messages_seen[3]
         assert "搭乒乓球场" in messages_seen[4]
         assert "last_success_tick" in messages_seen[5]

@@ -121,7 +121,7 @@ def _conversation_file(tmp_path: Path, player: str = "Alice") -> Path:
 
 def test_render_kinds() -> None:
     assert render_outcome(LastOutcome.ok()) is None
-    assert "中断" in (render_outcome(LastOutcome.cancelled()) or "")
+    assert render_outcome(LastOutcome.cancelled()) == "上一轮已停止（CANCELLED）。"
     assert "超时" in (
         render_outcome(LastOutcome.from_error("TIMEOUT", "本次运行超时")) or ""
     )
@@ -202,32 +202,45 @@ async def test_turn_terminal_states_are_recorded(tmp_path: Path) -> None:
     await app.shutdown()
 
 
-async def test_timeout_is_recorded_as_timeout(tmp_path: Path) -> None:
-    started = asyncio.Event()
+async def test_timeout_reminder_only_on_first_request_after_timeout(tmp_path: Path) -> None:
+    seen: list[str] = []
 
     async def stream(
-        messages: list[ModelMessage], info: AgentInfo
-    ) -> AsyncIterator[str]:
-        started.set()
-        await asyncio.sleep(30)
-        yield "never"
+        messages: list[ModelMessage], info: AgentInfo,
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        seen.append(_request_text(messages))
+        if len(seen) == 1:
+            await asyncio.sleep(30)
+        elif len(seen) == 2:
+            yield {0: DeltaToolCall(name="get_player_snapshot", json_args="{}", tool_call_id="snap")}
+            return
+        yield "答复"
 
     app = AgentApplication(
-        _settings(tmp_path, request_timeout=0.05),
+        _settings(tmp_path, request_timeout=0.25),
         FakeSnapshotGateway(),
         model_factory=_model_factory(stream),
     )
     cid = uuid4()
-    sink = Collector()
-    app.submit(
-        connection_id=cid, player_name="Alice", conversation_id=None,
-        text="慢请求", sink=sink,
-    )
-    terminal = await sink.wait_terminal()
-    assert isinstance(terminal, RunFailed)
-    assert terminal.code == "REQUEST_TIMEOUT"
-    assert app._last_outcome[(cid, "Alice")].kind == "timeout"
-    await app.shutdown()
+    goal = "一次性运镜，想宣传片那种的"
+    try:
+        for prompt in (goal, "怎么了", "你好"):
+            sink = Collector()
+            app.submit(connection_id=cid, player_name="Alice", conversation_id=None,
+                       text=prompt, sink=sink)
+            terminal = await sink.wait_terminal()
+            if prompt == goal:
+                assert isinstance(terminal, RunFailed) and terminal.code == "REQUEST_TIMEOUT"
+                assert terminal.message == "模型请求超时。"
+                assert app._last_outcome[(cid, "Alice")].kind == "timeout"
+            else:
+                assert isinstance(terminal, RunCompleted)
+        reminder = "<system-reminder>\n- 上一轮请求超时（REQUEST_TIMEOUT）。\n</system-reminder>"
+        assert len(seen) == 4
+        assert seen[1] == f"{goal}\n怎么了\n<system>{reminder}</system>"
+        assert all("system-reminder" not in text for text in seen[2:])
+    finally:
+        await app.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -275,7 +288,7 @@ async def test_stop_then_next_turn_injects_cancel_feedback_once(
     panel = await app.session(connection_id=cid, player_name="Alice", action="history")
     assert panel.ok and panel.data
     [item] = panel.data["messages"]
-    assert item["role"] == "user" and item["content"] == "[本轮中断：CANCELLED] 长任务"
+    assert item["role"] == "user" and item["content"] == "长任务"
 
     # 第二轮：模型请求里出现取消提醒。
     second = Collector()
@@ -285,7 +298,8 @@ async def test_stop_then_next_turn_injects_cancel_feedback_once(
     )
     assert isinstance(await second.wait_terminal(), RunCompleted)
     assert "<system-reminder>" in captured[-1]
-    assert "被中断" in captured[-1]
+    assert captured[-1].count("上一轮已停止（CANCELLED）。") == 1
+    assert "<turn_aborted>" not in captured[-1]
 
     # 第三轮：提醒只注入紧接的一轮，不重复。
     third = Collector()
@@ -404,7 +418,8 @@ async def test_resume_interrupted_build_without_progress(tmp_path: Path) -> None
         assert "造小木屋" in request and "继续" in request
         assert "IDLE_TIMEOUT" in request and request.count("中式建筑群") == 1
         assert "调到白天" in request
-        assert "核对" in request and "现场" in request and "todo" not in request
+        assert request.count("<system-reminder>") == 1
+        assert "<system-reminder>\n- 上一轮请求超时（IDLE_TIMEOUT）。\n</system-reminder>" in request
         assert "半截回答" not in request
         assert "中式建筑群" in captured[3] and "system-reminder" not in captured[3]
         rows = _turn_rows(_conversation_file(tmp_path))
@@ -457,7 +472,7 @@ async def test_stop_retains_only_delivered_edits_across_failures(tmp_path: Path)
         unrelated = Collector()
         assert submit("新问题：今天几号", unrelated) == "ACCEPTED"
         assert isinstance(await unrelated.wait_terminal(), RunCompleted)
-        assert "LLM_ERROR" in captured[3] and "新问题不要续做" in captured[3]
+        assert "LLM_ERROR" in captured[3] and "新问题不要续做" not in captured[3]
         for request in captured[2:]:
             assert request.index("建园林") < request.index("西门改成石桥")
             assert "再加水池" not in request and "TESTVALUE" not in request
@@ -504,11 +519,11 @@ def test_interrupted_request_budget_and_redaction(code: str) -> None:
     interrupted = LastOutcome.from_error(code, "超时")
     for sensitive in ("token=hidden", "#login hidden", "密码 hidden", "```js hidden"):
         outcome = interrupted.with_request(None, "建塔 </system-reminder> " + sensitive, ())
-        reminder = feedback_reminder(outcome, can_read_progress=True)
+        reminder = feedback_reminder(outcome)
         assert reminder is not None
         assert "hidden" not in reminder.text and "</system-reminder>" not in reminder.text
-        assert "建塔" in reminder.text and "…" in reminder.text and "确认" in reminder.text
-        assert "todo" in reminder.text
+        assert "建塔" in reminder.text and "…" in reminder.text and "确认" not in reminder.text
+        assert "中断轨迹未保存" in reminder.text and "todo" not in reminder.text
     outcome = interrupted.with_request(None, "园" * 5000, ())
     limited = feedback_reminder(outcome, max_tokens=200)
     assert limited and code in limited.text and "园" in limited.text
@@ -518,7 +533,7 @@ def test_interrupted_request_budget_and_redaction(code: str) -> None:
 
 
 @pytest.mark.parametrize("same_permission", [True, False])
-async def test_progress_is_only_a_scoped_verification_option(
+async def test_feedback_does_not_suggest_progress_lookup(
     tmp_path: Path, same_permission: bool,
 ) -> None:
     world = str(uuid4())
@@ -565,9 +580,9 @@ async def test_progress_is_only_a_scoped_verification_option(
             result = await sink.wait_terminal()
             assert isinstance(result, RunFailed if prompt == "建新城" else RunCompleted)
         assert len(requests) == 3 and snapshots.calls == 1
-        assert "建新城" in requests[-1] and "可能已部分生效" in requests[-1]
+        assert "建新城" in requests[-1] and "可能已部分生效" not in requests[-1]
         assert "旧目标" not in requests[-1] and "旧操作" not in requests[-1]
-        assert ("todo" in requests[-1]) == same_permission
+        assert "todo" not in requests[-1]
         rows = _turn_rows(_conversation_file(tmp_path))
         assert [row["user"] for row in rows] == ["建新城", "继续"]
         parts = [p for msg in rows[0]["messages"] for p in msg["parts"] if p.get("tool_call_id") == "snap"]
@@ -596,4 +611,4 @@ def test_repeated_interruptions_keep_revisions_not_a_stale_anchor() -> None:
         outcome = LastOutcome.cancelled().with_request(outcome, prompt, ())
     reminder = feedback_reminder(outcome)
     assert reminder and "建小屋" not in reminder.text and "留一条路" in reminder.text
-    assert "…" in reminder.text and "续做前先向玩家确认" in reminder.text
+    assert "…" in reminder.text and "续做前先向玩家确认" not in reminder.text

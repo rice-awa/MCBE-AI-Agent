@@ -26,13 +26,20 @@ import json
 import os
 import threading
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
 
-from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ToolReturnPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ToolReturnPart,
+    UserPromptPart,
+)
 
 from config.logging import get_logger
 from services.agent.reminders import Reminder
@@ -46,6 +53,33 @@ _MAX_RECENT_TURNS = 200
 
 _MessageList = list[ModelMessage]
 _TurnList = list[dict[str, object]]
+
+
+def _strip_legacy_abort(messages: list[ModelMessage | None], row: dict[str, Any]) -> None:
+    """旧宿主在真实输入之后追加固定标记，可能与回执合并为同一条请求。"""
+    if not messages or row.get("status") not in ("failed", "timeout", "cancelled"):
+        return
+    last = messages[-1]
+    if not isinstance(last, ModelRequest) or not last.parts:
+        return
+    if (last.metadata or {}).get("player_prompt_tail"):
+        return
+    part = last.parts[-1]
+    marker = (
+        f"<turn_aborted>本轮中断（{row.get('code') or 'LLM_ERROR'}）。未收到回执的操作结果未知，可能已部分生效。"
+        "以新消息为准，新问题不要续做旧任务；续做前先核对现场，不要盲目重放。</turn_aborted>"
+    )
+    if not isinstance(part, UserPromptPart) or part.content != marker:
+        return
+    # 玩家自己发送完整标记时，不能把唯一的玩家输入当成宿主追加的内容。
+    if not any(
+        isinstance(p, UserPromptPart) and p is not part
+        for message in messages if message is not None
+        for p in message.parts
+    ):
+        return
+    # 独立标记占用原始索引，等应用 summary 的绝对边界后再跳过空位。
+    messages[-1] = replace(last, parts=last.parts[:-1]) if len(last.parts) > 1 else None
 
 
 def _now_iso() -> str:
@@ -338,7 +372,7 @@ class ConversationStore:
         ``messages`` is the compacted summary prefix; ``kept_messages`` is the
         verbatim tail length kept after it. The absolute boundary
         ``covered_messages`` is derived here from the on-disk ``turn`` stream
-        (``len(turn_messages) - kept_messages``) rather than trusting the caller:
+        by counting visible messages backwards from the end:
         the caller only ever sees the *effective* history (summary prefix + tail),
         so ``len(input) - kept_messages`` would undercount by the previous summary
         prefix on every compaction after the first. Deriving it from the turn rows
@@ -364,7 +398,12 @@ class ConversationStore:
                 current = self._effective_history(lines, turn_messages, player_name, conversation_id)
                 if current != expected_history:
                     return current
-            covered_messages = max(0, len(turn_messages) - int(kept_messages))
+            covered_messages = len(turn_messages)
+            remaining = kept_messages
+            while remaining > 0 and covered_messages:
+                covered_messages -= 1
+                if turn_messages[covered_messages] is not None:
+                    remaining -= 1
 
             summary = {
                 "kind": "summary",
@@ -484,14 +523,14 @@ class ConversationStore:
     @staticmethod
     def _collect_turn_messages(
         lines: Sequence[str], *, player_name: str, conversation_id: str
-    ) -> list[ModelMessage]:
+    ) -> list[ModelMessage | None]:
         """Parse every valid ``turn`` row into one concatenated message stream.
 
         This is the frame ``covered_messages`` indexes into, so both ``load()`` and
         ``append_summary()`` must use this exact parsing/skip behaviour.
         """
 
-        turn_messages: list[ModelMessage] = []
+        turn_messages: list[ModelMessage | None] = []
         for line in lines[1:]:
             raw = _parse_line(line)
             if raw is None or raw.get("kind") != "turn":
@@ -506,7 +545,7 @@ class ConversationStore:
             if not isinstance(raw_messages, list):
                 continue
             try:
-                turn_messages.extend(
+                messages: list[ModelMessage | None] = list(
                     ModelMessagesTypeAdapter.validate_python(raw_messages)
                 )
             except Exception:  # noqa: BLE001 - 损坏轮次跳过，不拖垮整个会话
@@ -516,6 +555,8 @@ class ConversationStore:
                     conversation_id=conversation_id,
                 )
                 continue
+            _strip_legacy_abort(messages, raw)
+            turn_messages.extend(messages)
         return turn_messages
 
     def load(self, player_name: str, conversation_id: str) -> _MessageList:
@@ -539,11 +580,12 @@ class ConversationStore:
         return self._effective_history(lines, turn_messages, player_name, conversation_id)
 
     def _effective_history(
-        self, lines: Sequence[str], turn_messages: _MessageList, player_name: str, conversation_id: str,
+        self, lines: Sequence[str], turn_messages: list[ModelMessage | None],
+        player_name: str, conversation_id: str,
     ) -> _MessageList:
         summary = self._latest_summary(lines[1:])
         if summary is None:
-            return turn_messages
+            return [m for m in turn_messages if m is not None]
 
         try:
             summary_prefix = list(
@@ -555,7 +597,7 @@ class ConversationStore:
                 player_name=player_name,
                 conversation_id=conversation_id,
             )
-            return turn_messages
+            return [m for m in turn_messages if m is not None]
 
         kept = summary.get("kept_messages")
         covered = summary.get("covered_messages")
@@ -566,8 +608,8 @@ class ConversationStore:
             # 旧行无 covered_messages：退化为「末 kept 条」。
             tail = turn_messages[-kept:] if kept else []
         else:
-            return turn_messages
-        history = summary_prefix + tail
+            return [m for m in turn_messages if m is not None]
+        history = summary_prefix + [m for m in tail if m is not None]
         # 绝不从孤立的工具结果开始；摘要前缀之后若残留半个工具配对会在此剥掉。
         while history and self._starts_with_tool_return(history[0]):
             history.pop(0)

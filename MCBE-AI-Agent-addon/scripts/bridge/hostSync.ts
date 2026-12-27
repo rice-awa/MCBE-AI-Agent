@@ -363,9 +363,7 @@ function refreshActiveConversation(playerName: string): void {
 /**
  * Refresh after a failed round.
  *
- * The host does not persist failed rounds, so the sync drops the local system
- * line. Re-append it afterwards so the player still sees the error in DDUI,
- * without duplicating a line the host might already include.
+ * Host history includes the player prompt but not the local terminal notice.
  */
 function refreshAfterFailure(playerName: string, conversationId: string, failureLine: string): void {
   const player = findPlayer(playerName);
@@ -464,22 +462,17 @@ function handleTextFailed(item: Record<string, unknown>): void {
   finalizedResponses.add(key);
   pruneSet(finalizedResponses, MAX_TRACKED_RESPONSES);
 
-  const code = asText(item.code) ?? "FAILED";
-  const message = asText(item.message) ?? "AI 回复失败";
+  const stopped = item.code === "CANCELLED";
+  const message = asText(item.message) ?? (stopped ? "已停止。" : "AI 回复失败。");
   const player = findPlayer(playerName);
   const uiState = activeStateFor(player);
   if (uiState) {
-    uiState.bridgeStatus.setData("error");
+    uiState.bridgeStatus.setData(stopped ? "ready" : "error");
     clearStreamingPreview(uiState, conversationId);
   }
-  // The host already tellraws the failure to the requesting player, so this
-  // only records a visible line in the DDUI history/preview.
-  const failureLine = `AI 回复失败（${code}）：${message}`;
-  finalizeSystemLine(playerName, conversationId, failureLine);
-
-  // A failed round is still a terminal chat round; re-pull the host transcript
-  // (which omits failed rounds) and keep the local error line visible.
-  refreshAfterFailure(playerName, conversationId, failureLine);
+  // Chat already received the notice. Preserve the same text in the panel.
+  finalizeSystemLine(playerName, conversationId, message);
+  refreshAfterFailure(playerName, conversationId, message);
 }
 
 function handleToolStatus(item: Record<string, unknown>): void {
@@ -492,8 +485,8 @@ function handleToolStatus(item: Record<string, unknown>): void {
   if (state === "started") {
     const detail = asText(item.detail);
     uiState.lastResponsePreview.setData(detail ? `🔧 正在调用 ${toolName} ${detail}` : `🔧 正在调用 ${toolName}`);
-  } else if (state === "failed") {
-    uiState.lastResponsePreview.setData(`⚠ ${toolName} 未完成`);
+  } else if (state === "failed" || state === "completed") {
+    uiState.lastResponsePreview.setData(previewText(uiState.streamingText));
   }
   uiState.refreshConversation?.();
 }

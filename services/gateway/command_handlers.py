@@ -362,7 +362,7 @@ class HostCommandHandlers:
 
         if self._agent_app.request_stop(state.id, player_name):
             await self._reply(
-                state, player_name, "已取消正在运行的请求", level="success"
+                state, player_name, "已停止。", level="success"
             )
             return
         await self._reply(state, player_name, "当前没有正在运行的请求")

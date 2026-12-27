@@ -111,18 +111,16 @@ def _receipt(intent: dict[str, str], result: Any) -> dict[str, str]:
 async def _notify_execution(
     deps: AgentDeps, receipt: dict[str, str], timing: ToolTiming | None,
 ) -> None:
-    if receipt["tool"] not in _WORLD or deps.notify_execution is None:
-        return
     notify = deps.notify_execution
-    state = receipt["state"]
+    if notify is None or receipt["tool"] not in _WORLD:
+        return
+    # 业务失败的进度可为 partial；只有明确的业务失败回执才通知玩家。
     if receipt.get("reason") == "BUSINESS_FAILED":
-        await notify("business")
-    elif state in ("partial", "unknown"):
-        await notify(state)
-    elif state in ("not_sent", "failed"):
         await notify("failed")
-    elif receipt.get("execution_phase") == "registered":
+    elif receipt.get("execution_phase") == "registered" and receipt["state"] == "acknowledged":
         await notify("scheduled")
+    else:
+        return
     if timing:
         timing.mark("notify")
 
@@ -203,7 +201,6 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
             if isinstance(validated, dict):
                 receipt = _receipt(intent, validated)
                 await run.try_record(receipt, "preflight")
-                await _notify_execution(ctx.deps, receipt, timing)
                 return validated
             lifecycle, deployment_id = validated
             if lifecycle == "schedule":

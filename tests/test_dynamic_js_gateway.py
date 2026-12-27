@@ -669,10 +669,7 @@ async def test_only_full_world_disable_explains_running_tasks(
     assert len(bridge.calls) == 1 and old is not None and not old.superseded
     assert receipt["error"] not in str(result)
     if action == "world" and reason == "STORAGE_BUDGET_EXCEEDED":
-        assert result["message"] == (
-            "未能保存停用状态，原先运行的任务仍在运行。"
-            "请先确认并删除不再需要的部署，释放空间后再停用。"
-        )
+        assert result["message"] == "存储空间不足，停用状态未保存，原任务仍在运行。"
     else:
         assert "仍在运行" not in str(result["message"])
 
@@ -1156,8 +1153,7 @@ async def test_execution_timeout_receipt_is_unknown_and_not_replayed(
     assert outcome.reason == "EXECUTION_TIMEOUT"
     assert outcome.execution_phase == "unknown"
     assert outcome.side_effects == "possible"
-    assert "execution timed out" in outcome.message
-    assert "不要原样重放写操作" in outcome.message
+    assert outcome.message == "execution timed out"
 
     [execute] = _audit(audit_path)
     assert execute["receipt"] == "handled"
@@ -1718,7 +1714,7 @@ async def test_workspace_deployment_uses_world_kind_payload_and_reports_persiste
 
 
 @pytest.mark.parametrize(("reply", "status", "expected"), [
-    ({"reason": "STORAGE_STATE_UNKNOWN"}, "unknown", "无法确认"),
+    ({"reason": "STORAGE_STATE_UNKNOWN"}, "unknown", "STORAGE_STATE_UNKNOWN"),
     ({"reason": "ENTRY_FAILED", "phase": "running", "persisted": True}, "failed", "入口执行失败"),
     ({"reason": "ENTRY_FAILED", "phase": "running", "persisted": True,
       "error": {"message": "初始化失败：缺少记分板"}}, "failed", "初始化失败：缺少记分板"),
@@ -2046,7 +2042,7 @@ async def test_explicitly_foreign_runtime_is_not_a_registration(tmp_path, target
     out = await gw.execute(cid,"Admin", mode="function", code="ctx.log('ok');", execution_id="next",
                            **({"deployment_id":cid_key} if cid_key else {}))
     assert out.status is DynamicCodeStatus.UNKNOWN and out.execution_phase == "unknown"
-    assert out.side_effects == "possible" and "重放" in out.message and len(bridge.calls) == 1
+    assert out.side_effects == "possible" and out.message == "运行回执无法关联本次执行。" and len(bridge.calls) == 1
     assert existing.instance == "before" and not existing.superseded
     assert "foreign" not in str(out.data)
 

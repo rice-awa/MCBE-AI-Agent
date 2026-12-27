@@ -89,7 +89,7 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 | `agent.tool_timeout` | 单次异步工具默认等待时间（正数，秒）。模型可传 `timeout_seconds` 调整本次等待时间，省略或传 `null` 时用配置值。工具自身较短的时限仍有效；本地文件写入和计划更新不强制中断 | `120` |
 | `agent.run_timeout` | 已停用，整轮不限时；旧值仍可读取，重启后不生效，可删除 | 无 |
 | `agent.reminder_max_tokens` | 每轮 `<system-reminder>` 注入文本的 token 预算。已有配置中的显式值（如 `400`）优先于默认值 | `2048` |
-| `agent.agent_retries` | Agent 重试次数 | `5` |
+| `agent.agent_retries` | Agent 纠错重试次数，与模型网关的 HTTP 重试分开计数 | `5` |
 | `agent.max_pending_per_player` | 每玩家排队上限 | `4` |
 | `agent.wiki_base_url` / `agent.wiki_timeout_seconds` | Wiki 服务地址与请求超时 | `https://mcwiki.rice-awa.top` / `10` |
 | `agent.wiki_max_chars` | 单次 `wiki_get_page` 返回字符上限 | `8000` |
