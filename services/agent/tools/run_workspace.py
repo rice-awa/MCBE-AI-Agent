@@ -202,14 +202,15 @@ async def run_workspace(
     deployment_id: str | None = None,
     lifecycle: Literal["temporary", "schedule", "persistent"] | None = None,
 ) -> dict[str, object]:
-    """编译并执行工作区配置入口（仅管理员，工作区与动态 JS 均需启用）。
+    """从工作区配置的主入口预检并运行整包（仅管理员，需启用工作区和动态 JS）。
 
-    默认（省略 lifecycle）保持原行为：不带 deployment_id 是仅本轮有效的临时执行，
-    带 deployment_id 是本人跨轮 schedule（用 list_js_subscriptions 核查）。
-    只有显式 lifecycle="persistent" 且提供合法 deployment_id 才保存为世界部署，
-    世界重载后无需 Host 或玩家即可恢复（用 list_js_deployments 核查）。
-    check_only 只做编译与准入预检，不发送脚本、不写世界、不分配版本。
-    执行或部署回执不代表已验证游戏效果。
+    更新时在同一作用域沿用整包的稳定 deployment_id，不按玩法另起实例。整包会重新初始化。
+    省略 lifecycle 时，不带 ID 仅本轮有效（temporary），带 ID 则为本人跨轮调度（schedule）。
+    个人调度支持事件监听，同一玩家同 ID 成功登记后才替换旧版，世界重载后不恢复。
+    用 list_js_subscriptions 核对。
+    仅在明确要求离线或重开世界仍运行时才新建世界持久部署：传 lifecycle="persistent"
+    和匹配 [A-Za-z0-9_-]{1,128} 的 ID。用 list_js_deployments 核对。
+    check_only=true 仅预检，不下发、不写世界、不分配版本。运行回执不代表游戏效果已验证。
     """
 
     validated = validate_workspace_run(ctx, lifecycle, deployment_id)

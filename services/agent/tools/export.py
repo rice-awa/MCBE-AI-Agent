@@ -29,28 +29,20 @@ async def export_workspace(
     name: str = "",
     description: str = "",
 ) -> dict[str, object]:
-    """把当前世界工作区导出为独立 addon（仅管理员）。
+    """一次导出当前工作区主入口接入的全部玩法（仅管理员）。
 
-    输入固定是当前工作区根目录，不能指定其他路径。调用前先阅读工作区的实际代码
-    （入口与相关 ``.ts``），再根据代码的真实功能生成 ``name`` 与 ``description``。
+    先读配置的主入口和相关源码，按整包功能命名。仅导出时不改入口、不运行玩法。
+    以当前源码为准，未接入的内联脚本不会自动入包。
 
     Args:
-        mode: ``runtime``（默认）生成可直接导入的 ``.mcaddon``，同时保留解包后的
-            ``behavior_packs`` 与 ``resource_packs``（互相依赖，一起生效）；工作区可用
-            ``@minecraft/server`` 与 ``@minecraft/server-ui`` 写 UI。``dev`` 产出
-            可继续本地开发的 ts-starter 工程（含 package.json / tsconfig.json /
-            双包骨架与源码）。``dev`` 在 host 未安装 esbuild 时仍会成功，但
-            ``warnings`` 会说明未做编译校验。
-        name: 导出包的显示名。应基于工作区代码的真实功能，简洁具体；不要用
-            “My Addon”“导出包”这类泛化名称。建议不超过 48 字符，留空则使用
-            默认包名。
-        description: 一句话描述，同样应基于代码的真实功能。建议不超过 200
-            字符，留空则使用默认描述。
+        mode: ``runtime``（默认）生成一个可导入的 ``.mcaddon``，并保留互相依赖的
+            行为包和资源包。明确要源码时用 ``dev`` 导出一套 ts-starter 工程；
+            缺少 esbuild 时仍可导出源码，``warnings`` 会说明未做编译校验。
+        name: 简洁具体的显示名，最多 48 字符，留空用默认包名。
+        description: 一句话描述，最多 200 字符，留空用默认描述。
 
-    结果包含 ``ok``、``status``、``reason``、``export_dir``、``file_count``、
-    ``bytes``、``compile_hash`` 与 ``warnings``；编译失败时附带 ``diagnostics``。
-    ``runtime`` 成功时另返回 ``mcaddon_path``，优先将此文件路径提供给玩家。
-    ``status`` 不是 ``exported`` 时不要声称导出成功。
+    仅 ``status=exported`` 表示成功。优先交付 ``mcaddon_path``，源码工程交付
+    ``export_dir``。编译失败时查看 ``diagnostics``。
     """
 
     service = getattr(ctx.deps, "export_service", None)

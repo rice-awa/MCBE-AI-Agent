@@ -187,13 +187,15 @@ A write may already have taken effect if the receipt times out. The host never r
 
 ### Workspaces and scheduling
 
+To tune the ball speed later or add another game, enable the workspace first. The assistant favors a single entry point (by default `src/main.ts`) for reusable features. One-off actions can still run directly. [Export one `.mcaddon` with all connected features](docs/dynamic-js.en.md#share-the-whole-addon) when you’re ready to share.
+
 With `agent.workspace.enabled` on, the first admin chat in a world creates a project under `<root_dir>/<world_id>/`. Admins in that world share the source and write lock across connections. Exports are kept separately under `<output_dir>/<server_id>/<world_id>/`. If the Addon cannot provide a world UUID, chat remains available without workspace tools.
 
 Startup prepares esbuild once: `agent.workspace.export.esbuild_path` first (by default a lookup on `PATH`), then the cache at `~/.cache/mcbe-ai-agent/esbuild/0.27.7/`, then an npm install of the pinned 0.27.7 with a version check. Installation happens in a cache outside the workspace, and install scripts inside the workspace are never run.
 
 Offline with no cache, startup still succeeds: `workspace_status` reports `compiler_available: false` with the reason, so the model sees it before writing code. Chat, source editing, and `dev` exports keep working; `run_workspace` and `runtime` exports return `ESBUILD_MISSING`. Restore the network, or point `agent.workspace.export.esbuild_path` at an existing esbuild, then restart.
 
-Dynamic JS can also let the game framework handle timing while the model writes only the per-step logic: `ctx.every(key, ticks, step)` repeats on ticks, `ctx.after(ticks, step)` delays once, `ctx.batch(key, items, step)` works through items in batches, and `ctx.stop(key)` stops a schedule from inside the script. Passing a stable `deployment_id` (such as `pong-main`) to `execute_js` registers a **deployment** that keeps running after the request ends; registering the same ID again for the same player replaces the old version as a whole. Without an ID the job is **temporary** and is cleaned up when the turn ends. In the `schedules` returned by `list_js_subscriptions`, `scheduled` only means queued; `last_success_tick`, `completed`, `total`, and `error` are the actual evidence.
+Dynamic JS can also let the game framework handle timing while the model writes only the per-step logic: `ctx.every(key, ticks, step)` repeats on ticks, `ctx.after(ticks, step)` delays once, `ctx.batch(key, items, step)` works through items in batches, and `ctx.stop(key)` stops a schedule from inside the script. By default, passing a stable `deployment_id` to `run_workspace` or `execute_js` registers a **personal schedule**. A successful registration under the same player and ID replaces the old version. It survives the turn but not a world reload. Temporary jobs without an ID end with the turn. In the `schedules` returned by `list_js_subscriptions`, `scheduled` only means queued; `last_success_tick`, `completed`, `total`, and `error` are the actual evidence.
 
 ## More resources
 

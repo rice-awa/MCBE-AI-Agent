@@ -2,11 +2,11 @@
 
 [简体中文](dynamic-js.md) · [English](dynamic-js.en.md) · [Home](../README_EN.md)
 
-Tell the assistant what should trigger a rule, what should happen, and who it should affect. The assistant writes JavaScript and sends it to the Addon in your world. Refine the rule in chat without repackaging the Addon.
+For a one-off fireworks show, just tell the assistant where to launch it. For a sword that fires a shockwave with every swing, enable the workspace first. Later, when you say “Cut the range in half,” the assistant can edit the original source.
 
 ## Enable features in config.json
 
-**Dynamic JS execution, workspace access, and workspace export are all off by default and restricted to admins.** In the service's `config.json`, manually set the flags you need to `true`, save the file, and restart the service. The table tennis game only needs the first flag.
+**Dynamic JS execution, workspace access, and workspace export are all off by default and restricted to admins.** In the service's `config.json`, manually set the flags you need to `true`, save the file, and restart the service. The first flag is enough to try table tennis. Enable the second to keep the source, or all three to play and share the Addon.
 
 | Goal | Flag to enable | Requirements |
 | --- | --- | --- |
@@ -69,26 +69,38 @@ After building the [table tennis game](../README_EN.md#advanced-gameplay), stay 
 
 Stopping the game leaves the table in place. To restore the original terrain, go back to your pre-game world copy.
 
+## Keep several features in one Addon
+
+With Dynamic JS and the workspace enabled, try `@ai Keep table tennis and add a pixel art board.` Then ask `@ai Just slow down the ball.`
+
+The assistant keeps reusable features in one project. Its main entry point (by default `src/main.ts`) loads both features. Only the table tennis code needs editing, but **running the project again initializes both features** and may reset a match in progress. Say “Save the change without running it” to finish the match first.
+
 ## Choose a lifetime
 
 | Goal | Tools | Lifetime |
 | --- | --- | --- |
 | Run for one turn | `execute_js` without `deployment_id` | Temporary tasks and listeners can run until the end of the turn, when they are cleaned up. World changes aren't rolled back. |
-| Personal schedule | Pass a stable `deployment_id` to `execute_js` | Neither `#stop` nor disconnecting the host stops a registered schedule. It won't resume on world reload. To stop it, use `disable_js_deployment` with `target="schedule"`. |
-| Temporary listener | `subscribe_js`, `list_js_subscriptions`, `unsubscribe_js` | Ends with the current turn. For actions after the reply, use a world rule even if it only affects you. |
+| Personal schedule | Pass a stable `deployment_id` to `run_workspace` for the whole project or `execute_js` for an inline script. A successful registration replaces the previous one for that player and ID. | Neither `#stop` nor disconnecting the host stops a registered schedule. It won't resume on world reload. To stop it, use `disable_js_deployment` with `target="schedule"`. |
+| Temporary listener | `subscribe_js`, `list_js_subscriptions`, `unsubscribe_js` | Use only for events you can trigger and verify within the turn. The listener is removed at the end of the turn. |
 | World rule | `put_js_deployment`, `list_js_deployments`, `disable_js_deployment`, `delete_js_deployment` | Saves event code under a stable ID and attempts to restore it on world load. Disabling keeps the record; deleting removes it. |
 | Persistent workspace project | `run_workspace(lifecycle="persistent", deployment_id="…")`, `list_js_deployments`, `disable_js_deployment`, `delete_js_deployment` | Explicitly saves the checked compiled workspace artifact; on world load it restores top-level periodic tasks and event listeners without the host, workspace disk, or a player. Without `lifecycle`, the script runs for one turn or as a personal schedule. It can change the world without saving a deployment. |
 
-Use `list_js_subscriptions` to check `schedules` for task progress and the last successful tick. If the script only registered listeners, check `instances` for `waiting_event` and the listener count, then trigger the event to verify the effect.
+A personal schedule can handle events after the reply. Ask explicitly for persistence if the project should restart on world load. Use `list_js_subscriptions` to check `schedules` for task progress and the last successful tick. If the script only registered listeners, check `instances` for `waiting_event` and the listener count, then trigger the event to verify the effect.
 
 The deployment list distinguishes `kind: "event"` from `kind: "workspace"` and reports version, runtime instance, listener count, active tasks, and last success tick. Deployment counters reset when the listener is replaced or restored. Missing counts are unknown, not zero. A callback that filters out another player can still count as a success.
-Reopen the world, check the status, and test again. Saving a rule doesn't automatically persist scores. A persistent workspace project has no host-dependent command channel while offline (`ctx.cmd` returns unavailable), and script errors are not repaired automatically.
+Reopen the world, check the status, and test again. Saving a rule doesn't automatically persist scores. Workspace projects use the scheduler from `@minecraft/agent`, which does not expose `ctx.cmd`. Script errors are not repaired automatically.
 
 A personal schedule and a world deployment can both be called `ball`. To stop just your schedule, say “Stop my `ball` schedule.” The assistant must specify `target="schedule"` for your schedule or `target="world"` for a world rule or persistent workspace project when disabling or deleting it.
 
 World deployment IDs use 1–128 ASCII letters, digits, underscores, or hyphens, for example `fireworks-1`. Personal schedule IDs can include Chinese characters. Leading and trailing whitespace is trimmed, but spaces inside the ID are significant.
 
 Disable or delete active deployments and verify the result before switching off Dynamic JS on the service. The service setting doesn't erase code saved in the world or undo previous changes.
+
+## Share the whole Addon
+
+Enable workspace access and export, then say `@ai Export the whole Addon.` Open the single `.mcaddon` at `mcaddon_path` to import both the behavior and resource packs. For an editable TypeScript project, ask for a source export (`dev`) instead.
+
+`export_workspace` builds from the current main entry point without running the game. It includes changes made since the last run. Drafts outside the import graph and scripts running only as inline deployments do not become playable features in the export.
 
 ## Technical notes
 

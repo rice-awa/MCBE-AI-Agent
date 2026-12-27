@@ -10,6 +10,7 @@ from zipfile import ZipFile
 
 import pytest
 
+from services.agent.export.models import ExportOutcome
 from services.agent.export.service import WorkspaceExporter
 from services.agent.export.templates import is_v4_uuid
 
@@ -175,21 +176,36 @@ async def test_pack_icon_can_be_omitted(make_exporter) -> None:
 @pytest.mark.parametrize("icons", [True, False])
 async def test_mcaddon_contains_exact_runtime_files(make_exporter, icons: bool) -> None:
     outcome = await _export(make_exporter(include_pack_icon=icons), name="测试包")
+    assert read_mcaddon_script(outcome)
+
+
+def read_mcaddon_script(outcome: ExportOutcome) -> str:
+    """核对唯一归档中的双包，按行为包声明读取实际交付的脚本。"""
+    assert outcome.ok, outcome
     directory = Path(outcome.export_dir)
     payload = directory / "payload"
     name = _meta(directory)["pack_name"]
     archive = payload / f"{name}.mcaddon"
+    assert list(directory.rglob("*.mcaddon")) == [archive]
     assert outcome.mcaddon_path == str(archive)
     assert outcome.bytes == sum(p.stat().st_size for p in payload.rglob("*") if p.is_file())
+    files = {}
     with ZipFile(archive) as addon:
         assert sorted(addon.namelist()) == [f"{name}_bp.mcpack", f"{name}_rp.mcpack"]
         for suffix, folder in (("bp", "behavior_packs"), ("rp", "resource_packs")):
             root = payload / folder / str(name)
             with ZipFile(BytesIO(addon.read(f"{name}_{suffix}.mcpack"))) as pack:
-                assert {key: pack.read(key) for key in pack.namelist()} == {
+                files[suffix] = {key: pack.read(key) for key in pack.namelist()}
+                assert files[suffix] == {
                     p.relative_to(root).as_posix(): p.read_bytes()
                     for p in root.rglob("*") if p.is_file()
                 }
+    bp = json.loads(files["bp"]["manifest.json"])
+    rp = json.loads(files["rp"]["manifest.json"])
+    for manifest, peer in ((bp, rp), (rp, bp)):
+        assert {key: peer["header"][key] for key in ("uuid", "version")} in manifest["dependencies"]
+    [module] = bp["modules"]
+    return files["bp"][module["entry"]].decode("utf-8")
 
 
 async def test_dev_export_does_not_package_mcaddon(make_exporter) -> None:

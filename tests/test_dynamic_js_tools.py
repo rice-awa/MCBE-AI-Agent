@@ -207,6 +207,31 @@ def test_execute_schema_has_no_identity_or_grant_parameters() -> None:
     assert schema["properties"]["mode"]["default"] == "function"
 
 
+async def test_model_sees_workspace_gameplay_routing(tmp_path: Path) -> None:
+    manager = _manager(
+        dynamic_js={"enabled": True, "audit_file": tmp_path / "audit.jsonl"},
+        workspace={"enabled": True, "export": {"enabled": True}},
+    )
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        docs = {tool.name: tool.description or "" for tool in info.function_tools}
+        assert "一次性" in docs["execute_js"] and "不传 deployment_id" in docs["execute_js"]
+        assert "本轮结束自动清理" in docs["subscribe_js"]
+        for name in ("execute_js", "subscribe_js"):
+            assert "put_js_deployment" not in docs[name]
+        for name in ("execute_js", "put_js_deployment"):
+            assert "优先接入工作区主入口" in docs[name]
+        run = docs["run_workspace"]
+        assert "同一作用域" in run and "整包的稳定 deployment_id" in run
+        assert "本人跨轮调度" in run and "世界重载后不恢复" in run
+        export = docs["export_workspace"]
+        assert "一次导出" in export and "全部玩法" in export and "mcaddon_path" in export
+        return ModelResponse(parts=[TextPart("ok")])
+
+    agent = Agent(FunctionModel(model), deps_type=AgentDeps, tools=manager.functions())
+    await agent.run("查看脚本工具", deps=make_ctx(FakeDynamicCode()).deps)
+
+
 async def test_python_deployment_stop_defaults_to_world() -> None:
     gateway = FakeDynamicCode()
     ctx = make_ctx(gateway)
@@ -226,9 +251,14 @@ async def test_python_deployment_stop_defaults_to_world() -> None:
 
 @pytest.mark.parametrize("action", ["disable", "delete"])
 @pytest.mark.parametrize("target", [None, "schedule", "world"])
-async def test_model_must_choose_deployment_target(action: str, target: str | None) -> None:
+async def test_model_must_choose_deployment_target(
+    action: str, target: str | None, tmp_path: Path,
+) -> None:
     name = f"{action}_js_deployment"
-    manager = _manager(dynamic_js={"enabled": True}, enabled_tools=[name])
+    manager = _manager(
+        dynamic_js={"enabled": True, "audit_file": tmp_path / "audit.jsonl"},
+        enabled_tools=[name],
+    )
     gateway = FakeDynamicCode()
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

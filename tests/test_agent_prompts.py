@@ -114,14 +114,22 @@ def test_system_prompt_prioritizes_player_outcomes_and_verified_effects() -> Non
         "只用本轮可用的能力",
         "当前上下文已有完整指南就直接用",
         "临时订阅在本轮结束时清理",
-        "持久部署就绪后才请玩家试，看到效果后再说成功",
-        "不能宣称重开世界也能运行",
-        "只有玩家明确要求离线/重开世界仍运行的多文件工程",
+        "看到效果后再说成功",
+        "世界重载后不恢复",
+        'target="schedule"',
         "先查原部署的触发和报错记录",
         "玩家主动要代码、排障或教学时",
         "不使用 Markdown 或 emoji",
     ):
         assert required in prompt
+
+    for terms in (
+        ("一次性", "不带 deployment_id", "execute_js"),
+        ("道具", "优先", "工作区", "主入口"),
+        ("run_workspace", "整包", "个人调度", "明确要求", "重开世界"),
+        ("导出", "主入口", ".mcaddon", "源码"),
+    ):
+        assert any(all(term in line for term in terms) for line in prompt.splitlines()), terms
 
 
 # ---------------------------------------------------------------------------
@@ -263,6 +271,8 @@ async def test_chat_tools_follow_player_and_revocation(tmp_path: Path, dynamic_j
 @pytest.mark.parametrize(
     ("enabled", "disabled", "skill", "bound"),
     [
+        (None, [], "script-workspace", True),
+        (None, [], "dynamic-js", False),
         (["read_skill", "execute_js"], [], "dynamic-js", True),
         (["read_skill", "run_workspace"], [], "script-workspace", True),
         (["read_skill", "export_workspace"], [], "addon-export", True),
@@ -355,6 +365,19 @@ async def test_skill_access_tracks_offered_tools_and_revocation(
                 assert len(instructions) == 2 and instructions[0] == instructions[1]
                 assert f"- {skill}：" in instructions[0]
                 assert prompt.count("可用 Skill（") == 1
+                if enabled is None:
+                    assert "execute_js" in offered
+                    assert ("run_workspace" in offered) == bound
+                    assert ("- script-workspace：" in prompt) == bound
+                    assert ("- addon-export：" in prompt) == bound
+                summary = instructions[0].split(f"- {skill}：", 1)[1].splitlines()[0]
+                terms = {
+                    "dynamic-js": ("一次性", "诊断", "工作区"),
+                    "script-workspace": ("单文件", "主入口", "整包"),
+                    "addon-export": ("主入口", ".mcaddon", "dev"),
+                }
+                for term in terms[skill]:
+                    assert term in summary
             else:
                 assert "可用 Skill（" not in prompt
                 assert "read_skill" not in offered

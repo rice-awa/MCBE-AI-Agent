@@ -106,7 +106,6 @@ def test_dynamic_js_tool_descriptions_match_skill_contract() -> None:
     assert "持久部署不会自动过滤玩家" in (put_js_deployment.__doc__ or "")
     assert "自行过滤目标触发玩家" in subscribe_doc
     assert "本轮结束自动清理" in subscribe_doc
-    assert "put_js_deployment" in subscribe_doc
     assert "ready 仅表示已注册" in (put_js_deployment.__doc__ or "")
     assert "instances" in list_doc
     assert "list_js_deployments" in list_doc
@@ -130,12 +129,11 @@ def test_skill_has_at_least_four_examples() -> None:
 
 def test_item_use_example_does_not_claim_to_detect_holding() -> None:
     text = SKILL_FILE.read_text(encoding="utf-8")
-    example = text.split("### 7. 订阅提问玩家的物品使用事件", 1)[1].split(
-        "### 8.", 1
-    )[0]
+    example = next(section for section in text.split("### ") if "world.afterEvents.itemUse" in section)
 
     assert 'source.name !== "OWNER_NAME"' in example
-    assert "put_js_deployment" in example
+    assert "subscribe_js" in example
+    assert "put_js_deployment" not in text.split("## 示例", 1)[1]
     assert "world.afterEvents.itemUse" in example
     assert "__ev.beforeItemStack" in example
     assert "不能把右键任意方块当作等价替代" in example
@@ -227,6 +225,17 @@ async def test_model_skills_returns_rendered_body() -> None:
     assert set(bodies) == {"addon-export", "dynamic-js", "script-workspace"}
     assert "ctx.repeat(n, fn)" in bodies["dynamic-js"]
     assert "ctx.cmd(command)" in bodies["dynamic-js"]
+    assert "script-workspace" in bodies["dynamic-js"]
+    assert "本轮结束自动清理" in bodies["dynamic-js"]
+    workspace = bodies["script-workspace"]
+    for term in (
+        "workspace_status", "src/main.ts", "workspace_lock", "pong", "paint", "原作用域",
+        "deployment_id", 'lifecycle="persistent"', 'target="schedule"', 'target="world"',
+        "check_only=true", "SIZE_EXCEEDED", "预检失败", "锁冲突",
+    ):
+        assert term in workspace
+    for term in ("主入口", "内联脚本", "不改入口", "mcaddon_path", 'mode="dev"', "warnings"):
+        assert term in bodies["addon-export"]
     assert "ctx.cmd" not in bodies["script-workspace"]
     for name in ("dynamic-js", "script-workspace"):
         body = bodies[name]
