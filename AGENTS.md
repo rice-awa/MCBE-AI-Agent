@@ -171,8 +171,8 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   计划，计划详情只在当前世界与对话作用域内可见），默认关闭的管理员动态 JS 工具 `execute_js` /
   `subscribe_js` / `unsubscribe_js` / `list_js_subscriptions` 与部署管理工具
   `put_js_deployment` / `list_js_deployments` / `disable_js_deployment` /
-  `delete_js_deployment`，默认关闭的世界级工作区写锁工具
-  `workspace_lock` / `workspace_unlock` / `workspace_status` 与 `run_workspace`（工作区预检与
+  `delete_js_deployment`，默认关闭的工作区工具
+  `workspace_status` 与 `run_workspace`（工作区预检与
   真实编译执行；执行需同时启用工作区与动态 JS），以及默认关闭的管理员工作区
   导出工具 `export_workspace`（`runtime` 产出可直接放入 `behavior_packs` + `resource_packs`
   的编译包，行为包与资源包互相声明依赖、导入后一起生效；`dev` 产出可继续开发的 ts-starter
@@ -185,8 +185,8 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   默认关闭、仅管理员可用、不设逐次审批；动态 JS 靠管理员门禁 + 准入 guards +
   `host.command.request` 的 denylist 控制，导出读取工作区快照、写独立产物目录并复用同一
   审计文件。工作区文件工具来自
-  Harness `FileSystem` capability，不经 `TOOL_REGISTRY`；同样仅管理员可见，写类工具受世界级
-  写锁约束。
+  Harness `FileSystem` capability，不经 `TOOL_REGISTRY`；同样仅管理员可见。修改已有文件先读，
+  版本冲突返回 `FILE_CHANGED` 和相对路径，禁止自动覆盖。
 - 跨轮调度：`execute_js` 使用稳定 `deployment_id`，同玩家同 ID 成功注册才替换；
   查 `list_js_subscriptions` 的 `schedules` 核实运行，停用时指定 `target="schedule"`。
   不与持久事件部署混用。临时作业在轮次结束时清理。详见[动态 JS 指南](docs/dynamic-js.md)。
@@ -195,7 +195,7 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
   `todo` 按需使用，不把计划注入每一轮；历史中的参数与返回由 `agent_core._history_messages`
   脱敏并保留调用配对。世界身份不明、权限变化时禁止访问旧进度。
   `ProgressGuard` 不根据玩家措辞或旧回执拦截工具。模型决定是否重试或换方案，宿主不自动重放；
-  每次调用独立校验权限、命令策略、写锁和预算。进度写入失败单独报告，不替换工具结果、
+  每次调用独立校验权限、命令策略、文件版本和预算。进度写入失败单独报告，不替换工具结果、
   中断补充指令交付或覆盖终态。新操作成功不能核销另一项未知回执。
 
 - MCP 是只读查询能力，不是聊天主链路：`services/agent/mcp.py` 用 pydantic-ai
@@ -283,7 +283,7 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 | 队列与取消、运行与配额、模型实例 | `services/agent/` 下的 `application.py`、`agent_core.py`、`providers.py` |
 | 会话历史、压缩、提醒、错误反馈 | 同目录下的 `history.py`、`compaction.py`、`reminders.py`、`error_feedback.py` |
 | 工具、MCP、技能、任务进度 | 同目录下的 `tools/manager.py`、`mcp.py`、`skills.py`、`progress/` |
-| 脚本准入与预检、工作区写锁、导出 | 同目录下的 `dynamic_js/guards.py`、`preflight/`、`workspace_lock.py`、`export/` |
+| 脚本准入与预检、工作区文件、导出 | 同目录下的 `dynamic_js/guards.py`、`preflight/`、`workspace.py`、`export/` |
 | 游戏端执行与界面 | `MCBE-AI-Agent-addon/`（行为包 + 资源包，引用同版 SDK 的 TS 源） |
 
 ## 模型提供商
@@ -357,17 +357,18 @@ OpenAI 兼容协议按模型 ID 选择适配器，不按实例名或 `base_url` 
   `timeout_ms`（默认 3000）、`max_subscriptions`（默认 32）、`notify_risk`、`allow_commands`
   控制上限与行为。`grants` 只是审计标签，不是运行时隔离；非管理员在 Host 侧直接拒绝，
   不产生 bridge 请求；命令只能走 `ctx.cmd` → `host.command.request` 并复用 denylist。
-- `agent.workspace`：世界级工作区文件工具与写锁，默认 `enabled=false`。关闭时
-  `workspace_lock` / `workspace_unlock` / `workspace_status` 强制并入 disabled（优先于
+- `agent.workspace`：世界共享工作区，默认 `enabled=false`。关闭时
+  `workspace_status` 与 `run_workspace` 强制并入 disabled（优先于
   `enabled_tools`），并且不构造 Harness `FileSystem`、不挂载 workspace、不创建工作区目录。
   `root_dir`（默认 `data/workspaces`）是父目录。`WorkspaceManager` 复用任务进度的世界 UUID，
-  按 `<root_dir>/<world_id>/` 绑定文件、编译和写锁。同世界管理员共享，身份缺失时不挂载；
-  `lock_lease_seconds`（默认 300）控制写锁租约；`max_read_lines` /
+  按 `<root_dir>/<world_id>/` 绑定文件和编译。同世界管理员共享，身份缺失时不挂载；
+  旧 `lock_lease_seconds` 仅供迁移提示；`max_read_lines` /
   `max_read_chars` / `max_list_results` / `max_search_results` 透传给 `FileSystem`。文件工具
-  只对管理员可见（`dev_mode` 或 `auth.admins`），`write_file` / `edit_file` /
-  `create_directory` 未持锁时返回 `ToolFailed`。锁状态只在进程内，断线释放，重启清空。
+  只对管理员可见（`dev_mode` 或 `auth.admins`）。写入先存本轮草稿，运行、导出或正常轮末
+  成组发布。`run_workspace` 和 `export_workspace` 可传工作区相对路径 `entry` 独立运行或导出；
+  省略沿用 `agent.workspace.export.entry`，不能自动把个人玩法接入主入口。
 - `agent.workspace.export.enabled` 要求工作区开启。关闭时不构造 exporter、不创建目录、不校验模板。
-  导出全程持写锁，失败不留半成品。产物双包须互相引用正确的 header UUID；展示名与描述
+  导出只读本次固定快照，失败不留半成品。产物双包须互相引用正确的 header UUID；展示名与描述
   不改变目录名。引擎基线取 `config/templates/addon/compat.json`，模块版本优先用工作区安装值。
   缺少 esbuild 时 `runtime` 返回 `ESBUILD_MISSING`，`dev` 仍导出源码并记录 warning。
   两种模式均以本次快照为准，不跨请求缓存编译产物，不读取或清理旧 `build/`。

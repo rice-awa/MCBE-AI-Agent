@@ -187,9 +187,9 @@ A write may already have taken effect if the receipt times out. The host never r
 
 ### Workspaces and scheduling
 
-To tune the ball speed later or add another game, enable the workspace first. The assistant favors a single entry point (by default `src/main.ts`) for reusable features. One-off actions can still run directly. [Export one `.mcaddon` with all connected features](docs/dynamic-js.en.md#share-the-whole-addon) when you’re ready to share.
+To tune the ball speed later or add another game, enable the workspace first. Try “Test Snake without restarting table tennis.” You can add Snake to the shared entry point (by default `src/main.ts`) later. One-off actions can still run directly. [Export one `.mcaddon` with all connected features](docs/dynamic-js.en.md#share-the-whole-addon) when you’re ready to share.
 
-With `agent.workspace.enabled` on, the first admin chat in a world creates a project under `<root_dir>/<world_id>/`. Admins in that world share the source and write lock across connections. Exports are kept separately under `<output_dir>/<server_id>/<world_id>/`. If the Addon cannot provide a world UUID, chat remains available without workspace tools.
+With `agent.workspace.enabled` on, the first admin chat in a world creates a project under `<root_dir>/<world_id>/`. Admins in the same world can edit different files concurrently. A conflicting edit requires rereading and merging the changes. Exports are kept separately under `<output_dir>/<server_id>/<world_id>/`. If the Addon cannot provide a world UUID, chat remains available without workspace tools.
 
 Startup prepares esbuild once: `agent.workspace.export.esbuild_path` first (by default a lookup on `PATH`), then the cache at `~/.cache/mcbe-ai-agent/esbuild/0.27.7/`, then an npm install of the pinned 0.27.7 with a version check. Installation happens in a cache outside the workspace, and install scripts inside the workspace are never run.
 

@@ -160,10 +160,6 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
   （`ctx.usage.requests`），阈值与轮前压缩共用 `resolve_threshold` / `compact_request`。
   为什么：一轮可能跨几十次请求，只在轮前压缩会让长轮撑爆窗口。违反：在工具调用与结果之间
   裁剪会留下没有配对结果的 `ToolCallPart`。
-- `maintain_lease` 只在本轮确实持有工作区租约（`AgentDeps.workspace_lease_token` 非空）时
-  启动后台续租，周期为 `lease_seconds / 3`，结束、取消或异常时取消该任务；释放仍由
-  `AgentApplication` 的收尾路径按 token 完成。为什么：长轮会超过 300 秒租约，但不持锁的
-  轮次不能替别人续租。违反：无条件续租会把别人的锁一直续下去；漏掉取消会留下后台任务。
 - 终态区分模型等待超时（`REQUEST_TIMEOUT`）、模型流停滞（`IDLE_TIMEOUT`）、其他未分类
   超时（`TIMEOUT`）与用量耗尽（`USAGE_LIMIT`）。用量还要按 `request_limit` / `tool_calls_limit`
   给出不同说明。单工具超时是失败回执，不是整轮终态。
@@ -197,23 +193,22 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
 工作区关闭（默认）时 `AgentApplication` 不构造任何工作区对象。启用时：
 
 - `WorkspaceManager` 复用 `AgentApplication._world_ids` 的身份，按世界延迟构造并缓存
-  Agent、文件能力、写锁和导出器。非管理员或无有效世界身份时使用无工作区工具的 Agent。
-- 每次 `run_agent` 通过 `workspace=LocalWorkspaceBackend(root)` 挂载当前世界目录；文件路径
-  规范化、越界拒绝、只读模式与体积上限全部由 Harness 负责，宿主不自造第二套路径校验。
-- `WorkspaceAccessCapability.get_wrapper_toolset` 包装本次运行已组装的工具集：
-  `get_tools` 对非管理员隐藏文件工具与三个锁工具；`call_tool` 对 `write_file` /
-  `edit_file` / `create_directory` 要求 `AgentDeps.workspace_lock` 由当前玩家持有，否则抛
-  `ToolFailed`。读类工具不加锁。
-- `AgentDeps.is_admin` 由 `services/gateway/auth.py:is_admin` 在每轮组装时计算；
-  轮次结束时用本轮租约令牌释放对应世界的写锁。最后一个连接断开时移除世界缓存，保留磁盘工程。
+  Agent、文件能力和导出器。非管理员或无有效世界身份时使用无工作区工具的 Agent。
+- 每轮的草稿、读取版本都属于本次请求，不能挂在共享 Agent 或世界级工具对象上。旧文件必须先读，
+  提交时按规范化路径校验全部基线。同一路径并发创建也须检查；冲突只返回 `ok=false`、
+  `reason=FILE_CHANGED` 和相对 `path`。测试要交错两份草稿的读取与提交，不能只测顺序写入。
+- 预检读取本轮草稿与已发布依赖。实际运行、导出和正常轮末成组提交，快照不得包含其他请求的草稿。
+  编译、打包和调用模型都在临界区外。调用失败不回滚已发布源码，取消不能提前释放仍在写盘的文件。
+- `AgentDeps.is_admin` 由 `services/gateway/auth.py:is_admin` 在每轮组装时计算。
+  最后一个连接断开时移除世界缓存，保留磁盘工程和未发布的草稿。
 
 ## 工作区导出链路
 
 `export_workspace` 只从 `AgentDeps.export_service` 取 `WorkspaceExporter`；开关关闭时服务为
 `None`，工具也已被强制禁用（fail closed）。启用时：
 
-- `services/agent/export/service.py` 依次执行开关、管理员、mode、entry 与写锁门禁；非管理员
-  在触碰文件系统前返回 `NOT_ADMIN`，锁被其他玩家持有时立即 `BUSY`。
+- `services/agent/export/service.py` 依次执行开关、管理员、mode 和 entry 检查；非管理员
+  在触碰文件系统前返回 `NOT_ADMIN`。
 - 编译由 `compiler.py` 调用 esbuild（不经 shell），仅本次使用编译结果与入口依赖图。找不到
   esbuild 时 `runtime` 返回 `ESBUILD_MISSING` 且不产出目录，`dev` 照常导出源码并写
   `compile.status="unavailable"`。
@@ -228,9 +223,10 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
 ### 入口选择与独立构建
 
 系统提示、Skill 目录与正文、工具说明和临时订阅回执按复用需求区分脚本：单次特效可用
-`execute_js`；可反复触发的道具即使只有一个文件，也优先接入现有工作区主入口。
+`execute_js`；可反复触发的道具即使只有一个文件，也优先写入工作区。
+独立试玩或导出以 `entry` 指定相对路径，只处理其依赖；接入整包再修改主入口。
 `run_workspace(deployment_id=…)` 用同一玩家的原 ID 更新整包，不能给每个模块单独登记一份
-整包。回复后触发不要求 `persistent`；保存源码和重载恢复是两个决定。导出不改入口或发布。
+整包。回复后触发不要求 `persistent`；保存源码和重载恢复是两个决定。导出提交本轮源码，不改配置入口，也不部署到游戏。
 用 `test_agent_prompts.py` 核对本轮模型输入，用 `test_export_inputs.py` 核对两个模块在
 一次整包更新后各初始化一次。离线模型按预设顺序调用工具不能证明真实模型会自主选对。
 
@@ -297,6 +293,9 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 - Host `dynamic_js/loops.py` 和 Addon `eval/loops.ts` 对最终代码独立判断。每层计数循环体的
   进入次数乘以外层倍率再求和（16 × 13 计 224），上限 256。规则、分词器改动必须扩展
   `tests/fixtures/dynamic_js_guards.json` 并用两端运行；不能靠超时停止同步循环。
+  内联 JS 顶层直接注册的 `ctx.every("key", 2, () => { ... })`、`ctx.after(2, () => { ... })`
+  单次回调独立计量；任意高阶函数、嵌套调度仍不能推定次数。`tiles[i] = x` 和 `[i] = xs`
+  分别写入元素和计数器，只有后者属于计数器改写。
 - 仅完整、类型匹配且无损的对象或数组预览可转 `value`，不递归清洗业务字段。登记不是完成；
   超时保留 `data.execution_id`，工作区预检和运行截断分开。见 `tests/test_model_receipts.py`。
 

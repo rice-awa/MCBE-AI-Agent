@@ -13,9 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from config.settings import ExportConfig
+from config.settings import ExportConfig, Settings
 from services.agent.export.service import WorkspaceExporter
-from services.agent.workspace_lock import WorkspaceLock
+from services.agent.workspace import build_workspace
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / "config" / "templates" / "addon"
@@ -94,11 +94,10 @@ def make_exporter(
     def factory(
         *,
         root: Path | None = None,
-        lock: WorkspaceLock | None = None,
         audit_file: Path | None = None,
         template_dir: Path | None = None,
         esbuild_path: str | None = None,
-        snapshot: Callable[[], AbstractContextManager[Path]] | None = None,
+        snapshot: Callable[..., AbstractContextManager[Path]] | None = None,
         **overrides: object,
     ) -> WorkspaceExporter:
         values: dict[str, object] = {
@@ -111,10 +110,15 @@ def make_exporter(
         }
         values.update(overrides)
         config = ExportConfig.model_validate(values)
+        if snapshot is None:
+            runtime = build_workspace(Settings.model_validate({
+                "agent": {"workspace": {"enabled": True, "root_dir": str(root or workspace_root)}}
+            }))
+            assert runtime is not None
+            snapshot = runtime.snapshot
         return WorkspaceExporter(
             config,
             root=root or workspace_root,
-            lock=lock or WorkspaceLock(300),
             audit_file=audit_file or (tmp_path / "export_audit.jsonl"),
             snapshot=snapshot,
         )

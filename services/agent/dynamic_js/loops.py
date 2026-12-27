@@ -59,6 +59,14 @@ def _written(words: list[str], pairs: dict[int, int], start: int, end: int, name
     for i in range(start + 1, end):
         word = words[i]
         if word == name:
+            # 单独的数组元素赋值写入元素，不是解构 [i] = …。
+            if (
+                i >= start + 3 and words[i - 3] in (";", "{", "}")
+                and re.fullmatch(r"[A-Za-z_$][A-Za-z_$0-9]*", words[i - 2])
+                and words[i - 2] not in ("return", "yield", "throw", "else", "let", "var", "const")
+                and words[i - 1] == "[" and words[i + 1 : i + 3] == ["]", "="]
+            ):
+                continue
             last = i
             if (
                 words[i - 1] in ("++", "--", "let", "var", "const", "class", "function")
@@ -87,21 +95,64 @@ def _iterable(words: list[str], pairs: dict[int, int], begin: int, end: int) -> 
     return found
 
 
-def loop_error(words: list[str], source: str) -> str | None:
+def _schedules(words: list[str], pairs: dict[int, int]) -> set[int]:
+    """仅识别顶层 ctx.every(key, ticks, () => {...}) 和 ctx.after(ticks, …)。"""
+    # 不推断别名、参数遮蔽或被替换的方法。
+    if "__ctx" in words:
+        return set()
+    for i, word in enumerate(words):
+        if word != "ctx":
+            continue
+        if i + 2 >= len(words) or words[i + 1] != ".":
+            return set()
+        following = words[i + 3] if i + 3 < len(words) else ""
+        if words[i + 2] in ("ownerName", "request_id"):
+            if following in _WRITES or (i and words[i - 1] in ("++", "--", "delete")):
+                return set()
+        elif following != "(":
+            return set()
+    calls = set()
+    i = 0
+    while i < len(words):
+        if words[i] == "ctx" and (not i or words[i - 1] in (";", "}")):
+            call = i + 3
+            ticks = call + 1
+            if words[i + 2] == "every" and words[ticks : ticks + 2] == ["", ","]:
+                ticks += 2
+            elif words[i + 2] != "after":
+                i += 1
+                continue
+            body = ticks + 5
+            if (
+                body in pairs and re.fullmatch(r"[1-9][0-9]*", words[ticks])
+                and words[ticks + 1 : body + 1] == [",", "(", ")", "=>", "{"]
+                and pairs[body] + 1 == pairs[call]
+            ):
+                calls.add(call)
+        i = pairs.get(i, i) + 1
+    return calls
+
+
+def loop_error(words: list[str], source: str) -> tuple[int | None, str] | None:
     ambiguous = "<ambiguous-slash>" in words
     # 词法歧义可能吞掉整个循环，不能仅凭 token 中缺少 for 放行。
     if ambiguous and len(re.findall(r"\bfor\b", source, re.ASCII)) > words.count("for"):
-        return _BOUND
+        return None, _BOUND
     if "for" not in words:
         return None
     pairs = _pairs(words)
+    schedules = _schedules(words, pairs)
     total = 0
+    outer_total = 0
+    resume = -1
     # (块结束下标, 累积倍率)；None 表示无法静态计数的迭代。
     stack: list[tuple[int, int | None]] = []
     for i, token in enumerate(words):
         while stack and i > stack[-1][0]:
             stack.pop()
-        # 调用参数中的回调次数未知（包括别名和计算属性），不依赖方法名清单。
+        if i == resume:
+            total = outer_total
+        # 受管调度按单拍计量；普通调用及嵌套注册仍按未知倍率处理。
         if (
             token == "("
             and i
@@ -111,14 +162,18 @@ def loop_error(words: list[str], source: str) -> str | None:
                 or re.fullmatch(r"[A-Za-z_$0-9\u0080-\U0010ffff]+", words[i - 1])
             )
         ):
-            stack.append((pairs[i], None))
+            if i in schedules and not stack:
+                outer_total, total, resume = total, 0, pairs[i] + 1
+                stack.append((pairs[i], 1))
+            else:
+                stack.append((pairs[i], None))
         if token != "for":
             continue
         begin = i + 1
         if words[begin : begin + 1] == ["await"]:
             begin += 1
         if begin not in pairs or words[begin] != "(":
-            return _BOUND
+            return i, _BOUND
         end = pairs[begin]
         header = words[begin + 1 : end]
         block = end + 1
@@ -127,24 +182,26 @@ def loop_error(words: list[str], source: str) -> str | None:
             stack.append((pairs[block] if words[block : block + 1] == ["{"] else len(words), None))
             continue
         factor = stack[-1][1] if stack else 1
-        if ambiguous or factor is None or begin != i + 1 or words[block : block + 1] != ["{"]:
-            return _BOUND
+        if factor is None:
+            return i, "for 边界不明：外层迭代或回调次数未知，无法核算静态展开预算"
+        if ambiguous or begin != i + 1 or words[block : block + 1] != ["{"]:
+            return i, _BOUND
         match = _HEADER.fullmatch(" ".join(header))
         if not match:
-            return _BOUND
+            return i, _BOUND
         name, first, op, stop, step = match.groups()
         a, b = int(first.replace(" ", "")), int(stop.replace(" ", ""))
         sign = "+" if op.startswith("<") else "-"
         if step not in (f"{name} {sign}{sign}", f"{sign}{sign} {name}", f"{name} {sign}= 1"):
-            return _UPDATE
+            return i, _UPDATE
         count = max(0, (b - a if sign == "+" else a - b) + int("=" in op))
         if max(abs(a), abs(b), abs(a + count if sign == "+" else a - count)) > _SAFE:
-            return _BOUND
+            return i, _BOUND
         expanded = count * factor
         total += expanded
         if total > _LIMIT:
-            return _BUDGET
+            return i, _BUDGET
         if _written(words, pairs, block, pairs[block], name):
-            return _WRITE
+            return i, _WRITE
         stack.append((pairs[block], expanded))
     return None

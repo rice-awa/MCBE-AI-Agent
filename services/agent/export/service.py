@@ -1,4 +1,4 @@
-"""导出编排：门禁、写锁、临时目录构建、校验、原子改名、保留份数清理与审计。
+"""导出编排：门禁、发布快照、临时目录构建、校验、原子改名、保留份数清理与审计。
 
 失败语义固定：除 ``DEST_EXISTS`` 外任何失败都删除临时目录；最终导出目录只有在
 payload 与 ``export_meta.json`` 都写完后才通过一次 ``rename`` 出现，所以调用方不会
@@ -29,6 +29,7 @@ from services.agent.export.compiler import (
     compile_workspace,
     dev_inputs,
     find_esbuild,
+    workspace_entry,
 )
 from services.agent.export.dev_project import build_dev_project
 from services.agent.export.models import (
@@ -50,12 +51,12 @@ from services.agent.export.templates import (
     load_templates,
     workspace_module_versions,
 )
+from services.agent.workspace_files import WorkspaceDraft, WorkspaceFileConflict
 from services.agent.workspace_io import async_snapshot, disk_io
 
 if TYPE_CHECKING:
     from config.settings import ExportConfig, Settings
     from services.agent.workspace import WorkspaceRuntime
-    from services.agent.workspace_lock import WorkspaceLock
 
 logger = get_logger(__name__)
 
@@ -130,16 +131,14 @@ class WorkspaceExporter:
         config: ExportConfig,
         *,
         root: Path,
-        lock: WorkspaceLock,
+        snapshot: Callable[..., AbstractContextManager[Path]],
         audit_file: Path | str,
         world_id: UUID | None = None,
         templates: AddonTemplates | None = None,
-        snapshot: Callable[[], AbstractContextManager[Path]] | None = None,
         compiler_path: Callable[[], str | None] | None = None,
     ) -> None:
         self._config = config
         self._root = _resolve_path(root)
-        self._lock = lock
         self._snapshot_factory = snapshot
         self._compiler_path = compiler_path
         self._audit_file = Path(audit_file)
@@ -187,8 +186,8 @@ class WorkspaceExporter:
         mode: str = ExportMode.RUNTIME.value,
         name: str = "",
         description: str = "",
-        lease_token: str | None = None,
-        request_id: str | None = None,
+        entry: str | None = None,
+        draft: WorkspaceDraft | None = None,
     ) -> ExportOutcome:
         """执行一次导出；门禁与参数错误不触碰文件系统。"""
 
@@ -246,119 +245,69 @@ class WorkspaceExporter:
                     mode=normalized,
                 ),
             )
-        entry_rel = self._entry_rel(check_exists=False)
-        if entry_rel is None:
+        raw = self._config.entry if entry is None else entry
+        selected = workspace_entry(raw)
+        if selected is None or selected.suffix not in {".ts", ".tsx", ".mts"}:
             return await self._audit(
-                connection_id,
-                player_name,
-                normalized,
+                connection_id, player_name, normalized,
                 ExportOutcome.rejected(
                     ExportErrorCode.INVALID_PARAMS,
-                    f"入口不存在或越出工作区: {self._config.entry}",
+                    f"入口必须是工作区内的 TypeScript 相对路径: {raw}",
                     mode=normalized,
                 ),
             )
 
-        acquisition = await self._lock.acquire(
-            player_name, lease_token, request_id=request_id
-        )
-        if not acquisition.acquired:
-            holder = acquisition.state.holder
-            return await self._audit(
-                connection_id,
-                player_name,
-                normalized,
-                ExportOutcome.rejected(
-                    ExportErrorCode.BUSY,
-                    f"工作区写锁由 {holder} 持有，导出未开始。"
-                    if holder else "工作区写入租约已失效，导出未开始。",
-                    mode=normalized,
-                ),
-            )
-        newly_acquired = not acquisition.renewed
-        acquired_token = acquisition.state.lease_token
+        publishing = draft is not None and draft.pending
+        cleanup_warnings: list[str] = []
+        snapshot_root: Path | None = None
         try:
-            async with self._lock.maintain(
-                player_name, lambda: acquired_token, request_id
-            ):
-                cleanup_warnings: list[str] = []
-                snapshot_root: Path | None = None
-                try:
-                    async with async_snapshot(self._export_snapshot(cleanup_warnings)) as snapshot_root:
-                        lease_valid = await self._lock.held_by(
-                            player_name, acquired_token, request_id
-                        )
-                        snapshot_entry = self._entry_rel(snapshot_root)
-                        if not lease_valid:
-                            outcome = ExportOutcome.rejected(
-                                ExportErrorCode.BUSY,
-                                "工作区写入租约在创建快照期间失效，导出未开始。",
-                                mode=normalized,
-                            )
-                        elif snapshot_entry is None:
-                            outcome = ExportOutcome.rejected(
-                                ExportErrorCode.INVALID_PARAMS,
-                                f"快照入口不存在或越出工作区: {self._config.entry}",
-                                mode=normalized,
-                            )
-                        else:
-                            outcome = await self._export_locked(
-                                source_root=snapshot_root,
-                                entry_rel=snapshot_entry,
-                                mode=ExportMode(normalized),
-                                player_name=player_name,
-                                lease_token=acquired_token,
-                                request_id=request_id,
-                                display_name=display_name,
-                                description=display_description,
-                            )
-                except (RuntimeError, OSError):
-                    outcome = ExportOutcome.failed(
-                        ExportErrorCode.IO_ERROR,
-                        "工作区快照创建失败，导出未开始。请重读工作区后重试。"
-                        if snapshot_root is None else "读取工作区快照或导出时发生错误。",
+            snapshot = self._export_snapshot(draft, cleanup_warnings)
+            async with async_snapshot(snapshot) as snapshot_root:
+                if not (snapshot_root / selected).is_file():
+                    outcome = ExportOutcome.rejected(
+                        ExportErrorCode.INVALID_PARAMS,
+                        f"快照入口不存在: {selected.as_posix()}",
                         mode=normalized,
                     )
-                if cleanup_warnings:
-                    outcome = replace(outcome, warnings=(*outcome.warnings, *cleanup_warnings))
-        finally:
-            if newly_acquired and acquired_token is not None:
-                await self._lock.release(
-                    player_name,
-                    lease_token=acquired_token,
-                    request_id=request_id,
-                )
-        return await self._audit(
-            connection_id, player_name, normalized, outcome
+                else:
+                    outcome = await self._build_export(
+                        source_root=snapshot_root,
+                        entry_rel=selected.as_posix(),
+                        explicit_entry=entry is not None,
+                        mode=ExportMode(normalized),
+                        player_name=player_name,
+                        display_name=display_name,
+                        description=display_description,
+                    )
+        except WorkspaceFileConflict as exc:
+            outcome = ExportOutcome(
+                status=ExportStatus.REJECTED, reason=ExportErrorCode.FILE_CHANGED,
+                mode=normalized, path=exc.path,
+            )
+        except (RuntimeError, OSError):
+            outcome = ExportOutcome.failed(
+                ExportErrorCode.IO_ERROR,
+                "工作区快照创建失败，导出未开始。"
+                if snapshot_root is None else "读取工作区快照或导出时发生错误。",
+                mode=normalized,
+            )
+        outcome = replace(
+            outcome, entry=selected.as_posix(),
+            source_published=publishing and (
+                snapshot_root is not None or (draft is not None and not draft.pending)
+            ),
+            warnings=(*outcome.warnings, *cleanup_warnings),
         )
-
-    # -- internals ---------------------------------------------------------
-
-    def _entry_rel(
-        self, root: Path | None = None, *, check_exists: bool = True
-    ) -> str | None:
-        raw = self._config.entry.strip()
-        relative = Path(raw)
-        if relative.is_absolute() or any(
-            part == ".." for part in relative.parts
-        ):
-            return None
-        workspace_root = root or self._root
-        target = (workspace_root / relative).resolve()
-        if not target.is_relative_to(workspace_root.resolve()):
-            return None
-        if target.suffix not in {".ts", ".tsx", ".mts"}:
-            return None
-        if check_exists and not target.is_file():
-            return None
-        return relative.as_posix()
+        return await self._audit(connection_id, player_name, normalized, outcome)
 
     @contextmanager
-    def _export_snapshot(self, warnings: list[str]) -> Iterator[Path]:
+    def _export_snapshot(
+        self, draft: WorkspaceDraft | None, warnings: list[str],
+    ) -> Iterator[Path]:
         """在线程内隔离退出错误，避免清理覆盖导出结果或取消。"""
         closing = False
         try:
-            with self._snapshot() as root:
+            with self._snapshot_factory(draft, publish=True) as root:
                 yield root
                 closing = True
         except (RuntimeError, OSError) as exc:
@@ -366,23 +315,6 @@ class WorkspaceExporter:
                 raise
             logger.warning("export_snapshot_cleanup_failed", error=type(exc).__name__)
             warnings.append("工作区快照清理失败，临时目录可能仍占用磁盘空间。")
-
-    @contextmanager
-    def _snapshot(self) -> Iterator[Path]:
-        """提供一次导出期间稳定的源码树。"""
-
-        if self._snapshot_factory is not None:
-            with self._snapshot_factory() as root:
-                yield root
-            return
-        with tempfile.TemporaryDirectory(prefix="mcbe-export-source-") as tmp:
-            snapshot_root = Path(tmp) / "source"
-            shutil.copytree(
-                self._root,
-                snapshot_root,
-                ignore=shutil.ignore_patterns("node_modules", "build", ".git"),
-            )
-            yield snapshot_root
 
     def _new_export_id(self) -> str:
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -396,15 +328,14 @@ class WorkspaceExporter:
             export_id = self._new_export_id()
         return export_id
 
-    async def _export_locked(
+    async def _build_export(
         self,
         *,
         source_root: Path,
         entry_rel: str,
         mode: ExportMode,
         player_name: str,
-        lease_token: str | None,
-        request_id: str | None,
+        explicit_entry: bool,
         display_name: str,
         description: str,
     ) -> ExportOutcome:
@@ -477,7 +408,8 @@ class WorkspaceExporter:
                 archive = await disk_io(lambda: archive_runtime_packs(payload, pack_name))
             else:
                 inputs = await dev_inputs(
-                    source_root, entry_rel, artifact, config.compile_timeout_seconds
+                    source_root, entry_rel, artifact, config.compile_timeout_seconds,
+                    explicit_entry=explicit_entry,
                 )
                 warnings += inputs.warnings
                 header_uuid = await disk_io(lambda: build_dev_project(
@@ -541,10 +473,6 @@ class WorkspaceExporter:
                     ExportErrorCode.DEST_EXISTS,
                     f"导出目录已存在: {final}",
                     warnings=warnings,
-                )
-            if not await self._lock.held_by(player_name, lease_token, request_id):
-                raise _ExportFailure(
-                    ExportErrorCode.BUSY, "工作区写入租约已失效，未发布导出包。"
                 )
             try:
                 staging.rename(final)
@@ -707,9 +635,8 @@ def build_exporter(
         root=workspace.root,
         world_id=workspace.world_id,
         templates=templates,
-        lock=workspace.lock,
         audit_file=settings.agent.dynamic_js.audit_file,
-        snapshot=getattr(workspace, "snapshot", None),
+        snapshot=workspace.snapshot,
         compiler_path=lambda: workspace.compiler.path,
     )
 

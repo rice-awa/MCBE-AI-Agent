@@ -56,14 +56,14 @@ async def test_handoff_before_game_cleanup(tmp_path: Path, monkeypatch: pytest.M
     async def run(agent: Any, *, deps: Any, prompt: str, **kwargs: Any) -> RunOutcome:
         progress = deps.progress
         if prompt == "第一轮":
-            lease = await deps.workspace_lock.acquire("Alice", request_id=deps.request_id)
-            deps.workspace_lease_token = lease.state.lease_token
+            await deps.workspace_draft.write_bytes("src/a.ts", b"game")
             status = "in_progress" if case == "in_progress" else "done"
             assert (await progress.update(0, [{"id": "1", "title": "建场", "status": status}]))["ok"]
             if case == "unknown":
                 assert (await progress.record({"id": "op", "state": "unknown"}))["ok"]
         else:
-            assert not (await deps.workspace_lock.status()).held
+            assert not deps.workspace_draft.pending
+            assert await deps.workspace_draft.read_bytes("src/a.ts") == b"game"
             seen.append(await progress.read())
         return RunOutcome(success=True, text="ok")
 

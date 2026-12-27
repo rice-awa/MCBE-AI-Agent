@@ -63,7 +63,7 @@ python tools/audit_viewer.py \
 **隐私说明**
 
 - 审计需要消息正文，因此开启审计时会自动启用 `include_content=True`。
-  正文只写入本地 SQLite。
+  SQLite 写入和历史读取时会屏蔽登录口令、密钥字段和 Bearer 凭据（显示 `[REDACTED]`），保留作者和 token 用量。脚本、聊天和工具参数仍可能包含其他隐私，请限制数据库访问。
 - 如果同时配置了 `LOGFIRE_TOKEN`，同一份 trace（含正文）也会上传到 Logfire。
   需要纯本地时设置 `logfire.send_to_logfire: "never"` 或移除 token。
 - API 只监听 `127.0.0.1`（可用 `--host` 修改），没有远程鉴权，不要直接暴露到公网。
@@ -82,7 +82,7 @@ SQLite 三张表（`tools/audit/store.py`）：
 
 - `running`：Host 已受理（或已看到子 span），根 span 尚未结束；
 - `ok`：运行成功并产生最终结果；
-- `error`：运行失败或被取消（错误类型/消息写入 `error_code` / `error_message`）；
+- `error`：运行失败或被取消（错误类型/消息写入 `error_code` / `error_message`）。例如模型返回后草稿提交遇到 `FILE_CHANGED`，迟到的成功根 span 只能补充观测数据，不能把宿主失败改为成功；
 - `incomplete`：根 span 结束但没有最终结果（仅作为兜底，不会覆盖已写入的终态）。
 
 其他约定：
@@ -109,6 +109,15 @@ SQLite 三张表（`tools/audit/store.py`）：
   `/api/requests/{id}` 查看。
 - 同一会话的多轮不会合并 trace；每轮仍是独立 trace，前端按 request id 去重展示。
 
+## 对照模型输入与执行回执
+
+1. 在**对话轨迹**点工具行。概览依次显示调用参数、首次在后续请求中观测到的结果和折叠的内部执行详情。点「查看模型请求」进入对应输入；多次出现时可选不同请求。点「对话轨迹」返回原工具，点「定位到对话轨迹」则跳到当前模型步骤。
+2. 在**模型上下文**选择轮次与请求。完整输入按消息和 part 编号保留角色、重复内容、调用 ID、实际补充与提醒。展开系统指令和工具定义可查当时可用的能力。这里读取框架记录的 `chat` span，不是 HTTP 请求原文，也不证明服务端已读取。`visible: false` 的历史提醒不算本次输入。
+3. 从第二次请求起可选「与上次对比」。只比较同一轮相邻的对话请求，按内容、角色、类型及调用 ID 对齐。重试按各自 span 展示，压缩窗口内的辅助请求单列。未采集、缺失或截断的字段不推断删除；若没有后续输入，不把内部回执当作已发送。
+4. 在**内部事件**展开失败调用，核对原始回执、诊断、取消、冲突和各阶段耗时。`typecheck_ms` 是静态检查耗时（内联脚本计完整的 `check_js` 调用），`compile_ms` 是工作区编译耗时，`lock_wait` 是本轮操作串行等待。`round_trip_ms` 计桥调用；旧记录的这项还包含预检，传输估算也受影响。排队、执行、往返、传输估算与工具总耗时有重叠，不可相加。0 ms 是有效观测值。
+
+`step.bridge_ready` 只提供 MCBEWS 传输版本和协商特性。Addon 构建、Guard 版本和脚本能力无法据此判断。远端返回旧版循环拒绝时，按[规则不一致排查步骤](build-addon.md#排查脚本规则不一致)核对世界实际加载的双包。
+
 ## 轨迹（Step）
 
 `tools/audit/trajectory.py` 是纯函数，把「一条请求 + 它的 span + 它的消息」拼成有序步骤
@@ -131,7 +140,8 @@ SQLite 三张表（`tools/audit/store.py`）：
   `:compact:0` · `:error:0`。前端按 id 合并 SSE 增量，所以后端必须用同一方案。
 - 时间戳一律由后端给（epoch 秒）。运行中的步骤 `t1` 为 `null`，界面不得为它伪造递增耗时；
   需要「此刻」时用响应里的 `server_time` 或 SSE 帧的 `created_at`，不用浏览器时钟。
-- model 步骤额外带 `tools` / `request_params` / `input_messages` / `output_messages` /
+- `tool.result` 保留原有执行回执语义，`model_source` 区分 `chat` / `pending` / `missing` / `ambiguous`；仅明确关联时附 `model_result` 与 `model_spans`。同轮重复调用 ID 的步骤键追加 span ID，不共用执行事件或计时。有 `step.bridge_ready` 时附 `bridge_ready`。历史不会重新套用当前精简规则。
+- 默认 API 的 model 步骤额外带 `tools` / `request_params` / `input_messages` / `output_messages` /
   `system_instructions`（对应 span 属性，缺失即省略）。限长按**字段**做：字符串 >4000 字符
   变成 `{"__truncated__", "size", "preview"}`，数组 >50 项保留前 50 项并追加
   `{"__truncated__", "omitted"}`；不切序列化后的 JSON，保证仍可解析。
@@ -157,7 +167,8 @@ SQLite 三张表（`tools/audit/store.py`）：
 | GET | `/api/sessions/{player}/{conversation}` | 会话概要 + 轮次列表 + `server_time`；路径参数需 URL 编码，无匹配时返回 404 |
 | GET | `/api/requests` | 精简请求行分页列表；参数 `limit` `offset` `player` `status` `provider` `q` `conversation` `min_duration_ms` `max_duration_ms` `since` `until` |
 | GET | `/api/requests/{id}` | 详情：`request` + `spans` + `events` + `messages` + `tools` + `chats` |
-| GET | `/api/requests/{id}/trajectory` | 有序步骤 `{steps, turn_count, has_new_message_index, server_time}` |
+| GET | `/api/requests/{id}/trajectory` | 有序步骤 `{steps, turn_count, has_new_message_index, server_time}`；前端用 `?format=ledger` 略去重复的模型输入与参数 |
+| GET | `/api/requests/{id}/context/{span_id}` | 单次观测输入 `values`、缺失说明 `missing`；有前序时另带 `previous`、`previous_missing` 和 `changes`。`?format=inspector` 按需取原模型步骤的限长字段 |
 | GET | `/api/requests/{id}/spans` | 单独取 trace span |
 | GET | `/api/requests/{id}/events` | 请求的变更事件 |
 | GET | `/api/traces/{trace_id}` | 按 trace 查询请求与 span |
@@ -172,6 +183,7 @@ SSE 每 150ms 轮询 `events` 表，心跳 10 秒；事件帧带自增 `id`，�
 |------|------|
 | `request.started` / `request.finished` / `request.failed` | 精简请求行（不含 `input_messages_json` / `attributes_json` / `system_prompt`，单帧可达数百 KB） |
 | `request.updated` | 精简请求行 + span 增量（`scope` / `call_id` 用于把 span 并回已有步骤） |
+| `step.bridge_ready` | `{request_id, version, features}`，传输层协商信息 |
 | `step.tool_started` / `step.tool_finished` / `step.error` | `{request_id, t0, t1?, tool?, call_id?, channel?, args?, outcome?, call_outcome?, business_status?, duration_ms?, timings_ms?, result?, code?, message?}` |
 | `step.compaction_started` / `step.compaction_finished` / `step.compaction_failed` | `{request_id, t0, t1?, threshold?, keep_tokens?, kept_turns?, from_turns?, kept_messages?, covered_turns?, provider?, model?, duration_ms?, summary_chars?, usage?, ok?, skipped?, code?, message?, fallback?}`；`started` 报阈值口径 `threshold` / `keep_tokens`，`finished` 带 `kept_turns` / `kept_messages`（`skipped` 表示没有可折叠内容）；失败紧急裁剪时 `fallback: "emergency_trim"` |
 | `step.text` | 思考/正文增量 `{request_id, kind, index, delta, seq}`，后端按 ~150ms 合并 |
@@ -229,6 +241,7 @@ pnpm harness --   # 只构建 dev/*.html 组件脚手架到 /tmp，不碰 static
 - **顶栏**：会话 / 全部请求 / 用量统计切换、SSE 连接状态与运行中数量、主题切换。会话与请求页按 `/` 聚焦搜索。
 - **左栏**：会话卡片（状态点、玩家、会话 id、相对时间、标题）。搜索走后端 `/api/sessions?q=`。≤860px 收进 Drawer。
 - **中栏**：会话头（轮数、失败或运行状态、本会话用量、跟随尾部、折叠全部、刷新）→ 时间概览条 → 账本。
+  - **视图切换**：对话轨迹 / 模型上下文 / 内部事件。
   - **账本**：轮次头固定显示提问、耗时和状态。工具行从实际参数与回执生成摘要。点击模型或工具行的子步骤数可折叠；仅按明确的调用 ID 或 span 关联分组。思考行点击展开正文。
   - **时间概览条**：三条泳道（玩家 / 模型 / 工具）+ 三种投影（等宽 / 按耗时 / 实际时间）。
     轮内超过 1s 的空档压成固定宽度并画斜纹带，否则一个 120s 超时轮会把轮内 1.7s 的活动

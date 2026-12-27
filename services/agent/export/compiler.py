@@ -65,6 +65,16 @@ class CompileError(Exception):
         self.diagnostics = diagnostics
 
 
+def workspace_entry(raw: str) -> Path | None:
+    """规范化工作区相对入口；存在性在本次无链接快照内校验。"""
+    path = Path(raw.strip())
+    if (path.is_absolute() or ".." in path.parts or path.suffix not in SCRIPT_SUFFIXES
+            or path.name.endswith((".d.ts", ".d.mts"))
+            or re.search(r'[\\:"*?\x00-\x1f]', raw)):
+        return None
+    return path
+
+
 def find_esbuild(path: str) -> str | None:
     """定位 esbuild；含路径分隔符时按文件校验，否则按 ``PATH`` 查找。"""
 
@@ -176,10 +186,16 @@ def _type_parser() -> tuple[str, Path] | None:
 
 async def dev_inputs(
     root: Path, entry: str, artifact: CompileArtifact | None, timeout: float,
+    *, explicit_entry: bool,
 ) -> DevInputs:
     """复用本次编译的输入及引用边，补齐仅用于开发的类型依赖。"""
     parser = _type_parser()
     if not parser:
+        if explicit_entry:
+            raise CompileError(
+                ExportErrorCode.COMPILE_FAILED,
+                f"缺少本地 TypeScript 解析器，无法确定 {entry} 的源码依赖范围。",
+            )
         return DevInputs(
             await disk_io(lambda: _rescue_sources(root)),
             ("@minecraft/agent", "@minecraft/server-ui"),
@@ -278,7 +294,7 @@ def _command(
 ) -> list[str]:
     return [
         esbuild,
-        entry_rel,
+        "./" + entry_rel,
         "--bundle",
         "--format=esm",
         "--platform=neutral",
@@ -379,4 +395,5 @@ __all__ = [
     "parse_diagnostics",
     "dev_inputs",
     "validate_execution_inputs",
+    "workspace_entry",
 ]

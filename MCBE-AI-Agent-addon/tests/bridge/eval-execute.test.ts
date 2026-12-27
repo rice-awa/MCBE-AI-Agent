@@ -68,6 +68,14 @@ describe("eval_execute", () => {
     vi.restoreAllMocks();
   });
 
+  it.each([
+    "for(let x=-17;x<=-5;x++){for(let z=29;z<=41;z++){seen.add(x+','+z);}}",
+    "for(let i=0;i<13;i++){for(let j=0;j<13;j++){seen.add(i+','+j);}}",
+  ])("visits 169 distinct points: %s", async (scan) => {
+    const code = `const seen=new Set(); ${scan} return seen.size;`;
+    expect(await handleEvalExecute({ code }, makeContext())).toMatchObject({ ok: true, value_preview: "169" });
+  });
+
   it("counts 208 samples and rejects 272 expanded entries before execution", async () => {
     const code = `let n=0; for(let dy=-3;dy<=12;dy+=1){for(let dx=-6;dx<=6;dx+=1){n++}} return n;`;
     await expect(handleEvalExecute({code}, makeContext())).resolves.toMatchObject({ok:true,value_preview:"208"});

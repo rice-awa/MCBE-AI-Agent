@@ -1,4 +1,4 @@
-"""同一存档的在线连接共用文件、写锁和导出服务。"""
+"""同一存档的在线连接共用文件、发布协调器和导出服务。"""
 
 from __future__ import annotations
 
@@ -89,7 +89,7 @@ class WorkspaceManager:
             return None
         if key.version != 4 or str(key) != world_id:
             return None
-        # 同一存档并发首轮只发布一套 runtime 和写锁。
+        # 同一存档并发首轮只发布一套 runtime 和发布协调器。
         async with self._creating:
             if existing := self.current(world_id):
                 return existing
@@ -106,7 +106,4 @@ class WorkspaceManager:
         self._worlds.pop(world_id, None)
 
     async def clear(self) -> None:
-        worlds = list(self._worlds.values())
         self._worlds.clear()
-        for world in worlds:
-            await world.runtime.lock.clear()

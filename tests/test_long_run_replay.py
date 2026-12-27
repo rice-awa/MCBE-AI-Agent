@@ -425,7 +425,7 @@ async def test_session_31_temporary_binding_recovers_before_reply(tmp_path: Path
             args = {"deployment_id": data["key"], "purpose": "gameplay", "signal": signal, "code": code}
         elif part.tool_name == "put_js_deployment":
             assert part.content["data"]["status"] == "ready"
-            assert "尚未验证" in part.content["message"]
+            assert part.content["data"]["effect_verified"] is False
             name, args = "list_js_deployments", {}
         elif part.tool_name == "list_js_deployments":
             row = part.content["data"]["deployments"][0]

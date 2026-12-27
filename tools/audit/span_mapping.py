@@ -84,8 +84,9 @@ def _parts(message: Any) -> list[Any]:
 def _text_of(part: Any) -> str | None:
     if not isinstance(part, dict):
         return None
-    if part.get("type") == "text" and isinstance(part.get("content"), str):
-        return part["content"]
+    content = part.get("content")
+    if part.get("type") == "text" and isinstance(content, str):
+        return content
     return None
 
 

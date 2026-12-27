@@ -6,7 +6,7 @@ const step = (id, kind, status = "error") => ({ id, kind, status });
 const turns = [
   { status: "ok", steps: [step("小屋", "answer", "ok")] },
   { status: "error", steps: [step("中断", "tool"), step("TIMEOUT", "error")] },
-  { status: "ok", steps: [step("继续", "user", "ok"), step("首次", "model", "ok"),
+  { status: "ok", steps: [step("继续", "user", "ok"), { ...step("压缩", "model"), auxiliary: true }, step("首次", "model", "ok"),
     step("HTTP", "sub"), step("拒绝", "tool"), step("完成", "model", "ok")] },
 ];
 

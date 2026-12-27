@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .loops import loop_error
@@ -89,12 +89,16 @@ class GuardViolation:
 
     reason: str
     detail: str
+    # 同一规则在打包代码和源文件中的位置不同。
+    line: int | None = field(default=None, compare=False)
+    column: int | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
 class _Token:
     kind: str
     value: str
+    start: int | None = None
 
 
 def load_guard_rules(path: Path | str) -> GuardRules:
@@ -138,6 +142,15 @@ def _rule_list(raw: dict[str, object], key: str, path: Path) -> list[str]:
     return [item.strip() for item in value]
 
 
+def _rejected(code: str, start: int | None, detail: str) -> GuardViolation:
+    if start is None:
+        return GuardViolation(_GUARD_REJECTED, detail)
+    lines = re.split(r"\r\n?|[\n\u2028\u2029]", code[:start])
+    # 与 JS 和 TypeScript 的列号一致，按 UTF-16 代码单元计数。
+    column = len(lines[-1].encode("utf-16-le", "surrogatepass")) // 2 + 1
+    return GuardViolation(_GUARD_REJECTED, detail, len(lines), column)
+
+
 def check_code(code: str, rules: GuardRules) -> GuardViolation | None:
     """Return the first admission violation in ``code``, or ``None``."""
 
@@ -148,15 +161,9 @@ def check_code(code: str, rules: GuardRules) -> GuardViolation | None:
         # identifier escape (a Unicode-escaped spelling of eval), so reject it
         # instead of trying to decode every banned name.
         if token.kind == "punct" and token.value == "\\":
-            return GuardViolation(
-                reason=_GUARD_REJECTED,
-                detail="禁止使用转义序列拼写标识符",
-            )
+            return _rejected(code, token.start, "禁止使用转义序列拼写标识符")
         if token.kind == "ident" and token.value in rules.banned_identifiers:
-            return GuardViolation(
-                reason=_GUARD_REJECTED,
-                detail=f"禁止的标识符：{token.value}",
-            )
+            return _rejected(code, token.start, f"禁止的标识符：{token.value}")
 
     for index, token in enumerate(tokens):
         if token.kind != "ident":
@@ -165,13 +172,11 @@ def check_code(code: str, rules: GuardRules) -> GuardViolation | None:
             continue
         if _is_member_or_key(tokens, index):
             continue
-        return GuardViolation(
-            reason=_GUARD_REJECTED,
-            detail=f"禁止的关键字：{token.value}",
-        )
+        return _rejected(code, token.start, f"禁止的关键字：{token.value}")
 
     if rules.c_style_for and (error := loop_error([t.value for t in tokens], code)):
-        return GuardViolation(_GUARD_REJECTED, error)
+        position, detail = error
+        return _rejected(code, tokens[position].start if position is not None else None, detail)
     return None
 
 
@@ -321,7 +326,7 @@ def _scan(
 
         match = _IDENT_RE.match(code, index)
         if match is not None:
-            tokens.append(_Token("ident", match.group()))
+            tokens.append(_Token("ident", match.group(), index))
             index = match.end()
             continue
 
@@ -331,7 +336,7 @@ def _scan(
             index = match.end()
             continue
 
-        tokens.append(_Token("punct", char))
+        tokens.append(_Token("punct", char, index))
         index += 1
 
     return tokens, index

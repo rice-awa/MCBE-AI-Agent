@@ -20,7 +20,7 @@ import json
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 import logfire
 
@@ -106,7 +106,7 @@ def setup_logfire(
             )
 
     if not cfg.enabled:
-        send_to_logfire: bool | str = False
+        send_to_logfire: bool | Literal["if-token-present"] = False
     elif cfg.send_to_logfire == "always":
         send_to_logfire = True
     elif cfg.send_to_logfire == "never":

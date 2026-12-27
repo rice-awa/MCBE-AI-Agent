@@ -28,7 +28,7 @@ export function nextRequest(turns: TrajectoryTurn[], turn: TrajectoryTurn) {
   const index = turns.indexOf(turn);
   const next = index >= 0 ? turns[index + 1] : undefined;
   if (!next) return { note: "尚无下一轮" };
-  const model = next.steps.find(step => step.kind === "model");
+  const model = next.steps.find(step => step.kind === "model" && !step.auxiliary);
   if (model) return { id: model.id };
   return { note: next.status === "running" ? "下一轮运行中，尚无模型请求记录" : "下一轮未记录模型请求" };
 }

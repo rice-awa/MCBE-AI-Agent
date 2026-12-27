@@ -180,9 +180,9 @@ Host 不再按整轮或单次流式回复的累计时长中断对话。模型服
 
 ### 工作区与调度
 
-想以后继续改球速、加玩法，先开启工作区。AI 会优先把可复用的玩法接入同一主入口（默认 `src/main.ts`），一次性操作仍可直接执行。要分享时，[导出一个包含全部已接入玩法的 `.mcaddon`](docs/dynamic-js.md#把工作区交给别人)。
+想以后继续改球速、加玩法，先开启工作区。可以先说“只试玩贪吃蛇，别重启乒乓球”，再说“把贪吃蛇接入整包”。独立试玩无需改主入口（默认 `src/main.ts`）。要分享时，[导出一个包含全部已接入玩法的 `.mcaddon`](docs/dynamic-js.md#把工作区交给别人)。
 
-开启 `agent.workspace.enabled` 后，管理员首次在某个世界对话时，服务会在 `<root_dir>/<world_id>/` 创建工程和入口目录。`root_dir` 默认是 `data/workspaces`。同一世界的管理员共享源码和写锁，重连后继续使用原工程。导出按 `<output_dir>/<server_id>/<world_id>/` 分别保留。若 Addon 无法提供世界 UUID，聊天仍可用，工作区工具暂不可用。
+开启 `agent.workspace.enabled` 后，管理员首次在某个世界对话时，服务会在 `<root_dir>/<world_id>/` 创建工程和入口目录。`root_dir` 默认是 `data/workspaces`。同一世界的管理员能同时修改不同文件。修改同一文件发生冲突时，需重读合并，不能直接覆盖。重连后仍使用原工程。导出按 `<output_dir>/<server_id>/<world_id>/` 分别保留。若 Addon 无法提供世界 UUID，聊天仍可用，工作区工具暂不可用。
 
 服务启动时统一准备 esbuild：先找 `agent.workspace.export.esbuild_path`（默认在 `PATH` 上查找），再用缓存 `~/.cache/mcbe-ai-agent/esbuild/0.27.7/`，都没有时用 npm 安装固定版本 0.27.7 并校验。安装发生在工作区之外的缓存目录，不执行工作区内的安装脚本。
 

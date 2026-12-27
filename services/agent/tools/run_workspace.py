@@ -1,4 +1,4 @@
-"""从固定工作区入口编译并运行或部署一次 TypeScript。"""
+"""从选定的工作区入口编译并运行或部署一次 TypeScript。"""
 
 from __future__ import annotations
 
@@ -11,12 +11,15 @@ from pydantic_ai import RunContext
 from services.agent.contracts import DynamicCodeOutcome, DynamicCodeStatus
 from services.agent.dynamic_js.guards import WORLD_DEPLOYMENT_ID
 from services.agent.tools.deps import AgentDeps
+from services.agent.tools.workspace import WorkspaceEntry
 from services.agent.workspace_maps import WorkspaceCode
 
 _LIFECYCLES = frozenset({"temporary", "schedule", "persistent"})
 
 
-async def prepare_workspace(ctx: RunContext[AgentDeps]) -> str | dict[str, object]:
+async def prepare_workspace(
+    ctx: RunContext[AgentDeps], entry: str | None, *, publish: bool,
+) -> str | dict[str, object]:
     """返回通过预检的固定产物或结构化失败；不触发世界写入。"""
 
     if not ctx.deps.is_admin:
@@ -29,7 +32,7 @@ async def prepare_workspace(ctx: RunContext[AgentDeps]) -> str | dict[str, objec
             "message": "工作区运行仅管理员可用。",
         }
     workspace = ctx.deps.workspace_runtime
-    if workspace is None or ctx.deps.workspace_lock is None:
+    if workspace is None:
         return {
             "ok": False,
             "status": "unavailable",
@@ -39,8 +42,12 @@ async def prepare_workspace(ctx: RunContext[AgentDeps]) -> str | dict[str, objec
             "message": "工作区运行未启用。",
         }
 
-    compiled = await workspace.compile_execution_target()
+    compiled = await workspace.compile_execution_target(
+        entry, draft=ctx.deps.workspace_draft, publish=publish,
+    )
     if compiled.code is None:
+        if compiled.reason == "FILE_CHANGED":
+            return {k: compiled.preflight[k] for k in ("ok", "reason", "path")}
         rejected = compiled.reason in {"GUARD_REJECTED", "SIZE_EXCEEDED"}
         return {
             "ok": False,
@@ -51,9 +58,8 @@ async def prepare_workspace(ctx: RunContext[AgentDeps]) -> str | dict[str, objec
             "execution_phase": "not_started",
             "side_effects": "none",
             "run_status": "not_started",
-            "diagnostics": list(compiled.diagnostics),
-            "message": "工作区预检未通过，代码没有下发执行。",
             **compiled.preflight,
+            "diagnostics": list(compiled.diagnostics),
         }
 
     return compiled.code
@@ -172,26 +178,22 @@ def _persistent_result(
         result["restore_on_reload"] = True
         result["execution_phase"] = "persisted"
         result["side_effects"] = "deployment_state"
-        result["message"] = outcome.message or (
-            "工作区工程已保存到世界并注册为持久部署；世界重载后会恢复，"
-            "但尚未验证首拍、触发或实际效果。请用 list_js_deployments 核对版本、"
-            "运行实例和最近成功刻。"
-        )
+        result["trigger_verified"] = False
     else:
         saved = data.get("persisted", "unknown" if outcome.status is DynamicCodeStatus.UNKNOWN else False)
         result["persistent"] = saved
         result["restore_on_reload"] = saved
         message = outcome.message or outcome.reason
         if outcome.status is DynamicCodeStatus.UNKNOWN or saved == "unknown":
-            message += f" 结果未知；请先用 list_js_deployments 核对 {deployment_id} 的版本与执行 ID，不要直接重放。"
+            message += " 结果未知。"
         elif saved is True:
-            message += " 新版本已保存，但未确认运行；请用 list_js_deployments 核对。"
+            message += " 新版本已保存，但未确认运行。"
         else:
             message += " 本次发布未保存新版本。"
             if data.get("previous_verified") is True:
                 message += " 旧存储值已回读确认。"
         if outcome.side_effects == "possible":
-            message += " 入口可能已改动世界，勿盲目重试。"
+            message += " 入口可能已改动世界。"
         result["message"] = message.strip()
     return result
 
@@ -201,16 +203,18 @@ async def run_workspace(
     check_only: bool = False,
     deployment_id: str | None = None,
     lifecycle: Literal["temporary", "schedule", "persistent"] | None = None,
+    entry: WorkspaceEntry = None,
 ) -> dict[str, object]:
-    """从工作区配置的主入口预检并运行整包（仅管理员，需启用工作区和动态 JS）。
+    """预检或运行工作区入口（仅管理员，需启用工作区和动态 JS）。
 
-    更新时在同一作用域沿用整包的稳定 deployment_id，不按玩法另起实例。整包会重新初始化。
+    省略 entry 运行配置主入口的整包；独立试玩传工作区相对路径，如 players/A/snake.ts。
+    在同一作用域更新整包时沿用整包的稳定 deployment_id；独立玩法使用不同 ID。
     省略 lifecycle 时，不带 ID 仅本轮有效（temporary），带 ID 则为本人跨轮调度（schedule）。
     个人调度支持事件监听，同一玩家同 ID 成功登记后才替换旧版，世界重载后不恢复。
     用 list_js_subscriptions 核对。
     仅在明确要求离线或重开世界仍运行时才新建世界持久部署：传 lifecycle="persistent"
     和匹配 [A-Za-z0-9_-]{1,128} 的 ID。用 list_js_deployments 核对。
-    check_only=true 仅预检，不下发、不写世界、不分配版本。运行回执不代表游戏效果已验证。
+    check_only=true 仅预检草稿；运行会先发布源码，运行失败不回滚源码。运行回执不代表游戏效果已验证。
     """
 
     validated = validate_workspace_run(ctx, lifecycle, deployment_id)
@@ -220,7 +224,7 @@ async def run_workspace(
     run = ctx.deps.progress
     code = run.workspace_code if run and not check_only else None
     if not isinstance(code, WorkspaceCode):
-        prepared = await prepare_workspace(ctx)
+        prepared = await prepare_workspace(ctx, entry, publish=not check_only)
         if isinstance(prepared, dict):
             return prepared
         code = prepared
@@ -244,9 +248,6 @@ async def run_workspace(
             "side_effects": "none",
             "persistent": False,
             "restore_on_reload": False,
-            "message": (
-                "编译与准入预检通过，未下发执行、未写入世界、未分配版本。"
-            ),
         }
 
     if effective == "persistent":
@@ -275,17 +276,8 @@ async def run_workspace(
     if effective == "schedule":
         result["target"] = "schedule"
         result["deployment_id"] = normalized_id
-        if outcome.execution_phase == "registered" and result["ok"]:
-            note = "已登记为本人跨轮 schedule；请用 list_js_subscriptions 核对，周期任务还需确认首拍。"
-        elif result["ok"]:
-            note = ""  # 网关已说明入口完成、未替换旧版。
-        else:
-            note = "跨轮调度未确认；请用 list_js_subscriptions 核对，不要直接重放。"
-        result["message"] = f"{outcome.message} {note}它不是世界持久部署。".strip()
     else:
         result["target"] = "temporary"
-        note = "本轮临时资源在轮次结束会清理；这不撤销已经发生的世界改动。"
-        result["message"] = f"{outcome.message} {note}".strip()
     return result
 
 

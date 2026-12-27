@@ -14,7 +14,7 @@ export type GuardResult = { ok: true } | { ok: false; message: string };
 
 const rules = rulesSource as GuardRules;
 
-type Token = { type: "ident" | "punct" | "literal"; value: string };
+type Token = { type: "ident" | "punct" | "literal"; value: string; start?: number };
 
 const REGEX_PREFIX_KEYWORDS = new Set([
   "of",
@@ -191,7 +191,7 @@ function tokenize(source: string): Token[] {
         const start = i;
         i += 1;
         while (i < length && isIdentifierPart(source[i])) i += 1;
-        tokens.push({ type: "ident", value: source.slice(start, i) });
+        tokens.push({ type: "ident", value: source.slice(start, i), start });
         continue;
       }
       if (ch >= "0" && ch <= "9") {
@@ -263,11 +263,16 @@ export function checkCode(source: string): GuardResult {
     }
   }
   if (rules.c_style_for) {
-    const message = loopError(
+    const error = loopError(
       tokens.map((token) => token.value),
       source
     );
-    if (message) return { ok: false, message };
+    if (error) {
+      const [position, message] = error;
+      if (position === null) return { ok: false, message };
+      const lines = source.slice(0, tokens[position].start).split(/\r\n?|[\n\u2028\u2029]/);
+      return { ok: false, message: `${lines.length}:${lines[lines.length - 1].length + 1} ${message}` };
+    }
   }
   return { ok: true };
 }

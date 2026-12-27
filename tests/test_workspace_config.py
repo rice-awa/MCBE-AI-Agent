@@ -27,7 +27,7 @@ def test_defaults_are_disabled_and_bounded() -> None:
     assert isinstance(workspace, WorkspaceConfig)
     assert workspace.enabled is False
     assert workspace.root_dir == Path("data/workspaces")
-    assert workspace.lock_lease_seconds == 300.0
+    assert workspace.lock_lease_seconds is None
     assert workspace.max_read_lines == 2000
     assert workspace.max_read_chars == 50_000
     assert workspace.max_list_results == 1000
@@ -73,7 +73,6 @@ def test_example_config_declares_workspace() -> None:
     assert data["agent"]["workspace"] == {
         "enabled": False,
         "root_dir": "data/workspaces",
-        "lock_lease_seconds": 300,
         "max_read_lines": 2000,
         "max_read_chars": 50000,
         "max_list_results": 1000,
@@ -185,7 +184,7 @@ def test_info_shows_disabled_status(
     assert result.exit_code == 0
     assert "工作区: 未启用" in result.output
     assert "根目录: data/workspaces/<world_id>" in result.output
-    assert "写锁租约: 300 秒" in result.output
+    assert "租约" not in result.output
     assert "工作区工具: 未启用" in result.output
 
 
@@ -195,12 +194,13 @@ def test_info_shows_enabled_status_and_tools(
     monkeypatch.chdir(tmp_path)
     _env(monkeypatch)
     get_settings.cache_clear()
-    _example_config(tmp_path, enabled=True)
+    _example_config(tmp_path, enabled=True, lock_lease_seconds=90)
 
     result = CliRunner().invoke(cli, ["info"])
 
     assert result.exit_code == 0
     assert "工作区: 已启用" in result.output
     assert "文件工具: 8 个（仅管理员）" in result.output
-    assert "workspace_lock" in result.output
+    assert "agent.workspace.lock_lease_seconds 已弃用" in result.output
+    assert "workspace_lock" not in result.output and "workspace_unlock" not in result.output
     assert "workspace_status" in result.output

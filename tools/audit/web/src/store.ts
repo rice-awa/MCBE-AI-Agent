@@ -325,7 +325,7 @@ function applySpan(turn: TrajectoryTurn, span: SpanDelta): TrajectoryTurn {
   let index = -1;
   if (span.call_id) {
     // `step.tool_started` 产生的运行中行还没有 span_id，只能靠 call_id 并回去。
-    index = turn.steps.findIndex((s) => s.call_id != null && s.call_id === span.call_id);
+    index = turn.steps.findIndex((s) => !s.span_id && s.model_source !== "ambiguous" && s.call_id === span.call_id);
   }
   if (index < 0) {
     // think 行与它的 model 行共用同一个 chat span_id（think 没有自己的时钟）。
@@ -424,7 +424,8 @@ function mergeAuthoritativeSteps(
   if (terminal) return { ...turn, steps: sortSteps(incoming) };
   const byId = new Set(incoming.map((s) => s.id));
   // HTTP 子行来自后端，归属变化时不能继续保留旧的会话汇总。
-  const kept = turn.steps.filter((s) => s.kind !== "sub" && !byId.has(s.id));
+  const ambiguous = new Set(incoming.filter(s => s.model_source === "ambiguous" && s.call_id).map(s => s.call_id));
+  const kept = turn.steps.filter(s => s.kind !== "sub" && !byId.has(s.id) && !ambiguous.has(s.call_id));
   if (!kept.length) return { ...turn, steps: sortSteps(incoming) };
   return { ...turn, steps: sortSteps([...incoming, ...kept]) };
 }
@@ -584,12 +585,8 @@ async function mapPool<T, R>(items: T[], limit: number, fn: (item: T) => Promise
   return out;
 }
 
-function hasStepForSpan(state: AuditState, span: SpanDelta): boolean {
-  return state.turns.some((t) =>
-    t.steps.some(
-      (s) => s.span_id === span.span_id || (span.call_id != null && s.call_id === span.call_id),
-    ),
-  );
+function hasStepForSpan(state: AuditState, requestId: string, span: SpanDelta): boolean {
+  return state.turns.some(t => t.request_id === requestId && t.steps.some(s => s.span_id === span.span_id));
 }
 
 export interface AuditActions {
@@ -740,7 +737,7 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
       } else if (frame.event === "script.runtime_error" || frame.event === "step.script_feedback") {
         // 脚本运行期可超出发布轮次，结束后仍要接收故障和提醒回执。
         scheduleRefetch(requestId);
-      } else if (frame.event === "request.updated" && frame.span && !hasStepForSpan(before, frame.span)) {
+      } else if (frame.event === "request.updated" && frame.span && !hasStepForSpan(before, requestId, frame.span)) {
         scheduleRefetch(requestId);
       }
     },

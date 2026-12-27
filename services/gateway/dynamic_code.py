@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -25,9 +24,10 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from mcbe_ws_sdk import V2Bridge
+from mcbe_ws_sdk import NegotiationError, RequestClosedError, V2Bridge
 
 from config.logging import get_logger
+from config.observability import step_event_recorder
 from config.settings import Settings
 from services.agent.contracts import (
     DeploymentTarget,
@@ -90,6 +90,7 @@ class V2DynamicCodeGateway:
     """Gate, forward, classify and audit dynamic-JS capability calls."""
 
     def __init__(self, bridge: V2Bridge, settings: Settings) -> None:
+        self._bridge = bridge
         self._transport = DynamicCodeTransport(bridge)
         self._config = settings.agent.dynamic_js
         self._settings = settings
@@ -208,10 +209,15 @@ class V2DynamicCodeGateway:
         )
 
         # 工作区由 run_workspace 合并预检报告。短脚本的 truncated 留给游戏回执。
-        if source_map is None and checked.get("diagnostics"):
+        if source_map is None:
+            details = dict(outcome.data or {})
+            if "typecheck_ms" in checked:
+                details["typecheck_ms"] = checked["typecheck_ms"]
+            if checked.get("diagnostics"):
+                details["diagnostics"] = checked["diagnostics"]
             outcome = replace(
                 outcome,
-                data={**(outcome.data or {}), "diagnostics": checked["diagnostics"]},
+                data=details,
                 message=outcome.message + ("预检诊断已截断。" if checked.get("truncated") else ""),
             )
         return result, outcome
@@ -382,6 +388,15 @@ class V2DynamicCodeGateway:
     ) -> ScriptInbox | None:
         if not self._config.enabled or not is_admin(self._settings, player_name):
             return None
+        # READY_V2 后只读取本连接已协商的传输特性，不额外发探测或推断产品版本。
+        audit = step_event_recorder(request_id)
+        if audit is not None:
+            try:
+                ready = await self._bridge.ready(connection_id)
+            except (RequestClosedError, NegotiationError):
+                pass
+            else:
+                audit("step.bridge_ready", {"version": ready.version, "features": sorted(ready.features)})
         conversation = conversation_id or self._turn_conversations.get(
             (connection_id, player_name, request_id), ""
         )
@@ -472,7 +487,6 @@ class V2DynamicCodeGateway:
             params["deployment_id"] = deployment_id
         if turn_id:
             params["turn_id"] = turn_id
-        started = time.monotonic()
         report = Receipt()
         result, outcome = await self._publish(
             connection_id, player_name, request=turn_id,
@@ -486,13 +500,15 @@ class V2DynamicCodeGateway:
             execution_id=execution_id,
             report=report,
         )
-        if outcome.data and outcome.data.get("typecheck_status") in ("failed", "unavailable"):
+        # 预检或登记失败时没有桥请求，不合成往返耗时。
+        elapsed = report.round_trip_ms
+        if elapsed is None:
             return outcome
-        if outcome.reason == "SCRIPT_REGISTRY_LIMIT":
-            return outcome
-        elapsed = round((time.monotonic() - started) * 1000, 2)
         receipt = result or outcome.data or {}
         timing: dict[str, float] = {"round_trip_ms": elapsed}
+        typecheck_ms = (outcome.data or {}).get("typecheck_ms")
+        if isinstance(typecheck_ms, int):
+            timing["typecheck_ms"] = typecheck_ms
         for field in ("queue_ms", "execution_ms"):
             value = receipt.get(field)
             if isinstance(value, (float, int)) and not isinstance(value, bool) and value >= 0:
@@ -536,8 +552,6 @@ class V2DynamicCodeGateway:
             message = outcome.message
             if deployment_id and not active_runtime:
                 message += "入口已完成，未登记新调度，未替换同名旧版。"
-            elif deployment_id and isinstance(runtime, dict) and runtime.get("state") == "waiting_event":
-                message += "仅登记了监听器，请查 list_js_subscriptions 的 instances，再触发目标事件验证。"
             outcome = DynamicCodeOutcome(
                 status=outcome.status,
                 value_preview=_string(result.get("value_preview")),
@@ -631,7 +645,7 @@ class V2DynamicCodeGateway:
             data.update(lifetime="turn", temporary=True, expires_at="turn_end")
         return DynamicCodeOutcome(
             status=DynamicCodeStatus.EXECUTED,
-            message=outcome.message + ("订阅仅本轮有效，轮次结束自动清理。" if temporary else ""),
+            message=outcome.message,
             value_preview=_string(data.get("key")),
             value_type="subscription",
             data=data,
@@ -886,14 +900,9 @@ class V2DynamicCodeGateway:
         if operation == "deployment_put" and kind == "workspace":
             data.setdefault("kind", "workspace")
             data.setdefault("target", "world")
-            data["lifecycle"] = "persistent"
+        if operation == "deployment_put":
+            data.update(lifecycle="persistent", effect_verified=False)
         message = {
-            "deployment_put": (
-                "已保存到世界并注册，世界重载后会恢复；尚未验证首拍、触发或实际效果。"
-                "请用 list_js_deployments 核对版本、实例和最近成功刻。"
-                if kind == "workspace"
-                else "仅确认持久化与注册，尚未验证触发或实际效果。请用 list_js_deployments 核对。"
-            ),
             "deployment_list": "hits 是事件派发数；回调正常返回也可能只做了过滤，不证明目标效果。",
         }.get(operation, "")
         return DynamicCodeOutcome(
@@ -1073,10 +1082,13 @@ class V2DynamicCodeGateway:
 
     @staticmethod
     def _violation_outcome(violation: GuardViolation) -> DynamicCodeOutcome:
+        message = violation.detail
+        if violation.line is not None and violation.column is not None:
+            message = f"{violation.line}:{violation.column} {message}"
         return DynamicCodeOutcome(
             status=DynamicCodeStatus.REJECTED,
             reason=violation.reason,
-            message=violation.detail,
+            message=message,
         )
 
     async def _audit_rejection(

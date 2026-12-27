@@ -31,11 +31,7 @@ from services.agent.tools.run_workspace import run_workspace
 from services.agent.tools.skills import read_skill
 from services.agent.tools.todo import todo
 from services.agent.tools.wiki import wiki_get_page, wiki_search
-from services.agent.tools.workspace import (
-    workspace_lock,
-    workspace_status,
-    workspace_unlock,
-)
+from services.agent.tools.workspace import workspace_status
 from services.agent.tools.world import (
     find_entities,
     get_inventory_snapshot,
@@ -94,8 +90,6 @@ TOOL_REGISTRY: tuple[ToolSpec, ...] = _build_registry(
     list_js_deployments,
     disable_js_deployment,
     delete_js_deployment,
-    workspace_lock,
-    workspace_unlock,
     workspace_status,
     export_workspace,
     run_workspace,
@@ -116,9 +110,9 @@ DYNAMIC_JS_TOOL_NAMES = frozenset(
     }
 )
 
-# 同理：``agent.workspace.enabled=false`` 时锁工具必须不可见。
+# 同理：``agent.workspace.enabled=false`` 时工作区工具必须不可见。
 _WORKSPACE_TOOL_NAMES = frozenset(
-    {"workspace_lock", "workspace_unlock", "workspace_status", "run_workspace"}
+    {"workspace_status", "run_workspace"}
 )
 
 # ``agent.workspace.export.enabled=false`` 时导出工具必须不可见。

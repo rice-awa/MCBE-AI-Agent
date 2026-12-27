@@ -51,7 +51,7 @@ def _available_skills(ctx: RunContext[AgentDeps]) -> dict[str, str]:
         available.pop("dynamic-js", None)
         available.pop("script-workspace", None)
         available.pop("addon-export", None)
-    if ctx.deps.workspace_lock is None:
+    if ctx.deps.workspace_runtime is None:
         available.pop("script-workspace", None)
         available.pop("addon-export", None)
     if ctx.deps.export_service is None:

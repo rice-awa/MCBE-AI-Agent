@@ -34,9 +34,9 @@ function isRunning(step: TrajectoryStep): boolean {
 }
 
 function resultNode(step: TrajectoryStep, running: boolean): ReactNode {
-  const result = step.result;
+  const result = step.kind === "tool" ? step.model_result : step.result;
   if (result === undefined || result === null) {
-    return <span className="audit-row__dim">{running ? "运行中…" : "—"}</span>;
+    return <span className="audit-row__dim">{running ? "运行中…" : step.kind === "tool" ? "未确认送入模型" : "—"}</span>;
   }
   if (typeof result === "string") {
     return <span className={step.status === "error" ? "audit-row__err" : "audit-row__res"}>{result}</span>;

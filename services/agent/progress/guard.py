@@ -27,7 +27,6 @@ _READS = {
     "get_inventory_snapshot", "get_look_block", "find_entities",
     "read_file", "file_info", "search_files", "list_directory", "find_files",
     "todo", "wiki_search", "wiki_get_page", "read_skill", "workspace_status",
-    "workspace_lock", "workspace_unlock",
 }
 _WORLD = {
     "run_command", "execute_js", "subscribe_js", "unsubscribe_js", "put_js_deployment",
@@ -58,7 +57,7 @@ def _intent(name: str, args: dict[str, Any]) -> dict[str, str]:
     elif deployment_id:
         target = summary(deployment_id, preserve_spacing=True)
     else:
-        target = summary(str(args.get("path") or ""))
+        target = summary(str(args.get("path") or args.get("entry") or ""))
     return {
         "id": uuid4().hex, "tool": name, "state": "unknown", "target": target,
         "signature": "",  # progress_v1 的旧读者按键取值，操作关联仅用 id。
@@ -80,6 +79,8 @@ def _state(result: dict[str, Any], name: str) -> str:
             return "not_sent"
         if status == "failed":
             return "partial" if result.get("success_count") else "failed"
+    if result.get("reason") == "FILE_CHANGED":
+        return "not_sent"
     if status in ("rejected", "denied", "not_executed", "disabled") or (
         result.get("run_status") == "not_started"
         or (result.get("execution_phase") == "not_started" and result.get("side_effects") == "none")
@@ -98,7 +99,9 @@ def _receipt(intent: dict[str, str], result: Any) -> dict[str, str]:
                       "status", "reason", "compile_hash"):
             if field in result and re.fullmatch(r"[\w.-]{1,128}", str(result[field])):
                 op[field] = str(result[field])
-    elif op["tool"] in _FILES and isinstance(result, str):
+        if op["tool"] in _FILES and result.get("status") == "draft_saved":
+            result = result["result"]
+    if op["tool"] in _FILES and isinstance(result, str):
         op["state"] = "acknowledged"
         if match := _FILE_VERSION.search(result):
             op["version"] = match[1]
@@ -205,7 +208,7 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
             lifecycle, deployment_id = validated
             if lifecycle == "schedule":
                 schedule_id = deployment_id
-            prepared = await prepare_workspace(ctx)
+            prepared = await prepare_workspace(ctx, tool_args.get("entry"), publish=True)
             if timing:
                 timing.mark("preflight")
             if isinstance(prepared, dict):

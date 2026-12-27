@@ -229,14 +229,16 @@ async def test_model_skills_returns_rendered_body() -> None:
     assert "本轮结束自动清理" in bodies["dynamic-js"]
     workspace = bodies["script-workspace"]
     for term in (
-        "workspace_status", "src/main.ts", "workspace_lock", "pong", "paint", "原作用域",
+        "workspace_status", "src/main.ts", "FILE_CHANGED", "pong", "paint", "原作用域",
         "deployment_id", 'lifecycle="persistent"', 'target="schedule"', 'target="world"',
-        "check_only=true", "SIZE_EXCEEDED", "预检失败", "锁冲突",
+        "check_only=true", "SIZE_EXCEEDED", "预检失败", 'entry="players/Alex/pong.ts"',
     ):
         assert term in workspace
     for term in ("主入口", "内联脚本", "不改入口", "mcaddon_path", 'mode="dev"', "warnings"):
         assert term in bodies["addon-export"]
     assert "ctx.cmd" not in bodies["script-workspace"]
+    for body in bodies.values():
+        assert "workspace_lock" not in body and "workspace_unlock" not in body
     for name in ("dynamic-js", "script-workspace"):
         body = bodies[name]
         assert "eval_registry" not in body
@@ -254,7 +256,7 @@ async def test_skill_selection_follows_admin_and_current_tool_set() -> None:
     workspace_tools = {
         "read_skill",
         "read_file", "read_many_files", "list_directory", "search", "write_file",
-        "edit_file", "create_directory", "workspace_lock", "workspace_unlock",
+        "edit_file", "create_directory",
         "workspace_status",
     }
 
@@ -286,7 +288,7 @@ def _tool_ctx(
         wiki=UnavailableWikiGateway(),
         skills=skills,
         is_admin=is_admin,
-        workspace_lock=object() if workspace else None,
+        workspace_runtime=object() if workspace else None,
         export_service=object() if export else None,
     )
     return SimpleNamespace(deps=deps)

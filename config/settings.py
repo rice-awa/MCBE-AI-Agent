@@ -711,7 +711,7 @@ class ExportConfig(BaseModel):
 
 
 class WorkspaceConfig(BaseModel):
-    """世界级工作区（文件工具与世界级写锁）的开关与上限。
+    """世界共享工作区的开关与上限。
 
     关闭时整个功能不构造：不建目录、不注册文件工具、也不挂载 workspace。
     文件读取上限透传给 Harness ``FileSystem``；路径合法性与目录创建在
@@ -722,7 +722,8 @@ class WorkspaceConfig(BaseModel):
 
     enabled: bool = False
     root_dir: Path = Path("data/workspaces")
-    lock_lease_seconds: float = Field(default=300.0, gt=0)
+    # 仅用于提示旧配置迁移，文件提交不再使用租约。
+    lock_lease_seconds: float | None = Field(default=None, gt=0)
     max_read_lines: int = Field(default=2000, ge=1)
     max_read_chars: int = Field(default=50_000, ge=1)
     max_list_results: int = Field(default=1000, ge=1)

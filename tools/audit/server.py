@@ -33,11 +33,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from tools.audit.model_context import model_context
 from tools.audit.span_mapping import parse_json_value, span_delta
 from tools.audit.store import AuditStore
 from tools.audit.trajectory import (
     build_trajectory_response,
+    chat_groups,
     chat_usage,
+    model_payload,
     tool_channel,
     tool_status,
 )
@@ -265,11 +268,30 @@ def event_frame(store: AuditStore, event: dict[str, Any]) -> dict[str, Any]:
     return frame
 
 
+def request_spans(store: AuditStore, request: dict[str, Any]) -> list[dict[str, Any]]:
+    trace_id = request.get("trace_id")
+    if not trace_id:
+        return []
+    return [span for span in store.get_spans(trace_id)
+            if span.get("request_id") in (None, request["id"])]
+
+
+def build_context(store: AuditStore, request_id: str, span_id: str) -> dict[str, Any] | None:
+    request = store.get_request(request_id)
+    if not request:
+        return None
+    chats, auxiliary = chat_groups(request_spans(store, request), store.get_events(request_id))
+    for span in auxiliary:
+        if span["span_id"] == span_id:
+            return model_context([span], span_id)
+    return model_context(chats, span_id)
+
+
 def build_trajectory(store: AuditStore, request_id: str) -> dict[str, Any] | None:
     request = store.get_request(request_id)
     if request is None:
         return None
-    spans = store.get_spans(str(request.get("trace_id") or ""))
+    spans = request_spans(store, request)
     events = store.trajectory_events(request_id)
     payload = build_trajectory_response(
         request, spans, request.get("input_messages_json"), events
@@ -284,7 +306,7 @@ def build_detail(store: AuditStore, request_id: str) -> dict[str, Any] | None:
     request = store.get_request(request_id)
     if request is None:
         return None
-    spans = store.get_spans(str(request.get("trace_id") or ""))
+    spans = request_spans(store, request)
     events = store.get_events(request_id)
     tools = [_tool_view(span) for span in spans if span.get("operation") == "execute_tool"]
     chats = [_chat_view(span) for span in spans if span.get("operation") == "chat"]
@@ -471,11 +493,32 @@ def _handler_factory(store: AuditStore) -> type[BaseHTTPRequestHandler]:
                         else:
                             self._json(detail)
                         return
+                    if len(segments) == 5 and segments[3] == "context":
+                        context = None
+                        if _first(query, "format") == "inspector":
+                            request = store.get_request(request_id)
+                            if request:
+                                span = store.get_span(request["trace_id"], segments[4])
+                                if (span and span.get("operation") == "chat"
+                                        and span.get("request_id") in (None, request_id)):
+                                    context = model_payload(span["attributes"])
+                        else:
+                            context = build_context(store, request_id, segments[4])
+                        if context is None:
+                            self._error(404, "model request not found")
+                        else:
+                            self._json(context)
+                        return
                     if len(segments) == 4 and segments[3] == "trajectory":
                         trajectory = build_trajectory(store, request_id)
                         if trajectory is None:
                             self._error(404, "request not found")
                         else:
+                            if _first(query, "format") == "ledger":
+                                for step in trajectory["steps"]:
+                                    if step["kind"] == "model":
+                                        for field in ("input_messages", "tools", "system_instructions", "request_params"):
+                                            step.pop(field, None)
                             self._json(trajectory)
                         return
                     if len(segments) == 4 and segments[3] == "spans":
@@ -484,7 +527,7 @@ def _handler_factory(store: AuditStore) -> type[BaseHTTPRequestHandler]:
                             self._error(404, "request not found")
                         else:
                             self._json(
-                                {"spans": store.get_spans(str(request.get("trace_id") or ""))}
+                                {"spans": request_spans(store, request)}
                             )
                         return
                     if len(segments) == 4 and segments[3] == "events":
