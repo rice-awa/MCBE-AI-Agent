@@ -461,7 +461,7 @@ async def test_persistent_unknown_and_failed_receipts_stay_distinct(
     assert unknown["persistent"] == "unknown" and unknown["restore_on_reload"] == "unknown"
     assert unknown["execution_phase"] == "unknown" and unknown["side_effects"] == "possible"
     assert unknown["deployment_id"] == "project"
-    assert "入口可能已改动世界" in str(unknown["message"])
+    assert unknown["message"] == "TIMEOUT"
 
     failed_outcome = DynamicCodeOutcome(
         DynamicCodeStatus.REJECTED, reason="STORAGE_BUDGET_EXCEEDED", message="容量不足"
@@ -530,7 +530,7 @@ async def test_guard_rejects_before_workspace_compilation(
     assert ctx.deps.progress.task.operations[-1]["state"] == "not_sent"
     compile_target.assert_not_called()
     dispatch.assert_not_called()
-    ctx.deps.notify_execution.assert_awaited_once_with("failed")
+    ctx.deps.notify_execution.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -652,10 +652,9 @@ async def test_guard_binding_and_wire_receipt(tmp_path, binary, lifecycle, recei
         assert (record.execution, record.version, record.instance) == (op["execution_id"], 3, "i3")
     if status == "unknown":
         assert "不会写入世界" not in result["message"]
-        if lifecycle == "persistent":
-            assert "结果未知" in result["message"]
-        else:
-            assert "可能已产生部分改动" in result["message"]
+        assert "可能" not in result["message"] and "结果未知" not in result["message"]
+        if lifecycle == "temporary":
+            assert result["message"] == "脚本执行超时。"
 
     if receipt and receipt.get("reason") == "INVALID_PARAMS":
         direct = await guard.call_tool("execute_js", {"code": "return 42;"}, ctx, None)

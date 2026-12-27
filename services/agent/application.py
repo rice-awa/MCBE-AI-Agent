@@ -530,11 +530,8 @@ class AgentApplication:
 
         async def notify_execution(stage: str) -> None:
             messages = {
-                "scheduled": "已登记游戏回调，运行效果待确认。",
-                "failed": "本次操作未成功。",
-                "business": "脚本已执行，但业务返回失败。",
-                "partial": "部分操作可能已生效。",
-                "unknown": "尚未收到确切结果，操作可能已生效。",
+                "scheduled": "已登记游戏回调。",
+                "failed": "脚本执行失败。",
             }
             if stage in announced or self._is_stale(player_key, generation):
                 return
@@ -591,8 +588,9 @@ class AgentApplication:
                     progress_note = await progress.finish(success=succeeded)
                     if not saved:
                         logger.warning("steer_checkpoint_failed", response_id=response_id)
-                        progress_note = "部分补充指令未能保存到任务进度。"
+                        progress_note = "进度保存失败。"
                 except Exception as exc:
+                    progress_note = "进度保存失败。"
                     logger.warning("checkpoint_finish_failed", error_type=type(exc).__name__)
 
         try:
@@ -610,7 +608,7 @@ class AgentApplication:
                         request_id=response_id,
                         success=False,
                         code="CANCELLED",
-                        message="本次请求已取消",
+                        message="已停止。",
                     )
                     return
 
@@ -709,9 +707,6 @@ class AgentApplication:
                 error_feedback = feedback_reminder(
                     previous,
                     max_tokens=agent_cfg.reminder_max_tokens,
-                    can_read_progress=(
-                        "todo" in available_tools and progress.restored and not progress.blocked
-                    ),
                 )
                 if error_feedback is not None:
                     reminder_items.append(error_feedback)
@@ -871,7 +866,7 @@ class AgentApplication:
                         success=False,
                         text=outcome.text,
                         code="CANCELLED",
-                        message="本次请求已取消",
+                        message="已停止。",
                     )
                     audit_finished = True
                     await save_interruption(LastOutcome.cancelled())
@@ -912,7 +907,7 @@ class AgentApplication:
                                 conversation_id=conversation,
                                 response_id=response_id,
                                 code="SESSION_ERROR",
-                                message="无法保存对话记录，请稍后重试",
+                                message="对话保存失败。",
                             ),
                         )
                     return
@@ -930,7 +925,7 @@ class AgentApplication:
                         success=False,
                         text=outcome.text,
                         code="CANCELLED",
-                        message="本次请求已取消",
+                        message="已停止。",
                     )
                     audit_finished = True
                     await save_interruption(LastOutcome.cancelled())
@@ -973,7 +968,7 @@ class AgentApplication:
                     success=False,
                     text="".join(streamed),
                     code="CANCELLED",
-                    message="本次请求已取消",
+                    message="已停止。",
                 )
             if not terminal_sent and not self._is_stale(player_key, generation):
                 terminal_sent = True
@@ -986,7 +981,7 @@ class AgentApplication:
                         ),
                         response_id=response_id,
                         code="CANCELLED",
-                        message="本次请求已取消",
+                        message="已停止。",
                     ),
                 )
             raise
@@ -1480,8 +1475,6 @@ class AgentApplication:
                     user = str(turn.get("user") or "")
                     assistant = str(turn.get("assistant") or "")
                     timestamp = turn.get("timestamp")
-                    if turn["status"] != "ok":
-                        user = f"[本轮中断：{turn['code']}] {user}"
                     if user:
                         messages.append(
                             {"role": "user", "content": user, "created_at": timestamp}
@@ -1889,7 +1882,7 @@ class AgentApplication:
                 inbox.release("cancelled")
                 record_request_finished(
                     request_id=response_id, success=False, code="CANCELLED",
-                    message="脚本故障诊断已取消",
+                    message="已停止。",
                 )
                 record_step_event(
                     response_id, "step.script_followup", {"status": "cancelled"}
@@ -2069,7 +2062,7 @@ class AgentApplication:
                 request_id=response_id,
                 success=False,
                 code="CANCELLED",
-                message="本次请求已取消",
+                message="已停止。",
             )
         self._finished_runs.discard(response_id)
 

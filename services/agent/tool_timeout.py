@@ -74,8 +74,6 @@ class _TimedToolset(WrapperToolset[AgentDeps]):
                 f"工具执行超时（{seconds:g} 秒）。" if timer.expired()
                 else "工具内部请求超时。"
             )
-            if not read_only:
-                message += "写入结果未知，请先核实实际效果，不要直接重放。"
             return {
                 "ok": False,
                 "status": "timeout" if read_only else "unknown",

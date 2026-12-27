@@ -27,3 +27,9 @@ test("同一条 user 消息中的玩家原文和完整提醒按 part 区分", ()
   ]);
   assert.equal(requestText("user", "示例：<system-reminder>提醒</system-reminder>").label, "玩家输入");
 });
+
+test("请求详情只按后端标注区分历史中断标记，保留玩家原文", () => {
+  const marker = "<turn_aborted>本轮中断（REQUEST_TIMEOUT）。</turn_aborted>";
+  assert.deepEqual(requestText("user", marker, true), { label: "历史中断标记", content: marker });
+  assert.deepEqual(requestText("user", marker), { label: "玩家输入", content: marker });
+});

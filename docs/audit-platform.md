@@ -118,6 +118,10 @@ SQLite 三张表（`tools/audit/store.py`）：
 
 `step.bridge_ready` 只提供 MCBEWS 传输版本和协商特性。Addon 构建、Guard 版本和脚本能力无法据此判断。远端返回旧版循环拒绝时，按[规则不一致排查步骤](build-addon.md#排查脚本规则不一致)核对世界实际加载的双包。
 
+排查模型网关超时时，查看 `/api/requests/{id}/events` 中的 `step.model_retry`。
+每次实际重发记录实例 `provider`、重试序号 `retry_count`、上次 HTTP 状态 `status_code` 和时间 `t0`。
+等待期间被取消不计为重发。SDK 在同一次模型调用内重试，不会新增一轮对话。
+
 ## 轨迹（Step）
 
 `tools/audit/trajectory.py` 是纯函数，把「一条请求 + 它的 span + 它的消息」拼成有序步骤
@@ -126,7 +130,7 @@ SQLite 三张表（`tools/audit/store.py`）：
 | kind | 来源 | 说明 |
 |------|------|------|
 | `user` | 本轮 user 文本 part | 玩家消息 |
-| `remind` | 本次可见的 system 消息 | 独立显示，概览省略标签，正文统一为单层 `<system-reminder>`；Raw JSON 保留原始标签 |
+| `remind` | 本次可见的 system 消息，包括仅在 `chat` 输入中出现的请求级提醒 | 独立显示，概览省略标签，正文统一为单层 `<system-reminder>`；Raw JSON 保留原始标签 |
 | `think` | `thinking` part | 没有 block 级时钟：`t1 == t0`，不伪造耗时 |
 | `model` | `chat` span | TTFT、token、费用、finish、response id、决定调用的工具，以及真实请求/响应属性 |
 | `tool` | 按调用 ID 关联 `tool_call`、`execute_tool` 和 `step.tool_*` 事件 | 以结果里的 `ok` 布尔为准；缺失 span 时用事件补全，轮次已结束但没有返回的调用标为中断（`error`） |
@@ -135,7 +139,7 @@ SQLite 三张表（`tools/audit/store.py`）：
 | `compact` | 该请求的 `step.compaction_*` 事件 | 摘要式上下文压缩：`text` 为摘要正文，`status` 取 `ok` / `error` / `running`，失败带 `code` / `message` |
 | `error` | 终态为 error | `code` / `message`，`stack` 取根 span 的异常堆栈 |
 
-- 步骤 id 在会话内稳定唯一：`${request_id}:user:0` · `:answer:${index}` · `:think:${index}` ·
+- 步骤 id 在会话内稳定唯一：`${request_id}:user:0` · `:remind:${index}` · `:answer:${index}` · `:think:${index}` ·
   `:tool:${call_id}` · `:sub:${span_id}` · `:sub:setup:${host}` · `:model:${span_id}` ·
   `:compact:0` · `:error:0`。前端按 id 合并 SSE 增量，所以后端必须用同一方案。
 - 时间戳一律由后端给（epoch 秒）。运行中的步骤 `t1` 为 `null`，界面不得为它伪造递增耗时；
@@ -151,7 +155,7 @@ SQLite 三张表（`tools/audit/store.py`）：
 - 账本里 `sub` 行按 `parent_span_id` 缩进挂在父行下，默认折叠，父行显示子调用数；
   首次模型调用前的独立 `/mcp` 握手请求按 host 汇总为「MCP 会话」，单条明细仍在
   `/api/requests/{id}/spans`。
-- 排序：`t0` → kind 优先级（`user < think < model < tool < sub < answer < error <
+- 排序：`t0` → kind 优先级（`user < remind < think < model < tool < sub < answer < error <
   compact`）→ 产生顺序。
 
 ## HTTP API

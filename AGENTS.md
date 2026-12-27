@@ -243,16 +243,16 @@ ModelRegistry（四个显式协议）→ OpenAI / Anthropic / Google 端点
 - 错误反馈：`services/agent/error_feedback.py` 把每玩家上一轮的终态
   （`ok` / `failed` / `cancelled` / `timeout`）缓存为 `LastOutcome`；下一轮组装时若上轮非
   `ok`，追加一条 `volatile` 的 `prev_error` 提醒（一次性，取出即消费）。中断轨迹未能保存时，
-  预算允许才附上脱敏的玩家请求与已送达补充，作为背景而非新指令。续做前应核对可能已生效的
-  操作，不自动重放。成功轮次清空错误标记和中断线索。缓存键沿用
+  预算允许才附上脱敏的玩家请求与已送达补充，作为背景而非新指令。是否续做、查询或重试工具由模型决定。
+  成功轮次清空错误标记和中断线索。缓存键沿用
   `(connection_id, player_name)`，只同连接内有效；断线重连或切换对话会重置运行时、提醒
   丢失。提醒不写 JSONL、不计轮次；审计记录 `step.error_feedback`。
 - `Settings.thinking_for(name)` 统一解析思考强度，映射到 Pydantic AI 的 `ModelSettings.thinking`。
   实例 `thinking` 省略或为 `null` 时继承 `agent.thinking`，显式 `false` 请求关闭。
   `agent.thinking_summary` 控制摘要请求，默认 `null` 交给框架处理；`agent.show_thinking`
   默认关闭，开启时只追加灰色 tellraw，不发布 `host.events` 思考事件，也不改变 JSONL 中的思考消息。
-- 已运行的聊天在原会话追加 JSONL，`status` / `code` 单独记录终态。中断保留有效消息与
-  `<turn_aborted>`，缺失工具回执按 `interrupted` 配对。只有成功才写最终回答并广播。
+- 已运行的聊天在原会话追加 JSONL，`status` / `code` 单独记录终态。中断保留有效消息，
+  缺失工具回执按 `interrupted` 配对，不向玩家输入追加中断说明。只有成功才写最终回答并广播。
   失败时保留 `partial_text` 并写入审计（状态 `error`）。
 - 成功只来自 `AgentRunResultEvent`；超时、取消、usage limit、异常都转成明确的终止状态。
 - 离线测试用 `FunctionModel`，不要请求真实付费 API。
@@ -331,8 +331,9 @@ OpenAI 兼容协议按模型 ID 选择适配器，不按实例名或 `base_url` 
   超限返回 `USAGE_LIMIT` 并注明原因。`python cli.py info` 打印实际生效值。
 - `agent.request_timeout` 默认 `300` 秒（实例 `timeout` 优先），聊天时限制模型首次输出和
   单次网络等待（`REQUEST_TIMEOUT`）。`agent.idle_timeout` 默认 `300` 秒，仅限制出流后等待
-  模型继续输出的时间（`IDLE_TIMEOUT`），不计工具执行，连接心跳不续期。模型重试
-  `agent.agent_retries` 默认 `5`。
+  模型继续输出的时间（`IDLE_TIMEOUT`），不计工具执行，连接心跳不续期。Agent 纠错重试
+  `agent.agent_retries` 默认 `5`。OpenAI 兼容网关的 502 / 503 / 504 由 SDK 在原时限内
+  最多重试两次，只重发当前模型请求。
 - `agent.tool_timeout` 默认 `120` 秒。模型可传 `timeout_seconds` 调整单次异步工具的等待时间，
   省略则使用配置值。该参数由 Host 消费，不传入业务工具。超时以失败回执交给模型，
   不终止整轮，不自动重放；优先保留工具自己的结构化回执。取消原样传播。

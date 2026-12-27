@@ -204,7 +204,7 @@ describe("host event sync", () => {
     expect(player.messages).toHaveLength(0);
     const last = state.conversations.default.history.at(-1);
     expect(last).toMatchObject({ role: "system", source: "system" });
-    expect(last?.content).toContain("模型超时");
+    expect(last?.content).toBe("模型超时");
   });
 
   it("ignores a duplicate failure for the same response", () => {
@@ -218,14 +218,15 @@ describe("host event sync", () => {
       player_name: "Alex",
       conversation_id: "default",
       response_id: "resp-x",
-      code: "TIMEOUT",
-      message: "模型超时",
+      code: "CANCELLED",
+      message: "已停止。",
     };
     handleHostEvent(failure);
     handleHostEvent(failure);
 
     const systemLines = state.conversations.default.history.filter((item) => item.role === "system");
-    expect(systemLines).toHaveLength(1);
+    expect(systemLines.map((line) => line.content)).toEqual(["已停止。"]);
+    expect(state.bridgeStatus.getData()).toBe("ready");
   });
 
   it("stops updating the preview when the player closes the panel", () => {
@@ -347,7 +348,7 @@ describe("host event sync", () => {
       tool_name: "get_player_snapshot",
       state: "failed",
     });
-    expect(state.lastResponsePreview.getData()).toContain("未完成");
+    expect(state.lastResponsePreview.getData()).toBe("");
     expect(state.conversations.default.history).toHaveLength(0);
   });
 
@@ -586,7 +587,7 @@ describe("host event sync", () => {
 
     const contents = state.conversations["c-2"].history.map((item) => item.content);
     expect(contents).toContain("你好");
-    expect(contents.some((content) => content.includes("模型超时"))).toBe(true);
+    expect(contents).toEqual(["你好", "模型超时"]);
   });
 
   it("ignores an empty completion without appending history", () => {

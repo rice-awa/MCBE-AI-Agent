@@ -1,7 +1,7 @@
 import { api } from "../../api";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { hiddenPartLabel, nextRequest, requestInput, truncated } from "../../diagnostics";
-import { fmtClock, fmtSeconds, prettyJson, scriptDelivery, TURN_STATUS_LABEL } from "../../format";
+import { fmtClock, fmtSeconds, missingModelResult, prettyJson, scriptDelivery, stepStatus, TURN_STATUS_LABEL } from "../../format";
 import { reminderBody, reminderText, requestText } from "../../reminder";
 import { toolSummary } from "../../summary";
 import { CopyButton, Duration, JsonBlock, KindTag } from "../atoms";
@@ -10,7 +10,6 @@ import { ResizeHandle } from "../ResizeHandle";
 import type {
   SessionSummary,
   StepKind,
-  StepStatus,
   ToolChannel,
   TrajectoryStep,
   TrajectoryTurn,
@@ -54,12 +53,6 @@ const CHANNEL_LABEL: Record<ToolChannel, string> = {
   addon: "addon（脚本）",
   http: "http",
   mcp: "MCP",
-};
-
-const STEP_STATUS_LABEL: Record<StepStatus, string> = {
-  ok: "成功",
-  error: "失败",
-  running: "运行中",
 };
 
 function text(value: string | null | undefined): string {
@@ -168,7 +161,7 @@ function Overview({
       case "model":
         return (
           <dl className="audit-insp-kv">
-            <Row label="状态" tone={step.status}>{STEP_STATUS_LABEL[step.status]}</Row>
+            <Row label="状态" tone={step.status}>{stepStatus(step)}</Row>
             <Row label="Provider">{text(step.provider)}</Row>
             <Row label="TTFT">{fmtSeconds(step.ttft)}</Row>
             <Row label="结束原因">{text(step.finish)}</Row>
@@ -187,7 +180,7 @@ function Overview({
               label="状态"
               tone={step.business_status === "unknown" ? "muted" : status}
             >
-              {step.business_status === "unknown" ? "结果未知" : STEP_STATUS_LABEL[status]}
+              {stepStatus(step)}
             </Row>
             <Row label="开始">{fmtClock(step.t0, true)}</Row>
             <Row label="结束">{endCell(step)}</Row>
@@ -230,7 +223,7 @@ function Overview({
       case "compact":
         return (
           <dl className="audit-insp-kv">
-            <Row label="状态" tone={step.status}>{STEP_STATUS_LABEL[step.status]}</Row>
+            <Row label="状态" tone={step.status}>{stepStatus(step)}</Row>
             {step.text && <Row label="摘要">{step.text}</Row>}
             {step.message && <Row label="原因" tone="error">{step.message}</Row>}
             {step.fallback && <Row label="处理方式">紧急裁剪</Row>}
@@ -288,7 +281,7 @@ function Overview({
             </Row>
             <Row label="时间">{fmtClock(step.t0, true)}</Row>
             <Row label="轮次状态" tone={turn?.status === "error" ? "error" : undefined}>
-              {turn ? TURN_STATUS_LABEL[turn.status] : STEP_STATUS_LABEL[step.status]}
+              {turn ? TURN_STATUS_LABEL[turn.status] : stepStatus(step)}
             </Row>
           </dl>
         );
@@ -352,7 +345,7 @@ function nextModelT0(turn: TrajectoryTurn | null, step: TrajectoryStep): number 
   return next;
 }
 
-function MessageParts({ message, request = false }: { message: unknown; request?: boolean }) {
+function MessageParts({ message, request = false, legacyAbort }: { message: unknown; request?: boolean; legacyAbort?: number }) {
   if (truncated(message) && typeof message.omitted === "number") {
     return <p className="audit-insp-note">记录已截断，末尾 {message.omitted} 条消息不可用。</p>;
   }
@@ -382,7 +375,7 @@ function MessageParts({ message, request = false }: { message: unknown; request?
       }
       if ((part.type === "thinking" || part.type === "text") && "content" in part && typeof part.content === "string") {
         const { label, content } = part.type === "text" && (role === "user" || role === "system")
-          ? requestText(role, part.content)
+          ? requestText(role, part.content, index === legacyAbort)
           : { label: part.type === "thinking" ? "思考" : role === "assistant" ? "回答" : "输入", content: part.content };
         return (
           <Section key={index} title={label}>
@@ -438,10 +431,10 @@ function RequestTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTurn
   return (
     <>
       {note && <p className="audit-insp-note">{note}。</p>}
-      {recent.map((message, i) => <MessageParts key={i} message={message} request />)}
+      {recent.map((message, i) => <MessageParts key={i} message={message} request legacyAbort={step.legacy_abort_parts?.[history.length + i]} />)}
       {history.length > 0 && (
         <Fold title={`${note ? "此前记录" : "历史消息"} · ${history.length}`}>
-          {history.map((message, i) => <MessageParts key={i} message={message} request />)}
+          {history.map((message, i) => <MessageParts key={i} message={message} request legacyAbort={step.legacy_abort_parts?.[i]} />)}
         </Fold>
       )}
       {input != null && !Array.isArray(input) && (
@@ -532,8 +525,7 @@ function ResponseTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTur
 function ModelResult({ step }: { step: TrajectoryStep }) {
   return <Section title="模型输入中的结果">
     {step.model_source === "chat" ? <JsonBlock value={step.model_result} maxHeight={BLOCK_MAX_HEIGHT} />
-      : <p>{step.model_source === "ambiguous" ? "调用 ID 缺失或重复，无法关联" :
-        step.status === "running" ? "运行中…" : step.result != null ? "已生成，未确认送入模型" : "未记录模型输入"}</p>}
+      : <p>{missingModelResult(step, "detail")}</p>}
   </Section>;
 }
 
@@ -723,7 +715,7 @@ export function Inspector({
                   JSON，淡入会让高亮闪一下。只有抽屉自身的开合做位移。 */}
               {onContext && shownTurn && (activeTab === "sum" || activeTab === "res") &&
                 shownTurn.steps.filter(s => s.kind === "model" && s.span_id && !s.auxiliary).map((s, i) =>
-                  s.span_id && (shown.id === s.id || shown.model_spans?.includes(s.span_id)) &&
+                  s.span_id && (shown.id === s.id || (shown.kind === "remind" && shown.span_id === s.span_id) || shown.model_spans?.includes(s.span_id)) &&
                   <button className="audit-btn audit-btn--on" key={s.id} onClick={() => onContext(s.span_id!)}>
                     查看模型请求 {i + 1} →
                   </button>)}

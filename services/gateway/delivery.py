@@ -236,9 +236,9 @@ class TextDelivery:
                 "message": event.message,
             }
         )
-        await self._send_tellraw(
-            f"{event.message}（{event.code}）", self._error_color, "agent_error"
-        )
+        # #stop 已向本人回复一次；每个取消的请求仍须独立结束 DDUI 文本流。
+        if event.code != "CANCELLED":
+            await self._send_tellraw(event.message, self._error_color, "agent_error")
 
     async def _on_notice(self, event: Notice) -> None:
         # 独立提示（压缩开始 / 降级等）：只发灰色 tellraw，不发布 DDUI 事件，

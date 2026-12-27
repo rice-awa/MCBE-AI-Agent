@@ -501,7 +501,7 @@ def _handler_factory(store: AuditStore) -> type[BaseHTTPRequestHandler]:
                                 span = store.get_span(request["trace_id"], segments[4])
                                 if (span and span.get("operation") == "chat"
                                         and span.get("request_id") in (None, request_id)):
-                                    context = model_payload(span["attributes"])
+                                    context = model_payload(span["attributes"], request.get("input_preview"))
                         else:
                             context = build_context(store, request_id, segments[4])
                         if context is None:

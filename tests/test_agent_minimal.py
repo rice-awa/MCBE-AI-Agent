@@ -916,7 +916,7 @@ async def test_model_timeout_emits_timeout_failure(
     failed = collector.terminals()[0]
     assert isinstance(failed, RunFailed)
     assert failed.code == code
-    assert ("首次输出" if code == "REQUEST_TIMEOUT" else "输出停滞") in failed.message
+    assert failed.message == "模型请求超时。"
     # 超时只写轨迹，不写最终答复。
     store = ConversationStore(settings.storage.conversations_dir)
     entries = store.list("Alice")
@@ -967,8 +967,7 @@ async def test_failed_stream_keeps_prompt_without_partial_answer(
     history_texts = [
         text for text in seen[-1] if "system-reminder" not in text
     ]
-    assert history_texts[:2] == ["A1", "坏"]
-    assert history_texts[2].startswith("<turn_aborted>") and history_texts[3:] == ["A2"]
+    assert history_texts == ["A1", "坏", "A2"]
     assert any("上一轮对话失败(LLM_ERROR)" in text for text in seen[-1])
     conversation = app.active_conversation(connection_id, "Alice")
     assert conversation
@@ -2303,7 +2302,7 @@ async def test_residual_steer_during_slow_cleanup(tmp_path: Path, stop: bool) ->
 
     def factory(config: Any) -> FunctionModel:
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            texts = [t for t in _user_texts(messages) if not t.startswith(("<system>", "<turn_aborted>"))]
+            texts = [t for t in _user_texts(messages) if not t.startswith("<system>")]
             requests.append((config.model, texts))
             if texts == ["first"]:
                 result = app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
@@ -2414,8 +2413,7 @@ async def test_residual_steer_is_requeued_after_completion(
     assert entries[0]["message_count"] == 2
     conversation = str(entries[0]["conversation_id"])
     texts = _user_texts(store.load("Alice", conversation))
-    assert [t for t in texts if not t.startswith("<turn_aborted>")] == requests
-    assert sum(t.startswith("<turn_aborted>") for t in texts) == int(fail)
+    assert texts == requests
     assert app._steer_inboxes == {}
     await app.shutdown()
 

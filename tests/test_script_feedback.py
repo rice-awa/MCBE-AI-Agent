@@ -1104,7 +1104,7 @@ async def test_natural_request_keeps_separate_budgets(tmp_path, active, reminder
         app._store.latest_durable_reminders = lambda *a: [Reminder("scene", "场景"+"甲"*315)]
         app.submit(connection_id=cid, player_name="Alex", conversation_id=c, text="查询", sink=collector)
         await collector.wait_terminal()
-        assert len(seen) == 1 and "测试故障" in seen[0] and "上一轮对话被中断" in seen[0]
+        assert len(seen) == 1 and "测试故障" in seen[0] and "上一轮已停止（CANCELLED）。" in seen[0]
         assert "场景" in seen[0] and not reg.pending(cid, "Alex") and gateway.diagnoses == 0
     finally:
         await app.shutdown()

@@ -35,6 +35,7 @@ export function toolSummary(step: TrajectoryStep): string {
   const data = fields(result.data);
   const target = text(result.target);
   const message = text(result.message) || text(step.message);
+  if (result.reason === "BUSINESS_FAILED" || result.business_ok === false) return "业务执行失败";
   if (step.status === "error" || result.ok === false || step.business_status === "unknown") {
     return message || text(receipt) || text(step.code) || text(result.status);
   }
