@@ -761,7 +761,7 @@ class AgentConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     system_prompt_file: Path = Path("prompts/system.md")
-    thinking: ThinkingLevel = True
+    thinking: ThinkingLevel | None = True
     # 交付层开关：决定是否把模型返回的思考内容发到游戏内，不参与模型请求。
     show_thinking: StrictBool = False
     # 模型请求开关：向 provider 请求思考摘要/原文；None 表示不写入该字段。
@@ -1101,7 +1101,7 @@ class Settings(BaseModel):
     def request_timeout_for(self, name: str | None = None) -> float:
         return self.provider(name).timeout or self.agent.request_timeout
 
-    def thinking_for(self, name: str | None = None) -> ThinkingLevel:
+    def thinking_for(self, name: str | None = None) -> ThinkingLevel | None:
         override = self.provider(name).thinking
         return self.agent.thinking if override is None else override
 

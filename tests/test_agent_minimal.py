@@ -662,6 +662,7 @@ async def test_four_protocol_models_are_constructed_explicitly() -> None:
 
         settings = registry.model_settings(name)
         assert settings["timeout"] == settings["request_timeout"] == _PROVIDER_DATA[name]["timeout"]
+        assert "openai_prompt_cache_key" not in settings
         assert "previous_response_id" not in settings
         assert "openai_previous_response_id" not in settings
         if name in {"chat", "responses"}:
@@ -697,12 +698,25 @@ async def test_astra_responses_keeps_static_instructions_in_input(
             )
         assert create.await_args is not None
         body = create.await_args.kwargs
+        assert body["reasoning"]["effort"] == "medium"
+        assert body["prompt_cache_key"] == "mcbe-ai-agent:gpt-6.3-astra"
+        assert body["store"] is False
         assert body["instructions"] == "当前工作区"
         assert body["input"][:2] == [
             {"role": "system", "content": "固定规则"},
             {"role": "system", "content": "技能目录"},
         ]
         assert body["input"][2]["role"] == "user"
+
+
+def test_astra_cache_routing_is_scoped_to_responses_gateways() -> None:
+    config = {**_PROVIDER_DATA["responses"], "model": "gpt-6.3-astra"}
+    registry = ModelRegistry(_protocol_settings({
+        "main": {**config, "base_url": None},
+        "chat": {**config, "protocol": "openai-chat-completions"},
+    }))
+    for name in ("main", "chat"):
+        assert "openai_prompt_cache_key" not in registry.model_settings(name)
 
 
 def test_inherited_timeout_and_small_window(tmp_path: Path) -> None:
@@ -820,6 +834,19 @@ async def test_deepseek_keyless_gateway_does_not_inherit_vendor_key(
         assert isinstance(model, OpenAIChatModel)
         assert model.client.api_key != "unrelated-key"
         assert model.profile["openai_chat_thinking_field"] == "reasoning_content"
+
+
+def test_null_global_thinking_omits_effort_unless_overridden() -> None:
+    settings = Settings.model_validate({
+        "agent": {"thinking": None},
+        "providers": {
+            "main": {**_PROVIDER_DATA["responses"], "thinking": None},
+            "fast": {**_PROVIDER_DATA["chat"], "thinking": False},
+        },
+    })
+    registry = ModelRegistry(settings)
+    assert "thinking" not in registry.model_settings()
+    assert registry.model_settings("fast")["thinking"] is False
 
 
 def test_thinking_override_is_scoped_to_selected_instance() -> None:

@@ -149,15 +149,24 @@ class ModelRegistry:
 
         config = self.provider_config(provider_name)
         # Chat 和 Responses 都只用本地历史，不依赖服务端存储。
-        settings: ModelSettings = (
-            OpenAIChatModelSettings(openai_store=False)
-            if config.is_openai_compatible else ModelSettings()
-        )
+        settings = ModelSettings()
+        if config.is_openai_compatible:
+            openai_settings = OpenAIChatModelSettings(openai_store=False)
+            if (
+                config.protocol == "openai-responses"
+                and config.model == "gpt-6.3-astra"
+                and config.base_url
+            ):
+                # 网关可按固定键路由相同前缀；不要按玩家、会话或请求拆分缓存。
+                openai_settings["openai_prompt_cache_key"] = "mcbe-ai-agent:gpt-6.3-astra"
+            settings = openai_settings
         timeout = self._settings.request_timeout_for(provider_name)
         settings["timeout"] = timeout
         # 非流式探测与摘要保留请求总期限；聊天在 run_agent 中换成首事件期限。
         settings["request_timeout"] = timeout
-        settings["thinking"] = self._settings.thinking_for(provider_name)
+        thinking = self._settings.thinking_for(provider_name)
+        if thinking is not None:
+            settings["thinking"] = thinking
         summary = self._settings.agent.thinking_summary
         if summary is not None:
             settings["thinking_summary"] = summary

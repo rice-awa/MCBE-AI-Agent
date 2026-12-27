@@ -340,6 +340,10 @@ OpenAI 兼容协议按模型 ID 选择适配器，不按实例名或 `base_url` 
 的 `ModelRegistry` 显式构造 Model 与 Provider，不使用实例名拼 `vendor:model` 字符串。
 原生 Ollama 已删除；需要 Ollama 时按 OpenAI 兼容协议显式配置。
 
+`gpt-6.3-astra` 使用 `openai-responses` 且指定 `base_url` 时，`ModelRegistry.model_settings`
+提供固定的 `prompt_cache_key`，帮助网关把相同前缀路由到同一缓存。该键不含玩家或会话信息；
+历史仍由本地逐次发送，实际命中量以网关报告的缓存读取 token 为准。
+
 ## 添加一个只读世界能力
 
 1. 产品 Addon 用 `registerCapability("method.name", handler)` 注册；
