@@ -1,0 +1,30 @@
+{
+  "id": "harness-audit",
+  "name": "harness-audit",
+  "title": "按审计样本改进模型上下文、多人工作区与脚本执行",
+  "description": "以四个脚本拒绝样本和两人并发对话为基线，统筹三项改进与联合验收",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "rice-awa",
+  "assignee": "rice-awa",
+  "createdAt": "2026-12-27",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "dev",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-27-audit-model-context",
+    "12-27-workspace-file-concurrency",
+    "12-27-script-execution-reliability"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}
