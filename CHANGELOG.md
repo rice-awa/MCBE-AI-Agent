@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+- `gpt-6.3-astra` 通过配置了 `base_url` 的 Responses 网关调用时，发送固定的 `prompt_cache_key`，改善连续请求的前缀缓存命中率。
+
 ## [2.10.0] - 2026-12-27
 
 ### 升级必读
