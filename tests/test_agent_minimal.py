@@ -698,6 +698,7 @@ async def test_astra_responses_keeps_static_instructions_in_input(
             )
         assert create.await_args is not None
         body = create.await_args.kwargs
+        assert body["reasoning"]["effort"] == "medium"
         assert body["prompt_cache_key"] == "mcbe-ai-agent:gpt-6.3-astra"
         assert body["store"] is False
         assert body["instructions"] == "当前工作区"
@@ -833,6 +834,19 @@ async def test_deepseek_keyless_gateway_does_not_inherit_vendor_key(
         assert isinstance(model, OpenAIChatModel)
         assert model.client.api_key != "unrelated-key"
         assert model.profile["openai_chat_thinking_field"] == "reasoning_content"
+
+
+def test_null_global_thinking_omits_effort_unless_overridden() -> None:
+    settings = Settings.model_validate({
+        "agent": {"thinking": None},
+        "providers": {
+            "main": {**_PROVIDER_DATA["responses"], "thinking": None},
+            "fast": {**_PROVIDER_DATA["chat"], "thinking": False},
+        },
+    })
+    registry = ModelRegistry(settings)
+    assert "thinking" not in registry.model_settings()
+    assert registry.model_settings("fast")["thinking"] is False
 
 
 def test_thinking_override_is_scoped_to_selected_instance() -> None:

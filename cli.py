@@ -500,7 +500,10 @@ def info() -> None:
     for name in settings.providers.names():
         provider = settings.providers.get(name)
         thinking = settings.thinking_for(name)
-        effort = ("默认强度" if thinking else "关闭") if isinstance(thinking, bool) else thinking
+        if isinstance(thinking, bool):
+            effort = "默认强度" if thinking else "关闭"
+        else:
+            effort = thinking if thinking is not None else "不指定强度"
         key_state = (
             f" / 缺少 API Key（{missing_keys[name] or '配置为空'}）"
             if name in missing_keys
