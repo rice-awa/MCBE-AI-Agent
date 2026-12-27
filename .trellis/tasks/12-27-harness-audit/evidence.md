@@ -28,3 +28,23 @@
 - GPT‑6.3 high 分别对照原文复审代码与需求。迟到的根 span、同轮重复调用 ID、嵌套截断、密钥脱敏和辅助请求跳转见 [A 的回归与浏览器记录](../12-27-audit-model-context/implement.md)。只读 `ctx` 属性、工作区编译后的限制与实际构建物判定见 [C 的判定表](../12-27-script-execution-reliability/design.md)。
 - 改动的 35 个 Python 生产文件通过 `mypy --explicit-package-bases`；修改和新增的 Python 文件通过 Ruff。复测同一组十轮历史样本，模型结果关联和调用统计不变。
 - 需求复核确认首轮 8 项已修复。代码复核另发现备份清理异常可能误报发布失败；`6c3e9d8` 将备份置于草稿目录，删除失败只记告警。故障注入验证正式文件、后续修改基线和回滚路径，`tests/test_workspace_lock.py` 7 项通过。
+
+## 候选双包与原始需求复核（2026-12-27）
+
+[PR #80](https://github.com/rice-awa/MCBE-AI-Agent/pull/80) 对应同一组 A、B、C 改动。原文第二节的路径互斥与版本检查由 `WorkspaceFiles`、`WorkspaceDraft` 执行，独立入口和整包共享发布快照。第三、四节的审计按请求读取模型 span，`model_result` 只精简给模型的副本。第五节的四例及反例见 [C 判定表](../12-27-script-execution-reliability/design.md)。其中 5.1 的自动版本比对仍有限制：`step.bridge_ready` 记录传输版本和特性，审计不能自动识别 Addon 构建与 Guard 版本。
+
+源测试世界的启用记录、开发行为包和资源包均为 2.9.0。常规包和世界包目录未发现同 UUID 的其他副本。`e5b2df0` 运行 `pnpm build`、`pnpm mcaddon` 后，将 2.10.1 双包安装到独立世界副本，更新两份启用记录。两套包使用相同的行为包和资源包 UUID。这个版本差异不能确定历史两条远端拒绝来自哪个构建。
+
+### 单人实机结果
+
+KWin 虚拟屏幕中由 CUA MCP 捕获客户端窗口，使用游戏聊天触发本地 Host。`FunctionModel` 固定工具调用序列，世界、网关、编译、文件、调度及导出均走真实路径。游戏 ContentLog 记录 `MCBE AI Agent Addon - 2.10.1`，世界启用两份 2.10.1 清单；`READY_V2` 后 `eval_ping` 确认世界与 eval 就绪，支持 function、expr。历史构建仍未知。
+
+| 请求前缀 | 实测 |
+| --- | --- |
+| `98dc2bf8` | 负坐标和从零起算的双层遍历首次均返回 169。`ctx.after` 首拍在 tick 149356 完成，游戏显示 `Harness tick 24 unique 25`。 |
+| `32ca8b12`、`11881b49` | 独立写入、编译、运行、导出 `src/snake.ts` 和 `src/reflex.ts`。两个独立包的脚本各自只包含对应玩法；同一玩家的两份调度同时运行。 |
+| `189c3ccd` | 分别更新，主入口接入两模块并导出。停用 snake 后 reflex 从 2 拍增至 15 拍，最后调度及订阅数均为零。退出时记录 `connection_dropped`。 |
+
+直接安装 runtime 导出的双包并重启客户端。与桥包同启时仅看到蛇的计分：反应脚本取玩家列表末项，可能选中桥接模拟玩家。关闭 Host、只启用导出包后，游戏同时显示 `Snake v2 score`、动作栏和 `Reflex v2 GO! Jump`。不要用玩家列表首尾位置推断真实玩家身份。
+
+隔离访客档案已创建，启动器提示未选定可用的游戏版本。按本次授权改为单人验收；双人交错操作、跨玩家取消及断线、普通玩家权限未实机验证。PR #80 的 Addon、Python、审计前端和 SDK wheel 四项 CI 在 e5b2df0 均通过。

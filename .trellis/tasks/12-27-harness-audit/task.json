@@ -16,7 +16,7 @@
   "base_branch": "dev",
   "worktree_path": null,
   "commit": "6c3e9d8",
-  "pr_url": null,
+  "pr_url": "https://github.com/rice-awa/MCBE-AI-Agent/pull/80",
   "subtasks": [],
   "children": [
     "12-27-audit-model-context",
