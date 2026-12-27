@@ -164,7 +164,9 @@ class ModelRegistry:
         settings["timeout"] = timeout
         # 非流式探测与摘要保留请求总期限；聊天在 run_agent 中换成首事件期限。
         settings["request_timeout"] = timeout
-        settings["thinking"] = self._settings.thinking_for(provider_name)
+        thinking = self._settings.thinking_for(provider_name)
+        if thinking is not None:
+            settings["thinking"] = thinking
         summary = self._settings.agent.thinking_summary
         if summary is not None:
             settings["thinking_summary"] = summary

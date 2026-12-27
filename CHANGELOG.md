@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- `agent.thinking` 可显式设为 `null`，让上游决定思考强度。默认值仍为 `true`。
 - `gpt-6.3-astra` 通过配置了 `base_url` 的 Responses 网关调用时，发送固定的 `prompt_cache_key`，改善连续请求的前缀缓存命中率。
 
 ## [2.10.0] - 2026-12-27

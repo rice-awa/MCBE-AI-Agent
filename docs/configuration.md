@@ -43,7 +43,8 @@ JSON 路径和变量名。
 
 ## 调整思考强度
 
-四种协议都用 `thinking`。默认值 `true` 请求按模型默认强度思考，`false` 请求关闭。
+四种协议都用 `thinking`。默认值 `true` 由 Pydantic AI 选择强度（例如 `gpt-6.3-astra` 使用 `medium`），`false` 请求关闭。
+若要让上游决定强度，将全局 `agent.thinking` 显式设为 `null`，未单独指定强度的实例就不会发送强度参数。
 也可以指定 `"minimal"`、`"low"`、`"medium"`、`"high"`、`"xhigh"` 或 `"max"`。
 Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭取决于模型。
 
@@ -68,7 +69,7 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 | `providers.<name>.thinking` | 同 `agent.thinking`，省略或设为 `null` 时继承全局值 | `null` |
 | `providers.<name>.vendor` | 兼容旧配置，仅限 OpenAI 兼容协议的 `deepseek` | 省略 |
 | `agent.system_prompt_file` | 系统提示词单文件路径，启动时读取一次 | `prompts/system.md` |
-| `agent.thinking` | 统一思考强度：`true` / `false` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | `true` |
+| `agent.thinking` | 统一思考强度：`null`（不指定）/ `true` / `false` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | `true` |
 | `agent.show_thinking` | 仅在游戏内以灰色流式输出思考内容，不参与模型请求 | `false` |
 | `agent.thinking_summary` | `true` 请求可读摘要，`false` 请求关闭摘要，`null` 交给框架默认处理 | `null` |
 | `agent.compaction.enabled` | 摘要式上下文压缩开关；关闭时历史原样送入模型 | `true` |
