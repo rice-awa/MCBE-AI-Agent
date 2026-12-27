@@ -1,11 +1,12 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { ArrowDownOutlined, ArrowUpOutlined, DatabaseOutlined, InfoCircleOutlined, RightOutlined } from "@ant-design/icons";
+import { useEffect, useMemo, useState } from "react";
 import { api, type Ranking, type TokenPair, type UsageResponse } from "../api";
 import { fmtTokens } from "../format";
-import { useMediaQuery } from "../hooks/useMediaQuery";
 import { sessionStats, turnStats } from "../stats";
 import type { LoadStatus } from "../store";
 import type { TrajectoryTurn } from "../types";
-import { timeline, total, windowFor, type Bucket, type Point } from "../usage";
+import { breakdown, cacheStats, exact, fmtRate, timeline, total, windowFor, type Bucket, type Point } from "../usage";
+import { UsageTrend } from "./UsageTrend";
 import "../styles/usage.css";
 
 interface Props {
@@ -18,109 +19,96 @@ interface Props {
   onOpen: (player: string, conversation: string, id?: string) => void;
 }
 
-const exact = (n: number) => n.toLocaleString("zh-CN");
-const reported = (value?: number | null) => value == null ? "未报告" : exact(value);
-const breakdown = (row: TokenPair) =>
-  "输入 " + exact(row.input_tokens) + " · 输出 " + exact(row.output_tokens) + " · 合计 " + exact(total(row)) +
-  " · 缓存读取 " + reported(row.cache_read_tokens) + " · 缓存写入 " + reported(row.cache_write_tokens);
-
-function Overview({ data }: { data: TokenPair & Pick<UsageResponse, "reasoning_tokens" | "cost"> }) {
-  const sum = total(data);
-  const input = sum ? Math.round(data.input_tokens / sum * 1000) / 10 : 0;
-  return <section className="usage-card">
-    <div className="usage-metrics">
-      <div>Token 总量<strong title={exact(sum)}>{fmtTokens(sum)}</strong></div>
-      <div><i />输入 {sum > 0 && <small>{input}%</small>}<strong title={exact(data.input_tokens)}>{fmtTokens(data.input_tokens)}</strong></div>
-      <div><i className="out" />输出 {sum > 0 && <small>{+(100 - input).toFixed(1)}%</small>}<strong title={exact(data.output_tokens)}>{fmtTokens(data.output_tokens)}</strong></div>
-      {data.reasoning_tokens != null && <div><i className="reason" />推理<strong title={exact(data.reasoning_tokens)}>{fmtTokens(data.reasoning_tokens)}</strong></div>}
-      {data.cost != null && <div>已报告费用<strong title={"$" + data.cost}>{"$" + data.cost.toFixed(5)}</strong></div>}
-    </div>
-    {sum > 0 && <Meter row={data} max={sum} />}
-    <div className="usage-cache">
-      <span>缓存读取 <b>{reported(data.cache_read_tokens)}</b></span>
-      <span>缓存写入 <b>{reported(data.cache_write_tokens)}</b></span>
-      <span>仅统计已报告的 token，已含在输入中</span>
-    </div>
-  </section>;
+function Sparkline({ values, color }: { values: number[]; color: string }) {
+  const max = values.reduce((a, b) => Math.max(a, b), 0);
+  if (!max || values.length < 2) return null;
+  const path = values.map((value, i) => `${i * 100 / (values.length - 1)},${30 - value / max * 28}`).join(" ");
+  return <svg className={`usage-spark ink-${color}`} viewBox="0 0 100 32" aria-hidden="true" preserveAspectRatio="none">
+    <polygon points={`0,30 ${path} 100,30`} fill="currentColor" opacity=".1" />
+    <polyline points={path} fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+  </svg>;
 }
 
-function Meter({ row, max }: { row: TokenPair; max: number }) {
-  return <span className="usage-meter" title={breakdown(row)}>
-    <span style={{ width: row.input_tokens / (max || 1) * 100 + "%" }} />
-    <span style={{ width: row.output_tokens / (max || 1) * 100 + "%" }} />
-  </span>;
-}
-
-function Trend({ points, controls, onTurn }: {
-  points: Point[]; controls?: ReactNode; onTurn?: (index: number) => void;
+function Overview({ data, points }: {
+  data: TokenPair & Pick<UsageResponse, "reasoning_tokens" | "cost">; points: Point[];
 }) {
-  const [index, setIndex] = useState<number | null>(null);
-  const active = index == null ? null : points[index];
-  const peak = points.reduce((n, p) => Math.max(n, total(p)), 0);
-  const unit = Math.max(1, 10 ** Math.floor(Math.log10(peak / 4 || 1)));
-  const max = Math.max(4, Math.ceil(peak / (4 * unit)) * unit * 4);
-  const narrow = useMediaQuery("(max-width: 760px)");
-  const stride = Math.min(9, Math.ceil(points.length / (narrow ? 5 : 10)));
-  return <section className="usage-card">
-    <header><h2>{onTurn ? "逐轮用量" : "用量趋势"}</h2>{controls}</header>
-    {!peak ? <div className="usage-empty">暂无 Token 用量</div> : <>
-      <div className="usage-detail">{active ? active.detail + "　" + breakdown(active) : null}</div>
-      <div className="usage-chart">
-        <div className="usage-axis">{[4,3,2,1,0].map(i => <span key={i}>{fmtTokens(max * i / 4)}</span>)}</div>
-        <div className="usage-scroll">
-          <div className="usage-bars" style={{ minWidth: points.length * 10 }}>
-            {points.map((point, i) => {
-              const label = point.detail + " " + breakdown(point);
-              const content = <>
-                <span className="usage-stack" style={{ height: total(point) / max * 100 + "%" }}>
-                  <span style={{ flex: point.input_tokens }} />
-                  <span style={{ flex: point.output_tokens }} />
-                </span>
-                {i % stride === 0 && <span className="usage-tick">{point.label}</span>}
-              </>;
-              const props = {
-                className: "usage-bar", "aria-label": label,
-                onMouseEnter: () => setIndex(i), onMouseLeave: () => setIndex(null),
-                onFocus: () => setIndex(i), onBlur: () => setIndex(null),
-              };
-              return onTurn
-                ? <button key={i} {...props} onClick={() => onTurn(i)}>{content}</button>
-                : <div key={i} {...props} role="img" tabIndex={0}>{content}</div>;
-            })}
-          </div>
-        </div>
+  const sum = total(data);
+  const { read, write, miss, rate } = cacheStats(data);
+  return <div className="usage-overview">
+    <section className="usage-card usage-summary">
+      <div>
+        <h2><DatabaseOutlined />Token 总量</h2>
+        <strong title={exact(sum)}>{fmtTokens(sum)}</strong>
+        {data.cost != null ? <span title={"$" + data.cost}>已报告费用 ${data.cost.toFixed(5)}</span> : <span>{exact(sum)} Token</span>}
       </div>
-    </>}
-  </section>;
+      <div>
+        <h2><ArrowDownOutlined className="ink-in" />输入 Token</h2>
+        <div className="usage-value">
+          <strong title={exact(data.input_tokens)}>{fmtTokens(data.input_tokens)}</strong>
+          <Sparkline values={points.map(p => p.input_tokens)} color="in" />
+        </div>
+        <span>占总量 {fmtRate(sum ? data.input_tokens / sum * 100 : null)}</span>
+      </div>
+      <div>
+        <h2><ArrowUpOutlined className="ink-out" />输出 Token</h2>
+        <div className="usage-value">
+          <strong title={exact(data.output_tokens)}>{fmtTokens(data.output_tokens)}</strong>
+          <Sparkline values={points.map(p => p.output_tokens)} color="out" />
+        </div>
+        {data.reasoning_tokens != null ? <span title={exact(data.reasoning_tokens)}>含推理 {fmtTokens(data.reasoning_tokens)}</span>
+          : <span>占总量 {fmtRate(sum ? data.output_tokens / sum * 100 : null)}</span>}
+      </div>
+    </section>
+    <section className="usage-card usage-cache">
+      <div className="usage-ring" style={{ background: `conic-gradient(var(--usage-rate) ${rate ?? 0}%, var(--surface-3) 0)` }}>
+        <strong>{fmtRate(rate)}</strong>
+      </div>
+      <div>
+        <h2 title="缓存读取 ÷ 全部输入，未报告缓存按 0 计算">缓存命中率 <InfoCircleOutlined /></h2>
+        <div><span>缓存读取</span><b title={exact(read)}>{fmtTokens(read)}</b></div>
+        <div><span>未命中输入</span><b title={miss == null ? undefined : exact(miss)}>{fmtTokens(miss)}</b></div>
+        <div><span>缓存写入</span><b title={exact(write)}>{fmtTokens(write)}</b></div>
+      </div>
+    </section>
+  </div>;
 }
 
 function Ranks({ title, rows }: { title: string; rows: Ranking[] }) {
+  const peak = rows.length ? total(rows[0]) : 0;
   return <section className="usage-card">
-    <h2>{title}</h2>
-    {rows.slice(0, 5).map(row => <div className="usage-rank" key={row.name}>
-      <span title={row.name}>{row.name}</span>
-      <Meter row={row} max={total(rows[0])} />
-      <b title={breakdown(row)}>{fmtTokens(total(row))}</b>
+    <header className="usage-rank"><h2>{title}</h2><span>总量</span><span>命中率</span></header>
+    {rows.slice(0, 5).map(row => <div className="usage-rank" key={row.name} title={breakdown(row)}>
+      <span className="usage-clip" title={row.name}>{row.name}</span>
+      <span className="usage-meter">
+        <span style={{ width: row.input_tokens / (peak || 1) * 100 + "%" }} />
+        <span style={{ width: row.output_tokens / (peak || 1) * 100 + "%" }} />
+      </span>
+      <b>{fmtTokens(total(row))}</b><b className="ink-rate">{fmtRate(cacheStats(row).rate)}</b>
     </div>)}
     {!rows.length && <div className="usage-empty">暂无记录</div>}
   </section>;
 }
+
+const columns = ["输入", "输出", "缓存读取", "缓存写入", "命中率", "总量"];
 
 function UsageRows({ title, column, rows, onOpen }: {
   title: string; column: string;
   rows: (TokenPair & { key: string; name: string })[];
   onOpen: (index: number) => void;
 }) {
-  return <section className="usage-card">
+  return <section className="usage-card usage-list">
     <h2>{title}</h2>
-    <div className="usage-row"><span>{column}</span><span>输入</span><span>输出</span><span>缓存读取</span><span>缓存写入</span><span>总量</span></div>
-    {rows.map((row, i) => <button key={row.key} className="usage-row"
-      onClick={() => onOpen(i)} title={breakdown(row)}>
-      <span>{row.name}</span>
-      <span>{fmtTokens(row.input_tokens)}</span><span>{fmtTokens(row.output_tokens)}</span>
-      <span>{fmtTokens(row.cache_read_tokens)}</span><span>{fmtTokens(row.cache_write_tokens)}</span>
-      <b>{fmtTokens(total(row))} ↗</b>
-    </button>)}
+    <div className="usage-row"><span>{column}</span>{columns.map(label => <span key={label}>{label}</span>)}</div>
+    {rows.map((row, i) => {
+      const { read, write, rate } = cacheStats(row);
+      return <button key={row.key} className="usage-row" onClick={() => onOpen(i)} title={breakdown(row)}>
+        <span className="usage-clip" title={row.name}>{row.name}</span>
+        {[row.input_tokens, row.output_tokens, read, write].map((n, j) =>
+          <span key={columns[j]} data-label={columns[j]}>{fmtTokens(n)}</span>)}
+        <b data-label="命中率" className="ink-rate">{fmtRate(rate)}</b>
+        <b data-label="总量">{fmtTokens(total(row))}</b><RightOutlined />
+      </button>;
+    })}
     {!rows.length && <div className="usage-empty">暂无记录</div>}
   </section>;
 }
@@ -143,9 +131,9 @@ function SessionUsage({ turns, status, target, onGlobal, onReturn, onOpen }: Pro
       <button className="audit-btn" onClick={onReturn}>返回会话</button>
     </header>
     {status !== "ready" ? <div className="usage-empty">{status === "error" ? "轨迹载入失败" : "正在载入轨迹…"}</div> : <>
-      <Overview data={{ input_tokens: stats.inputTokens, output_tokens: stats.outputTokens,
+      <Overview points={points} data={{ input_tokens: stats.inputTokens, output_tokens: stats.outputTokens,
         ...stats.cache, reasoning_tokens: stats.reasoningTokens, cost: stats.cost }} />
-      <Trend points={points} onTurn={openTurn} />
+      <UsageTrend points={points} onTurn={openTurn} />
       <UsageRows title="轮次明细" column="轮次 / 提问" rows={points} onOpen={openTurn} />
     </>}
   </>;
@@ -160,13 +148,15 @@ function GlobalUsage({ revision, onOpen }: Props) {
   const [result, setResult] = useState<{ data: UsageResponse; range: ReturnType<typeof windowFor> }>();
   const [filters, setFilters] = useState<UsageResponse["filters"]>({ players: [], models: [] });
   const [error, setError] = useState(false);
-  useEffect(() => { setResult(undefined); }, [days, bucket, player, model]);
+  const [loading, setLoading] = useState(false);
+  useEffect(() => { setLoading(true); }, [days, bucket, player, model]);
   useEffect(() => {
     const controller = new AbortController();
     const range = windowFor(days, bucket);
     setError(false);
     api.usage({ ...range, player, model }, controller.signal).then(data => {
       if (controller.signal.aborted) return;
+      setLoading(false);
       setResult({ data, range });
       setFilters(data.filters);
     }).catch(() => { if (!controller.signal.aborted) setError(true); });
@@ -185,19 +175,18 @@ function GlobalUsage({ revision, onOpen }: Props) {
         <option value="">全部模型</option>
         {filters.models.map(name => <option key={name}>{name}</option>)}
       </select>
-      <select aria-label="时间范围" value={days} onChange={e => {
-        const n = Number(e.target.value);
-        setDays(n);
-        setBucket(n === 1 ? "hour" : "day");
-      }}>
-        <option value={1}>今天</option><option value={7}>近 7 天</option>
-        <option value={30}>近 30 天</option><option value={0}>全部时间</option>
-      </select>
+      <div className="usage-switch" role="group" aria-label="时间范围">
+        {[1, 7, 30, 0].map(n => <button key={n} aria-pressed={days === n} onClick={() => {
+          if (n === days) return;
+          setDays(n);
+          setBucket(n === 1 ? "hour" : "day");
+        }}>{n === 1 ? "今天" : n ? `近 ${n} 天` : "全部时间"}</button>)}
+      </div>
     </header>
     {error ? <div role="alert">用量加载失败　<button className="audit-btn" onClick={() => setRetry(n => n + 1)}>重试</button></div>
-    : !data ? <div className="usage-empty">正在加载用量…</div> : <>
-      <Overview data={data} />
-      <Trend points={points} controls={<div className="usage-switch">
+    : !data ? <div className="usage-empty">正在加载用量…</div> : <div className="usage-results" aria-busy={loading} inert={loading}>
+      <Overview points={points} data={data} />
+      <UsageTrend points={points} controls={<div className="usage-switch" role="group" aria-label="时间粒度">
         {(["hour", "day"] as const).map(key =>
           <button key={key} aria-pressed={bucket === key} onClick={() => setBucket(key)}>{key === "hour" ? "按小时" : "按天"}</button>)}
       </div>} />
@@ -210,7 +199,7 @@ function GlobalUsage({ revision, onOpen }: Props) {
           ...row, key: JSON.stringify([row.player, row.conversation]), name: row.player + " / " + row.conversation,
         }))}
         onOpen={i => onOpen(data.sessions[i].player, data.sessions[i].conversation)} />
-    </>}
+    </div>}
   </>;
 }
 
