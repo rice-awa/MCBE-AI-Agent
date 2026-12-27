@@ -631,7 +631,7 @@ class V2DynamicCodeGateway:
             data.update(lifetime="turn", temporary=True, expires_at="turn_end")
         return DynamicCodeOutcome(
             status=DynamicCodeStatus.EXECUTED,
-            message=outcome.message + ("仅本轮有效，轮次结束自动清理；回复后仍需触发请用 put_js_deployment。" if temporary else ""),
+            message=outcome.message + ("订阅仅本轮有效，轮次结束自动清理。" if temporary else ""),
             value_preview=_string(data.get("key")),
             value_type="subscription",
             data=data,

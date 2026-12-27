@@ -180,13 +180,15 @@ Host 不再按整轮或单次流式回复的累计时长中断对话。模型服
 
 ### 工作区与调度
 
+想以后继续改球速、加玩法，先开启工作区。AI 会优先把可复用的玩法接入同一主入口（默认 `src/main.ts`），一次性操作仍可直接执行。要分享时，[导出一个包含全部已接入玩法的 `.mcaddon`](docs/dynamic-js.md#把工作区交给别人)。
+
 开启 `agent.workspace.enabled` 后，管理员首次在某个世界对话时，服务会在 `<root_dir>/<world_id>/` 创建工程和入口目录。`root_dir` 默认是 `data/workspaces`。同一世界的管理员共享源码和写锁，重连后继续使用原工程。导出按 `<output_dir>/<server_id>/<world_id>/` 分别保留。若 Addon 无法提供世界 UUID，聊天仍可用，工作区工具暂不可用。
 
 服务启动时统一准备 esbuild：先找 `agent.workspace.export.esbuild_path`（默认在 `PATH` 上查找），再用缓存 `~/.cache/mcbe-ai-agent/esbuild/0.27.7/`，都没有时用 npm 安装固定版本 0.27.7 并校验。安装发生在工作区之外的缓存目录，不执行工作区内的安装脚本。
 
 断网且没有缓存时启动不会失败：`workspace_status` 返回 `compiler_available: false` 和原因，模型在写代码前就能看到；聊天、源码编辑和 `dev` 模式导出照常可用，`run_workspace` 与 `runtime` 导出返回 `ESBUILD_MISSING`。恢复网络，或把 `agent.workspace.export.esbuild_path` 指向本机已有的 esbuild，重启即可。
 
-动态 JS 还能让游戏框架负责计时，模型只写单次逻辑：`ctx.every(key, ticks, step)` 按刻重复、`ctx.after(ticks, step)` 延后一次、`ctx.batch(key, items, step)` 分批推进、`ctx.stop(key)` 在脚本内停止。给 `execute_js` 传稳定的 `deployment_id`（如 `pong-main`）注册的是**正式部署**，本轮请求结束后继续运行，同玩家同 ID 再次成功注册会整体替换旧版；不传 ID 的是**临时作业**，本轮结束就清理。`list_js_subscriptions` 返回的 `schedules` 里，`scheduled` 只代表已排程，`last_success_tick`、`completed`、`total`、`error` 才是运行证据。
+动态 JS 还能让游戏框架负责计时，模型只写单次逻辑：`ctx.every(key, ticks, step)` 按刻重复、`ctx.after(ticks, step)` 延后一次、`ctx.batch(key, items, step)` 分批推进、`ctx.stop(key)` 在脚本内停止。给 `run_workspace` 或内联脚本 `execute_js` 传稳定的 `deployment_id`，默认登记**个人调度**。同一玩家用原 ID 成功登记后会整体替换旧版，重开世界后不恢复。不传 ID 的临时作业在本轮结束时清理。`list_js_subscriptions` 返回的 `schedules` 里，`scheduled` 只代表已排程，`last_success_tick`、`completed`、`total`、`error` 才是运行证据。
 
 ## 更多文档
 

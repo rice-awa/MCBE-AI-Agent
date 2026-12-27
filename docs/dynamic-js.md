@@ -2,11 +2,11 @@
 
 [简体中文](dynamic-js.md) · [English](dynamic-js.en.md) · [返回首页](../README.md)
 
-把触发条件、效果和适用玩家告诉 AI。它会写出 JavaScript，交给当前世界的 Addon 执行。调整玩法时继续在聊天栏描述变化即可。
+想放一次烟花，直接告诉 AI 在哪里放。想做一把每次挥动都能发射剑气的剑，建议先开启工作区。下次说“把剑气的范围缩小一半”，AI 就能读取原来的源码接着改。
 
 ## 在 config.json 中启用功能
 
-**动态 JS 执行、工作区和工作区导出默认都关闭，仅限管理员使用。** 在服务端的 `config.json` 中手动将需要的开关设为 `true`，保存后重启服务。试玩双人乒乓球只需开启第一项。
+**动态 JS 执行、工作区和工作区导出默认都关闭，仅限管理员使用。** 在服务端的 `config.json` 中手动将需要的开关设为 `true`，保存后重启服务。试玩双人乒乓球只需开启第一项。想保留源码就同时开启第二项，想试玩后打包分享就三项都开。
 
 | 想做什么 | 需要开启的配置 | 依赖 |
 | --- | --- | --- |
@@ -69,15 +69,29 @@
 
 停赛后球台会留在原地。想恢复场地，最稳妥的办法是回到试玩前的世界副本。
 
+## 把多个玩法放进一个 Addon
+
+从一开始就开启动态 JS、工作区和导出，搭好球台后可以接着说：
+
+> @ai 保留乒乓球，再加一个像素画板。
+>
+> @ai 只把球速调慢一点。
+>
+> @ai 导出整个 Addon。
+
+可反复使用的玩法优先写进同一工程。主入口（默认 `src/main.ts`）加载乒乓球和画板；调整球速只需改乒乓球的代码。**重新运行会一起初始化两个玩法**，正在进行的对局可能重置。只想保存修改时，可以说“先别运行”。
+
 ## 哪些规则会留下来？
 
 | 用途 | 工具 | 生命周期 |
 | --- | --- | --- |
 | 立刻运行一次 | `execute_js` | 未指定 ID 的临时任务在本轮结束时清理；已改动的世界不会自动还原 |
-| 跨轮游戏调度 | `execute_js` 指定 `deployment_id`，用 `list_js_subscriptions` 查看 `schedules`；仅登记监听器时查 `instances` 的 `waiting_event` 和监听数 | `#stop` 和 Host 断线都不会自动停止已登记的个人调度；世界重载后不恢复。用 `disable_js_deployment` 指定 `target="schedule"` 停止自己的调度 |
-| 本轮临时监听 | `subscribe_js`、`list_js_subscriptions`、`unsubscribe_js` | 本轮结束自动清理。要在回复后触发，即使只针对自己，也用世界规则 |
+| 本次世界加载期间持续运行 | 工作区用 `run_workspace`，内联脚本用 `execute_js`，均传稳定的 `deployment_id`。同一玩家更新整包时沿用原 ID，成功登记后整体替换 | `#stop` 和 Host 断线都不会自动停止已登记的个人调度；世界重载后不恢复。用 `disable_js_deployment` 指定 `target="schedule"` 停止自己的调度 |
+| 本轮临时监听 | `subscribe_js`、`list_js_subscriptions`、`unsubscribe_js` | 仅用于本轮内能触发并核实的事件，回复后不再监听 |
 | 世界规则 | `put_js_deployment`、`list_js_deployments`、`disable_js_deployment`、`delete_js_deployment` | 用稳定 ID 保存事件代码，在世界加载时尝试恢复；停用保留记录，删除移除记录 |
 | 工作区持久工程 | `run_workspace(lifecycle="persistent", deployment_id="…")`、`list_js_deployments`、`disable_js_deployment`、`delete_js_deployment` | 显式保存通过预检的完整工作区编译产物；世界加载就绪后无需 Host、工作区磁盘或玩家即可恢复顶层周期任务与事件监听。默认省略生命周期仍只是临时执行或跨轮 schedule，不保存部署记录，但脚本仍可能改动世界 |
+
+回复后还要触发的动作可以用跨轮调度，无需保存世界规则。用 `list_js_subscriptions` 查看 `schedules`；只有监听器时查 `instances` 的 `waiting_event` 和监听数，再实际触发一次。需要重开世界后恢复时，请明确告诉 AI。
 
 世界部署列表用 `kind` 区分 `event`（事件部署）与 `workspace`（工作区工程），记录版本、运行实例、监听数、活动任务和最近成功刻。替换或重载后计数重新开始，缺失不代表零。回调即使只过滤掉其他玩家也可能计为成功。
 重新进入世界后检查状态并重新测试。保存规则不等于保存分数，跨重启续玩需要另行设计进度存储。工作区工程使用 `@minecraft/agent` 调度，没有动态 JS 的命令通道。
@@ -94,11 +108,13 @@
 
 ## 把工作区交给别人
 
-让 AI 用 `export_workspace` 导出：玩游戏选 `runtime`，继续开发选 `dev` 工程。只需开启工作区和导出。导出会自动申请并续期写锁；如果本轮已经持锁，导出后仍可继续编辑。同名玩家的另一连接不能借用这把锁。
+开启导出后，说“导出整个 Addon”即可拿到一个包含主入口所加载玩法的 `.mcaddon`（`runtime`）。要继续开发就说“导出源码工程”（`dev`）。未接入主入口的草稿和只在世界中运行的内联脚本不会自动成为包里的玩法。
+
+`export_workspace` 只需开启工作区和导出。导出会自动申请并续期写锁；如果本轮已经持锁，导出后仍可继续编辑。同名玩家的另一连接不能借用这把锁。
 
 `runtime` 导出后，打开 `mcaddon_path` 指向的 `payload/<包名>.mcaddon` 即可导入双包。手动部署时使用同目录下的 `behavior_packs/` 和 `resource_packs/` 即可。文件数、总字节数和 `max_export_bytes` 限额都包含归档和解包文件。
 
-每次导出都从当前入口重新构建。运行后如果改过文件，导出的是改动后的版本。旧 `build/` 目录不会被读取或清理。
+每次导出都从当前主入口重新构建，不会在世界中启动玩法。运行后如果改过文件，导出的是改动后的版本。旧 `build/` 目录不会被读取或清理。
 
 - 同目录有 `helper.js` 和 `helper.ts` 时，`import { x } from "./helper.js"` 使用 JS，省略扩展名则优先 TS。删除 JS 后，原来的 `./helper.js` 引用也能找到 TS。需要指定 TS 时可直接写 `./helper.ts`。
 - 只负责初始化的模块请写成 `import "./init"`。三个目标都忽略包里的 `sideEffects` 和源码的纯函数标注，避免导出时漏掉初始化。

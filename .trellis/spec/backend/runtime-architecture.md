@@ -227,6 +227,13 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
 
 ### 入口选择与独立构建
 
+系统提示、Skill 目录与正文、工具说明和临时订阅回执按复用需求区分脚本：单次特效可用
+`execute_js`；可反复触发的道具即使只有一个文件，也优先接入现有工作区主入口。
+`run_workspace(deployment_id=…)` 用同一玩家的原 ID 更新整包，不能给每个模块单独登记一份
+整包。回复后触发不要求 `persistent`；保存源码和重载恢复是两个决定。导出不改入口或发布。
+用 `test_agent_prompts.py` 核对本轮模型输入，用 `test_export_inputs.py` 核对两个模块在
+一次整包更新后各初始化一次。离线模型按预设顺序调用工具不能证明真实模型会自主选对。
+
 同一源码版本的 `run_workspace`、`export_workspace(mode="runtime")` 和 `dev` 重建须选中
 相同的业务模块。比较键是「引用文件 + 模块说明符」，不是全局文件名。运行仍产出受限
 IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。

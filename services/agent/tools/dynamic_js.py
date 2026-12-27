@@ -35,10 +35,10 @@ async def execute_js(
     mode: str = "function",
     deployment_id: str | None = None,
 ) -> dict[str, object]:
-    """执行一段短小的 @minecraft/server JavaScript（仅管理员，一次性调用）。
+    """执行一段简短的 @minecraft/server JavaScript（仅管理员）。
 
-    回复后让玩家触发的事件用 put_js_deployment；多文件 TypeScript 工程用工作区工具，
-    需要离线/重开世界仍运行时用 run_workspace(lifecycle="persistent")。
+    一次性特效、搭场或本轮诊断不传 deployment_id。反复使用的玩法（如道具能力）
+    即使只需一个文件，也优先接入工作区主入口。内联代码不会写入工作区。
     已有与当前版本匹配的可靠示例可直接复用；只对不确定且会改变实现的 API 成员
     用 sapi-docs MCP 核对名称与签名。
 
@@ -53,8 +53,8 @@ async def execute_js(
             ``for...of`` / ``ctx.repeat(n, fn)``；延时、周期和分批分别用
             ``ctx.after`` / ``ctx.every`` / ``ctx.batch``。
         mode: ``function``（默认，支持 return / await）或 ``expr``（表达式求值）。
-        deployment_id: 需要让本次创建的受管调度跨轮运行时使用稳定 ID；省略时调度只在本轮有效。
-            诊断不传 ID。用 list_js_subscriptions 查看调度的最近成功 tick。
+        deployment_id: 仅本人跨轮调度传稳定 ID；省略时调度只在本轮有效。
+            同一玩家同 ID 成功登记后才替换旧调度，用 list_js_subscriptions 核对。
 
     简单执行完成返回 ``status=completed``；完整对象或数组见 ``value``，其他见
     ``value_preview``。``executed`` 要结合 ``execution_phase`` 判断，登记不等于完成。
@@ -90,13 +90,12 @@ async def subscribe_js(
     signal: str,
     code: str,
 ) -> dict[str, object]:
-    """仅本轮有效的临时事件监听，本轮结束自动清理（仅管理员）。
+    """临时监听本轮内能触发并核对的事件，本轮结束自动清理（仅管理员）。
 
-    只用于本轮内能触发并核对的事件。玩家要绑定动作、稍后测试或反复使用时，
-    直接用 put_js_deployment。active=true 仅表示此刻已注册。
+    active=true 仅表示此刻已注册，不能等回复后再让玩家测试。
 
     Args:
-        key: 幂等键；同一个 key 再次订阅会替换旧订阅。
+        key: 当前玩家的幂等键；同一个 key 再次订阅会替换旧订阅。
         signal: ``world.beforeEvents.*``、``world.afterEvents.*`` 或
             ``system.afterEvents.*``；不支持 ``system.beforeEvents.*``。
         code: 事件处理函数体。可用 ``world`` / ``system`` 等
@@ -105,10 +104,7 @@ async def subscribe_js(
             临时监听只向回调传递能识别为当前玩家的事件；回调仍应自行过滤目标触发玩家和物品。
             ``beforeEvents`` 回调在受限执行阶段运行：取消必须在返回前同步设置
             ``__ev.cancel = true``；改世界先复制必要数据，再放进 ``system.run`` 延后。
-            周期性工作用受管 ``ctx.every``，分批工作用 ``ctx.batch``，不要重复创建裸循环。
             回调异常只会被记录，不会中断事件派发。
-
-    订阅归当前玩家所有，模型不能指定其他 owner。
     """
 
     subscription_key = key.strip()
@@ -157,11 +153,10 @@ async def unsubscribe_js(
 async def list_js_subscriptions(
     ctx: RunContext[AgentDeps],
 ) -> dict[str, object]:
-    """列出当前玩家自己的订阅和调度（仅管理员）。持久事件部署请查 list_js_deployments。
+    """列出本人订阅和调度（仅管理员）。世界持久部署请查 list_js_deployments。
 
-    返回 ``size`` 与 ``entries``（``key`` / ``signal`` / ``owner`` / ``hits``）；
-    ``hits`` 表示事件派发次数，不代表回调成功或业务效果已发生。不会返回订阅代码，
-    也不包含其他玩家的订阅。schedules 给出游戏调度的进度和最近成功 tick。
+    ``entries`` 中的 ``hits`` 表示事件派发次数，不代表回调成功或业务效果已发生。
+    ``schedules`` 给出调度进度和最近成功 tick。列表不含源码。
     仅登记监听器时查 ``instances`` 中的 ``waiting_event`` 和 ``listeners``，再触发目标事件验证。
     size、schedule_size 分别是本人订阅和调度总数。truncated=true 时只返回部分记录，
     缺项不能证明已停止，不要据此重复发布。
@@ -177,21 +172,21 @@ async def put_js_deployment(
     ctx: RunContext[AgentDeps], deployment_id: str, signal: str, code: str,
     purpose: Literal["gameplay", "diagnostic"],
 ) -> dict[str, object]:
-    """绑定玩家在回复后触发的动作，或更新已有的世界级持久事件部署（仅管理员）。
+    """创建或更新世界级持久事件监听（仅管理员），不写入工作区。
 
-    不用于诊断探针。ready 仅表示已注册；玩家反馈无效时先用 list_js_deployments
-    核对原部署的触发和失败记录。物品使用用 itemUse，不能把任意右键当成成功交互。
+    新玩法优先接入工作区主入口。已有内联事件沿用原 ID；仅在明确要求世界重载后
+    仍生效时新建持久监听。ready 仅表示已注册；用 list_js_deployments 核对触发和失败记录。
 
     Args:
-        deployment_id: 世界部署 ID，须匹配 ``[A-Za-z0-9_-]{1,128}``，例如 ``fireworks-1``。同 ID 更新原部署。
+        deployment_id: 世界部署 ID，须匹配 ``[A-Za-z0-9_-]{1,128}``，例如 ``fireworks-1``。
         signal: ``world.beforeEvents.*``、``world.afterEvents.*`` 或
             ``system.afterEvents.*``；不支持 ``system.beforeEvents.*``。
         code: 世界就绪时恢复监听，事件到来才执行函数体。持久部署不会自动过滤玩家；
             itemUse 取 __ev.source 和 __ev.itemStack，方块交互取 __ev.player。
+            不能把任意右键当成成功使用物品。
             ``beforeEvents`` 回调可同步设置 ``__ev.cancel = true``，改世界需经
             ``system.run`` 延后到可写阶段。
-        purpose: 玩家要求长期保留的功能用 gameplay。诊断用 diagnostic，会拒绝持久化；
-            不要把诊断改标为 gameplay 重试。
+        purpose: 正式玩法用 gameplay。诊断（diagnostic）禁止持久化，不要改标重试。
     """
 
     normalized_id = deployment_id.strip()
@@ -200,8 +195,7 @@ async def put_js_deployment(
         return _not_executed("deployment_id、signal 和 code 均不能为空。")
     if purpose != "gameplay":
         return _not_executed(
-            "事件探针不能持久化。先用 list_js_deployments 查询原部署；本轮诊断用 subscribe_js。"
-            "仅玩家要求保留的正式功能使用 purpose=gameplay。",
+            "诊断探针不能持久化，本次未下发。",
             "TEMPORARY_ONLY",
         )
     return _result(
