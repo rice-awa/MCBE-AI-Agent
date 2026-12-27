@@ -79,7 +79,7 @@ async def test_compile_workspace_builds_each_time(
     calls = _calls(esbuild_log)
     assert len(calls) == 2
     # 入口以工作区相对路径传给 esbuild，产物里的路径注释不会泄露主机路径。
-    assert calls[0]["argv"][0] == "src/main.ts"
+    assert calls[0]["argv"][0] == "./src/main.ts"
 
     assert not (workspace_root / "build").exists()
 

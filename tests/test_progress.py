@@ -30,7 +30,7 @@ def _ctx(run: ProgressRun) -> Any:
         tool_call_id="test",
         deps=SimpleNamespace(
             tool_timings={}, progress=run, request_id="turn", notify_execution=None,
-            is_admin=True, workspace_lock=object(), workspace_runtime=SimpleNamespace(
+            is_admin=True, workspace_draft=None, workspace_runtime=SimpleNamespace(
                 compile_execution_target=AsyncMock(return_value=SimpleNamespace(code=None, preflight={},
                     reason="COMPILE_FAILED", diagnostics=[]))
             ),
@@ -203,7 +203,10 @@ async def test_not_sent_and_file_update_without_forced_reread(tmp_path: Path) ->
     await _call(run, write, "write_file", path="main.ts", content="old")
     resumed = await _run(path, "继续")
     assert resumed.task.operations[-1]["version"] == "deadbeef"
+    write.return_value = {"ok": True, "status": "draft_saved", "result": "Wrote file. [hash:cafe]"}
     await _call(resumed, write, "write_file", path="main.ts", content="new")
+    assert resumed.task.operations[-1]["version"] == "cafe"
+    assert resumed.task.operations[-1]["status"] == "draft_saved"
     assert write.await_count == 2
 
 

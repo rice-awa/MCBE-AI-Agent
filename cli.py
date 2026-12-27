@@ -246,9 +246,11 @@ def _echo_weak_jwt_secret(settings: Settings) -> None:
     click.echo("   更换密钥后，已登录玩家需要重新 #login。", err=True)
 
 
-def _echo_legacy_run_timeout(settings: Settings) -> None:
+def _echo_retired_settings(settings: Settings) -> None:
     if settings.agent.run_timeout is not None:
         click.echo("提示：agent.run_timeout 已停用，可删除该字段。整轮不再按总时长中断。")
+    if settings.agent.workspace.lock_lease_seconds is not None:
+        click.echo("提示：agent.workspace.lock_lease_seconds 已弃用，可删除该字段。工作区按文件检查冲突。")
 
 
 def _echo_dynamic_js_warning(settings: Settings) -> None:
@@ -418,7 +420,7 @@ def serve(
 
     _echo_missing_provider_keys(settings)
     _echo_weak_jwt_secret(settings)
-    _echo_legacy_run_timeout(settings)
+    _echo_retired_settings(settings)
     _echo_dynamic_js_warning(settings)
 
     os.environ.setdefault("LOG_LEVEL", settings.logging.level)
@@ -488,12 +490,11 @@ def info() -> None:
     click.echo(f"WebSocket 传输: {'WSS (TLS)' if settings.server.tls.enabled else 'WS (明文)'}")
     click.echo(f"默认 provider: {settings.default_provider}")
     agent = settings.agent
-    _echo_legacy_run_timeout(settings)
+    _echo_retired_settings(settings)
     click.echo(
         f"单轮预算: 整轮不限时 / 模型流空闲={agent.idle_timeout:g}s / 单次工具默认={agent.tool_timeout:g}s"
         f" / 请求={agent.request_limit} / 工具={agent.tool_calls_limit}"
         f" / 重试={agent.agent_retries} / 编译={agent.workspace.export.compile_timeout_seconds:g}s"
-        f" / 租约={agent.workspace.lock_lease_seconds:g}s"
     )
     click.echo("可用 provider 实例:")
     missing_keys = settings.providers.missing_api_keys()
@@ -597,17 +598,11 @@ def info() -> None:
         + ("、".join(dynamic_enabled) if dynamic_enabled else "未启用")
     )
     workspace = settings.agent.workspace
-    workspace_tool_names = {
-        "workspace_lock",
-        "workspace_unlock",
-        "workspace_status",
-    }
     workspace_enabled = [
-        spec.name for spec in tools.enabled if spec.name in workspace_tool_names
+        spec.name for spec in tools.enabled if spec.name in {"workspace_status", "run_workspace"}
     ]
     click.echo(f"工作区: {'已启用' if workspace.enabled else '未启用'}")
     click.echo(f"  根目录: {workspace.root_dir}/<world_id>")
-    click.echo(f"  写锁租约: {workspace.lock_lease_seconds:g} 秒")
     click.echo(
         "  文件工具: "
         + ("8 个（仅管理员）" if workspace.enabled else "未启用")

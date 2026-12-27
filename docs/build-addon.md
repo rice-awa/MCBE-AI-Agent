@@ -26,3 +26,12 @@ Open this file in Minecraft, then return to the quick start to activate both pac
 `MCBE-AI-Agent-addon/dist/packages/MCBE-AI-Agent.mcaddon`
 
 [Addon 开发与本地部署 / Addon development](../MCBE-AI-Agent-addon/README.md)
+
+## 排查脚本规则不一致
+
+若 Host 允许有限计数循环，游戏却返回 `use for...of/for...in or ctx.repeat`，先保留当次回执和原加载信息。该拒绝分支已在 `93cc9c7` 移除；文案能证明行为不同，不能锁定具体安装版本。
+
+1. 替换前记录世界启用的行为包、资源包及加载日志，按 UUID 和版本核对世界包列表与两个 `manifest.json`。检查普通包、开发包和世界内是否有重复副本。同一版本号可能对应不同开发构建。
+2. 核对 Host 和 Addon 的源码提交、SDK 标签。`pnpm protocol:check` 只检查 SDK 文件可用。`pnpm build` 生成 `dist/scripts/main.js`；分发时再检查 `.mcaddon` 内的行为包脚本与清单，不能把本地构建成功当作游戏已加载。
+3. 在受控副本加载匹配双包，重连至 `READY_V2`。SDK 的 `admission_ready` 记录协议和传输特性，不包含产品构建或 guard 版本。`eval_ping` 可另查 `eval_available`、`world_ready`、`mode_supported` 等运行能力，仍不能确定构建。没有加载证据时记为未知。
+4. 用管理员 `execute_js` 仅做内存计数：`let n=0; for(let x=-17;x<=-5;x++){for(let z=29;z<=41;z++){n++;}} return n;`。再把两层都改为从 0 到 `<13`，两次都应返回 169。若仍不一致，保留请求、拒绝阶段与加载记录，回退时一起恢复原 Host 和双包，不重放建造或部署。

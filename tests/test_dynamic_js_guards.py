@@ -164,3 +164,19 @@ def test_counted_loop_switch_does_not_disable_other_rules(rules):
     assert check_code('for (;;) {}', disabled) is None
     assert check_code('for (;;) {while(true){}}', disabled) is not None
     assert 'ctx.batch' in check_code('for(let i=0;i<257;i++){}', rules).detail
+
+
+def test_unknown_callback_points_to_the_loop_not_the_comment(rules) -> None:
+    code = 'xs.map(() => { // for\r\n/*🙂*/ for(let i=0;i<2;i++){} });'
+    violation = check_code(code, rules)
+    assert violation is not None
+    assert (violation.line, violation.column) == (2, 8)
+    assert violation.detail.startswith("for 边界不明：外层迭代或回调次数未知")
+
+
+@pytest.mark.parametrize("code", ["while(true){}", "eval('')", r"\u0065val('')"])
+def test_forbidden_token_position_does_not_change_rule_identity(code, rules) -> None:
+    violation = check_code("// generated\n  " + code, rules)
+    assert violation is not None
+    assert (violation.line, violation.column) == (2, 3)
+    assert violation == check_code(code, rules)

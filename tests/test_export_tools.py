@@ -15,7 +15,6 @@ from services.agent.contracts import DynamicCodeBinding
 from services.agent.export.service import WorkspaceExporter
 from services.agent.tools import AgentDeps, ToolManager, export_workspace
 from services.agent.wiki import UnavailableWikiGateway
-from services.agent.workspace_lock import WorkspaceLock
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / "config" / "templates" / "addon"
@@ -39,8 +38,6 @@ def _deps(
     exporter: WorkspaceExporter | None,
     *,
     admin: bool,
-    lease_token: str | None = None,
-    request_id: str = "",
 ) -> SimpleNamespace:
     deps = AgentDeps(
         connection_id=uuid4(),
@@ -49,9 +46,7 @@ def _deps(
         world=SimpleNamespace(),
         wiki=UnavailableWikiGateway(),
         is_admin=admin,
-        request_id=request_id,
         export_service=exporter,
-        workspace_lease_token=lease_token,
     )
     return SimpleNamespace(deps=deps)
 
@@ -231,23 +226,12 @@ async def test_tool_passes_name_and_description_to_manifest(
 
 
 @pytest.mark.asyncio
-async def test_tool_forwards_workspace_lease_token(make_exporter) -> None:
-    lock = WorkspaceLock(300)
-    request_id = "response-for-export"
-    lease = await lock.acquire("Alice", request_id=request_id)
-    assert lease.state.lease_token is not None
-    exporter = make_exporter(lock=lock)
-    exporter.ensure_output_root()
-
-    result = await export_workspace(
-        _deps(
-            exporter,
-            admin=True,
-            lease_token=lease.state.lease_token,
-            request_id=request_id,
-        )
-    )
-
-    assert result["ok"] is True
-    assert await lock.held_by("Alice", lease.state.lease_token, request_id)
-    assert (await lock.status()).request_id == request_id
+async def test_tool_exports_requested_entry(make_exporter, workspace_root: Path) -> None:
+    (workspace_root / "other.ts").write_text('console.log("solo");')
+    ctx = _deps(make_exporter(), admin=True)
+    result = await export_workspace(ctx, entry="other.ts")
+    assert result["ok"] and result["entry"] == "other.ts"
+    directory = Path(result["export_dir"])
+    meta = json.loads((directory / "export_meta.json").read_text())
+    assert meta["source"]["entry"] == "other.ts"
+    assert "solo" in next(directory.rglob("main.js")).read_text()

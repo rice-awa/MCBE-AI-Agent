@@ -85,6 +85,11 @@ export interface TrajectoryStep extends ToolFeedback {
   call_id?: string | null;
   args?: unknown;
   result?: unknown;
+  model_source?: "chat" | "pending" | "missing" | "ambiguous";
+  bridge_ready?: { version: string; features: string[] };
+  model_result?: unknown;
+  model_spans?: string[];
+  auxiliary?: boolean;
 
   /** 脚本运行故障或提醒记录。故障状态和模型送达状态彼此独立。 */
   script?: {

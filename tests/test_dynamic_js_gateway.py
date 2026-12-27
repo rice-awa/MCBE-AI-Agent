@@ -216,6 +216,7 @@ async def test_guard_rejection_never_reaches_the_bridge(tmp_path: Path, code: st
 
     assert outcome.status is DynamicCodeStatus.REJECTED
     assert outcome.reason == "GUARD_REJECTED"
+    assert outcome.message.startswith("1:1 ")
     assert bridge.calls == []
     [line] = _audit(audit_path)
     assert line["kind"] == "reject"
@@ -480,7 +481,9 @@ async def test_subscribe_forces_the_player_owner(tmp_path: Path) -> None:
     )
 
     assert outcome.status is DynamicCodeStatus.EXECUTED
+    assert outcome.data and isinstance(outcome.data["typecheck_ms"], int)
     assert outcome.data == {
+        "typecheck_ms": outcome.data["typecheck_ms"],
         "key": "demo",
         "signal": "world.afterEvents.itemUse",
         "active": True,
@@ -1121,6 +1124,7 @@ async def test_late_receipt_before_the_deadline_is_executed(
     assert execute["receipt"] == "handled"
     assert execute["ok"] is True
     assert execute["round_trip_ms"] >= 40
+    assert outcome.data and execute["typecheck_ms"] == outcome.data["typecheck_ms"]
     assert isinstance(execute["response_bytes"], int) and execute["response_bytes"] > 0
     assert "cancel_outcome" not in execute
     assert not any(call[1] == "eval_cancel" for call in bridge.calls)
@@ -1625,7 +1629,7 @@ async def test_temporary_subscription_cleanup_is_scoped_to_player_and_request(
     assert bridge.calls[0][2]["request_id"] == "turn-123"
     assert outcome.data and outcome.data["lifetime"] == "turn"
     assert outcome.data["expires_at"] == "turn_end"
-    assert outcome.message == "订阅仅本轮有效，轮次结束自动清理。"
+    assert not outcome.message
     assert bridge.calls[1] == (
         connection_id,
         "eval_cleanup",
@@ -1697,7 +1701,7 @@ async def test_workspace_deployment_uses_world_kind_payload_and_reports_persiste
     assert outcome.data["runtime"]["instance_id"] == "i-workspace"
     assert outcome.execution_phase == "persisted"
     assert outcome.side_effects == "deployment_state"
-    assert "重载" in outcome.message and "尚未验证" in outcome.message
+    assert not outcome.message and outcome.data["effect_verified"] is False
 
     # Event deployments keep their existing payload shape without a kind field.
     bridge.calls.clear()
@@ -2015,8 +2019,12 @@ async def test_registration_requires_current_runtime(tmp_path: Path, case: str) 
     bridge.handler = respond
     result = await gateway.execute(cid, "Admin", mode="function", code="return 1;", deployment_id="ball")
     assert result.execution_phase == ("registered" if registered else "completed")
+    assert result.data and isinstance(result.data["typecheck_ms"], int)
     assert previous.superseded is registered
-    assert ("instances" in result.message) is (case == "listener")
+    if registered:
+        assert result.data and isinstance(result.data["runtime"], dict)
+        assert result.data["runtime"]["state"] == ("waiting_event" if case == "listener" else "running")
+        assert "instances" not in result.message and "list_js_subscriptions" not in result.message
     if not registered:
         assert "未替换" in result.message
 

@@ -46,7 +46,7 @@ README 的结构说明不能替代这个目录清单；新增模块时以文件�
   - `export/`：工作区导出（纯 Python 库，不导入 SDK/DTO、不发网络请求）——
     `models.py`（结果与错误码）、`compiler.py`（本次快照的 esbuild 编译与依赖图）、
     `templates.py`（`config/templates/addon/` 加载与占位符渲染）、`runtime_pack.py` /
-    `dev_project.py`（两种产物组装）、`service.py`（门禁、写锁、临时目录与原子改名）、
+    `dev_project.py`（两种产物组装）、`service.py`（门禁、源码快照、临时目录与原子改名）、
     `audit.py`（`kind: "export"` 审计）；
   - `contracts.py` / `events.py`：快照契约、事件与提交结果。
 - `services/gateway/` 是 `mcbe-ws-sdk` 的宿主适配层：

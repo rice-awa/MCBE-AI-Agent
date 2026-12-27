@@ -55,7 +55,7 @@ class _TimedToolset(WrapperToolset[AgentDeps]):
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDeps],
         tool: ToolsetTool[AgentDeps],
     ) -> Any:
-        # 取消等待不能停止底层文件或 SQLite 写线程，不能因此提前释放写锁。
+        # 取消等待不能停止底层文件或 SQLite 写线程，写入必须有明确结果。
         local_write = name in WRITE_FILE_TOOL_NAMES or (
             name == "todo" and tool_args.get("action") == "update"
         )
@@ -86,7 +86,7 @@ class _TimedToolset(WrapperToolset[AgentDeps]):
 
 @dataclass
 class ToolTimeout(AbstractCapability[AgentDeps]):
-    """运行时挂在 ProgressGuard 内层，不计写锁排队、进度记录及通知用时。"""
+    """运行时挂在 ProgressGuard 内层，不计同轮调度排队、进度记录及通知用时。"""
 
     seconds: float
 

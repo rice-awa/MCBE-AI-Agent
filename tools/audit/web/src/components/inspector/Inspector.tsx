@@ -1,9 +1,11 @@
-import { useRef, useState, type ReactNode } from "react";
+import { api } from "../../api";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { hiddenPartLabel, nextRequest, requestInput, truncated } from "../../diagnostics";
 import { fmtClock, fmtSeconds, prettyJson, scriptDelivery, TURN_STATUS_LABEL } from "../../format";
 import { reminderBody, reminderText, requestText } from "../../reminder";
 import { toolSummary } from "../../summary";
 import { CopyButton, Duration, JsonBlock, KindTag } from "../atoms";
+import { Execution } from "../Evidence";
 import { ResizeHandle } from "../ResizeHandle";
 import type {
   SessionSummary,
@@ -33,6 +35,7 @@ export interface InspectorProps {
   session: SessionSummary | null;
   turns?: TrajectoryTurn[];
   onReveal?: (id: string) => void;
+  onContext?: (span: string) => void;
   onClose: () => void;
   /** true：带遮罩并阻断背后的点击（窄屏）；false：浮动抽屉，背后的账本仍可见可点（宽屏）。 */
   scrim?: boolean;
@@ -51,13 +54,6 @@ const CHANNEL_LABEL: Record<ToolChannel, string> = {
   addon: "addon（脚本）",
   http: "http",
   mcp: "MCP",
-};
-
-const STAGE_LABEL: Record<string, string> = {
-  announce: "调用提示", dispatch: "等待调度", lock_wait: "等待写锁",
-  intent: "记录意图", command_setup: "命令准备", gateway: "网关调用",
-  preflight: "脚本预检", tool_return: "工具处理", receipt: "记录回执",
-  notify: "状态通知", finish: "返回处理",
 };
 
 const STEP_STATUS_LABEL: Record<StepStatus, string> = {
@@ -144,21 +140,6 @@ function durationCell(step: TrajectoryStep) {
   const ms = durationMs(step);
   if (ms == null) return <span className="is-muted">运行中</span>;
   return <Duration ms={ms} />;
-}
-
-function CommandTimings({ stages }: { stages: Record<string, number> }) {
-  const total = Object.values(stages).reduce((sum, ms) => sum + ms, 0);
-  return (
-    <Section title="命令耗时">
-      {Object.entries(stages).map(([key, ms]) => (
-        <div key={key} className="audit-insp-timing">
-          <span>{STAGE_LABEL[key] ?? key}</span>
-          <div aria-hidden="true"><i style={{ width: total ? `${100 * ms / total}%` : "0" }} /></div>
-          <Duration ms={ms} />
-        </div>
-      ))}
-    </Section>
-  );
 }
 
 function Overview({
@@ -323,15 +304,20 @@ function Overview({
     );
   }
 
-  if (step.kind === "tool" || step.kind === "sub") {
+  if (step.kind === "tool") {
+    return <>
+      {body}
+      <Section title="调用参数"><JsonBlock value={step.args} maxHeight={PREVIEW_MAX_HEIGHT} /></Section>
+      <ModelResult step={step} />
+      <details><summary>内部执行详情</summary><Execution step={step} /></details>
+    </>;
+  }
+  if (step.kind === "sub") {
     const summary = toolSummary(step);
     return (
       <>
         {summary && <div className="audit-prose audit-insp-lead">{summary}</div>}
         {body}
-        {step.timings_ms && step.tool === "run_command" && (
-          <CommandTimings stages={step.timings_ms} />
-        )}
         {!summary && step.status !== "running" && step.result != null && (
           <Section title="结果预览">
             <JsonBlock value={step.result} maxHeight={PREVIEW_MAX_HEIGHT} />
@@ -364,31 +350,6 @@ function nextModelT0(turn: TrajectoryTurn | null, step: TrajectoryStep): number 
     if (s.kind === "model" && s.t0 > step.t0 && s.t0 < next) next = s.t0;
   }
   return next;
-}
-
-/**
- * 本次模型调用决定调用的工具，按真实 tool 步骤补全 call_id 与 arguments。
- * 窗口 = 本 model 步骤之后、下一个 model 步骤之前；同名按顺序配对。
- */
-function toolCallsOf(step: TrajectoryStep, turn: TrajectoryTurn | null) {
-  const names = step.tool_names ?? [];
-  if (!names.length || !turn) return [];
-  const until = nextModelT0(turn, step);
-  const window = turn.steps
-    .filter((s) => s.kind === "tool" && s.t0 >= step.t0 && s.t0 < until)
-    .sort((a, b) => a.t0 - b.t0);
-  const used = new Set<string>();
-  return names.map((name) => {
-    const hit = window.find((s) => s.tool === name && !used.has(s.id));
-    if (!hit) return { type: "tool_call", name };
-    used.add(hit.id);
-    return {
-      type: "tool_call",
-      name,
-      call_id: hit.call_id ?? null,
-      arguments: hit.args ?? null,
-    };
-  });
 }
 
 function MessageParts({ message, request = false }: { message: unknown; request?: boolean }) {
@@ -452,7 +413,22 @@ function Fold({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-function RequestTab({ step }: { step: TrajectoryStep }) {
+function RequestTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTurn | null }) {
+  const [payload, setPayload] = useState<Partial<TrajectoryStep>>();
+  const [failed, setFailed] = useState(false);
+  const id = turn?.request_id;
+  const span = step.span_id;
+  useEffect(() => {
+    if (!id || !span) return;
+    const controller = new AbortController();
+    api.inspector(id, span, controller.signal).then(setPayload).catch(() => {
+      if (!controller.signal.aborted) setFailed(true);
+    });
+    return () => controller.abort();
+  }, [id, span]);
+  if (failed) return <p>请求记录读取失败</p>;
+  if (id && span && !payload) return <p>正在读取请求…</p>;
+  step = { ...step, ...payload };
   const params =
     step.request_params && typeof step.request_params === "object" && !Array.isArray(step.request_params)
       ? (step.request_params as Record<string, unknown>)
@@ -489,7 +465,7 @@ function RequestTab({ step }: { step: TrajectoryStep }) {
 }
 
 function ResponseTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTurn | null }) {
-  const calls = toolCallsOf(step, turn);
+  const calls = (step.tool_names ?? []).map(name => ({ type: "tool_call", name }));
   const usage = step.tokens
     ? {
         input_tokens: step.tokens.in,
@@ -553,6 +529,14 @@ function ResponseTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTur
   );
 }
 
+function ModelResult({ step }: { step: TrajectoryStep }) {
+  return <Section title="模型输入中的结果">
+    {step.model_source === "chat" ? <JsonBlock value={step.model_result} maxHeight={BLOCK_MAX_HEIGHT} />
+      : <p>{step.model_source === "ambiguous" ? "调用 ID 缺失或重复，无法关联" :
+        step.status === "running" ? "运行中…" : step.result != null ? "已生成，未确认送入模型" : "未记录模型输入"}</p>}
+  </Section>;
+}
+
 function TabBody({
   tab,
   step,
@@ -574,6 +558,7 @@ function TabBody({
         </Section>
       );
     case "res":
+      if (step.kind === "tool") return <ModelResult step={step} />;
       return (
         <Section title="工具结果">
           {step.status === "running" ? (
@@ -584,7 +569,7 @@ function TabBody({
         </Section>
       );
     case "req":
-      return <RequestTab step={step} />;
+      return <RequestTab step={step} turn={turn} />;
     case "resp":
       return <ResponseTab step={step} turn={turn} />;
     case "text":
@@ -640,6 +625,7 @@ export function Inspector({
   session,
   turns,
   onReveal,
+  onContext,
   onClose,
   scrim = false,
   resize,
@@ -735,6 +721,12 @@ export function Inspector({
             >
               {/* 抽屉内部切换（换行 / 换 tab）**不做任何动画**：内容里有语法着色的
                   JSON，淡入会让高亮闪一下。只有抽屉自身的开合做位移。 */}
+              {onContext && shownTurn && (activeTab === "sum" || activeTab === "res") &&
+                shownTurn.steps.filter(s => s.kind === "model" && s.span_id && !s.auxiliary).map((s, i) =>
+                  s.span_id && (shown.id === s.id || shown.model_spans?.includes(s.span_id)) &&
+                  <button className="audit-btn audit-btn--on" key={s.id} onClick={() => onContext(s.span_id!)}>
+                    查看模型请求 {i + 1} →
+                  </button>)}
               <TabBody
                 tab={activeTab}
                 step={shown}

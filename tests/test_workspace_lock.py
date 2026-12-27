@@ -1,225 +1,220 @@
-"""世界级工作区写锁：获取、占用、续期、过期、释放与断线清理。"""
+"""同世界文件并发、请求草稿与发布边界。"""
 
-from __future__ import annotations
-
+import asyncio
+import os
+import threading
 from pathlib import Path
-from typing import Any
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
-from pydantic_ai.models.function import FunctionModel
 
 from config.settings import Settings
-from services.agent.application import AgentApplication
-from services.agent.contracts import PlayerSnapshotOutcome, SnapshotStatus
-from services.agent.workspace_lock import WorkspaceLock
+from services.agent.workspace import WorkspaceFileConflict, WorkspaceRuntime, build_workspace
 
 
-class _Clock:
-    def __init__(self) -> None:
-        self.now = 1000.0
-
-    def __call__(self) -> float:
-        return self.now
-
-    def advance(self, seconds: float) -> None:
-        self.now += seconds
-
-
-class _Snapshots:
-    async def fetch_player_snapshot(
-        self, connection_id: Any, player_name: str
-    ) -> PlayerSnapshotOutcome:
-        return PlayerSnapshotOutcome(
-            status=SnapshotStatus.UNAVAILABLE, target=player_name
-        )
+@pytest.fixture
+def workspace(tmp_path: Path) -> WorkspaceRuntime:
+    settings = Settings.model_validate(
+        {"agent": {"workspace": {"enabled": True, "root_dir": str(tmp_path)}}}
+    )
+    runtime = build_workspace(settings, world_id=uuid4())
+    assert runtime
+    runtime.ensure_root()
+    return runtime
 
 
-def _settings(tmp_path: Path, *, enabled: bool = True) -> Settings:
-    return Settings.model_validate(
-        {
-            "providers": {
-                "default": "main",
-                "main": {
-                    "protocol": "openai-chat-completions",
-                    "model": "test-model",
-                },
-            },
-            "storage": {"conversations_dir": str(tmp_path / "conversations")},
-            "agent": {
-                "workspace": {
-                    "enabled": enabled,
-                    "root_dir": str(tmp_path / "ws"),
-                    "lock_lease_seconds": 300,
-                }
-            },
+async def test_group_isolation_and_stale_publication(workspace: WorkspaceRuntime) -> None:
+    a, b = workspace.new_draft(), workspace.new_draft()
+    root = workspace.root
+    target = root / "src/main.ts"
+    target.write_bytes(b"old")
+    with pytest.raises(WorkspaceFileConflict):
+        await a.write_bytes("src/main.ts", b"unread")
+    for draft in (a, b):
+        assert await draft.read_bytes("src/main.ts") == b"old"
+    await a.write_bytes("src/./main.ts", b"new")
+    with workspace.snapshot() as snapshot:
+        assert (snapshot / "src/main.ts").read_bytes() == b"old"
+        assert not (snapshot / "src/game.ts").exists()
+    await a.write_bytes("src/game.ts", b"game")
+    await b.write_bytes("src/main.ts", b"other")
+    await b.write_bytes("src/b.ts", b"b")
+    with workspace.snapshot(b) as preview:
+        assert (preview / "src/main.ts").read_bytes() == b"other"
+        assert not (preview / "src/game.ts").exists()
+    with workspace.snapshot(a, publish=True) as snapshot:
+        assert (snapshot / "src/main.ts").read_bytes() == b"new"
+        assert (snapshot / "src/game.ts").read_bytes() == b"game"
+        with pytest.raises(WorkspaceFileConflict) as error:
+            await b.publish()
+        assert error.value.result() == {
+            "ok": False,
+            "path": "src/main.ts",
+            "reason": "FILE_CHANGED",
         }
+        assert not (root / "src/b.ts").exists()
+        assert await b.read_bytes("src/main.ts") == b"new"
+        assert (await b.stat("src/main.ts")).size == len(b"new")
+        with pytest.raises(WorkspaceFileConflict), workspace.snapshot(b):
+            pytest.fail("未合并的草稿不得用于预检")
+        await b.write_bytes("src/main.ts", b"merged")
+        await b.publish()
+        assert (snapshot / "src/main.ts").read_bytes() == b"new"
+    assert target.read_bytes() == b"merged"
+    assert not b.directory.exists()
+
+
+async def test_parallel_writes_and_create_race(
+    workspace: WorkspaceRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = workspace.new_draft(), workspace.new_draft()
+    original = os.replace
+    barrier = threading.Barrier(2, timeout=3)
+
+    def simultaneous(src: Path, dst: Path) -> None:
+        barrier.wait()
+        original(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", simultaneous)
+        await asyncio.gather(a.write_bytes("src/a", b"a"), b.write_bytes("src/b", b"b"))
+        await asyncio.gather(a.publish(), b.publish())
+    await asyncio.gather(a.make_dir("p"), b.make_dir("p"))
+    await asyncio.gather(a.write_bytes("p/file", b"a"), b.write_bytes("p/file", b"b"))
+    outcomes = await asyncio.gather(a.publish(), b.publish(), return_exceptions=True)
+    assert sum(isinstance(result, WorkspaceFileConflict) for result in outcomes) == 1
+    assert (workspace.root / "p/file").read_bytes() in (b"a", b"b")
+
+
+async def test_cancel_preserves_draft_across_restart(
+    workspace: WorkspaceRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    draft = workspace.new_draft()
+    started, release = threading.Event(), threading.Event()
+    original = os.replace
+
+    def blocked(src: Path, dst: Path) -> None:
+        started.set()
+        assert release.wait(5)
+        original(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", blocked)
+        task = asyncio.create_task(draft.write_bytes("src/a", b"saved"))
+        assert await asyncio.to_thread(started.wait, 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    settings = Settings.model_validate(
+        {"agent": {"workspace": {"enabled": True, "root_dir": str(workspace.root.parent)}}}
     )
+    restarted = build_workspace(settings, world_id=workspace.world_id)
+    assert restarted
+    with restarted.snapshot() as snapshot:
+        assert not (snapshot / "src/a").exists()
+    assert (draft.directory / "src/a").read_bytes() == b"saved"
+    await restarted.new_draft().write_bytes("src/a", b"fresh")
 
 
-def _app(tmp_path: Path, *, enabled: bool = True) -> AgentApplication:
-    return AgentApplication(
-        _settings(tmp_path, enabled=enabled),
-        _Snapshots(),
-        model_factory=lambda config: FunctionModel(
-            stream_function=_never_called, model_name=config.model
-        ),
-    )
+async def test_interrupted_publication_rolls_back_and_keeps_draft(
+    workspace: WorkspaceRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    draft = workspace.new_draft()
+    target = workspace.root / "src/a"
+    target.write_bytes(b"original")
+    await draft.read_bytes("src/a")
+    await draft.write_bytes("src/a", b"new")
+    await draft.write_bytes("src/b", b"also new")
+    original = os.replace
+
+    def fail_second(src: Path, dst: Path) -> None:
+        if dst.name == "b":
+            raise OSError("disk error")
+        original(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_second)
+        with pytest.raises(OSError, match="disk error"):
+            await draft.publish()
+    assert list(target.parent.iterdir()) == [target]
+    assert target.read_bytes() == b"original"
+    assert (draft.directory / "src/a").read_bytes() == b"new"
+    assert (draft.directory / "src/b").read_bytes() == b"also new"
+    await draft.publish()
+    assert target.read_bytes() == b"new"
 
 
-async def _never_called(messages: Any, info: Any) -> Any:  # pragma: no cover
-    raise AssertionError("no model run expected")
-    yield  # type: ignore[unreachable]
+async def test_alias_stale_parent_and_symlink_conflicts(workspace: WorkspaceRuntime) -> None:
+    a, b = workspace.new_draft(), workspace.new_draft()
+    target = workspace.root / "src/a"
+    target.write_bytes(b"old")
+    assert await a.read_bytes("src/a") == b"old"
+    assert await b.read_bytes(str(target)) == b"old"
+    await a.write_bytes("src/../src/a", b"new")
+    await a.publish()
+    with pytest.raises(WorkspaceFileConflict):
+        await b.write_bytes("src/a", b"lost update")
+    with pytest.raises(WorkspaceFileConflict):
+        await b.make_dir("src/a")
+    await a.make_dir("games/demo")
+    await b.write_bytes("games", b"file")
+    await b.publish()
+    with pytest.raises(WorkspaceFileConflict):
+        await a.publish()
+    assert (workspace.root / "games").read_bytes() == b"file"
+    (workspace.root / "link").symlink_to(workspace.root.parent, target_is_directory=True)
+    for path in ("../escaped", "link/escaped"):
+        with pytest.raises(PermissionError):
+            await a.write_bytes(path, b"not allowed")
+    assert not (workspace.root.parent / "escaped").exists()
 
 
-def test_invalid_lease_is_rejected() -> None:
-    with pytest.raises(ValueError):
-        WorkspaceLock(0)
+async def test_cleanup_failure_keeps_commit_and_detaches_old_draft(
+    workspace: WorkspaceRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    draft = workspace.new_draft()
+    await draft.write_bytes("src/a", b"saved")
+    old = draft.directory
+
+    def fail_cleanup(path: Path) -> None:
+        raise OSError("cleanup failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("services.agent.workspace_files.shutil.rmtree", fail_cleanup)
+        await draft.publish()
+    assert not draft.pending and draft.directory != old
+    assert (workspace.root / "src/a").read_bytes() == b"saved"
+    (workspace.root / "src/a").write_bytes(b"newer")
+    await draft.write_bytes("src/b", b"next")
+    with workspace.snapshot(draft) as snapshot:
+        assert (snapshot / "src/a").read_bytes() == b"newer"
 
 
-@pytest.mark.asyncio
-async def test_acquire_by_free_lock_then_second_player_is_busy() -> None:
-    lock = WorkspaceLock(300)
+async def test_backup_cleanup_failure_does_not_undo_publication(
+    workspace: WorkspaceRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    draft = workspace.new_draft()
+    target = workspace.root / "src/a"
+    target.write_bytes(b"old")
+    await draft.read_bytes("src/a")
+    await draft.write_bytes("src/a", b"new")
+    unlink = Path.unlink
+    failed: list[Path] = []
 
-    first = await lock.acquire("Alice")
-    second = await lock.acquire("Bob")
+    def fail_backup(path: Path, missing_ok: bool = False) -> None:
+        if path.exists() and path.read_bytes() == b"old":
+            failed.append(path)
+            raise PermissionError("backup busy")
+        unlink(path, missing_ok=missing_ok)
 
-    assert first.acquired is True
-    assert first.renewed is False
-    assert first.state.holder == "Alice"
-    assert first.state.expires_in == pytest.approx(300)
-    assert second.acquired is False
-    assert second.state.holder == "Alice"
-    assert await lock.held_by("Alice", first.state.lease_token)
-    assert not await lock.held_by("Alice", None)
-    assert not await lock.held_by("Bob", first.state.lease_token)
-
-
-@pytest.mark.asyncio
-async def test_same_player_renews_the_lease() -> None:
-    clock = _Clock()
-    lock = WorkspaceLock(100, clock=clock)
-
-    acquired = await lock.acquire("Alice")
-    clock.advance(80)
-    renewed = await lock.acquire("Alice", acquired.state.lease_token)
-
-    assert renewed.acquired is True
-    assert renewed.renewed is True
-    assert renewed.state.expires_in == pytest.approx(100)
-
-
-@pytest.mark.asyncio
-async def test_release_only_by_holder_without_force() -> None:
-    lock = WorkspaceLock(300)
-    acquired = await lock.acquire("Alice")
-
-    assert await lock.release("Bob") is False
-    assert await lock.held_by("Alice", acquired.state.lease_token)
-
-    assert await lock.release("Alice") is False
-    assert await lock.release("Alice", lease_token=acquired.state.lease_token) is True
-    assert (await lock.status()).held is False
-
-
-@pytest.mark.asyncio
-async def test_expired_same_name_lease_cannot_release_new_generation() -> None:
-    clock = _Clock()
-    lock = WorkspaceLock(30, clock=clock)
-    old = await lock.acquire("Alice")
-    clock.advance(31)
-    new = await lock.acquire("Alice")
-
-    assert new.state.generation > old.state.generation
-    assert new.state.lease_token != old.state.lease_token
-    assert await lock.release("Alice", lease_token=old.state.lease_token) is False
-    assert (await lock.status()).lease_token == new.state.lease_token
-
-
-@pytest.mark.asyncio
-async def test_lease_expiry_frees_the_lock() -> None:
-    clock = _Clock()
-    lock = WorkspaceLock(50, clock=clock)
-
-    token = (await lock.acquire("Alice")).state.lease_token
-    clock.advance(49)
-    assert await lock.held_by("Alice", token)
-
-    clock.advance(1)
-    assert not await lock.held_by("Alice", token)
-    assert (await lock.status()).holder is None
-
-    second = await lock.acquire("Bob")
-    assert second.acquired is True
-    assert second.state.holder == "Bob"
-
-
-@pytest.mark.asyncio
-async def test_status_reports_remaining_lease_and_clear_resets() -> None:
-    clock = _Clock()
-    lock = WorkspaceLock(120, clock=clock)
-    await lock.acquire("Alice")
-    clock.advance(20)
-
-    status = await lock.status()
-    assert status.held is True
-    assert status.holder == "Alice"
-    assert status.expires_in == pytest.approx(100)
-
-    await lock.clear()
-    assert (await lock.status()).held is False
-
-
-async def _bind_workspace(app: AgentApplication) -> tuple[UUID, WorkspaceLock]:
-    assert app._workspaces is not None
-    connection_id = uuid4()
-    world_id = str(uuid4())
-    app._world_ids[connection_id] = world_id
-    binding = await app._workspaces.bind(world_id)
-    assert binding is not None
-    return connection_id, binding.runtime.lock
-
-
-@pytest.mark.asyncio
-async def test_cancel_player_releases_only_that_players_lock(tmp_path: Path) -> None:
-    app = _app(tmp_path)
-    await app.start()
-    connection_id, lock = await _bind_workspace(app)
-    await lock.acquire("Alice")
-
-    await app.cancel_player(connection_id, "Bob")
-    assert (await lock.status()).holder == "Alice"
-
-    await app.cancel_player(uuid4(), "Alice")
-    assert (await lock.status()).holder == "Alice"
-    await app.cancel_player(connection_id, "Alice")
-    assert not (await lock.status()).held
-    await app.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_cancel_connection_releases_the_players_lock(tmp_path: Path) -> None:
-    app = _app(tmp_path)
-    await app.start()
-    connection_id, lock = await _bind_workspace(app)
-
-    # 让应用记住该连接下的玩家，再模拟断线。
-    app._active[(connection_id, "Alice")] = "c-test"
-    await lock.acquire("Alice")
-
-    await app.cancel_connection(connection_id)
-
-    assert not (await lock.status()).held
-    await app.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_shutdown_clears_the_lock(tmp_path: Path) -> None:
-    app = _app(tmp_path)
-    await app.start()
-    connection_id, lock = await _bind_workspace(app)
-    await lock.acquire("Alice")
-
-    await app.shutdown()
-
-    assert (await lock.status()).held is False
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_backup)
+        await draft.publish()
+    assert len(failed) == 1 and not draft.pending
+    assert target.read_bytes() == b"new" and list(target.parent.iterdir()) == [target]
+    await draft.write_bytes("src/a", b"next")
+    await draft.publish()
+    assert target.read_bytes() == b"next"

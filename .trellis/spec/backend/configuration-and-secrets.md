@@ -80,7 +80,7 @@
 | `agent.agent_retries` | `5` | 传给 `Agent(retries=...)` |
 | `agent.context_output_reserve_tokens` | `16384` | 运行时与 `context_window // 4` 取小 |
 | `agent.reminder_max_tokens` | `2048` | `<system-reminder>` 注入预算，与裁剪同一估算口径 |
-| `agent.workspace.export.compile_timeout_seconds` | `60.0` | 编译超时，与写锁租约分开 |
+| `agent.workspace.export.compile_timeout_seconds` | `60.0` | 编译超时 |
 
 - `providers.<name>.timeout` 默认 `null`，表示继承 `agent.request_timeout`；
   `Settings.request_timeout_for(name)` 是唯一解析点，`run_agent`、`cli.py info` 与
@@ -151,14 +151,14 @@
 ## Agent 工作区文件工具
 
 - `agent.workspace.enabled` 默认 `false`。关闭时不构造 Harness `FileSystem`、不挂载
-  workspace、不创建工作区目录，`workspace_lock` / `workspace_unlock` / `workspace_status`
+  workspace、不创建工作区目录，`workspace_status` / `run_workspace`
   强制并入 disabled（优先于 `enabled_tools`）。
 - `root_dir` 默认 `data/workspaces`，相对当前工作目录。服务启动时创建父目录，失败则退出。
   管理员首次使用时在其下按持久 UUID 创建世界目录和入口父目录。同世界共享，不自动迁移旧目录。
-- `lock_lease_seconds` 默认 `300`；`max_read_lines` / `max_read_chars` /
+- 旧 `lock_lease_seconds` 可读但已弃用；`max_read_lines` / `max_read_chars` /
   `max_list_results` / `max_search_results` 透传给 `FileSystem`（默认沿用 Harness 值）。
 - 文件工具来自 capability，不在 `TOOL_REGISTRY`；只对管理员可见（`dev_mode` 或
-  `auth.admins`）。写锁状态只在进程内，断线与玩家离开释放，重启清空。
+  `auth.admins`）。文件版本与草稿按请求隔离。
 - 启动时 `WorkspaceManager.ensure_roots()` 只准备一次编译器，所有世界共用可执行文件。显式路径
   必须存在、可执行、位于工作区之外且 `--version` 可解析；只有默认值 `esbuild` 才回落到
   `PATH` → 缓存 `~/.cache/mcbe-ai-agent/esbuild/0.27.7/` → `npm install --ignore-scripts`
@@ -193,8 +193,8 @@
   留空分别使用包名与默认描述（runtime 为 `Exported from MCBE AI Agent workspace`，dev 追加
   `(development project)`）。`name` 与 `description` 应由模型先阅读工作区实际代码后生成，
   避免泛化名称。
-- 失败语义固定：除 `DEST_EXISTS` 外任何失败都删除临时目录且不写 `export_meta.json`；导出全程
-  持有工作区写锁，锁被其他玩家持有时立即返回 `BUSY`。超限、编译失败或发布前失锁时
+- 失败语义固定：除 `DEST_EXISTS` 外任何失败都删除临时目录且不写 `export_meta.json`；导出使用固定快照。
+  版本冲突、超限或编译失败时
   不清理历史导出；只有成功发布后才按 `keep_exports` 清理。审计复用
   `agent.dynamic_js.audit_file`，一行 `kind: "export"`，不写源码或密钥。
 - 两种模式都产出行为包 + 资源包双包，二者 `dependencies` 互指（BP 写 RP 的 header uuid，

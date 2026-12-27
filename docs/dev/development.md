@@ -312,7 +312,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
   新问题作为独立轮次排队。
 - 运行中、已排队的请求和未送达的补充共用 `agent.max_pending_per_player`，超限返回 `BUSY`。
 - `#stop` / 断线丢弃未送达的补充。正常完成或失败时，残留补充由原实例续跑，排在后到的新问题之前。
-  交出玩家锁前完成计划结算和工作区写锁释放，游戏端清理在锁外等待。
+  交出玩家锁前完成工作区草稿处理和计划结算，游戏端清理在锁外等待。
 - `text.delta` 用于预览，`text.done` 只使用已写入历史的最终答复，不能拼接改口前的内容。
 - 审计新增 `step.steered`（`enqueue_id`、`text_chars`），审计关闭时 no-op。
 - **未实机验证**：真实 MCBE 客户端下「工具执行中再发一条」与「流式回复中再发一条」的

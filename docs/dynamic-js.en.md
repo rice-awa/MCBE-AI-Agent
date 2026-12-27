@@ -75,6 +75,8 @@ With Dynamic JS and the workspace enabled, try `@ai Keep table tennis and add a 
 
 The assistant keeps reusable features in one project. Its main entry point (by default `src/main.ts`) loads both features. Only the table tennis code needs editing, but **running the project again initializes both features** and may reset a match in progress. Say “Save the change without running it” to finish the match first.
 
+To try a single game without restarting the others, use `run_workspace(entry="players/Alex/pong.ts", deployment_id="pong")`. This leaves the main entry untouched. Stop the separate schedule before activating the same game in the combined project.
+
 ## Choose a lifetime
 
 | Goal | Tools | Lifetime |
@@ -100,13 +102,13 @@ Disable or delete active deployments and verify the result before switching off 
 
 Enable workspace access and export, then say `@ai Export the whole Addon.` Open the single `.mcaddon` at `mcaddon_path` to import both the behavior and resource packs. For an editable TypeScript project, ask for a source export (`dev`) instead.
 
-`export_workspace` builds from the current main entry point without running the game. It includes changes made since the last run. Drafts outside the import graph and scripts running only as inline deployments do not become playable features in the export.
+`export_workspace` builds from the current main entry point by default. Pass `entry="players/Alex/pong.ts"` to export just that game and its dependencies. Neither mode runs the game. It includes changes made since the last run. Drafts outside the import graph and scripts running only as inline deployments do not become playable features in the export.
 
 ## Technical notes
 
 [Agent](../services/agent/tools/dynamic_js.py) → [Gateway](../services/gateway/dynamic_code.py) → [Addon](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/)
 
-- **Upgrade the host and Addon together** to use bounded loops such as `for(let i=0;i<8;i++){...}`. Use decimal safe integer literals, `<` or `<=` with `++` or `+= 1`, and `>` or `>=` with `--` or `-= 1`. The final update must stay safe. Enclose each body in braces. Do not change any loop counter in the body or place a counted loop inside a `for...of` loop or a callback passed to a function. Each script allows 256 counted body entries in total. Sequential loops add up; nested loops count every level: 16 × 13 costs 224, while 16 × 16 costs 272 and is rejected before execution. Use `ctx.batch` for larger jobs.
+- **Upgrade the host and Addon together** to use bounded loops such as `for(let i=0;i<8;i++){...}`. Use decimal safe integer literals, `<` or `<=` with `++` or `+= 1`, and `>` or `>=` with `--` or `-= 1`. The final update must stay safe. Enclose each body in braces. Do not change any loop counter in the body. Counted loops inside `for...of`, arbitrary callbacks or nested schedules are rejected. In inline JS only, top-level `ctx.every("key", 2, () => { ... })` and `ctx.after(2, () => { ... })` calls with literal positive tick counts get a separate budget per invocation. The entry point and each such callback allow 256 counted body entries each. Workspace bundles wrap registrations in an IIFE, so use `for...of` to traverse collections in their callbacks. Sequential loops add up; nested loops count every level: 16 × 13 costs 224, while 16 × 16 costs 272 and is rejected before execution. Use `ctx.batch` for larger jobs.
 - The host checks the feature flag, admin rights, and code rules before forwarding the request over MCBEWS/2. A one-off script can access the player and dimension. Event handlers receive `__ev` and support `world.beforeEvents.*`, `world.afterEvents.*`, and `system.afterEvents.*` (`system.beforeEvents.*` is rejected). A `beforeEvents` callback can cancel the event synchronously with `__ev.cancel = true`; world writes must be deferred through `system.run` to the writable phase. Personal rules filter by triggering player. World rules must define their own scope.
 - By default, the Addon gives the script entry point 3 seconds to finish. The gateway waits up to 15 seconds for the bridge response. A timeout cannot reliably interrupt blocking synchronous code.
 - The default limits are 16 KiB of code and 32 subscriptions. At capacity, a new key is rejected; you can still replace an existing key. Event handlers do not receive `@minecraft/server-ui`. In `world.beforeEvents.itemUse`, read the player from `__ev.source`.

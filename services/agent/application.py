@@ -86,7 +86,7 @@ from services.agent.skills import (
 from services.agent.steering import SteerInbox
 from services.agent.tools import TOOL_REGISTRY, AgentDeps, ToolManager
 from services.agent.wiki import UnavailableWikiGateway
-from services.agent.workspace import WORKSPACE_TOOL_NAMES, WorkspaceRuntime
+from services.agent.workspace import WORKSPACE_TOOL_NAMES, WorkspaceFileConflict, WorkspaceRuntime
 from services.agent.workspace_manager import WorkspaceManager
 from services.gateway.auth import is_admin
 
@@ -580,15 +580,10 @@ class AgentApplication:
                 finally:
                     # 续跑任务先排玩家锁；尚未启动的独立请求也必须等到它排好。
                     asyncio.get_running_loop().call_soon(steer_inbox.handoff.set)
-            if (
-                run_deps is not None
-                and run_deps.workspace_lock is not None
-                and run_deps.workspace_lease_token is not None
-            ):
-                await run_deps.workspace_lock.release(
-                    player_name,
-                    lease_token=run_deps.workspace_lease_token,
-                    request_id=response_id,
+            if run_deps and (draft := run_deps.workspace_draft) and draft.pending:
+                logger.warning(
+                    "workspace_draft_retained", response_id=response_id,
+                    player_name=player_name, recovery=str(draft.directory),
                 )
             if progress is not None:
                 try:
@@ -795,7 +790,7 @@ class AgentApplication:
                     progress=progress,
                     notify_execution=notify_execution,
                     is_admin=run_is_admin,
-                    workspace_lock=workspace.lock if workspace else None,
+                    workspace_draft=workspace.new_draft() if workspace else None,
                     workspace_runtime=workspace,
                     export_service=binding.exporter if binding else None,
                     workspace_persist_allowed="put_js_deployment" in available_tools,
@@ -819,12 +814,27 @@ class AgentApplication:
                     provider_name=provider_name,
                     # 步骤级审计：审计关闭时是 None，Agent 事件循环直接跳过。
                     audit=step_event_recorder(response_id),
-                    workspace=workspace.backend if workspace else None,
+                    workspace=run_deps.workspace_draft,
                 )
 
                 # 落盘和发送终态期间不再接收补充；未送达消息仍占容量，直到锁内交接。
                 steer_inbox.accepting = False
 
+                draft = run_deps.workspace_draft
+                if outcome.success and draft and draft.pending and not self._is_stale(player_key, generation):
+                    try:
+                        await draft.publish()
+                    except WorkspaceFileConflict as exc:
+                        outcome = RunOutcome.failed(
+                            exc.reason, f"文件已变更，整组未发布：{exc.path}。草稿 {draft.directory.name}",
+                            outcome.text,
+                        )
+                    except OSError:
+                        outcome = RunOutcome.failed(
+                            "WORKSPACE_IO_ERROR", f"工作区发布失败。草稿 {draft.directory.name}", outcome.text,
+                        )
+                    else:
+                        record_step_event(response_id, "step.workspace_published", {"status": "published"})
                 release_reason = "turn_completed" if outcome.success else outcome.error_code or "LLM_ERROR"
 
                 # 失败/超时/使用量超限：立即记录失败终态，部分输出进入审计。
@@ -1516,11 +1526,8 @@ class AgentApplication:
             await asyncio.gather(*tasks, return_exceptions=True)
 
         world_id = self._world_ids.pop(connection_id, None)
-        binding = self._workspaces.current(world_id) if self._workspaces else None
         for key in player_keys:
             self._purge_player(key)
-            if binding:
-                await binding.runtime.lock.release_player(key[1])
         if self._workspaces and world_id and world_id not in self._world_ids.values():
             self._workspaces.discard(world_id)
 
@@ -1537,9 +1544,6 @@ class AgentApplication:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._purge_player(player_key)
-        world_id = self._world_ids.get(connection_id)
-        if self._workspaces and (binding := self._workspaces.current(world_id)):
-            await binding.runtime.lock.release_player(player)
 
     def request_stop(self, connection_id: UUID, player_name: str) -> bool:
         """取消该玩家在本连接上排队/运行中的轮次，立即返回是否确有轮次。

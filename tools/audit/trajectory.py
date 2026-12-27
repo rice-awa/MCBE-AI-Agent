@@ -46,6 +46,7 @@ import json
 from typing import Any
 from urllib.parse import urlsplit
 
+from tools.audit.model_context import observed_returns
 from tools.audit.usage import CACHE_KEYS, COST_KEY, REASONING_KEY
 
 #: 排序用的 kind 优先级（``t0`` 相同时的次级键）。
@@ -667,7 +668,7 @@ def limit_field(
     return value
 
 
-def _model_payload(attributes: dict[str, Any]) -> dict[str, Any]:
+def model_payload(attributes: dict[str, Any]) -> dict[str, Any]:
     """model 行的真实请求 / 响应属性；属性缺失的字段直接省略。"""
 
     payload: dict[str, Any] = {}
@@ -681,6 +682,26 @@ def _model_payload(attributes: dict[str, Any]) -> dict[str, Any]:
             value = parsed
         payload[field] = limit_field(value)
     return payload
+
+
+def chat_groups(
+    spans: list[dict[str, Any]], events: list[dict[str, Any]] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """摘要调用与对话请求分组，避免把压缩输入当作相邻请求。"""
+    windows = [
+        (start["t0"], end["t1"])
+        for start, _, end in _compaction_cycles(events)
+        if start.get("t0") is not None and end and end.get("t1") is not None
+    ]
+    main: list[dict[str, Any]] = []
+    auxiliary: list[dict[str, Any]] = []
+    for span in sorted(spans, key=lambda s: _int(s.get("start_ns"), 0) or 0):
+        if span.get("operation") != "chat":
+            continue
+        t0, _ = _span_time(span)
+        group = auxiliary if any(a <= t0 < b for a, b in windows) else main
+        group.append(span)
+    return main, auxiliary
 
 
 def build_trajectory(
@@ -712,8 +733,12 @@ def build_trajectory(
     turn_messages = _turn_messages(parsed, index)
     think_timings = _think_timings(events)
 
-    chat_spans = [s for s in span_rows if s.get("operation") == "chat"]
-    chat_spans.sort(key=lambda span: _int(span.get("start_ns"), 0) or 0)
+    chat_spans, auxiliary = chat_groups(span_rows, events)
+    observed, ambiguous = observed_returns(chat_spans)
+    bridge_ready = next((
+        _event_payload(event) for event in events or []
+        if event.get("type") == "step.bridge_ready"
+    ), None)
     tool_spans = [s for s in span_rows if s.get("operation") == "execute_tool"]
     tool_spans.sort(key=lambda span: _int(span.get("start_ns"), 0) or 0)
     sub_spans = [s for s in span_rows if s.get("scope") == _HTTP_SCOPE]
@@ -733,7 +758,6 @@ def build_trajectory(
         round_spans = dict(enumerate(chat_spans))
 
     steps: list[dict[str, Any]] = []
-    tool_steps: dict[str, dict[str, Any]] = {}
     answer_parts: dict[int, list[str]] = {}
     user_parts: list[str] = []
     think_index = 0
@@ -867,6 +891,8 @@ def build_trajectory(
                     round_tool_names.setdefault(round_index, []).append(
                         str(name) if name else ""
                     )
+                if key in pending_tool_calls:
+                    ambiguous.add(key)
                 pending_tool_calls[key] = {
                     "name": name,
                     "args": parse_json_value(part.get("arguments")),
@@ -881,12 +907,25 @@ def build_trajectory(
                 )
                 entry["result"] = part.get("result")
 
-    # 事件先于 span 落库，取消时还可能是唯一记录。按 call_id 补缺，不另造工具行。
+    # 每个 span 独立保留。一个 ID 不能唯一关联时，不拼接其他尝试的事件或消息。
+    tool_spans_by_call: dict[str, list[dict[str, Any]]] = {}
+    for span in tool_spans:
+        call_id = _string(_attributes(span).get("gen_ai.tool.call.id")) or ""
+        tool_spans_by_call.setdefault(call_id, []).append(span)
+        if len(tool_spans_by_call[call_id]) > 1:
+            ambiguous.add(call_id)
+
+    # 事件先于 span 落库，取消时还可能是唯一记录。
+    seen_events: set[tuple[str, str]] = set()
     for event in events or ():
         payload = _event_payload(event)
-        call_id = _string(payload.get("call_id"))
+        call_id = _string(payload.get("call_id")) or ""
         if not call_id or event.get("type") not in ("step.tool_started", "step.tool_finished"):
             continue
+        event_key = (call_id, event["type"])
+        if event_key in seen_events:
+            ambiguous.add(call_id)
+        seen_events.add(event_key)
         entry = pending_tool_calls.setdefault(call_id, {})
         entry["name"] = entry.get("name") or payload.get("tool")
         for field in ("args", "result", "channel", "t0"):
@@ -897,23 +936,6 @@ def build_trajectory(
             for field in ("outcome", "call_outcome", "business_status", "timings_ms"):
                 entry[field] = payload.get(field)
             entry["t1"] = _float(payload.get("t1"), event.get("created_at"))
-
-    # ── tool 行：message part ↔ execute_tool span ────────────────────────
-    tool_spans_by_call: dict[str, dict[str, Any]] = {}
-    unmatched_tool_spans: list[dict[str, Any]] = []
-    for span in tool_spans:
-        attributes = _attributes(span)
-        call_id = attributes.get("gen_ai.tool.call.id")
-        if isinstance(call_id, str) and call_id:
-            tool_spans_by_call.setdefault(call_id, span)
-        else:
-            # 没有 call id 的 span 仍然要成行（spans-only 回落时全部如此）。
-            unmatched_tool_spans.append(span)
-
-    tool_keys: list[str] = list(pending_tool_calls)
-    for call_id in tool_spans_by_call:
-        if call_id not in pending_tool_calls:
-            tool_keys.append(call_id)
 
     def _tool_step(
         key: str,
@@ -956,10 +978,24 @@ def build_trajectory(
             # 请求已终止却没有工具终态，不能推断执行成功。
             t1 = _float(request.get("ended_at")) or t0
             status = "error"
+        evidence: dict[str, Any] = {}
+        if bridge_ready:
+            evidence["bridge_ready"] = {
+                "version": bridge_ready.get("version"), "features": bridge_ready.get("features", []),
+            }
+        if not key or key in ambiguous:
+            evidence["model_source"] = "ambiguous"
+        elif observed.get(key):
+            evidence["model_source"] = "chat"
+            evidence["model_result"] = limit_field(observed[key][0]["result"])
+            evidence["model_spans"] = [item["span_id"] for item in observed[key]]
+        else:
+            evidence["model_source"] = "pending" if request_status == "running" else "missing"
         return _step(
             request_id=request_id,
             kind="tool",
-            key=key or str(span_id or "unknown"),
+            **evidence,
+            key=f"{key}:{span_id}" if key in ambiguous and span_id else key or str(span_id or "unknown"),
             t0=t0,
             t1=t1,
             status=status,
@@ -977,21 +1013,21 @@ def build_trajectory(
             parent_span_id=parent_span_id,
         )
 
-    for key in tool_keys:
-        step = _tool_step(key, pending_tool_calls.get(key) or {}, tool_spans_by_call.get(key))
-        steps.append(step)
-        if key:
-            tool_steps[key] = step
-    for span in unmatched_tool_spans:
-        steps.append(_tool_step("", {}, span))
+    for key, entry in pending_tool_calls.items():
+        if key not in tool_spans_by_call:
+            steps.append(_tool_step(key, {} if key in ambiguous else entry, None))
+    for key, attempts in tool_spans_by_call.items():
+        for span in attempts:
+            entry = pending_tool_calls.get(key, {}) if key and key not in ambiguous else {}
+            steps.append(_tool_step(key, entry, span))
 
     # ── model 行：chat span ──────────────────────────────────────────────
     # 运行中根 span 尚未写入 all_messages，刷新时从已完成的模型调用恢复正文和工具名。
     live_outputs = not assistant_messages and request_status == "running"
-    for position, span in enumerate(chat_spans):
+    for position, span in enumerate(chat_spans + auxiliary):
         attributes = _attributes(span)
         t0, t1 = _span_time(span)
-        if live_outputs:
+        if live_outputs and position < len(chat_spans):
             outputs = parse_messages(attributes.get("gen_ai.output.messages"))
             for message in outputs or []:
                 if not isinstance(message, dict) or message.get("role") != "assistant":
@@ -1025,7 +1061,8 @@ def build_trajectory(
                 tool_names=[name for name in names if name],
                 span_id=span.get("span_id"),
                 parent_span_id=span.get("parent_id"),
-                **_model_payload(attributes),
+                **({"auxiliary": True} if position >= len(chat_spans) else {}),
+                **model_payload(attributes),
             )
         )
 

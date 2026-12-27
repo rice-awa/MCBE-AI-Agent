@@ -8,6 +8,7 @@ import type {
   SessionDetailResponse,
   SessionSummary,
   TrajectoryResponse,
+  TrajectoryStep,
 } from "./types";
 
 export interface StatsResponse {
@@ -99,7 +100,22 @@ async function getJson<T>(path: string, query?: Query, signal?: AbortSignal): Pr
 
 const seg = (value: string) => encodeURIComponent(value);
 
+export type ContextPart = { role?: string; message?: number; part?: number; value: unknown };
+type Change = { op: "add" | "delete" | "replace"; old?: ContextPart; new?: ContextPart };
+export interface ModelContext {
+  span_id: string;
+  previous?: string;
+  values: Record<string, ContextPart[]>;
+  missing: Record<string, string>;
+  previous_missing?: Record<string, string>;
+  changes?: Record<string, Change[]>;
+}
+
 export const api = {
+  inspector: (requestId: string, span: string, signal: AbortSignal) =>
+    getJson<Partial<TrajectoryStep>>(`/api/requests/${seg(requestId)}/context/${seg(span)}`, { format: "inspector" }, signal),
+  context: (requestId: string, span: string, signal: AbortSignal) =>
+    getJson<ModelContext>(`/api/requests/${seg(requestId)}/context/${seg(span)}`, undefined, signal),
   usage: (params: Query, signal: AbortSignal) => getJson<UsageResponse>("/api/usage", params, signal),
   meta: (signal?: AbortSignal) => getJson<MetaResponse>("/api/meta", undefined, signal),
   stats: (signal?: AbortSignal) => getJson<StatsResponse>("/api/stats", undefined, signal),
@@ -110,5 +126,5 @@ export const api = {
   requests: (params: RequestParams = {}, signal?: AbortSignal) =>
     getJson<RequestsResponse>("/api/requests", { ...params }, signal),
   trajectory: (requestId: string, signal?: AbortSignal) =>
-    getJson<TrajectoryResponse>(`/api/requests/${seg(requestId)}/trajectory`, undefined, signal),
+    getJson<TrajectoryResponse>(`/api/requests/${seg(requestId)}/trajectory`, { format: "ledger" }, signal),
 };

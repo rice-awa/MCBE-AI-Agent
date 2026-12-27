@@ -38,7 +38,7 @@ async def execute_js(
     """执行一段简短的 @minecraft/server JavaScript（仅管理员）。
 
     一次性特效、搭场或本轮诊断不传 deployment_id。反复使用的玩法（如道具能力）
-    即使只需一个文件，也优先接入工作区主入口。内联代码不会写入工作区。
+    即使只需一个文件，也优先写入工作区，独立试玩可指定 entry。内联代码不会写入工作区。
     已有与当前版本匹配的可靠示例可直接复用；只对不确定且会改变实现的 API 成员
     用 sapi-docs MCP 核对名称与签名。
 
@@ -47,9 +47,10 @@ async def execute_js(
             ``@minecraft/server`` 导出、``player``、``dimension`` 与 ``ctx``。
             用 ``return`` 返回结果，可 ``await``；不支持 ``import`` / ``export``、
             ``eval`` / ``Function``、``while`` / ``do``。计数循环如 ``for(let i=0;i<8;i++){}``，
-            循环体必须加花括号，不嵌入 ``for...of`` 或调用参数中的回调。
+            循环体必须加花括号，不嵌入 ``for...of`` 或普通回调。
             限十进制安全整数边界、同一 let 计数器逐次加减 1，体内不改计数器，
-            各层循环体累计最多进入 256 次。也可用
+            各层循环体累计最多进入 256 次。顶层直接注册的 ``ctx.every("key", 2, () => { ... })``
+            和 ``ctx.after(2, () => { ... })`` 按单次回调另计预算。也可用
             ``for...of`` / ``ctx.repeat(n, fn)``；延时、周期和分批分别用
             ``ctx.after`` / ``ctx.every`` / ``ctx.batch``。
         mode: ``function``（默认，支持 return / await）或 ``expr``（表达式求值）。
@@ -174,7 +175,7 @@ async def put_js_deployment(
 ) -> dict[str, object]:
     """创建或更新世界级持久事件监听（仅管理员），不写入工作区。
 
-    新玩法优先接入工作区主入口。已有内联事件沿用原 ID；仅在明确要求世界重载后
+    新玩法优先写入工作区，独立试玩可指定 entry。已有内联事件沿用原 ID；仅在明确要求世界重载后
     仍生效时新建持久监听。ready 仅表示已注册；用 list_js_deployments 核对触发和失败记录。
 
     Args:

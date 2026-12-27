@@ -1309,3 +1309,55 @@ def test_late_script_fault_is_an_independent_trajectory_step() -> None:
     assert script["script"]["occurrences"] == 3
     assert script["script"]["status"] == "delivered"
     assert script["script"]["consumer_request_id"] == "consumer"
+
+
+def test_parallel_receipts_use_only_later_chat_inputs() -> None:
+    name = "list_js_deployments"
+    calls = [{"type": "tool_call", "name": name, "id": key} for key in ("a", "b")]
+    assistant = {"role": "assistant", "parts": calls}
+    returns = [{"type": "tool_call_response", "name": name, "id": key,
+                "result": {"size": n}} for n, key in enumerate(("b", "a"))]
+    raw = {"message": "hits 是事件派发数", "size": 1}
+    tools = [_span(key, name=name, operation="execute_tool", start=2, end=3,
+                   attributes={"gen_ai.tool.name": name, "gen_ai.tool.call.id": key,
+                               "gen_ai.tool.call.result": raw}) for key in ("a", "b")]
+    first = _span("first", name="chat", operation="chat", start=0, end=1,
+                  attributes={"gen_ai.output.messages": [assistant]})
+    retry = _span("retry", name="chat", operation="chat", start=3, end=4, status="ERROR")
+    last = _span("last", name="chat", operation="chat", start=4, end=5, attributes={
+        "gen_ai.input.messages": [assistant, {"role": "user", "parts": returns}],
+    })
+    ready = {"version": "MCBEWS/2", "features": ["stream/1"]}
+    pending = build_trajectory(_request(status="running"), [first, *tools], [],
+                               [_event(1, "step.bridge_ready", ready)])
+    assert all(s["bridge_ready"] == ready for s in _by_kind(pending, "tool"))
+    assert _by_kind(pending, "tool")[0]["model_source"] == "pending"
+    cancelled = build_trajectory(_request(status="error"), [first, *tools], [])
+    assert _by_kind(cancelled, "tool")[0]["model_source"] == "missing"
+    spans = [last, retry, *tools, first]
+    a, b = _by_kind(build_trajectory(_request(), spans, []), "tool")
+    assert a["model_result"] == {"size": 1} and b["model_result"] == {"size": 0}
+    assert a["model_spans"] == ["last"] and a["result"] == raw
+    events = [_event(1, "step.compaction_started", {"t0": STARTED + 4}),
+              _event(2, "step.compaction_finished", {"t1": STARTED + 5})]
+    assert _by_kind(build_trajectory(_request(), spans, [], events), "tool")[0]["model_source"] == "missing"
+    calls.append(calls[0])
+    assert _by_kind(build_trajectory(_request(), spans, []), "tool")[0]["model_source"] == "ambiguous"
+
+
+def test_duplicate_call_ids_keep_each_execution_without_mixing_events() -> None:
+    spans = [_span(f"s{i}", name="execute_tool run_workspace", operation="execute_tool",
+                   start=i, end=i + 1, attributes={
+                       "gen_ai.tool.name": "run_workspace", "gen_ai.tool.call.id": "same",
+                       "gen_ai.tool.call.arguments": {"entry": str(i)},
+                       "gen_ai.tool.call.result": {"ok": True, "version": i},
+                   }) for i in (1, 2)]
+    events = [_event(1, "step.tool_finished", {"call_id": "same", "timings_ms": {"gateway": 5},
+                                              "outcome": "failed", "t0": 99, "t1": 100})]
+    rows = _by_kind(build_trajectory(_request(), spans, [], events), "tool")
+    assert [row["span_id"] for row in rows] == ["s1", "s2"]
+    assert len({row["id"] for row in rows}) == 2
+    for i, row in enumerate(rows, 1):
+        assert row["call_id"] == "same" and row["model_source"] == "ambiguous"
+        assert row["args"]["entry"] == str(i) and row["result"]["version"] == i
+        assert row["timings_ms"] is None and row["status"] == "ok" and row["t0"] == STARTED + i

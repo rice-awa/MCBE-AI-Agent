@@ -79,7 +79,7 @@
 >
 > @ai 导出整个 Addon。
 
-可反复使用的玩法优先写进同一工程。主入口（默认 `src/main.ts`）加载乒乓球和画板；调整球速只需改乒乓球的代码。**重新运行会一起初始化两个玩法**，正在进行的对局可能重置。只想保存修改时，可以说“先别运行”。
+可反复使用的玩法优先写进同一工程。主入口（默认 `src/main.ts`）加载乒乓球和画板；调整球速只需改乒乓球的代码。**重新运行主入口会一起初始化两个玩法**，正在进行的对局可能重置。只想保存修改时，可以说“先别运行”。
 
 ## 哪些规则会留下来？
 
@@ -110,11 +110,13 @@
 
 开启导出后，说“导出整个 Addon”即可拿到一个包含主入口所加载玩法的 `.mcaddon`（`runtime`）。要继续开发就说“导出源码工程”（`dev`）。未接入主入口的草稿和只在世界中运行的内联脚本不会自动成为包里的玩法。
 
-`export_workspace` 只需开启工作区和导出。导出会自动申请并续期写锁；如果本轮已经持锁，导出后仍可继续编辑。同名玩家的另一连接不能借用这把锁。
+`export_workspace` 只需开启工作区和导出。想单独试玩或分享贪吃蛇，可给 `run_workspace` 或 `export_workspace` 传 `entry="players/A/snake.ts"`，无需改主入口。省略 `entry` 时仍以配置的主入口为准。
+
+本轮修改先存为草稿。正常结束、实际运行或导出前，系统会自动核对并成组发布；`check_only=true` 只预检，不发布。若其他人已改动同一文件，`FILE_CHANGED` 会指出冲突路径，需重新读取并合并。发布源码不等于运行成功，运行失败也不会回滚已发布的文件。
 
 `runtime` 导出后，打开 `mcaddon_path` 指向的 `payload/<包名>.mcaddon` 即可导入双包。手动部署时使用同目录下的 `behavior_packs/` 和 `resource_packs/` 即可。文件数、总字节数和 `max_export_bytes` 限额都包含归档和解包文件。
 
-每次导出都从当前主入口重新构建，不会在世界中启动玩法。运行后如果改过文件，导出的是改动后的版本。旧 `build/` 目录不会被读取或清理。
+每次导出都从选定入口的源码快照重新构建，不会在世界中启动玩法。运行后如果改过文件，导出的是改动后的版本。旧 `build/` 目录不会被读取或清理。
 
 - 同目录有 `helper.js` 和 `helper.ts` 时，`import { x } from "./helper.js"` 使用 JS，省略扩展名则优先 TS。删除 JS 后，原来的 `./helper.js` 引用也能找到 TS。需要指定 TS 时可直接写 `./helper.ts`。
 - 只负责初始化的模块请写成 `import "./init"`。三个目标都忽略包里的 `sideEffects` 和源码的纯函数标注，避免导出时漏掉初始化。
@@ -127,7 +129,33 @@
 
 [Agent](../services/agent/tools/dynamic_js.py) → [Gateway](../services/gateway/dynamic_code.py) → [Addon](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/)
 
-- **同步升级 Host 和 Addon** 后，可用 `for(let i=0;i<8;i++){...}` 做小范围扫描。起止值必须是十进制安全整数字面量；`<`、`<=` 配 `++` 或 `+= 1`，`>`、`>=` 配 `--` 或 `-= 1`，最后一次更新也不能越界。循环体必须加花括号，不改写本层或外层计数器，不嵌入 `for...of` 或调用参数中的回调。每段脚本累计最多进入 256 次计数循环体，顺序相加、嵌套逐层计入：16 × 13 计 224，16 × 16 计 272，会在执行前拒绝。大规模作业用 `ctx.batch`。
+### 计数循环在哪里能用？
+
+[同步升级 Host 和 Addon](build-addon.md#排查脚本规则不一致)。`for(let i=0;i<8;i++){...}` 的起止值必须是十进制安全整数字面量；`<`、`<=` 配 `++` 或 `+= 1`，`>`、`>=` 配 `--` 或 `-= 1`，最后一次更新也不能越界。循环体必须加花括号，不得改写任一层计数器。顺序相加、嵌套逐层计入：13 × 13 访问 169 个点，计 13 + 169 = 182 次；16 × 16 计 272，超过 256 会拒绝。大规模作业用 `ctx.batch`。
+
+**单拍预算只适用于内联 JS。** 在 `execute_js` 脚本或 `subscribe_js`、`put_js_deployment` 的事件处理器正文顶层直接注册 `ctx.every` 或 `ctx.after` 时，入口和每个受管回调分别有 256 次静态展开预算。可以读取 `ctx.ownerName` 和 `ctx.request_id`。用正整数 tick 字面量和无参箭头函数块；`every` 的键用字符串字面量：
+
+```js
+ctx.every("dance", 2, () => {
+  for (let i = 24; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1)), saved = tiles[i];
+    tiles[i] = tiles[j];
+    tiles[j] = saved;
+  }
+});
+```
+
+这里 `tiles` 是已准备好的 25 个元素。每 2 tick 最多洗牌一次，上一次未完成不会重入；一次性延迟用 `ctx.after(2, () => { ... })`。周期任务没有终身次数上限，结束时用 `ctx.stop("dance")`。每个执行实例最多 16 个资源位（含根监听），受管调度和跟踪的原生资源全局合计最多 64 个。静态预算不是 CPU 限时。不要把计数循环放在 `for...of`、任意高阶函数或嵌套注册的回调中，也不要给 `ctx` 起别名或改写其方法。
+
+**工作区仍可使用调度，但回调内的计数循环不享受上述例外。** `run_workspace` 检查的是 esbuild 编译产物。源码顶层的注册会被包进立即执行函数（IIFE），`@minecraft/agent` 的 `ctx` 通过 `__ctx` 绑定。此时直接在回调里写计数循环会在下发前被拒绝。遍历已有集合时可用 `for...of`。
+
+### 怎样读脚本诊断？
+
+- 循环错误中的 `行:列` 指向出错的 `for`。`remote_receipt=true` 表示收到远端回执；`not_started` 和 `side_effects=none` 只说明这次代码未执行。若结果未知或已经开始执行，先核对实际状态，不直接重放。
+- `TS2339` 若提示 `string | Block`，检查是否用 `[block, type]` 存储了两种不同类型。JS 可改用 `tiles.push({block, type})`，再用 `for (const {block, type} of tiles) { block.setType(type); }`。工作区 TS 可显式声明 `const tiles: [Block, string][] = [];`（从 `@minecraft/server` 导入 `Block` 类型）。真正的字符串不能调用 `setType`。
+
+### 执行、部署和故障排查
+
 - 宿主检查开关、管理员和代码规则，经 MCBEWS/2 发送到 Addon。一次执行可以读取当前玩家和维度；订阅使用事件对象 `__ev`，接受 `world.beforeEvents.*`、`world.afterEvents.*` 或 `system.afterEvents.*`（不支持 `system.beforeEvents.*`）。`beforeEvents` 可同步设置 `__ev.cancel = true` 取消事件，改世界需经 `system.run` 延后到可写阶段。个人订阅按触发玩家过滤，世界部署需要自行限定影响范围。
 - `world.beforeEvents.itemUse` 从 `__ev.source` 取玩家；临时订阅和持久事件回调不注入 `@minecraft/server-ui`。订阅默认上限 32 个，满额时拒绝新键，同键仍可替换。
 - 默认单段代码上限 16 KiB。入口默认限时 3 秒，网关最多等 15 秒接收桥接回执。同步代码阻塞时无法保证强制停止。

@@ -119,7 +119,19 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 | `dev_mode` | 开发模式（跳过登录） | `false` |
 
 `dev_mode` 会跳过登录并将所有玩家视为管理员，仅限隔离的本地调试。
-工作区与导出设置见示例中的 `agent.workspace`，与动态 JS 分开启用。
+
+## 多人工作区与旧配置迁移
+
+`agent.workspace.enabled` 和 `agent.workspace.export.enabled` 默认关闭，与动态 JS 分开启用。
+`agent.workspace.lock_lease_seconds` 已弃用，旧值可删除。若自定义了工具名单，移除已下线的 `workspace_lock` 和 `workspace_unlock`。
+
+同世界管理员可以并行修改不同文件。修改已有文件前先读；遇到 `FILE_CHANGED`，重新读取返回路径再合并。
+本轮草稿在运行、导出或正常结束时成组提交。中断后管理员可在 `<root_dir>/.drafts/<world_id>/` 中找到未提交的草稿（日志 `workspace_draft_retained` 按请求号记录恢复路径），
+与 `<root_dir>/<world_id>/` 的最新源码比对，手动合并需要的改动。恢复源码不会启动脚本。
+
+`run_workspace` 和 `export_workspace` 默认使用 `agent.workspace.export.entry`（`src/main.ts`）。
+独立试玩或导出可传相对路径 `entry="players/Alex/pong.ts"`，不修改默认入口。
+
 `run_workspace` 的默认行为仍是临时执行（省略生命周期且无 ID）或跨轮 schedule（带 `deployment_id`）；
 只有显式 `lifecycle="persistent"` 且提供合法 `deployment_id` 才保存为世界部署。持久化沿用
 `put_js_deployment` 的工具开关，禁用该工具时持久路径也会拒绝；`check_only=true` 不写世界、不分配版本。

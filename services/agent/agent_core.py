@@ -60,7 +60,7 @@ from pydantic_ai_harness.system_reminders import SystemReminders
 
 from config.logging import get_logger
 from config.settings import Settings
-from services.agent.budgets import ModelIdleTimeout, RunBudget, maintain_lease
+from services.agent.budgets import ModelIdleTimeout, RunBudget
 from services.agent.context import estimate_tokens, token_budget
 from services.agent.dynamic_js.public import LIST_TOOLS, list_history
 from services.agent.error_feedback import interrupted_prompt, request_hint
@@ -578,7 +578,7 @@ async def run_agent(
     # request_timeout 会覆盖整条流（含消费耗时），只用于非流式请求。
     request_settings.pop("request_timeout", None)
     try:
-        async with maintain_lease(deps), agent.run_stream_events(
+        async with agent.run_stream_events(
             prompt,
             message_history=list(history),
             instructions=skill_catalog or None,

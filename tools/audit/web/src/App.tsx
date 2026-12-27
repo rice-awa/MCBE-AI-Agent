@@ -2,6 +2,7 @@ import { App as AntdApp, Drawer } from "antd";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { EmptyState } from "./components/EmptyState";
 import { FollowPill } from "./components/FollowPill";
+import { Evidence, type EvidenceView } from "./components/Evidence";
 import { Inspector } from "./components/inspector/Inspector";
 import { Ledger, matchesSearch } from "./components/ledger/Ledger";
 import { RequestTable } from "./components/RequestTable";
@@ -85,6 +86,13 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
     return step.id;
   }, [selected]);
 
+  const [evidence, setEvidence] = useState<{ view: EvidenceView; request?: string; span?: string }>({ view: "trajectory" });
+  const view = state.turns.some(turn => turn.request_id === evidence.request) ? evidence.view : "trajectory";
+  const inspecting = view === "trajectory" && selected;
+  const changeView = (view: EvidenceView, request?: string, span?: string) => {
+    setEvidence({ view, request, span });
+    if (view !== "trajectory") setFollow(false);
+  };
   const selectedId = selected?.step.id;
   // Ledger 在提交 DOM 前展开内部父级。时间轴重复单击同一行也要居中，普通选行则
   // 只滚到可见位置。不能依赖 turns：实时数据更新不应把用户拉回选中行。
@@ -107,6 +115,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
   }, [selectedId, scrollEl, revealStep, setFollow]);
 
   const reveal = (stepId: string) => {
+    setEvidence({ view: "trajectory" });
     if (state.range) actions.setRange(null);
     for (const turn of state.turns) {
       const step = turn.steps.find((item) => item.id === stepId);
@@ -281,7 +290,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
             } else actions.selectSession(player, conversation);
           }}
         />
-      ) : <div className={`audit-body${selected && !narrowInspector ? " audit-body--inspecting" : ""}`}>
+      ) : <div className={`audit-body${inspecting && !narrowInspector ? " audit-body--inspecting" : ""}`}>
         {narrowSide ? (
           <Drawer
             open={sideOpen}
@@ -314,7 +323,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
 
         <main className="audit-main">
           {/* key 随视图走：切换时整块重挂一次，顺带触发 .audit-view 的淡入。 */}
-          <div className="audit-view" key={state.view}>
+          <div className={`audit-view${view === "trajectory" ? "" : " audit-view--evidence"}`} key={state.view}>
             {state.view === "requests" ? (
               <RequestTable
                 requests={state.requests}
@@ -341,7 +350,10 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
                   onRefresh={actions.refresh}
                   onUsage={() => actions.setView("session-usage")}
                 />
-                {state.turns.length > 0 ? (
+                <Evidence turns={state.turns} view={view} onView={changeView} onReveal={reveal}
+                  request={view === "trajectory" ? selected?.turn.request_id : evidence.request}
+                  span={view === "trajectory" ? selected?.step.model_spans?.[0] ?? selected?.step.span_id ?? undefined : evidence.span} />
+                {view === "trajectory" && state.turns.length > 0 ? (
                   <TimelineStrip
                     turns={state.turns}
                     mode={state.mode}
@@ -377,7 +389,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
                     />
                   )}
                 </div>
-                <FollowPill show={!follow && state.turns.length > 0} onClick={() => setFollow(true)} />
+                <FollowPill show={view === "trajectory" && !follow && state.turns.length > 0} onClick={() => setFollow(true)} />
               </>
             )}
           </div>
@@ -387,7 +399,8 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
       {/* 抽屉挂在 body 之外：fixed 定位不受 .audit-view 淡入时的 transform 影响。 */}
       {state.view === "sessions" ? (
         <Inspector
-          step={selected?.step ?? null}
+          step={inspecting ? selected.step : null}
+          onContext={span => changeView("context", selected?.turn.request_id, span)}
           turn={selected?.turn ?? null}
           session={state.session}
           turns={state.turns}

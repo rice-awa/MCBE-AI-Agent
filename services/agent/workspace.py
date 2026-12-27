@@ -1,14 +1,4 @@
-"""世界级工作区：Harness ``FileSystem`` 接入、管理员过滤与写锁门禁。
-
-文件能力完全来自 ``pydantic_ai_harness.file_system.FileSystem``，本模块只负责：
-
-* 解析并创建世界级单根目录；
-* 将当前世界的根目录挂成本轮 workspace backend；
-* 非管理员看不到文件工具与锁工具；
-* 写类文件工具在未持有 ``WorkspaceLock`` 时返回 ``ToolFailed``。
-
-多玩家隔离是提示词层的目录约定，不是 harness 沙箱。
-"""
+"""世界级共享工作区、请求级 Harness 文件能力和源码快照。"""
 
 from __future__ import annotations
 
@@ -28,27 +18,31 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
-from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FileSystem
 
 from config.settings import Settings
-from services.agent.dynamic_js.guards import GuardRules, check_code, load_guard_rules
+from services.agent.dynamic_js.guards import GuardRules, load_guard_rules
 from services.agent.export.compiler import (
     CompileError,
     parse_diagnostics,
     validate_execution_inputs,
+    workspace_entry,
 )
 from services.agent.script_preflight import check_workspace
 from services.agent.tools.deps import AgentDeps
 from services.agent.workspace_compiler import WorkspaceCompiler
+from services.agent.workspace_files import (
+    WorkspaceDraft,
+    WorkspaceFileConflict,
+    WorkspaceFiles,
+)
 from services.agent.workspace_io import async_snapshot, compiler_output, disk_io
-from services.agent.workspace_lock import WORKSPACE_LOCK_TOOL_NAMES, WorkspaceLock
 from services.agent.workspace_maps import SourceMap, WorkspaceCode
 
 #: Harness 默认注册的八个文件工具。
 FILE_TOOL_NAMES: frozenset[str] = frozenset(DEFAULT_TOOL_NAMES)
 
-#: 需要持有写锁才能调用的文件工具。
+#: 保存到本轮草稿的文件工具。
 WRITE_FILE_TOOL_NAMES: frozenset[str] = frozenset(
     {"write_file", "edit_file", "create_directory"}
 )
@@ -57,15 +51,13 @@ WRITE_FILE_TOOL_NAMES: frozenset[str] = frozenset(
 EXPORT_TOOL_NAMES: frozenset[str] = frozenset({"export_workspace"})
 RUN_WORKSPACE_TOOL_NAMES: frozenset[str] = frozenset({"run_workspace"})
 
-#: 非管理员看不到的全部工作区工具（文件工具 + 三个锁工具 + 导出工具）。
+#: 非管理员看不到的全部工作区工具。
 WORKSPACE_TOOL_NAMES: frozenset[str] = (
     FILE_TOOL_NAMES
-    | WORKSPACE_LOCK_TOOL_NAMES
+    | {"workspace_status"}
     | EXPORT_TOOL_NAMES
     | RUN_WORKSPACE_TOOL_NAMES
 )
-
-LOCK_REQUIRED_MESSAGE = "先调用 workspace_lock 获取工作区写锁，再修改工作区文件。"
 
 
 class WorkspaceConfigurationError(RuntimeError):
@@ -124,26 +116,6 @@ def _snapshot_ignore(directory: str, names: list[str]) -> set[str]:
     }
 
 
-@contextmanager
-def _snapshot_workspace(root: Path) -> Iterator[Path]:
-    """复制工作区并确认复制期间源码未改变，退出时清理临时快照。"""
-
-    before = _workspace_digest(root)
-    with tempfile.TemporaryDirectory(prefix="mcbe-workspace-snapshot-") as tmp:
-        snapshot_root = Path(tmp) / "workspace"
-        shutil.copytree(
-            root,
-            snapshot_root,
-            ignore=_snapshot_ignore,
-        )
-        after = _workspace_digest(root)
-        if before != after:
-            raise WorkspaceSnapshotConflict(
-                "工作区在建立快照期间发生变化，请重新读取后再运行。"
-            )
-        yield snapshot_root
-
-
 def resolve_workspace_root(root_dir: Path | str) -> Path:
     """把配置里的根目录解析成绝对路径（相对路径基于当前工作目录）。"""
 
@@ -158,20 +130,9 @@ def _is_admin(ctx: RunContext[Any]) -> bool:
     return bool(getattr(deps, "is_admin", False))
 
 
-def _player_name(ctx: RunContext[Any]) -> str:
-    deps = getattr(ctx, "deps", None)
-    return str(getattr(deps, "player_name", "") or "")
-
-
 @dataclass
 class WorkspaceToolsetGuard(WrapperToolset[AgentDeps]):
-    """对已组装工具集做工作区门禁。
-
-    ``get_tools`` 对非管理员隐藏全部工作区工具；``call_tool`` 对写类文件工具检查
-    写锁。其余工具原样透传。
-    """
-
-    lock: WorkspaceLock
+    """仅允许管理员使用本轮的文件后端。"""
 
     async def get_tools(
         self, ctx: RunContext[AgentDeps]
@@ -194,25 +155,28 @@ class WorkspaceToolsetGuard(WrapperToolset[AgentDeps]):
     ) -> Any:
         if name in WORKSPACE_TOOL_NAMES and not _is_admin(ctx):
             raise ToolFailed("工作区工具仅管理员可用。")
+        if name not in FILE_TOOL_NAMES:
+            return await super().call_tool(name, tool_args, ctx, tool)
+        if ctx.deps.workspace_draft is None:
+            raise ToolFailed("本轮没有可用的工作区。")
+        try:
+            with ctx.deps.workspace_draft.file_tool(name):
+                result = await super().call_tool(name, tool_args, ctx, tool)
+        except WorkspaceFileConflict as exc:
+            return exc.result()
         if name in WRITE_FILE_TOOL_NAMES:
-            lock = getattr(ctx.deps, "workspace_lock", None) or self.lock
-            if not await lock.held_by(
-                _player_name(ctx), ctx.deps.workspace_lease_token, ctx.deps.request_id
-            ):
-                raise ToolFailed(LOCK_REQUIRED_MESSAGE)
-        return await super().call_tool(name, tool_args, ctx, tool)
+            return {"ok": True, "status": "draft_saved", "result": result}
+        return result
 
 
 @dataclass
 class WorkspaceAccessCapability(AbstractCapability[AgentDeps]):
     """把工作区门禁挂到本次运行已组装的工具集上。"""
 
-    lock: WorkspaceLock
-
     def get_wrapper_toolset(
         self, toolset: AbstractToolset[AgentDeps]
     ) -> AbstractToolset[AgentDeps]:
-        return WorkspaceToolsetGuard(wrapped=toolset, lock=self.lock)
+        return WorkspaceToolsetGuard(wrapped=toolset)
 
 
 @dataclass
@@ -233,12 +197,11 @@ class WorkspaceFileSystem(FileSystem[AgentDeps]):
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceRuntime:
-    """每个世界独立的工作区：根目录、backend、文件能力与写锁。"""
+    """每个世界独立的工作区：根目录、文件能力与发布协调。"""
 
     root: Path
-    backend: LocalWorkspaceBackend
     filesystem: WorkspaceFileSystem
-    lock: WorkspaceLock
+    files: WorkspaceFiles
     rules: GuardRules
     world_id: UUID | None = None
     compiler: WorkspaceCompiler = field(default_factory=WorkspaceCompiler)
@@ -248,47 +211,74 @@ class WorkspaceRuntime:
     typecheck_timeout_seconds: float = 15.0
     max_execution_bytes: int = 16384
 
-    def snapshot(self) -> Any:
-        """创建稳定、独立且自动清理的工作区源码快照。
+    def new_draft(self) -> WorkspaceDraft:
+        return WorkspaceDraft(self.files)
 
-        使用 ``with workspace.snapshot() as snapshot_root``。普通读取不需要写锁。
-        """
+    @contextmanager
+    def snapshot(
+        self, draft: WorkspaceDraft | None = None, *, publish: bool = False,
+    ) -> Iterator[Path]:
+        """只在发布和复制期间保留根路径，编译、打包使用独立副本。"""
+        if draft and draft.files is not self.files:
+            raise ValueError("草稿不属于当前工作区")
+        with tempfile.TemporaryDirectory(prefix="mcbe-workspace-snapshot-") as tmp:
+            snapshot = Path(tmp) / "workspace"
+            with self.files.reserve(Path(".")):
+                if self.root.is_symlink():
+                    raise WorkspaceSnapshotConflict("世界工作区不能是符号链接")
+                if draft and publish:
+                    draft.publish_reserved()
+                elif draft and draft.pending:
+                    draft.validate_reserved()
+                before = _workspace_digest(self.root)
+                shutil.copytree(self.root, snapshot, ignore=_snapshot_ignore)
+                if before != _workspace_digest(self.root):
+                    raise WorkspaceSnapshotConflict("工作区在建立快照期间发生变化。")
+                if draft and draft.pending:
+                    shutil.copytree(draft.directory, snapshot, dirs_exist_ok=True, ignore=_snapshot_ignore)
+            yield snapshot
 
-        return _snapshot_workspace(self.root)
+    def async_snapshot(
+        self, draft: WorkspaceDraft | None = None, *, publish: bool = False,
+    ) -> AbstractAsyncContextManager[Path]:
+        return async_snapshot(self.snapshot(draft, publish=publish))
 
-    def async_snapshot(self) -> AbstractAsyncContextManager[Path]:
-        return async_snapshot(self.snapshot())
+    async def compile_execution_target(
+        self, entry: str | None = None, *, draft: WorkspaceDraft | None = None,
+        publish: bool = False,
+    ) -> WorkspaceCompileResult:
+        """从稳定快照编译选定入口，生成可交给 eval 的 IIFE。"""
 
-    async def compile_execution_target(self) -> WorkspaceCompileResult:
-        """从稳定快照编译工作区配置入口，生成可交给 eval 的 IIFE。"""
+        raw = self.entry if entry is None else entry
+        selected = workspace_entry(raw)
+        entry_path = selected.as_posix() if selected else raw
+        report: dict[str, Any] = {
+            "entry": entry_path, "source_published": False, "compile_ms": None,
+        }
 
-        entry = Path(self.entry)
-        if entry.is_absolute() or ".." in entry.parts:
-            return WorkspaceCompileResult(None, reason="INVALID_ENTRY")
+        def failed(
+            reason: str, message: str, location: dict[str, Any] | None = None,
+        ) -> WorkspaceCompileResult:
+            diagnostic: dict[str, object] = {
+                "file": entry_path, "line": None, "column": None, "message": message,
+            }
+            if location:
+                diagnostic.update(location)
+            return WorkspaceCompileResult(None, (diagnostic,), reason, report)
+
+        if selected is None:
+            return failed("INVALID_ENTRY", "入口必须是工作区内的脚本相对路径。")
         esbuild = self.compiler.path
         if esbuild is None:
-            return WorkspaceCompileResult(
-                None, reason="ESBUILD_MISSING",
-                diagnostics=({"file": self.entry, "message": self.compiler.error},),
-            )
+            return failed("ESBUILD_MISSING", self.compiler.error or "未找到 esbuild。")
 
+        publishing = publish and draft is not None and draft.pending
         try:
-            async with self.async_snapshot() as snapshot_root:
-                entry_path = snapshot_root / entry
-                if not entry_path.is_file():
-                    return WorkspaceCompileResult(
-                        None,
-                        diagnostics=(
-                            {
-                                "file": entry.as_posix(),
-                                "line": None,
-                                "column": None,
-                                "message": "工作区配置入口不存在。",
-                            },
-                        ),
-                        reason="ENTRY_MISSING",
-                    )
-                report = await check_workspace(snapshot_root, entry.as_posix())
+            async with self.async_snapshot(draft, publish=publish) as snapshot_root:
+                report["source_published"] = publishing
+                if not (snapshot_root / selected).is_file():
+                    return failed("ENTRY_MISSING", "选定入口不存在。")
+                report.update(await check_workspace(snapshot_root, entry_path))
                 api_exports = report.pop("imports", {})
                 sources = set(report.pop("sources", ()))
                 edges = report.pop("edges", ())
@@ -329,120 +319,82 @@ class WorkspaceRuntime:
                     f"--alias:{module}=./{shim.relative_to(snapshot_root).as_posix()}"
                     for module, shim in sorted(aliases.items())
                 ]
-                process = await asyncio.create_subprocess_exec(
-                    esbuild,
-                    "./" + entry.as_posix(),
-                    "--bundle",
-                    "--format=iife",
-                    "--platform=neutral",
-                    "--target=es2022",
-                    "--outfile=workspace.js",
-                    "--metafile=workspace.meta.json",
-                    "--sourcemap=external",
-                    "--sources-content=false",
-                    "--ignore-annotations",
-                    "--tsconfig-raw={}",
-                    "--log-level=warning",
-                    "--log-limit=20",
-                    "--color=false",
-                    *alias_args,
-                    cwd=str(snapshot_root),
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
+                loop = asyncio.get_running_loop()
+                started = loop.time()
                 try:
+                    process = await asyncio.create_subprocess_exec(
+                        esbuild,
+                        "./" + entry_path,
+                        "--bundle",
+                        "--format=iife",
+                        "--platform=neutral",
+                        "--target=es2022",
+                        "--outfile=workspace.js",
+                        "--metafile=workspace.meta.json",
+                        "--sourcemap=external",
+                        "--sources-content=false",
+                        "--ignore-annotations",
+                        "--tsconfig-raw={}",
+                        "--log-level=warning",
+                        "--log-limit=20",
+                        "--color=false",
+                        *alias_args,
+                        cwd=str(snapshot_root),
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
                     stdout, stderr = await compiler_output(process, self.compile_timeout_seconds)
                 except TimeoutError:
-                    return WorkspaceCompileResult(None, reason="COMPILE_TIMEOUT")
+                    return failed("COMPILE_TIMEOUT", "工作区编译超时。")
+                finally:
+                    report["compile_ms"] = round((loop.time() - started) * 1000, 2)
                 if process.returncode:
                     diagnostic = (stdout + b"\n" + stderr).decode(
                         "utf-8", errors="replace"
                     )[:8192]
-                    parsed = parse_diagnostics(diagnostic, snapshot_root, entry.as_posix())
+                    parsed = parse_diagnostics(diagnostic, snapshot_root, entry_path)
+                    if not parsed:
+                        return failed("COMPILE_FAILED", diagnostic.strip() or "TypeScript 编译失败。")
                     return WorkspaceCompileResult(
-                        None,
-                        diagnostics=tuple(item.as_dict() for item in parsed)
-                        or (
-                            {
-                                "file": entry.as_posix(),
-                                "line": None,
-                                "column": None,
-                                "message": diagnostic.strip()
-                                or "TypeScript 编译失败。",
-                            },
-                        ),
-                        reason="COMPILE_FAILED",
+                        None, tuple(item.as_dict() for item in parsed), "COMPILE_FAILED", report,
                     )
                 try:
                     await disk_io(lambda: validate_execution_inputs(
                         snapshot_root, set(aliases.values()), edges,
                     ))
                 except CompileError as exc:
-                    return WorkspaceCompileResult(
-                        None, reason="COMPILE_FAILED",
-                        diagnostics=({"file": self.entry, "message": exc.message},),
-                    )
+                    return failed("COMPILE_FAILED", exc.message)
                 code = (snapshot_root / "workspace.js").read_text(encoding="utf-8")
-                if len(code.encode("utf-8")) > self.max_execution_bytes:
-                    return WorkspaceCompileResult(
-                        None,
-                        reason="SIZE_EXCEEDED",
-                        diagnostics=(
-                            {
-                                "file": entry.as_posix(),
-                                "line": None,
-                                "column": None,
-                                "message": (
-                                    f"编译产物 {len(code.encode('utf-8'))} B，超过"
-                                    f" {self.max_execution_bytes} B 执行上限。"
-                                ),
-                            },
-                        ),
+                size = len(code.encode("utf-8"))
+                if size > self.max_execution_bytes:
+                    return failed(
+                        "SIZE_EXCEEDED",
+                        f"编译产物 {size} B，超过 {self.max_execution_bytes} B 执行上限。",
                     )
                 source_map = SourceMap.read(snapshot_root / "workspace.js.map", sources)
                 artifact = WorkspaceCode(code, source_map, report)
                 violation = artifact._admit(self.rules)
                 if violation:
-                    culprit = self.entry
-                    for path in snapshot_root.rglob("*.ts"):
-                        if check_code(path.read_text(encoding="utf-8"), self.rules) == violation:
-                            culprit = path.relative_to(snapshot_root).as_posix()
-                            break
-                    return WorkspaceCompileResult(
-                        None, reason=violation.reason,
-                        diagnostics=({"file": culprit, "message": violation.detail},),
+                    location = (
+                        source_map.resolve(violation.line, violation.column)
+                        if violation.line is not None else None
                     )
-                return WorkspaceCompileResult(artifact)
-        except WorkspaceSnapshotConflict as exc:
-            return WorkspaceCompileResult(
-                None,
-                reason="SOURCE_CHANGED",
-                diagnostics=(
-                    {
-                        "file": entry.as_posix(),
-                        "line": None,
-                        "column": None,
-                        "message": str(exc),
-                    },
-                ),
-            )
-        except (OSError, UnicodeError) as exc:
-            return WorkspaceCompileResult(
-                None,
-                reason="COMPILE_IO_ERROR",
-                diagnostics=(
-                    {
-                        "file": entry.as_posix(),
-                        "line": None,
-                        "column": None,
-                        "message": f"工作区编译输入/输出失败：{type(exc).__name__}",
-                    },
-                ),
-            )
+                    return failed(violation.reason, violation.detail, location)
+                return WorkspaceCompileResult(artifact, preflight=report)
+        except WorkspaceFileConflict as exc:
+            report.update(exc.result())
+            return WorkspaceCompileResult(None, reason=exc.reason, preflight=report)
+        except (WorkspaceSnapshotConflict, OSError, UnicodeError) as exc:
+            # 草稿提交之后复制快照仍可能失败；此时源码已生效。
+            if publishing and draft is not None and not draft.pending:
+                report["source_published"] = True
+            if isinstance(exc, WorkspaceSnapshotConflict):
+                return failed("SOURCE_CHANGED", str(exc))
+            return failed("COMPILE_IO_ERROR", f"工作区编译输入/输出失败：{type(exc).__name__}")
 
     def capabilities(self) -> Sequence[AbstractCapability[AgentDeps]]:
-        return (self.filesystem, WorkspaceAccessCapability(lock=self.lock))
+        return (self.filesystem, WorkspaceAccessCapability())
 
     def ensure_root(self, *, prepare_compiler: bool = True) -> None:
         """创建根目录；失败时抛出 ``WorkspaceConfigurationError`` 让 ``serve`` 退出。"""
@@ -491,9 +443,8 @@ def build_workspace(
         root=root,
         world_id=world_id,
         compiler=compiler or WorkspaceCompiler(),
-        backend=LocalWorkspaceBackend(root),
+        files=WorkspaceFiles(root),
         filesystem=filesystem,
-        lock=WorkspaceLock(config.lock_lease_seconds),
         rules=rules or load_guard_rules(settings.agent.dynamic_js.guards_file),
         entry=config.export.entry,
         esbuild_path=config.export.esbuild_path,
@@ -505,7 +456,8 @@ def build_workspace(
 __all__ = [
     "EXPORT_TOOL_NAMES",
     "FILE_TOOL_NAMES",
-    "LOCK_REQUIRED_MESSAGE",
+    "WorkspaceDraft",
+    "WorkspaceFileConflict",
     "RUN_WORKSPACE_TOOL_NAMES",
     "WORKSPACE_TOOL_NAMES",
     "WRITE_FILE_TOOL_NAMES",

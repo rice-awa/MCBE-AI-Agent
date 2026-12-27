@@ -76,7 +76,7 @@ def model_skills(catalog: SkillCatalog) -> dict[str, str]:
 
 _SKILL_ENTRY_POINTS = {
     "dynamic-js": DYNAMIC_JS_TOOL_NAMES,
-    "script-workspace": {"workspace_lock", "workspace_unlock", "workspace_status", "run_workspace"},
+    "script-workspace": {"workspace_status", "run_workspace"},
     "addon-export": {"export_workspace"},
 }
 

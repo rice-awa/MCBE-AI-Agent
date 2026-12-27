@@ -184,6 +184,33 @@ describe("world-level eval deployments", () => {
     expect(typeof row.updated_at).toBe("number");
   });
 
+  it("shuffles 25 entries on a managed event tick and stops on disable", async () => {
+    vi.useFakeTimers();
+    try {
+      const steps: number[] = [];
+      const code = `const tiles = Array.from({length:25}, (_, i) => i);
+        ctx.every("dance", 2, () => {
+          for(let i=24;i>0;i--){
+            const j=Math.floor(Math.random()*(i+1)), a=tiles[i];
+            tiles[i]=tiles[j]; tiles[j]=a;
+            __ev.steps.push(i);
+          }
+        });`;
+      const input = { deployment_id: "shuffle", signal: "world.afterEvents.itemUse", code };
+      expect(await deployWorldScript(input)).toMatchObject({ ok: true });
+      __emitAfterEvent("itemUse", { steps });
+      vi.advanceTimersByTime(1);
+      expect(steps).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(steps).toEqual(Array.from({ length: 24 }, (_, i) => 24 - i));
+      expect(await setWorldDeploymentEnabled("shuffle", false)).toMatchObject({ ok: true });
+      vi.advanceTimersByTime(4);
+      expect(steps).toHaveLength(24);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("reports live version stats without names, exceptions or stale counters", async () => {
     const input = { deployment_id: "diamond", signal: "world.afterEvents.itemUse", code: 'if (__ev.bad) throw Error("SECRET");' };
     const read = async () => (decodeResult(encodeResult(await listWorldDeployments())).deployments as Record<string, unknown>[])[0];

@@ -30,12 +30,13 @@ function position(value: unknown): string {
 /** 仅从本次调用的参数和真实回执提取，不以工具名或空结果推断执行成功。 */
 export function toolSummary(step: TrajectoryStep): string {
   const args = fields(step.args);
-  const result = fields(step.result);
+  const receipt = step.kind === "tool" ? step.model_result : step.result;
+  const result = fields(receipt);
   const data = fields(result.data);
   const target = text(result.target);
   const message = text(result.message) || text(step.message);
   if (step.status === "error" || result.ok === false || step.business_status === "unknown") {
-    return message || text(step.result) || text(step.code) || text(result.status);
+    return message || text(receipt) || text(step.code) || text(result.status);
   }
   switch (step.tool) {
     case "get_player_snapshot": {

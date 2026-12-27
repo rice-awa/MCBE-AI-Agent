@@ -24,6 +24,7 @@ test("定位到折叠的子调用时展开全部祖先，不影响无关组", ()
 });
 
 test("无匹配或关系歧义时保留原始顺序，不用工具名猜测", () => {
+  assert.equal(groupSteps([model, { ...tool, model_source: "ambiguous" }]).length, 2);
   const second = { ...model, id: "second", span_id: "chat2" };
   const other = { ...tool, id: "other", call_id: "unrelated" };
   assert.deepEqual(groupSteps([model, second, tool, other]).map(row => row.step.id),
@@ -40,10 +41,11 @@ test("世界摘要只读取指定玩家的回执，区分空结果、未返回�
     target: "Alex", data: { inventories: [{ player: "Alex", items: [], size: 36 }] },
   } }), "Alex · 已用 0 / 36 格");
   const args = { radius: 30, entity_type: "minecraft:cow" };
+  assert.equal(toolSummary({ ...tool, args, result: { message: "内部回执" } }), "minecraft:cow · 半径 30");
   assert.equal(toolSummary({ ...tool, args }), "minecraft:cow · 半径 30");
-  assert.equal(toolSummary({ ...tool, args, result: { data: { entities: [] } } }),
+  assert.equal(toolSummary({ ...tool, args, model_result: { data: { entities: [] } } }),
     "minecraft:cow · 半径 30 · 返回 0 个实体");
-  assert.equal(toolSummary({ ...tool, args, result: { ok: false, message: "未执行" } }), "未执行");
+  assert.equal(toolSummary({ ...tool, args, model_result: { ok: false, message: "未执行" } }), "未执行");
 });
 
 test("命令、脚本和 Wiki 工具优先展示核心信息，不泄露源码或推断成败", () => {

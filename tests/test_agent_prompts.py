@@ -128,6 +128,8 @@ def test_system_prompt_prioritizes_player_outcomes_and_verified_effects() -> Non
         ("道具", "优先", "工作区", "主入口"),
         ("run_workspace", "整包", "个人调度", "明确要求", "重开世界"),
         ("导出", "主入口", ".mcaddon", "源码"),
+        ("独立", "entry", "试玩"),
+        ("FILE_CHANGED", "重读"),
     ):
         assert any(all(term in line for term in terms) for line in prompt.splitlines()), terms
 

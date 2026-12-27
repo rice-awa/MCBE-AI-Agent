@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -23,12 +24,15 @@ from services.agent import agent_core
 from services.agent.application import AgentApplication
 from services.agent.contracts import PlayerSnapshotOutcome, SnapshotStatus
 from services.agent.events import RunCompleted, ToolStatus
+from tools.audit.server import build_context, build_trajectory
 from tools.audit.store import AuditStore
 
 ROOT = Path(__file__).resolve().parents[1]
 
 _SUBPROCESS_RUN = r"""
 import asyncio
+import json
+from pathlib import Path
 import os
 from uuid import uuid4
 
@@ -63,6 +67,13 @@ def last_tool(messages):
 
 
 async def stream(messages, info):
+    with Path(os.environ["AUDIT_DB"] + ".inputs").open("a") as capture:
+        capture.write(json.dumps({
+            "instructions": info.instructions,
+            "tools": [t.name for t in info.function_tools],
+            "parts": [[p.part_kind, getattr(p, "tool_call_id", None), getattr(p, "content", None)]
+                      for m in messages for p in m.parts],
+        }) + "\n")
     if last_tool(messages) is None:
         yield {0: DeltaToolCall(name="get_player_snapshot", json_args="{}", tool_call_id="c1")}
         return
@@ -149,6 +160,24 @@ def test_product_setup_writes_a_real_run(tmp_path: Path) -> None:
         assert {
             span["operation"] for span in store.get_spans(request["trace_id"])
         } == {"invoke_agent", "chat", "execute_tool"}
+        captured = [json.loads(line) for line in Path(str(db) + ".inputs").read_text().splitlines()]
+        chats = [s for s in store.get_spans(request["trace_id"]) if s["operation"] == "chat"]
+        assert len(captured) == len(chats) == 2
+        for span, actual in zip(chats, captured, strict=True):
+            context = build_context(store, "req-real", span["span_id"])
+            assert context and not context["missing"]
+            values = context["values"]
+            assert [t["value"]["name"] for t in values["tools"]] == actual["tools"]
+            assert values["instructions"][0]["value"]["content"] == actual["instructions"]
+            labels = {"text": "user-prompt", "tool_call": "tool-call", "tool_call_response": "tool-return"}
+            parts = [r["value"] for r in values["messages"]]
+            assert [[labels[p["type"]], p.get("id"), p.get("content", p.get("result"))]
+                    for p in parts] == actual["parts"]
+        trajectory = build_trajectory(store, "req-real")
+        assert trajectory
+        tool, = [s for s in trajectory["steps"] if s["kind"] == "tool"]
+        assert tool["model_result"] == captured[1]["parts"][-1][2]
+        assert "message" in tool["result"] and "message" not in tool["model_result"]
     finally:
         store.close()
 

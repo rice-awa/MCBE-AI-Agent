@@ -1,10 +1,9 @@
-"""一轮独享的模型请求预算与工作区租约。"""
+"""一轮独享的模型请求预算。"""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterable, AsyncIterator
-from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any, TypeGuard
 
@@ -26,17 +25,6 @@ from services.agent.reminders import with_budget_warning
 from services.agent.tool_feedback import result_failed
 from services.agent.tools.deps import AgentDeps
 from services.agent.tools.manager import DYNAMIC_JS_TOOL_NAMES
-
-
-@asynccontextmanager
-async def maintain_lease(deps: AgentDeps) -> AsyncIterator[None]:
-    lock = deps.workspace_lock
-    if lock is None:
-        yield
-        return
-
-    async with lock.maintain(deps.player_name, lambda: deps.workspace_lease_token, deps.request_id):
-        yield
 
 
 def _failure(part: ToolReturnPart | RetryPromptPart) -> str | None:
