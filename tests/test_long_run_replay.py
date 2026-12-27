@@ -418,6 +418,15 @@ async def test_session_31_temporary_binding_recovers_before_reply(tmp_path: Path
         part = _last_tool_return(messages)
         if part is None:
             name, args = "subscribe_js", {"key": "diamond-creeper", "signal": signal, "code": code}
+        elif part.tool_name == "subscribe_js":
+            data = part.content["data"]
+            assert data["lifetime"] == "turn"
+            name = "put_js_deployment"
+            args = {"deployment_id": data["key"], "purpose": "gameplay", "signal": signal, "code": code}
+        elif part.tool_name == "put_js_deployment":
+            assert part.content["data"]["status"] == "ready"
+            assert "尚未验证" in part.content["message"]
+            name, args = "list_js_deployments", {}
         elif part.tool_name == "list_js_deployments":
             row = part.content["data"]["deployments"][0]
             if row["runtime_status"] == "ready" and row["hits"] == 0:
@@ -426,18 +435,11 @@ async def test_session_31_temporary_binding_recovers_before_reply(tmp_path: Path
                 yield "状态未知。"
             return
         else:
-            data = part.content["data"]
-            choices = [t.name for t in info.function_tools if t.name in part.content["message"]]
-            assert len(choices) == 1
-            name = choices[0]
-            if data.get("lifetime") == "turn":
-                args = {"deployment_id": data["key"], "purpose": "gameplay", "signal": signal, "code": code}
-            else:
-                assert data["status"] == "ready" and "尚未验证" in part.content["message"]
-                args = {}
+            pytest.fail(f"意外的工具回执：{part.tool_name}")
+        assert name in {tool.name for tool in info.function_tools}
         yield {0: DeltaToolCall(name=name, tool_call_id=name, json_args=json.dumps(args))}
 
-    settings = _settings(tmp_path, dynamic_js={"enabled": True})
+    settings = _settings(tmp_path, dynamic_js={"enabled": True, "audit_file": str(tmp_path / "audit.jsonl")})
     settings.auth.admins = ["Admin"]
     bridge: Any = FakeBridge()
     bridge.handler = respond
@@ -452,7 +454,7 @@ async def test_session_31_temporary_binding_recovers_before_reply(tmp_path: Path
     sink = Collector()
     try:
         app.submit(connection_id=connection, player_name="Admin", conversation_id=None,
-                   text="绑定钻石召唤苦力怕，我收到回复后测试", sink=sink)
+                   text="绑定钻石召唤苦力怕，世界重载后仍要生效。我收到回复后测试。", sink=sink)
         await sink.wait_terminal(1, timeout=_PREFLIGHT_WAIT)
         terminal = sink.terminals()[0]
         assert isinstance(terminal, RunCompleted)
