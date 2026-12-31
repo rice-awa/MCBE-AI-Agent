@@ -267,7 +267,7 @@ def map_span(span: ReadableSpan) -> MappedSpan | None:
         # ``gen_ai.input.messages`` 只是某次模型调用的输入，``started_at`` 也只是
         # 子 span 的起点。last-writer-wins 会让轨迹 / 耗时随导出顺序漂移，所以这
         # 几个字段只允许根 span 写（宿主受理时已经写过 ``started_at`` /
-        # ``input_preview``，根 span 晚到时再覆盖成更精确的值）。
+        # ``input_preview``，根 span 晚到时只补缺失的预览）。
         fields["started_at"] = start_ns / 1_000_000_000
         fields["input_messages_json"] = safe_json(messages)
         fields["input_preview"] = truncate(preview, 1_000)

@@ -1,8 +1,11 @@
 import { api } from "../../api";
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { hiddenPartLabel, nextRequest, requestInput, truncated } from "../../diagnostics";
-import { fmtClock, fmtSeconds, missingModelResult, prettyJson, scriptDelivery, stepStatus, TURN_STATUS_LABEL } from "../../format";
-import { reminderBody, reminderText, requestText } from "../../reminder";
+import { useRef, useState, type ReactNode } from "react";
+import { nextRequest, requestInput, truncated } from "../../diagnostics";
+import { fmtClock, fmtSeconds, locatedInjection, missingModelResult, prettyJson, scriptDelivery, stepStatus, TURN_STATUS_LABEL } from "../../format";
+import { injectionSummary } from "../../reminder";
+import { focusGroup, groupParts, inspectorParts, outputState, position } from "../../context";
+import { useModelRecord } from "../../hooks/useModelRecord";
+import { Definition, Fold, Part } from "../ContextParts";
 import { toolSummary } from "../../summary";
 import { CopyButton, Duration, JsonBlock, KindTag } from "../atoms";
 import { Execution } from "../Evidence";
@@ -75,7 +78,7 @@ function titleOf(step: TrajectoryStep): string {
     case "user":
       return "玩家消息";
     case "remind":
-      return "上下文提醒";
+      return locatedInjection(step)?.label ?? "提醒未定位";
     case "think":
       return "思考";
     case "answer":
@@ -144,6 +147,7 @@ function Overview({
   turn: TrajectoryTurn | null;
   session: SessionSummary | null;
 }) {
+  const injection = locatedInjection(step);
   const turnLabel = session ? `Turn ${step.turn} / ${session.turn_count}` : `Turn ${step.turn}`;
   const body = (() => {
     switch (step.kind) {
@@ -215,7 +219,14 @@ function Overview({
       case "remind":
         return (
           <dl className="audit-insp-kv">
-            <Row label="可见范围">本次模型请求</Row>
+            {injection ? <>
+              {injection.source && <Row label="来源">{injection.source}</Row>}
+              {injection.nature && <Row label="性质">{injection.nature}</Row>}
+              {injection.scope && <Row label="作用范围">{injection.scope}</Row>}
+              <Row label="位置">{position(injection)}</Row>
+              <Row label="模型 Span">{step.span_id}</Row>
+            </> : <Row label="位置">缺少对应的请求或片段记录</Row>}
+            <Row label="请求 ID">{text(turn?.request_id)}</Row>
             <Row label="时间">{fmtClock(step.t0, true)}</Row>
             <Row label="轮次">{turnLabel}</Row>
           </dl>
@@ -291,7 +302,7 @@ function Overview({
   if (step.kind === "remind") {
     return (
       <>
-        <div className="audit-prose audit-insp-lead">{reminderBody(step.text ?? "")}</div>
+        <div className="audit-prose audit-insp-lead">{injection ? injectionSummary(injection.label, [step.text ?? ""]) : step.text}</div>
         {body}
       </>
     );
@@ -335,93 +346,24 @@ function Overview({
   return body;
 }
 
-/** 本次调用窗口的右端：下一个 model 步骤的起点（没有下一个则为 +∞）。 */
-function nextModelT0(turn: TrajectoryTurn | null, step: TrajectoryStep): number {
-  if (!turn) return Number.POSITIVE_INFINITY;
-  let next = Number.POSITIVE_INFINITY;
-  for (const s of turn.steps) {
-    if (s.kind === "model" && s.t0 > step.t0 && s.t0 < next) next = s.t0;
-  }
-  return next;
-}
-
-function MessageParts({ message, request = false, legacyAbort }: { message: unknown; request?: boolean; legacyAbort?: number }) {
+function MessageParts({ message, index, request }: { message: unknown; index: number; request?: TrajectoryStep }) {
   if (truncated(message) && typeof message.omitted === "number") {
     return <p className="audit-insp-note">记录已截断，末尾 {message.omitted} 条消息不可用。</p>;
   }
   if (!message || typeof message !== "object" || !("parts" in message) || !Array.isArray(message.parts)) {
     return <JsonBlock value={message} maxHeight={BLOCK_MAX_HEIGHT} />;
   }
-  const role = "role" in message ? message.role : null;
-  return message.parts.map((part: unknown, index: number) => {
-    const hidden = request && hiddenPartLabel(part);
-    if (hidden) {
-      return (
-        <Fold key={index} title={hidden}>
-          <JsonBlock value={part} maxHeight={BLOCK_MAX_HEIGHT} />
-        </Fold>
-      );
-    }
-    if (truncated(part)) {
-      return <p key={index} className="audit-insp-note">消息已截断，末尾内容不可用。</p>;
-    }
-    if (part && typeof part === "object" && "type" in part) {
-      if ("content" in part && truncated(part.content)) {
-        return (
-          <Section key={index} title="正文已截断">
-            <div className="audit-prose">{part.content.preview}</div>
-          </Section>
-        );
-      }
-      if ((part.type === "thinking" || part.type === "text") && "content" in part && typeof part.content === "string") {
-        const { label, content } = part.type === "text" && (role === "user" || role === "system")
-          ? requestText(role, part.content, index === legacyAbort)
-          : { label: part.type === "thinking" ? "思考" : role === "assistant" ? "回答" : "输入", content: part.content };
-        return (
-          <Section key={index} title={label}>
-            <div className="audit-prose">{content}</div>
-          </Section>
-        );
-      }
-      if (part.type === "tool_call" || part.type === "tool_call_response") {
-        return (
-          <Section key={index} title={part.type === "tool_call" ? "工具调用" : "工具结果"}>
-            <JsonBlock value={part} maxHeight={BLOCK_MAX_HEIGHT} />
-          </Section>
-        );
-      }
-    }
-    return <JsonBlock key={index} value={part} maxHeight={BLOCK_MAX_HEIGHT} />;
-  });
-}
-
-/** 不提前为折叠的工具定义和历史构建数千个 JSON 高亮节点。 */
-function Fold({ title, children }: { title: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <details className="audit-insp-fold" onToggle={event => setOpen(event.currentTarget.open)}>
-      <summary>{title}</summary>
-      {open && children}
-    </details>
-  );
+  const role = "role" in message && typeof message.role === "string" ? message.role : undefined;
+  return inspectorParts(message.parts, role, index, request).map(group => <Part key={group.parts[0].part} group={group}
+    legacyAbort={request?.legacy_abort_parts?.[index] === group.parts[0].part} />);
 }
 
 function RequestTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTurn | null }) {
-  const [payload, setPayload] = useState<Partial<TrajectoryStep>>();
-  const [failed, setFailed] = useState(false);
-  const id = turn?.request_id;
-  const span = step.span_id;
-  useEffect(() => {
-    if (!id || !span) return;
-    const controller = new AbortController();
-    api.inspector(id, span, controller.signal).then(setPayload).catch(() => {
-      if (!controller.signal.aborted) setFailed(true);
-    });
-    return () => controller.abort();
-  }, [id, span]);
+  const { data, failed } = useModelRecord(api.inspector, turn, step);
   if (failed) return <p>请求记录读取失败</p>;
-  if (id && span && !payload) return <p>正在读取请求…</p>;
-  step = { ...step, ...payload };
+  if (turn && step.span_id && !data) return <p>正在读取请求…</p>;
+  step = { ...step, ...data };
+  const instructions = step.system_instructions;
   const params =
     step.request_params && typeof step.request_params === "object" && !Array.isArray(step.request_params)
       ? (step.request_params as Record<string, unknown>)
@@ -431,18 +373,20 @@ function RequestTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTurn
   return (
     <>
       {note && <p className="audit-insp-note">{note}。</p>}
-      {recent.map((message, i) => <MessageParts key={i} message={message} request legacyAbort={step.legacy_abort_parts?.[history.length + i]} />)}
+      {recent.map((message, i) => <MessageParts key={i} message={message} request={step} index={history.length + i} />)}
       {history.length > 0 && (
         <Fold title={`${note ? "此前记录" : "历史消息"} · ${history.length}`}>
-          {history.map((message, i) => <MessageParts key={i} message={message} request legacyAbort={step.legacy_abort_parts?.[i]} />)}
+          {history.map((message, i) => <MessageParts key={i} message={message} request={step} index={i} />)}
         </Fold>
       )}
       {input != null && !Array.isArray(input) && (
         <Section title="输入记录"><JsonBlock value={input} maxHeight={BLOCK_MAX_HEIGHT} /></Section>
       )}
-      {step.system_instructions != null && (
-        <Fold title="系统指令">
-          <JsonBlock value={step.system_instructions} maxHeight={BLOCK_MAX_HEIGHT} />
+      {instructions != null && (
+        <Fold title={Array.isArray(instructions) ? `系统指令 · ${instructions.length}` : "系统指令"}>
+          {Array.isArray(instructions) ? instructions.map((value, i) => <Definition key={i} index={i}
+            row={{ value, instruction: instructions.length === step.instruction_meta?.length ? step.instruction_meta[i] : null }} />)
+            : <JsonBlock value={instructions} maxHeight={BLOCK_MAX_HEIGHT} />}
         </Fold>
       )}
       {step.tools != null && (
@@ -458,7 +402,11 @@ function RequestTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTurn
 }
 
 function ResponseTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTurn | null }) {
-  const calls = (step.tool_names ?? []).map(name => ({ type: "tool_call", name }));
+  const { data, failed } = useModelRecord(api.inspector, turn, step);
+  if (failed) return <p>响应记录读取失败</p>;
+  if (turn && step.span_id && !data) return <p>正在读取响应…</p>;
+  const output = data ? data.output_messages : step.output_messages;
+  const state = outputState(step, turn, output == null || (Array.isArray(output) && !output.length) ? "未记录输出" : undefined);
   const usage = step.tokens
     ? {
         input_tokens: step.tokens.in,
@@ -468,44 +416,14 @@ function ResponseTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTur
         cache_write_tokens: step.tokens.cache_write_tokens,
       }
     : null;
-  // span 没有 gen_ai.output.messages 时不编一份顶着这个标题：要么明确说没有，
-  // 要么把推断出来的东西标成推断。文本兜底也只取本次调用窗口内的 answer，
-  // 不把整轮的回答都塞进最后一次调用的响应里。
-  const inferred = calls.length
-    ? [{ role: "assistant", parts: calls }]
-    : [
-        {
-          role: "assistant",
-          parts: [
-            {
-              type: "text",
-              content: (turn?.steps ?? [])
-                .filter(
-                  (s) =>
-                    s.kind === "answer" &&
-                    s.t0 >= step.t0 &&
-                    s.t0 < nextModelT0(turn, step),
-                )
-                .map((s) => s.text ?? "")
-                .join(""),
-            },
-          ],
-        },
-      ];
   return (
     <>
-      {Array.isArray(step.output_messages) ? (
-        step.output_messages.map((message, i) => <MessageParts key={i} message={message} />)
-      ) : step.output_messages != null ? (
+      {state && <p className="audit-insp-note">{state}</p>}
+      {Array.isArray(output) ? (
+        output.map((message, i) => <MessageParts key={i} message={message} index={i} />)
+      ) : output != null && (
         <Section title="输出消息">
-          <JsonBlock value={step.output_messages} maxHeight={BLOCK_MAX_HEIGHT} />
-        </Section>
-      ) : (
-        <Section title="推断输出">
-          <JsonBlock value={inferred} maxHeight={BLOCK_MAX_HEIGHT} />
-          <p className="audit-insp-note">
-            未记录响应正文，以上内容按本轮步骤推断。
-          </p>
+          <JsonBlock value={output} maxHeight={BLOCK_MAX_HEIGHT} />
         </Section>
       )}
       <Section title="响应信息">
@@ -520,6 +438,15 @@ function ResponseTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTur
       </Section>
     </>
   );
+}
+
+function InjectionRecord({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTurn }) {
+  const { data, failed } = useModelRecord(api.context, turn, step);
+  if (failed) return <p>原始片段读取失败</p>;
+  if (!data) return <p>正在读取原始片段…</p>;
+  const group = focusGroup(groupParts(data.values.messages ?? []), { injection: step.injection });
+  if (!group) return <p>{data.missing.messages ?? "未定位到对应的原始片段"}</p>;
+  return <Section title="原始片段"><JsonBlock value={group.parts} maxHeight={BLOCK_MAX_HEIGHT} /></Section>;
 }
 
 function ModelResult({ step }: { step: TrajectoryStep }) {
@@ -565,7 +492,7 @@ function TabBody({
     case "resp":
       return <ResponseTab step={step} turn={turn} />;
     case "text":
-      return <div className="audit-prose">{step.kind === "remind" ? reminderText(step.text ?? "") : step.text}</div>;
+      return <div className="audit-prose">{step.text}</div>;
     case "stack":
       return <pre className="audit-insp-stack">{step.stack ?? DASH}</pre>;
     case "raw": {
@@ -576,6 +503,7 @@ function TabBody({
             <CopyButton text={prettyJson(raw)} />
           </div>
           <JsonBlock value={raw} maxHeight={BLOCK_MAX_HEIGHT} />
+          {turn && locatedInjection(step) && <InjectionRecord step={step} turn={turn} />}
         </div>
       );
     }
@@ -684,7 +612,8 @@ export function Inspector({
         {shown ? (
           <>
             <header className="audit-insp-head">
-              <KindTag kind={shown.kind} pulsing={shown.status === "running"} />
+              <KindTag kind={shown.kind} pulsing={shown.status === "running"}
+                unlocated={shown.kind === "remind" && !locatedInjection(shown)} />
               <span className="audit-insp-title" title={titleOf(shown)}>
                 {titleOf(shown)}
               </span>
@@ -705,7 +634,7 @@ export function Inspector({
               onSelect={(id) => setTab({ kind: shown.kind, id })}
             />
             <div
-              key={shown.id + activeTab}
+              key={`${shown.id}:${shown.span_id}:${activeTab}`}
               className="audit-insp-body"
               role="tabpanel"
               id={panelId}
@@ -713,11 +642,12 @@ export function Inspector({
             >
               {/* 抽屉内部切换（换行 / 换 tab）**不做任何动画**：内容里有语法着色的
                   JSON，淡入会让高亮闪一下。只有抽屉自身的开合做位移。 */}
-              {onContext && shownTurn && (activeTab === "sum" || activeTab === "res") &&
-                shownTurn.steps.filter(s => s.kind === "model" && s.span_id && !s.auxiliary).map((s, i) =>
-                  s.span_id && (shown.id === s.id || (shown.kind === "remind" && shown.span_id === s.span_id) || shown.model_spans?.includes(s.span_id)) &&
-                  <button className="audit-btn audit-btn--on" key={s.id} onClick={() => onContext(s.span_id!)}>
-                    查看模型请求 {i + 1} →
+              {onContext && shownTurn && (activeTab === "sum" || activeTab === "res" || shown.kind === "remind") &&
+                shownTurn.steps.filter(s => s.kind === "model" && s.span_id && (!s.auxiliary || s.id === shown.id)).map((s, i) =>
+                  s.span_id && (shown.id === s.id || (locatedInjection(shown) && shown.span_id === s.span_id) ||
+                    (shown.model_source === "chat" && shown.model_spans?.includes(s.span_id))) &&
+                  <button className="audit-btn audit-btn--on audit-open-context" key={s.id} onClick={() => onContext(s.span_id!)}>
+                    查看模型上下文 · {s.auxiliary ? "压缩请求" : `请求 ${i + 1}`} →
                   </button>)}
               <TabBody
                 tab={activeTab}

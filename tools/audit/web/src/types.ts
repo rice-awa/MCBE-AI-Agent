@@ -32,6 +32,25 @@ export interface TokenUsage extends CacheUsage {
   reasoning: number | null;
 }
 
+/** 一个可见注入占用同一条消息中的连续片段，原始下标从 0 起，含尾。 */
+export interface Injection {
+  message: number;
+  part: number;
+  end_part?: number;
+  label: string;
+  source?: string;
+  nature?: "指令" | "数据";
+  scope?: string;
+}
+
+export type PartSemantic = "压缩摘要" | "重试提示" | "框架说明";
+
+export interface InstructionMeta {
+  source?: { kind: string; id?: string } | null;
+  name?: string | null;
+  dynamic?: boolean;
+}
+
 interface ToolFeedback {
   call_outcome?: string | null;
   business_status?: string | null;
@@ -53,8 +72,10 @@ export interface TrajectoryStep extends ToolFeedback {
   /** 所属轮次，从 1 起。 */
   turn: number;
 
-  /** user / answer / think 正文。 */
+  /** user / remind / answer / think 正文。 */
   text?: string | null;
+
+  injection?: Injection;
 
   // ── model ──────────────────────────────────────────────────────────
   model?: string | null;
@@ -79,6 +100,9 @@ export interface TrajectoryStep extends ToolFeedback {
   output_messages?: unknown;
   /** `gen_ai.system_instructions`。后端按字段限长。 */
   system_instructions?: unknown;
+  injections?: Injection[];
+  semantics?: { message: number; part: number; semantic: PartSemantic }[];
+  instruction_meta?: (InstructionMeta | null)[];
 
   // ── tool / sub ─────────────────────────────────────────────────────
   tool?: string | null;
@@ -141,6 +165,8 @@ export interface TrajectoryStep extends ToolFeedback {
 }
 
 export interface TrajectoryTurn {
+  /** 手动刷新、重连或补到 chat 实录后，使当前打开的模型记录失效。 */
+  contextRevision?: number;
   request_id: string;
   trace_id: string | null;
   status: TurnStatus;
@@ -232,6 +258,7 @@ export type AuditEventType =
   | "step.think_finished"
   | "step.error"
   | "step.error_feedback"
+  | "step.reminder"
   | "script.runtime_error"
   | "step.script_feedback"
   | "step.compaction_started"

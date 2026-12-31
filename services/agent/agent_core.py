@@ -59,7 +59,9 @@ from pydantic_ai.workspaces import WorkspaceBackend
 from pydantic_ai_harness.system_reminders import SystemReminders
 
 from config.logging import get_logger
+from config.observability import local_audit_enabled
 from config.settings import Settings
+from services.agent.audit_context import AuditContext
 from services.agent.budgets import ModelIdleTimeout, RunBudget
 from services.agent.context import estimate_tokens, token_budget
 from services.agent.dynamic_js.public import LIST_TOOLS, list_history
@@ -602,6 +604,7 @@ async def run_agent(
                     output_reserve=settings.agent.output_reserve_for(provider.context_window),
                     instructions=instructions,
                 )),
+                *([AuditContext(budget)] if local_audit_enabled() else []),
             ],
             # 让 Logfire 的 trace 与宿主 response_id / 会话一一对应，便于审计。
             run_id=response_id or None,

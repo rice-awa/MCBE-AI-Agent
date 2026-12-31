@@ -11,7 +11,7 @@
 
 .audit-ledger {
   --ledger-idx-w: 24px;
-  --ledger-kind-w: 66px;
+  --ledger-kind-w: 76px;
   --ledger-gap: 10px;
   --ledger-metrics-w: max-content;
   --ledger-pad-r: 16px;
@@ -221,6 +221,11 @@
   margin-left: 10px;
 }
 
+.audit-row--remind strong {
+  color: var(--injection);
+  font-weight: 600;
+}
+
 .audit-row--model {
   background: var(--surface-2);
   border-bottom-color: var(--border);
@@ -363,6 +368,7 @@
 
 /* ── 过滤提示 / 空态 ────────────────────────────────────────────────── */
 .audit-ledger__hint {
+  overflow-wrap: anywhere;
   padding: 10px var(--ledger-pad-r);
   color: var(--text-3);
   font-size: 11.5px;
@@ -385,7 +391,7 @@
 @container (max-width: 620px) {
   .audit-ledger > * {
     --ledger-pad-r: 10px;
-    --ledger-kind-w: 64px;
+    --ledger-kind-w: 72px;
     --ledger-gap: 8px;
   }
 

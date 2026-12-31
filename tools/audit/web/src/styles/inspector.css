@@ -109,7 +109,7 @@
 }
 
 .audit-insp--narrow .audit-insp-title {
-  flex: 1 1 180px;
+  flex: 1 1 128px;
 }
 
 /* ── tab 条：瞬时切换，无动画 ───────────────────────────────────────── */
@@ -144,6 +144,8 @@
   min-height: 0;
   overflow: auto;
   padding: 12px 14px 24px;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
 }
 
 /* 抽屉内部切换（换行 / 换 tab）不做动画：内容里有语法着色的 JSON，
@@ -322,14 +324,11 @@
   overflow-wrap: anywhere;
 }
 
-.audit-insp-fold {
-  margin: 14px 0;
-  border-top: 1px solid var(--border-soft);
+.audit-open-context {
+  margin: 0 6px 12px 0;
 }
 
-.audit-insp-fold summary {
-  cursor: pointer;
-  padding: 10px 0;
-  font-size: 12px;
-  color: var(--text-2);
+.audit-insp-body > .audit-fold + .audit-insp-sec,
+.audit-insp-body > .audit-part + .audit-insp-sec {
+  margin-top: 12px;
 }

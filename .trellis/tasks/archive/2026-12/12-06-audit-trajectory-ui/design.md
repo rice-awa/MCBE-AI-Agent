@@ -39,11 +39,12 @@ JSONL 会话存储。
 ```jsonc
 {
   "n": 6,                      // 会话内连续序号
-  "kind": "tool",              // user|model|think|tool|sub|answer|error
+  "kind": "tool",              // user|remind|model|think|tool|sub|answer|error|compact|script
   "t0": 1796.123, "t1": 1796.141,   // epoch 秒；运行中 t1 为 null
   "status": "ok",              // ok|error|running
   "turn": 2,                   // 所属轮次（从 1 起）
-  "text": null,                // user/answer/think 正文
+  "text": null,                // user/remind/answer/think 正文
+  "injection": null,           // remind 可带 {message,part,end_part?,label,source?,nature?,scope?}，原始位置从 0 起，含尾
   "tool": "get_player_snapshot",
   "channel": "server",         // server|addon|http
   "call_id": "call_00_...",
@@ -62,7 +63,8 @@ JSONL 会话存储。
 | kind | id |
 |------|-----|
 | user | `${request_id}:user:0` |
-| answer | `${request_id}:answer:0`（每轮一个；文本是最终输出 / 各 text part 拼接） |
+| remind | `${request_id}:remind:${index}`（上下文注入，按位置查看所属模型请求） |
+| answer | `${request_id}:answer:${index}`（同一次响应的 text part 拼接） |
 | think | `${request_id}:think:${index}`（本轮内 thinking part 的 0 基序号） |
 | tool | `${request_id}:tool:${call_id}` |
 | sub | `${request_id}:sub:${span_id}` |
@@ -74,7 +76,7 @@ JSONL 会话存储。
 **拼装规则**（顺序敏感，按此执行）：
 
 1. 从根 span attributes 读 `pydantic_ai.new_message_index`；缺失时把 `messages` 全部视为本轮。
-2. 本轮 messages 展开成 part 序列：`text` → `answer`（最后一条 assistant text），
+2. 本轮 messages 展开成 part 序列：`assistant` 的 `text` → `answer`，已核实的上下文注入 → `remind`，
    `thinking` → `think`，`tool_call` → `tool`，`tool_call_response` → **并入对应 `tool`**
    （按 `tool_call.id`），不单独成行。
 3. `chat` span（`operation == "chat"`）→ `model` 行；按 `start_ns` 排序。
@@ -95,6 +97,7 @@ JSONL 会话存储。
 
 | 端点 | 变化 |
 |------|------|
+| `GET /api/requests/{id}/context/{span_id}` | `values` 为输入，`output` 为本次模型输出，`changes` 仅比较输入。`?format=inspector` 的实录另附指令来源与注入位置 |
 | `GET /api/requests/{id}/trajectory` | **新增**：`{steps: Step[], turn_count, has_new_message_index}` |
 | `GET /api/events` | `request.updated` 帧增加 `span` 字段（该 span 的行）；`request` 字段改为**精简行**（不含 `input_messages_json` / `attributes_json` / `system_prompt`）。新增 `step.*` 事件类型帧（见 §5） |
 | `GET /api/requests` | 新增 `conversation` 过滤参数 |

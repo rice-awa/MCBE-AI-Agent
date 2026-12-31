@@ -4,6 +4,7 @@ import "../../styles/atoms.css";
 
 interface KindTagProps {
   kind: StepKind;
+  unlocated?: boolean;
   /** 运行中：标签做透明度呼吸。不传则静态。 */
   pulsing?: boolean;
   /** 固定宽度（账本列用）；不传则随内容。 */
@@ -11,14 +12,14 @@ interface KindTagProps {
   className?: string;
 }
 
-/** 步骤类型标签：USER / MODEL / THINK / TOOL / SUB / ANSWER / ERROR。 */
-export function KindTag({ kind, pulsing = false, width, className }: KindTagProps) {
-  const classes = ["audit-kind", `audit-kind--${kind}`, pulsing ? "audit-kind--pulsing" : "", className ?? ""]
+/** 角色标签，缺少定位证据的旧提醒保持中性。 */
+export function KindTag({ kind, unlocated, pulsing = false, width, className }: KindTagProps) {
+  const classes = ["audit-kind", unlocated ? "" : `audit-kind--${kind}`, pulsing ? "audit-kind--pulsing" : "", className ?? ""]
     .filter(Boolean)
     .join(" ");
   return (
     <span className={classes} style={width ? { width } : undefined}>
-      {STEP_LABEL[kind]}
+      {unlocated ? "历史记录" : STEP_LABEL[kind]}
     </span>
   );
 }

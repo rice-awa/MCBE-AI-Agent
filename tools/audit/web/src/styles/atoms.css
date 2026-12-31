@@ -10,14 +10,18 @@
 /* ── KindTag ─────────────────────────────────────────────────────────── */
 .audit-kind {
   display: inline-block;
-  font: 600 10px/18px var(--mono);
-  letter-spacing: 0.06em;
+  font: 600 12px/21px var(--sans);
   text-align: center;
   border-radius: var(--radius-sm);
   padding: 0 6px;
   white-space: nowrap;
   color: var(--text-2);
   background: var(--surface-3);
+}
+
+.audit-kind--remind {
+  color: var(--injection);
+  background: var(--injection-soft);
 }
 
 .audit-kind--user {

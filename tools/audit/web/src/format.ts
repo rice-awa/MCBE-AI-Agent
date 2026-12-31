@@ -70,17 +70,23 @@ export function prettyJson(value: unknown): string {
 }
 
 export const STEP_LABEL: Record<StepKind, string> = {
-  user: "USER",
-  remind: "提醒",
-  model: "MODEL",
-  think: "THINK",
-  tool: "TOOL",
-  sub: "SUB",
-  answer: "ANSWER",
-  error: "ERROR",
+  user: "玩家",
+  remind: "上下文注入",
+  model: "模型",
+  think: "思考",
+  tool: "工具",
+  sub: "子调用",
+  answer: "回答",
+  error: "错误",
   compact: "压缩",
   script: "脚本",
 };
+
+export function locatedInjection(step: TrajectoryStep) {
+  const meta = step.injection;
+  if (step.kind === "remind" && step.span_id && meta && Number.isInteger(meta.message) && meta.message >= 0 &&
+      Number.isInteger(meta.part) && meta.part >= 0) return meta;
+}
 
 export const TURN_STATUS_LABEL: Record<TurnStatus, string> = {
   running: "RUNNING",
@@ -112,7 +118,13 @@ export function scriptDelivery(step: TrajectoryStep): string {
 
 /** 账本行内容用的单行文本（给搜索 / 无障碍 / harness 断言用，不用于渲染）。 */
 export function stepSearchText(step: TrajectoryStep): string {
-  const parts: string[] = [step.kind];
+  const parts = [step.kind, STEP_LABEL[step.kind]];
+  if (step.kind === "remind") {
+    const injection = locatedInjection(step);
+    if (injection) {
+      parts.push(injection.label, injection.source ?? "", injection.nature ?? "", injection.scope ?? "", step.span_id ?? "");
+    } else return [step.kind, "历史记录", "提醒未定位", step.text].join(" ").toLowerCase();
+  }
   if (step.text) parts.push(step.text);
   if (step.model) parts.push(step.model);
   if (step.tool) parts.push(step.tool);

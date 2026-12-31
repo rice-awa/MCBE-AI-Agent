@@ -33,7 +33,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from tools.audit.model_context import model_context
+from tools.audit.context_semantics import TurnEvidence
+from tools.audit.model_context import input_projection, model_context
 from tools.audit.span_mapping import parse_json_value, span_delta
 from tools.audit.store import AuditStore
 from tools.audit.trajectory import (
@@ -41,6 +42,8 @@ from tools.audit.trajectory import (
     chat_groups,
     chat_usage,
     model_payload,
+    new_message_index,
+    parse_messages,
     tool_channel,
     tool_status,
 )
@@ -241,8 +244,8 @@ def event_frame(store: AuditStore, event: dict[str, Any]) -> dict[str, Any]:
         "step": None,
         "delta": None,
     }
-    if event_type in ("script.runtime_error", "step.script_feedback"):
-        # 全局 SSE 只通知轨迹失效。脚本详情留在对应请求，不广播错误正文和位置。
+    if event_type in ("script.runtime_error", "step.script_feedback", "step.reminder", "step.error_feedback"):
+        # 全局 SSE 只通知轨迹失效，提醒预览和脚本详情留在对应请求。
         frame["step"] = {"request_id": event["request_id"]}
         origin = payload.get("origin_request_id")
         if event_type == "step.script_feedback" and isinstance(origin, str) and origin:
@@ -276,15 +279,32 @@ def request_spans(store: AuditStore, request: dict[str, Any]) -> list[dict[str, 
             if span.get("request_id") in (None, request["id"])]
 
 
-def build_context(store: AuditStore, request_id: str, span_id: str) -> dict[str, Any] | None:
+def build_context(
+    store: AuditStore, request_id: str, span_id: str, *, inspector: bool = False,
+) -> dict[str, Any] | None:
     request = store.get_request(request_id)
     if not request:
         return None
-    chats, auxiliary = chat_groups(request_spans(store, request), store.get_events(request_id))
+    spans = request_spans(store, request)
+    events = store.get_events(request_id)
+    chats, auxiliary = chat_groups(spans, events)
+    proof = TurnEvidence(
+        parse_messages(request.get("input_messages_json")) or [], new_message_index(spans), events,
+        preview=request.get("input_preview"), failed=request.get("status") == "error",
+    )
     for span in auxiliary:
         if span["span_id"] == span_id:
-            return model_context([span], span_id)
-    return model_context(chats, span_id)
+            if inspector:
+                return model_payload(span["attributes"], request.get("input_preview"))
+            return model_context([span], span_id, TurnEvidence(auxiliary=True))
+    if inspector:
+        for span in chats:
+            if span["span_id"] == span_id:
+                return model_payload(
+                    span["attributes"], request.get("input_preview"), input_projection(span, proof),
+                )
+        return None
+    return model_context(chats, span_id, proof)
 
 
 def build_trajectory(store: AuditStore, request_id: str) -> dict[str, Any] | None:
@@ -494,16 +514,9 @@ def _handler_factory(store: AuditStore) -> type[BaseHTTPRequestHandler]:
                             self._json(detail)
                         return
                     if len(segments) == 5 and segments[3] == "context":
-                        context = None
-                        if _first(query, "format") == "inspector":
-                            request = store.get_request(request_id)
-                            if request:
-                                span = store.get_span(request["trace_id"], segments[4])
-                                if (span and span.get("operation") == "chat"
-                                        and span.get("request_id") in (None, request_id)):
-                                    context = model_payload(span["attributes"], request.get("input_preview"))
-                        else:
-                            context = build_context(store, request_id, segments[4])
+                        context = build_context(
+                            store, request_id, segments[4], inspector=_first(query, "format") == "inspector",
+                        )
                         if context is None:
                             self._error(404, "model request not found")
                         else:
@@ -517,7 +530,10 @@ def _handler_factory(store: AuditStore) -> type[BaseHTTPRequestHandler]:
                             if _first(query, "format") == "ledger":
                                 for step in trajectory["steps"]:
                                     if step["kind"] == "model":
-                                        for field in ("input_messages", "tools", "system_instructions", "request_params"):
+                                        for field in (
+                                            "input_messages", "tools", "system_instructions",
+                                            "request_params", "injections", "instruction_meta", "semantics",
+                                        ):
                                             step.pop(field, None)
                             self._json(trajectory)
                         return

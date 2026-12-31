@@ -1481,3 +1481,26 @@ def test_duplicate_call_ids_keep_each_execution_without_mixing_events() -> None:
         assert row["call_id"] == "same" and row["model_source"] == "ambiguous"
         assert row["args"]["entry"] == str(i) and row["result"]["version"] == i
         assert row["timings_ms"] is None and row["status"] == "ok" and row["t0"] == STARTED + i
+
+
+def test_mixed_user_parts_keep_every_player_fragment_when_injection_present() -> None:
+    prompt = "<system><system-reminder>引用</system-reminder></system>"
+    messages = [{"role": "user", "parts": [
+        {"type": "text", "content": prompt}, {"type": "text", "content": prompt},
+        {"type": "text", "content": "第二段"}, {"type": "text", "content": "不可见", "visible": False},
+    ]}]
+    marks = {"count": 4, "turn": 0, "items": [
+        {"first": 1, "last": 1, "kind": "reminder", "scope": "request", "current": True},
+        {"first": 3, "last": 3, "kind": "budget", "scope": "request", "current": True},
+    ]}
+    chat = _span("chat", operation="chat", name="chat", start=1, end=2,
+                 attributes={"gen_ai.input.messages": messages}, events=[{
+                     "name": "mcbe.context", "attributes": {"positions": json.dumps(marks)},
+                 }])
+    rows = build_trajectory(_request(), [chat], messages)
+    assert [row["text"] for row in _by_kind(rows, "user")] == [f"{prompt}\n第二段"]
+    row, = _by_kind(rows, "remind")
+    assert row["injection"]["part"] == 1 and row["text"] == prompt
+    chat["attributes"].clear()
+    cancelled = build_trajectory(_request(status="error"), [chat], messages)
+    assert not _by_kind(cancelled, "remind")

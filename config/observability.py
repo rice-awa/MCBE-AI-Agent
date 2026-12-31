@@ -52,6 +52,12 @@ class _RawLoggerFilter(logging.Filter):
         return not record.name.startswith(_RAW_LOGGER_PREFIXES)
 
 
+def local_audit_enabled() -> bool:
+    """审计库已就绪；不依赖本轮是否需要上报流式步骤。"""
+
+    return _audit_store is not None
+
+
 def resolve_audit_db(settings: Settings) -> str | None:
     """``MCBE_AUDIT_DB``（``.env`` 或进程环境）优先于 ``config.json``。
 

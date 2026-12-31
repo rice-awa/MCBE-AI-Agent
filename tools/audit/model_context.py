@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from difflib import SequenceMatcher
 from typing import Any
 
+from tools.audit.context_semantics import Projection, TurnEvidence, project
 from tools.audit.store import parse_json
 
 Row = dict[str, Any]
@@ -71,34 +72,105 @@ def _truncated(value: Any) -> bool:
     return isinstance(value, list) and any(map(_truncated, value))
 
 
-def _read(span: Row) -> tuple[dict[str, list[Any]], dict[str, str]]:
+def instruction_meta(attrs: Row) -> list[Row | None] | None:
+    rows = parse_json(attrs.get("gen_ai.system_instructions"))
+    meta = parse_json(attrs.get("pydantic_ai.instructions"))
+    if (not isinstance(rows, list) or not isinstance(meta, list) or len(rows) != len(meta)
+            or _truncated(rows) or _truncated(meta) or any(
+                not isinstance(row, dict) or row.get("type") != "text" or
+                not isinstance(row.get("content"), str) for row in rows
+            )):
+        return None
+    result: list[Row | None] = []
+    for item in meta:
+        clean: Row = {}
+        if isinstance(item, dict):
+            source = item.get("source")
+            if isinstance(source, dict) and isinstance(source.get("kind"), str):
+                identity = {"kind": source["kind"]}
+                if isinstance(source.get("id"), str) and "://" not in source["id"]:
+                    identity["id"] = source["id"]
+                clean["source"] = identity
+            elif "source" in item and source is None:
+                clean["source"] = None
+            if "name" in item and (item["name"] is None or isinstance(item["name"], str)):
+                clean["name"] = item["name"]
+            if isinstance(item.get("dynamic"), bool):
+                clean["dynamic"] = item["dynamic"]
+        result.append(clean or None)
+    return result
+
+
+def _read_array(attrs: Row, key: str) -> tuple[list[Any], str | None]:
+    raw = attrs.get(key)
+    rows = parse_json(raw)
+    if (attrs.get("__truncated__") or _truncated(rows)
+            or isinstance(raw, str) and raw.endswith("…[truncated]")):
+        return [], "已截断"
+    if not isinstance(rows, list):
+        return [], "未记录" if key not in attrs else "记录不完整"
+    if key.endswith(".messages") and any(
+        not isinstance(m, dict) or not isinstance(m.get("parts"), list)
+        or any(not isinstance(p, dict) for p in m["parts"]) for m in rows
+    ):
+        return [], "记录不完整"
+    return rows, None
+
+
+def _flatten(rows: list[Row], projection: Projection | None = None) -> list[Row]:
+    labels = {
+        (item["message"], j): item for item in projection.injections
+        for j in range(item["part"], int(item.get("end_part") or item["part"]) + 1)
+    } if projection else {}
+    semantics = {(r["message"], r["part"]): r["semantic"] for r in projection.semantics} if projection else {}
+    parts = []
+    for i, message in enumerate(rows):
+        for j, part in enumerate(message["parts"]):
+            if part.get("visible") is False:
+                continue
+            row = {"role": message.get("role"), "message": i, "part": j, "value": part}
+            if (i, j) in labels:
+                row["injection"] = labels[i, j]
+            if (i, j) in semantics:
+                row["semantic"] = semantics[i, j]
+            parts.append(row)
+    return parts
+
+
+def input_projection(span: Row, evidence: TurnEvidence) -> Projection:
+    rows, _ = _read_array(span.get("attributes") or {}, _FIELDS["messages"])
+    return project(span, rows, evidence)
+
+
+def _read(span: Row, evidence: TurnEvidence) -> tuple[Row, dict[str, str], int | None]:
     attrs = span.get("attributes") or {}
-    values: dict[str, list[Any]] = {}
+    values: Row = {}
     unavailable: dict[str, str] = {}
+    turn_start = None
     for field, key in _FIELDS.items():
-        rows = parse_json(attrs.get(key))
-        if attrs.get("__truncated__") or _truncated(rows):
-            unavailable[field] = "已截断"
-        elif not isinstance(rows, list):
-            unavailable[field] = "未记录" if key not in attrs else "记录不完整"
+        rows, reason = _read_array(attrs, key)
+        if reason:
+            unavailable[field] = reason
         elif field == "messages":
-            values[field] = [
-                {"role": message.get("role"), "message": i, "part": j, "value": part}
-                for i, message in enumerate(rows)
-                if isinstance(message, dict)
-                for j, part in enumerate(message.get("parts") or [])
-                if isinstance(part, dict) and part.get("visible") is not False
-            ]
+            projection = project(span, rows, evidence)
+            turn_start = projection.turn_start
+            values[field] = _flatten(rows, projection)
         else:
             values[field] = [{"value": row} for row in rows]
-    return values, unavailable
+            if field == "instructions" and (meta := instruction_meta(attrs)):
+                for row, identity in zip(values[field], meta, strict=True):
+                    if identity:
+                        row["instruction"] = identity
+    return values, unavailable, turn_start
 
 
 def _identity(row: Row) -> tuple[Any, ...]:
     value = row["value"]
     if not isinstance(value, dict):
         return (row.get("role"),)
-    return row.get("role"), value.get("type"), value.get("id"), value.get("name")
+    # 不把同在 user 通道的提醒移除与玩家补充配成一次替换。
+    source = (row.get("injection") or {}).get("label") or row.get("semantic")
+    return row.get("role"), value.get("type"), value.get("id"), value.get("name"), source
 
 
 def _changes(old: list[Row], new: list[Row]) -> list[Row]:
@@ -127,15 +199,26 @@ def _changes(old: list[Row], new: list[Row]) -> list[Row]:
     return changes
 
 
-def model_context(chats: list[Row], span_id: str) -> Row | None:
+def model_context(
+    chats: list[Row], span_id: str, evidence: TurnEvidence | None = None,
+) -> Row | None:
+    evidence = evidence or TurnEvidence()
     for index, span in enumerate(chats):
         if span.get("span_id") != span_id:
             continue
-        values, missing = _read(span)
+        values, missing, turn_start = _read(span, evidence)
         response: Row = {"span_id": span_id, "values": values, "missing": missing}
+        if turn_start is not None:
+            response["turn_start"] = turn_start
+        output, reason = _read_array(span.get("attributes") or {}, "gen_ai.output.messages")
+        parts = _flatten(output)
+        if reason or not parts:
+            missing["output"] = reason or "未记录"
+        else:
+            response["output"] = parts
         if index:
             previous = chats[index - 1]
-            old, unavailable = _read(previous)
+            old, unavailable, _ = _read(previous, evidence)
             response.update(
                 previous=previous.get("span_id"),
                 previous_missing=unavailable,

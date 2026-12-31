@@ -4,6 +4,9 @@
  */
 import type {
   CacheUsage,
+  Injection,
+  InstructionMeta,
+  PartSemantic,
   RequestRecord,
   SessionDetailResponse,
   SessionSummary,
@@ -100,11 +103,21 @@ async function getJson<T>(path: string, query?: Query, signal?: AbortSignal): Pr
 
 const seg = (value: string) => encodeURIComponent(value);
 
-export type ContextPart = { role?: string; message?: number; part?: number; value: unknown };
-type Change = { op: "add" | "delete" | "replace"; old?: ContextPart; new?: ContextPart };
+export interface ContextPart {
+  role?: string;
+  message?: number;
+  part?: number;
+  value: unknown;
+  injection?: Injection;
+  semantic?: PartSemantic;
+  instruction?: InstructionMeta | null;
+}
+export type Change = { op: "add" | "delete" | "replace"; old?: ContextPart; new?: ContextPart };
 export interface ModelContext {
   span_id: string;
   previous?: string;
+  turn_start?: number;
+  output?: ContextPart[];
   values: Record<string, ContextPart[]>;
   missing: Record<string, string>;
   previous_missing?: Record<string, string>;

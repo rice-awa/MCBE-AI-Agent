@@ -62,6 +62,8 @@
   --usage-write: #d45589;
   --brand: #4f46e5;
   --brand-soft: rgba(79, 70, 229, 0.08);
+  --injection: #08748a;
+  --injection-soft: rgba(0, 145, 170, 0.10);
   --user: #1a8a52;
   --user-soft: rgba(26, 138, 82, 0.1);
   --tool: #a86a12;
@@ -92,6 +94,8 @@ html[data-theme="dark"] {
   --usage-write: #f789af;
   --brand: #8f8bff;
   --brand-soft: rgba(143, 139, 255, 0.14);
+  --injection: #57d4e5;
+  --injection-soft: rgba(51, 196, 220, 0.14);
   --user: #4cc38a;
   --user-soft: rgba(76, 195, 138, 0.14);
   --tool: #e3a84b;
