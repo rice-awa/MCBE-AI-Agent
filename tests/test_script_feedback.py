@@ -523,6 +523,8 @@ async def test_list_history_private_once(tmp_path, monkeypatch, tool, summary, r
         "hits": 4, "filtered": 3, "successes": 1, "failures": 0,
     }
     settings = _admin_settings(tmp_path)
+    # 单项配置保留原工具名和回执，验证这两种历史仍能跨世界安全回放。
+    settings.agent.enabled_tools = [tool]
     binding, snapshot = DynamicCodeBinding(), SnapshotBinding()
 
     async def stream(messages, info):

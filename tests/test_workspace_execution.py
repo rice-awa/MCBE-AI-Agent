@@ -603,7 +603,7 @@ async def test_schedule_id_compatibility(tmp_path, binary, lifecycle, key, valid
 ])
 async def test_guard_binding_and_wire_receipt(tmp_path, binary, lifecycle, receipt, status, state, saved):
     from services.agent.contracts import DynamicCodeBinding
-    from services.agent.tools.run_workspace import artifact_version
+    from services.agent.workspace_maps import artifact_version
     from services.gateway.dynamic_code import V2DynamicCodeGateway
 
     ctx = _context(tmp_path / "ws", str(binary))

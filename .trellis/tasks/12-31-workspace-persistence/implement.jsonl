@@ -1,0 +1,3 @@
+{"file":".trellis/spec/backend/agent-tools.md","reason":"工具、安全边界及配置"}
+{"file":".trellis/spec/backend/runtime-architecture.md","reason":"生命周期和回执"}
+{"file":".trellis/spec/addon/bridge-protocol.md","reason":"世界部署与 MCBEWS/2"}

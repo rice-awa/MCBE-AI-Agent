@@ -132,10 +132,13 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 `run_workspace` 和 `export_workspace` 默认使用 `agent.workspace.export.entry`（`src/main.ts`）。
 独立试玩或导出可传相对路径 `entry="players/Alex/pong.ts"`，不修改默认入口。
 
-`run_workspace` 的默认行为仍是临时执行（省略生命周期且无 ID）或跨轮 schedule（带 `deployment_id`）；
-只有显式 `lifecycle="persistent"` 且提供合法 `deployment_id` 才保存为世界部署。持久化沿用
-`put_js_deployment` 的工具开关，禁用该工具时持久路径也会拒绝；`check_only=true` 不写世界、不分配版本。
-世界部署记录保存在同一动态属性中（事件与工作区联合记录，共用 24 KiB 预算）。
+新玩法优先用 `run_workspace(lifecycle="persistent", deployment_id="alex-pong")`。模型显式选择生命周期。省略 `lifecycle` 时，带 ID 是个人调度，不带 ID 仅在本轮运行。`check_only=true` 只预检。
+
+配置工具名单时保留原来的能力名称。
+
+- 工作区持久化需要 `run_workspace` 和 `put_js_deployment`。模型可在内联事件工具收起时直接持久化。禁用 `put_js_deployment` 仍会拒绝世界写入。
+- 同时启用 `list_js_subscriptions` 和 `list_js_deployments` 时，模型使用 `list_js_runtime`。只启用一项时保留原名。`list_js_runtime` 是模型入口，无需写入配置。`workspace_status(entry=...)` 核对世界版本需要 `list_js_deployments`。
+- 有 `dynamic-js` 指南时，模型按需读取后可在本轮使用已启用的临时订阅和退订工具。挂载工作区时，内联事件写入也按需显示。没有可读指南时按配置直接提供。
 
 ## 迁移游戏内命令
 

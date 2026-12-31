@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from services.agent.script_feedback import Publication
 
-LIST_TOOLS = ("list_js_deployments", "list_js_subscriptions")
+RUNTIME_LISTS = {"world": "list_js_deployments", "schedule": "list_js_subscriptions"}
+LIST_TOOLS = (*RUNTIME_LISTS.values(), "list_js_runtime")
 ENTRY_FIELDS = ("key", "signal", "owner", "owner_only", "hits", "filtered", "successes", "failures",
                 "async_tasks", "version", "last_trigger_tick")
 SCHEDULE_FIELDS = ("deployment_id", "owner", "key", "kind", "status", "last_success_tick",
@@ -88,6 +89,11 @@ def _execution_view(tool: str, result: dict[str, Any], data: dict[str, Any]) -> 
 
 def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
     """仅精简模型请求副本。不同层的同名字段可能代表不同状态。"""
+    if tool == "list_js_runtime" and isinstance(reports := receipt.get("data"), dict):
+        return {**receipt, "data": {
+            scope: model_result(name, reports[scope])
+            for scope, name in RUNTIME_LISTS.items() if scope in reports
+        }}
     if tool == "run_workspace" and receipt.get("status") == "checked":
         checked = public(receipt, (
             "status", "code_bytes", "execution_phase", "side_effects", "entry", "source_published",
@@ -152,11 +158,14 @@ def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
 
 
 def public_deployments(result: dict[str, Any], owned: tuple[Publication, ...] = ()) -> dict[str, Any]:
-    summary = public(result, ("schema", "storage_bytes", "size"))
+    summary = public(result, (
+        "schema", "storage_bytes", "deployment_storage_bytes", "storage_limit_bytes",
+        "storage_remaining_bytes", "size",
+    ))
     fields = ("deployment_id", "schema", "kind", "version", "signal", "enabled", "status",
               "updated_at", "runtime_status", "hits", "successes", "failures", "async_tasks",
               "last_trigger_tick", "listeners", "active_tasks", "completed", "last_success_tick",
-              "task_failures", "event_failures")
+              "task_failures", "event_failures", "entry", "compile_hash", "storage_bytes")
     rows = []
     for raw in result.get("deployments", []):
         if not isinstance(raw, dict):
@@ -195,7 +204,12 @@ def list_history(tool: str, content: object) -> dict[str, Any]:
     data = content.get("data")
     if not isinstance(data, dict):
         return result
-    if tool == "list_js_deployments":
+    if tool == "list_js_runtime":
+        result["data"] = {
+            scope: list_history(name, data[scope])
+            for scope, name in RUNTIME_LISTS.items() if scope in data
+        }
+    elif tool == "list_js_deployments":
         if isinstance(data.get("deployments"), list):
             result["data"] = public_deployments(data)
     else:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from typing import Literal
 from uuid import uuid4
 
@@ -12,7 +11,7 @@ from services.agent.contracts import DynamicCodeOutcome, DynamicCodeStatus
 from services.agent.dynamic_js.guards import WORLD_DEPLOYMENT_ID
 from services.agent.tools.deps import AgentDeps
 from services.agent.tools.workspace import WorkspaceEntry
-from services.agent.workspace_maps import WorkspaceCode
+from services.agent.workspace_maps import WorkspaceCode, artifact_version
 
 _LIFECYCLES = frozenset({"temporary", "schedule", "persistent"})
 
@@ -63,10 +62,6 @@ async def prepare_workspace(
         }
 
     return compiled.code
-
-
-def artifact_version(code: str) -> str:
-    return hashlib.blake2s(code.encode("utf-8")).hexdigest()
 
 
 def _rejected(reason: str, message: str, lifecycle: object = None) -> dict[str, object]:
@@ -203,13 +198,11 @@ async def run_workspace(
 ) -> dict[str, object]:
     """预检或运行工作区入口（仅管理员，需启用工作区和动态 JS）。
 
-    省略 entry 运行配置主入口的整包；独立试玩传工作区相对路径，如 players/A/snake.ts。
-    在同一作用域更新整包时沿用整包的稳定 deployment_id；独立玩法使用不同 ID。
-    省略 lifecycle 时，不带 ID 仅本轮有效（temporary），带 ID 则为本人跨轮调度（schedule）。
-    个人调度支持事件监听，同一玩家同 ID 成功登记后才替换旧版，世界重载后不恢复。
-    用 list_js_subscriptions 核对。
-    仅在明确要求离线或重开世界仍运行时才新建世界持久部署：传 lifecycle="persistent"
-    和匹配 [A-Za-z0-9_-]{1,128} 的 ID。用 list_js_deployments 核对。
+    新玩法优先显式传 lifecycle="persistent" 和稳定的 deployment_id（[A-Za-z0-9_-]{1,128}），
+    重开世界后恢复。独立玩法或独立试玩用 entry 指定相对路径，如 players/A/snake.ts。
+    省略 entry 运行主入口。更新同一作用域的整包时沿用整包的稳定 deployment_id。
+    临时试玩用 schedule，本人跨轮调度在世界重载后不恢复。省略 lifecycle 时，带 ID 为
+    schedule，不带 ID 仅本轮有效（temporary）。切换作用域时用运行列表核对旧实例，避免重复触发。
     check_only=true 仅预检草稿；运行会先发布源码，运行失败不回滚源码。运行回执不代表游戏效果已验证。
     """
 

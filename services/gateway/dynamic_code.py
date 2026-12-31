@@ -48,9 +48,10 @@ from services.agent.dynamic_js.public import (
     public,
     public_deployments,
 )
+from services.agent.export.compiler import workspace_entry
 from services.agent.script_feedback import Publication, ScriptInbox, ScriptRegistry
 from services.agent.script_preflight import check_js
-from services.agent.workspace_maps import WorkspaceCode
+from services.agent.workspace_maps import WorkspaceCode, artifact_version
 from services.gateway.auth import is_admin
 from services.gateway.dynamic_receipts import (
     _integer,
@@ -175,6 +176,10 @@ class V2DynamicCodeGateway:
         if mode == "function" and WorkspaceCode.checked(code):
             checked = code.preflight
             source_map = code.source_map
+            if target == "world":
+                entry = workspace_entry(_string(checked.get("entry")))
+                if entry is not None:
+                    params.update(entry=entry.as_posix(), compile_hash=artifact_version(code))
         else:
             checked = await check_js(code, mode="function" if params.get("signal") else mode,
                                      signal=_string(params.get("signal")) or None, grants=grants)

@@ -168,7 +168,7 @@ Host 不再按整轮或单次流式回复的累计时长中断对话。模型服
 
 断网且没有缓存时启动不会失败：`workspace_status` 返回 `compiler_available: false` 和原因，模型在写代码前就能看到；聊天、源码编辑和 `dev` 模式导出照常可用，`run_workspace` 与 `runtime` 导出返回 `ESBUILD_MISSING`。恢复网络，或把 `agent.workspace.export.esbuild_path` 指向本机已有的 esbuild，重启即可。
 
-动态 JS 还能让游戏框架负责计时，模型只写单次逻辑：`ctx.every(key, ticks, step)` 按刻重复、`ctx.after(ticks, step)` 延后一次、`ctx.batch(key, items, step)` 分批推进、`ctx.stop(key)` 在脚本内停止。给 `run_workspace` 或内联脚本 `execute_js` 传稳定的 `deployment_id`，默认登记**个人调度**。同一玩家用原 ID 成功登记后会整体替换旧版，重开世界后不恢复。不传 ID 的临时作业在本轮结束时清理。`list_js_subscriptions` 返回的 `schedules` 里，`scheduled` 只代表已排程，`last_success_tick`、`completed`、`total`、`error` 才是运行证据。
+开启工作区和动态 JS 后，说“做一个能反复玩的乒乓球”，AI 会优先把 TypeScript 源码留在工作区，持久部署到世界。只想临时试试就说“重开世界后不用保留”。一次性搭场用 `execute_js`，避免每次重载重复施工。以后可以问“乒乓球现在运行的是我改过的版本吗？”见[运行与部署](docs/dynamic-js.md#哪些规则会留下来)。
 
 ## 更多文档
 

@@ -55,7 +55,7 @@ async def execute_js(
             ``ctx.after`` / ``ctx.every`` / ``ctx.batch``。
         mode: ``function``（默认，支持 return / await）或 ``expr``（表达式求值）。
         deployment_id: 仅本人跨轮调度传稳定 ID；省略时调度只在本轮有效。
-            同一玩家同 ID 成功登记后才替换旧调度，用 list_js_subscriptions 核对。
+            维护已有调度时，同一玩家同 ID 成功登记后才替换旧调度。
 
     简单执行完成返回 ``status=completed``；完整对象或数组见 ``value``，其他见
     ``value_preview``。``executed`` 要结合 ``execution_phase`` 判断，登记不等于完成。
@@ -175,8 +175,8 @@ async def put_js_deployment(
 ) -> dict[str, object]:
     """创建或更新世界级持久事件监听（仅管理员），不写入工作区。
 
-    新玩法优先写入工作区，独立试玩可指定 entry。已有内联事件沿用原 ID；仅在明确要求世界重载后
-    仍生效时新建持久监听。ready 仅表示已注册；用 list_js_deployments 核对触发和失败记录。
+    用于维护已有内联事件或未挂载工作区时发布世界事件。已有事件沿用原 ID。
+    新玩法优先写入工作区，独立试玩可指定 entry。ready 仅表示已注册，还需核对触发和失败记录。
 
     Args:
         deployment_id: 世界部署 ID，须匹配 ``[A-Za-z0-9_-]{1,128}``，例如 ``fireworks-1``。
@@ -227,6 +227,24 @@ async def list_js_deployments(ctx: RunContext[AgentDeps]) -> dict[str, object]:
     )
 
 
+async def list_js_runtime(
+    ctx: RunContext[AgentDeps], target: Literal["all", "world", "schedule"] = "all",
+) -> dict[str, object]:
+    """查询世界持久部署和本人调度、订阅。默认同时查两类，已知作用域时只查对应目标。
+
+    world 返回事件和工作区的入口、版本、容量及运行状态。schedule 返回本人的订阅、
+    调度和可见实例。仅监听时看 waiting_event 和 listeners，周期任务看 last_success_tick。
+    hits 计派发次数，不能证明目标效果。列表截断或查询失败时不能据此推断已停止。
+    """
+    reports = {}
+    if target in ("all", "world"):
+        reports["world"] = await list_js_deployments(ctx)
+    if target in ("all", "schedule"):
+        reports["schedule"] = await list_js_subscriptions(ctx)
+    ok = all(report["ok"] for report in reports.values())
+    return {"ok": ok, "data": reports}
+
+
 async def disable_js_deployment(
     ctx: RunContext[AgentDeps], deployment_id: str, target: DeploymentTarget = "world"
 ) -> dict[str, object]:
@@ -264,6 +282,7 @@ __all__ = [
     "disable_js_deployment",
     "execute_js",
     "list_js_deployments",
+    "list_js_runtime",
     "list_js_subscriptions",
     "put_js_deployment",
     "subscribe_js",

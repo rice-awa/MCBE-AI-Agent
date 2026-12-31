@@ -274,3 +274,45 @@ def test_registration_and_diagnostics_keep_execution_facts() -> None:
                "diagnostics": [{"file": "a.ts", "line": 3, "column": 2, "code": "TS2339",
                                 "actual": "string | Block", "expected": "Block"}]}
     assert model_result("run_workspace", {**failure, "compile_ms": 0, "typecheck_ms": 3}) == failure
+
+
+async def test_runtime_list_preserves_partial_failure_and_scrubs_nested_history() -> None:
+    from services.agent.tools import list_js_runtime
+
+    gateway = AsyncMock()
+    gateway.list_subscriptions.return_value = DynamicCodeOutcome(
+        DynamicCodeStatus.UNKNOWN, reason="TIMEOUT",
+    )
+    gateway.list_deployments.return_value = DynamicCodeOutcome(
+        DynamicCodeStatus.EXECUTED,
+        data={"deployment_storage_bytes": 2816, "storage_limit_bytes": 24576,
+              "storage_remaining_bytes": 21760,
+              "deployments": [{"kind": "workspace", "entry": "players/A/pong.ts",
+                               "version": 1, "storage_bytes": 2800}],
+              "errors": [{"message": "PRIVATE"}]},
+    )
+    deps = AgentDeps(
+        connection_id=uuid4(), player_name="A", snapshots=SnapshotBinding(),
+        world=WorldBinding(), wiki=UnavailableWikiGateway(), is_admin=True,
+        dynamic_js=gateway, conversation_id="abc",
+    )
+    ctx = AsyncMock(deps=deps)
+    result = await list_js_runtime(ctx)
+    assert result["ok"] is False
+    gateway.list_subscriptions.assert_awaited_once_with(
+        deps.connection_id, "A", conversation_id="abc",
+    )
+    gateway.list_deployments.assert_awaited_once_with(
+        deps.connection_id, "A", conversation_id="abc",
+    )
+    timeout = {"ok": False, "status": "timeout", "reason": "TOOL_TIMEOUT"}
+    assert model_result("list_js_runtime", timeout) == timeout
+    step = model_result("list_js_runtime", result)
+    assert step["data"]["schedule"]["reason"] == "TIMEOUT"
+    assert "PRIVATE" in str(step)
+    history = list_history("list_js_runtime", result)
+    assert "PRIVATE" not in str(history)
+    world = history["data"]["world"]["data"]
+    assert world["deployment_storage_bytes"] == 2816
+    assert world["storage_remaining_bytes"] == 21760
+    assert world["deployments"][0]["entry"] == "players/A/pong.ts"

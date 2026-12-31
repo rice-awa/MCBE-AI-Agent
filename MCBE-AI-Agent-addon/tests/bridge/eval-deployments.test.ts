@@ -144,11 +144,14 @@ describe("world-level eval deployments", () => {
     expect(failedRecord).not.toBe(before);
   });
 
-  it("encodes an empty list without an unavailable storage_bytes field", async () => {
+  it("reports the entire deployment budget as available before the first write", async () => {
     const result = await listWorldDeployments();
     expect(result).not.toHaveProperty("storage_bytes");
-    expect(() => encodeResult(result)).not.toThrow();
-    expect(decodeResult(encodeResult(result))).toMatchObject({ ok: true, schema: 2, deployments: [] });
+    expect(decodeResult(encodeResult(result))).toMatchObject({
+      ok: true, schema: 2, deployments: [], deployment_storage_bytes: 0,
+      storage_limit_bytes: WORLD_DEPLOYMENTS_MAX_BYTES,
+      storage_remaining_bytes: WORLD_DEPLOYMENTS_MAX_BYTES,
+    });
   });
 
   it("projects public fields through the real codec and never exposes stored code", async () => {
@@ -160,16 +163,20 @@ describe("world-level eval deployments", () => {
     });
 
     const result = await listWorldDeployments();
-    expect(result).toMatchObject({ storage_bytes: 321 });
+    const raw = String(values.get(WORLD_DEPLOYMENTS_PROPERTY));
     const wire = encodeResult(result);
     expect(wire).not.toContain("SOURCE_MARKER");
     expect(wire).not.toContain('"code"');
     expect(decodeResult(wire)).toMatchObject({
       ok: true,
+      storage_bytes: 321,
+      deployment_storage_bytes: Buffer.byteLength(raw),
+      storage_remaining_bytes: WORLD_DEPLOYMENTS_MAX_BYTES - Buffer.byteLength(raw),
       deployments: [
         {
           deployment_id: "daily",
           schema: 1,
+          storage_bytes: Buffer.byteLength(JSON.stringify(JSON.parse(raw).deployments[0])),
           version: 1,
           signal: "world.afterEvents.itemUse",
           enabled: true,

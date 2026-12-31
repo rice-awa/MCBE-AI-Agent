@@ -255,9 +255,14 @@ def test_dynamic_js_enabled_registers_tools(tmp_path: Path) -> None:
         },
     )
 
-    assert _names(manager) == [
-        name for name in EXPECTED_ORDER if name in DYNAMIC_JS_TOOLS
-    ]
+    assert {spec.name for spec in manager.enabled} == DYNAMIC_JS_TOOLS
+    assert set(_names(manager)) == DYNAMIC_JS_TOOLS - {
+        "list_js_deployments", "list_js_subscriptions",
+    } | {"list_js_runtime"}
+    assert manager.workspace_persist_allowed
+    assert not _manager(
+        dynamic_js={"enabled": True}, disabled_tools=["put_js_deployment"],
+    ).workspace_persist_allowed
 
 
 def test_workspace_disabled_forces_status_off() -> None:

@@ -38,6 +38,7 @@ from services.agent.tools.dynamic_js import (
     put_js_deployment,
     unsubscribe_js,
 )
+from services.agent.workspace_maps import SourceMap, WorkspaceCode, artifact_version
 from services.gateway import dynamic_code
 from services.gateway.business import HostBusiness
 from services.gateway.dynamic_code import V2DynamicCodeGateway
@@ -1637,8 +1638,9 @@ async def test_temporary_subscription_cleanup_is_scoped_to_player_and_request(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("entry", [None, "players/A/game.ts", "/private/game.ts"])
 async def test_workspace_deployment_uses_world_kind_payload_and_reports_persistence(
-    tmp_path: Path,
+    tmp_path: Path, entry: str | None,
 ) -> None:
     bridge = FakeBridge()
     connection_id = uuid4()
@@ -1667,11 +1669,20 @@ async def test_workspace_deployment_uses_world_kind_payload_and_reports_persiste
     bridge.handler = handler
     gateway = _gateway(bridge, tmp_path)
 
+    code = "ctx.log('workspace');"
+    metadata = {}
+    if entry is not None:
+        code = WorkspaceCode(code, SourceMap(()), {
+            "entry": entry, "typecheck_status": "passed", "diagnostics": ["PRIVATE_SOURCE"],
+        })
+        assert code._admit(gateway._rules) is None
+        if entry == "players/A/game.ts":
+            metadata = {"entry": entry, "compile_hash": artifact_version(code)}
     outcome = await gateway.put_workspace_deployment(
         connection_id,
         "Admin",
         deployment_id="project",
-        code="ctx.log('workspace');",
+        code=code,
         request_id="turn-1",
     )
 
@@ -1684,7 +1695,9 @@ async def test_workspace_deployment_uses_world_kind_payload_and_reports_persiste
         "code": "ctx.log('workspace');",
         "player": "Admin",
         "execution_id": params["execution_id"],
+        **metadata,
     }
+    assert type(params["code"]) is str
     assert params["execution_id"]
     assert "signal" not in params
     assert outcome.data is not None
@@ -1779,6 +1792,8 @@ async def test_deployment_list_projects_workspace_fields_without_code(tmp_path: 
                         "schema": 1,
                         "kind": "workspace",
                         "version": 2,
+                        "entry": "players/A/game.ts",
+                        "compile_hash": "a" * 64,
                         "enabled": True,
                         "status": "ready",
                         "updated_at": 123,
@@ -1811,6 +1826,7 @@ async def test_deployment_list_projects_workspace_fields_without_code(tmp_path: 
     assert outcome.data is not None
     [row] = outcome.data["deployments"]
     assert row["kind"] == "workspace"
+    assert row["entry"] == "players/A/game.ts" and row["compile_hash"] == "a" * 64
     assert row["listeners"] == 2 and row["active_tasks"] == 1
     assert row["last_success_tick"] == 77
     assert row["runtime"] == {

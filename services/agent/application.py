@@ -788,7 +788,8 @@ class AgentApplication:
                     workspace_draft=workspace.new_draft() if workspace else None,
                     workspace_runtime=workspace,
                     export_service=binding.exporter if binding else None,
-                    workspace_persist_allowed="put_js_deployment" in available_tools,
+                    workspace_persist_allowed=tools.workspace_persist_allowed,
+                    workspace_list_allowed="list_js_deployments" in available_tools,
                     skills=run_skills,
                 )
                 captured = handoff.enter_context(capture_run_messages())

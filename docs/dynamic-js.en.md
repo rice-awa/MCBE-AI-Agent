@@ -75,19 +75,25 @@ With Dynamic JS and the workspace enabled, try `@ai Keep table tennis and add a 
 
 The assistant keeps reusable features in one project. Its main entry point (by default `src/main.ts`) loads both features. Only the table tennis code needs editing, but **running the project again initializes both features** and may reset a match in progress. Say “Save the change without running it” to finish the match first.
 
-To try a single game without restarting the others, use `run_workspace(entry="players/Alex/pong.ts", deployment_id="pong")`. This leaves the main entry untouched. Stop the separate schedule before activating the same game in the combined project.
+To try a single game without restarting the others, use `run_workspace(entry="players/Alex/pong.ts", lifecycle="schedule", deployment_id="pong")`. This leaves the main entry untouched. Stop the separate schedule before activating the same game in the combined project.
 
 ## Choose a lifetime
 
 | Goal | Tools | Lifetime |
 | --- | --- | --- |
 | Run for one turn | `execute_js` without `deployment_id` | Temporary tasks and listeners can run until the end of the turn, when they are cleaned up. World changes aren't rolled back. |
-| Personal schedule | Pass a stable `deployment_id` to `run_workspace` for the whole project or `execute_js` for an inline script. A successful registration replaces the previous one for that player and ID. | Neither `#stop` nor disconnecting the host stops a registered schedule. It won't resume on world reload. To stop it, use `disable_js_deployment` with `target="schedule"`. |
-| Temporary listener | `subscribe_js`, `list_js_subscriptions`, `unsubscribe_js` | Use only for events you can trigger and verify within the turn. The listener is removed at the end of the turn. |
-| World rule | `put_js_deployment`, `list_js_deployments`, `disable_js_deployment`, `delete_js_deployment` | Saves event code under a stable ID and attempts to restore it on world load. Disabling keeps the record; deleting removes it. |
-| Persistent workspace project | `run_workspace(lifecycle="persistent", deployment_id="…")`, `list_js_deployments`, `disable_js_deployment`, `delete_js_deployment` | Explicitly saves the checked compiled workspace artifact; on world load it restores top-level periodic tasks and event listeners without the host, workspace disk, or a player. Without `lifecycle`, the script runs for one turn or as a personal schedule. It can change the world without saving a deployment. |
+| Reusable game | `run_workspace(entry="players/Alex/pong.ts", lifecycle="persistent", deployment_id="alex-pong")` | Saves the compiled code and restores listeners and timers on world load. Omit `entry` for the whole project. |
+| Temporary trial | `run_workspace(entry="players/Alex/pong.ts", lifecycle="schedule", deployment_id="alex-pong")` | Continues after a reply, `#stop` or host disconnect. Ends on world reload. |
+| Temporary listener | `subscribe_js`, `unsubscribe_js` | Only for events that can be triggered and checked during this turn. |
+| Maintain an inline world event | `put_js_deployment` | Update the original ID. Disabling retains the record. Deleting removes it. |
 
-A personal schedule can handle events after the reply. Ask explicitly for persistence if the project should restart on world load. Use `list_js_subscriptions` to check `schedules` for task progress and the last successful tick. If the script only registered listeners, check `instances` for `waiting_event` and the listener count, then trigger the event to verify the effect.
+Keep the entry, scope and ID when updating a game. Calling `run_workspace` without `lifecycle` still selects a personal schedule with an ID or a single turn without one.
+
+`list_js_runtime()` checks both scopes. Use `target="world"` or `target="schedule"` to check just one. If only one query is enabled, use its original name, `list_js_deployments` or `list_js_subscriptions`. Check `schedules` for task progress or `instances` for listeners in `waiting_event`, then trigger the event to verify the effect.
+
+After updating the host and Addon, newly published projects report the entry and compiled version. Use `workspace_status(entry="players/Alex/pong.ts")` to compare the current draft with deployments for that entry. `source_changed` is `true` for a different compiled artifact, `false` for a match and `null` when unknown. A comment edit may leave the artifact unchanged.
+
+The world list reports `deployment_storage_bytes`, `storage_limit_bytes`, `storage_remaining_bytes` and per-record `storage_bytes`. Deployment checks also reserve room for disabling records.
 
 The deployment list distinguishes `kind: "event"` from `kind: "workspace"` and reports version, runtime instance, listener count, active tasks, and last success tick. Deployment counters reset when the listener is replaced or restored. Missing counts are unknown, not zero. A callback that filters out another player can still count as a success.
 Reopen the world, check the status, and test again. Saving a rule doesn't automatically persist scores. Workspace projects use the scheduler from `@minecraft/agent`, which does not expose `ctx.cmd`. Script errors are not repaired automatically.
@@ -113,7 +119,7 @@ Enable workspace access and export, then say `@ai Export the whole Addon.` Open 
 - By default, the Addon gives the script entry point 3 seconds to finish. The gateway waits up to 15 seconds for the bridge response. A timeout cannot reliably interrupt blocking synchronous code.
 - The default limits are 16 KiB of code and 32 subscriptions. At capacity, a new key is rejected; you can still replace an existing key. Event handlers do not receive `@minecraft/server-ui`. In `world.beforeEvents.itemUse`, read the player from `__ev.source`.
 - [World deployments](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts) share one versioned event/workspace record in a single world dynamic property and a 24 KiB storage budget; legacy event records stay readable as-is, corrupt/unknown-version/over-budget data is never overwritten, and replacement verifies the write by reading it back before releasing the old instance.
-- `run_workspace` receipts separate `persistent` (save confirmed this time), `restore_on_reload`, version, runtime instance, listener count, active tasks, and last success tick. Unknown results report `"unknown"`; check `list_js_deployments` for the original ID and version instead of replaying blindly. Faults from restored instances keep the original publication ledger, version, and execution correlation for diagnosis.
+- `run_workspace` receipts separate `persistent` (save confirmed this time), `restore_on_reload`, version, runtime instance, listener count, active tasks, and last success tick. Unknown results report `"unknown"`; check `list_js_runtime(target="world")` for the original ID and version instead of replaying blindly. Faults from restored instances keep the original publication ledger, version, and execution correlation for diagnosis.
 - `python cli.py info` lists tools enabled by configuration. The assistant only sees Dynamic JS tools for admins and only sees `read_skill` when a guide is available. If tools are missing, verify the feature flags, versions, Beta APIs, and admin player name. A custom tool allowlist must include the tools you need, but it can't override a disabled feature.
 - A timeout may follow a successful write. Inspect the world and `data/dynamic_js_audit.jsonl` before retrying.
 - **Script errors find you.** Failures that arrive before the last model request are injected into that turn. If an active instance reports a failure after the last request was sent or the turn ended, the host makes one bounded diagnosis request for the publisher instead of waiting for a new message. The diagnosis explains where it failed and which task stopped, uses no tools, and never writes the conversation history. Turn it off with `agent.dynamic_js.fault_feedback.enabled`. Failures are delivered only to the publisher in the original conversation.

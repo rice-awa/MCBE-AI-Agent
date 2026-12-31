@@ -20,7 +20,7 @@ from pydantic_ai.models import ModelRequestContext
 from config.settings import AgentConfig
 from services.agent.compaction import compact_request, resolve_threshold
 from services.agent.contracts import CommandStatus, SnapshotStatus
-from services.agent.dynamic_js.public import model_result
+from services.agent.dynamic_js.public import LIST_TOOLS, model_result
 from services.agent.reminders import with_budget_warning
 from services.agent.tool_feedback import result_failed
 from services.agent.tools.deps import AgentDeps
@@ -44,7 +44,7 @@ _QUERIES = ("get_player_snapshot", "get_inventory_snapshot", "get_look_block", "
 
 def _model_content(tool: str, raw: dict[str, Any]) -> dict[str, Any]:
     status = raw.get("status")
-    if tool in DYNAMIC_JS_TOOL_NAMES or tool == "run_workspace":
+    if tool in DYNAMIC_JS_TOOL_NAMES or tool in LIST_TOOLS or tool == "run_workspace":
         return model_result(tool, raw)
     if tool in _QUERIES and status in tuple(SnapshotStatus):
         view = raw.copy()

@@ -225,8 +225,7 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
 系统提示、Skill 目录与正文、工具说明和临时订阅回执按复用需求区分脚本：单次特效可用
 `execute_js`；可反复触发的道具即使只有一个文件，也优先写入工作区。
 独立试玩或导出以 `entry` 指定相对路径，只处理其依赖；接入整包再修改主入口。
-`run_workspace(deployment_id=…)` 用同一玩家的原 ID 更新整包，不能给每个模块单独登记一份
-整包。回复后触发不要求 `persistent`；保存源码和重载恢复是两个决定。导出提交本轮源码，不改配置入口，也不部署到游戏。
+新玩法优先显式 `run_workspace(lifecycle="persistent", deployment_id=…)`。保留省略生命周期时带 ID 为个人调度、无 ID 为临时执行的接口语义。更新整包沿用整包原作用域和 ID。导出提交本轮源码，不改配置入口，也不部署到游戏。
 用 `test_agent_prompts.py` 核对本轮模型输入，用 `test_export_inputs.py` 核对两个模块在
 一次整包更新后各初始化一次。离线模型按预设顺序调用工具不能证明真实模型会自主选对。
 
@@ -259,9 +258,25 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 `HostBusiness` 内复用认证、管理员判定、denylist 与 `WorldGateway`。接收端也必须检查
 `dynamic_js.enabled` 与 `allow_commands`；任一关闭都返回 `DISABLED`，不得调用世界。
 
+### 工作区持久版本与容量
+
+**适用范围**  同一世界的持久工作区工程。新对话通过世界列表找部署，无需读取历史日志。
+
+**接口**  `eval_deployment_put(kind="workspace", entry?, compile_hash?, …)` 保存当前编译入口和产物标识。`eval_deployment_list` 报告这些字段与当前版本。模型用 `list_js_runtime(target="all" | "world" | "schedule")` 查看相应作用域的独立回执。
+
+**数据契约**  `entry` 为工作区相对路径。`compile_hash` 沿用 `artifact_version`。列表中的 `deployment_storage_bytes` 是部署属性 UTF-8 字节数，`storage_limit_bytes` 为 24576，`storage_remaining_bytes` 为两者之差。每条 `storage_bytes` 按记录 JSON 计量。顶层可选 `storage_bytes` 仍是引擎报告的全部动态属性用量。
+
+**校验和错误**  无效发布元数据返回 `INVALID_PARAMS`。发布预算包含停用预留，超出时返回 `STORAGE_BUDGET_EXCEEDED`。列表部分失败保留另一作用域的实际回执。无法核对版本时 `source_changed=null`。
+
+**使用场景**  `workspace_status()` 只查本地环境。指定 `entry` 时用当前草稿预检并对照获准查询的世界记录。单个匹配返回顶层比较结果，多条匹配按 ID 分别判断，旧记录缺元数据时不按名称猜测。
+
+**验证**  `test_workspace_tools.py` 覆盖草稿版本和禁用世界查询。`test_script_model_view.py` 核对部分失败与历史脱敏。`eval-workspace-deployments.test.ts` 核对保存、替换、恢复和计量。
+
+**易错点**  不要把版本号相同当成内容相同。只比较相同入口的编译产物，注释变化可能不改变产物。保留 `persistent` 和 `effect_verified` 的区分。
+
 ### 模型工具与执行权限
 
-`ToolManager` 决定配置上限。每轮按当前 `player_name` 的管理员权限过滤动态 JS 工具，按同一轮的可读正文生成 Skill 目录；无正文则隐藏 `read_skill`。不要修改共享 Agent 的工具列表，也不要用可见性代替 Gateway 鉴权和拒绝审计。用 `test_agent_prompts.py` 的 `FunctionModel` 查看实际请求：默认名单且关闭工作区与 MCP 时，开启动态 JS 后管理员看到 17 个工具、普通玩家 8 个；撤权或关闭动态 JS 后仅 8 个。
+`ToolManager` 决定配置上限。每轮按当前 `player_name` 的管理员权限过滤动态 JS 工具，按同一轮的可读正文生成 Skill 目录；无正文则隐藏 `read_skill`。不要修改共享 Agent 的工具列表，也不要用可见性代替 Gateway 鉴权和拒绝审计。用 `test_agent_prompts.py` 的 `FunctionModel` 核对初始请求、按需工具和撤权后的实际名单，详见[脚本决策与工具展示](agent-tools.md#脚本决策与工具展示)。
 
 模型调用 `disable_js_deployment(deployment_id, target)` 和 `delete_js_deployment(deployment_id, target)` 必须传 `schedule`（本人）或 `world`（世界事件或持久工程）。只有 Python 直调保留 `target="world"` 默认值。`test_dynamic_js_tools.py` 须同时验证模型漏参零下发和显式作用域只下发一次，不能只检查描述或 schema。
 

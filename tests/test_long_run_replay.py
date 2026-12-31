@@ -77,7 +77,7 @@ async def test_reconnect_after_court(tmp_path: Path, lost: bool) -> None:
                 1: ("execute_js", {"code": "return 'court'"}),
                 2: ("execute_js", loop),
                 4: ("todo", {"action": "read"}),
-                5: ("list_js_subscriptions", {}),
+                5: ("list_js_runtime", {"target": "schedule"}),
             }[n]
             yield {0: DeltaToolCall(name=name, json_args=json.dumps(args), tool_call_id=str(n))}
 
@@ -425,9 +425,9 @@ async def test_session_31_temporary_binding_recovers_before_reply(tmp_path: Path
         elif part.tool_name == "put_js_deployment":
             assert part.content["data"]["status"] == "ready"
             assert part.content["data"]["effect_verified"] is False
-            name, args = "list_js_deployments", {}
-        elif part.tool_name == "list_js_deployments":
-            row = part.content["data"]["deployments"][0]
+            name, args = "list_js_runtime", {"target": "world"}
+        elif part.tool_name == "list_js_runtime":
+            row = part.content["data"]["world"]["data"]["deployments"][0]
             if row["runtime_status"] == "ready" and row["hits"] == 0:
                 yield "已注册，尚未观测到事件，钻石触发效果未验证。"
             else:
@@ -525,7 +525,7 @@ async def test_unverified_deployment_receipt_is_not_reported_as_playing(
             "purpose": "gameplay",
         }),
         ("execute_js", {"code": busy_loop, "deployment_id": "court-loop"}),
-        ("list_js_subscriptions", {}),
+        ("list_js_runtime", {"target": "schedule"}),
     ]
 
     async def stream(messages: Any, info: Any) -> AsyncIterator[Any]:
@@ -537,9 +537,9 @@ async def test_unverified_deployment_receipt_is_not_reported_as_playing(
             )}
             return
         part = _last_tool_return(messages)
-        assert part is not None and part.tool_name == "list_js_subscriptions"
+        assert part is not None and part.tool_name == "list_js_runtime"
         assert isinstance(part.content, dict)
-        entry = part.content["data"]["schedules"][0]
+        entry = part.content["data"]["schedule"]["data"]["schedules"][0]
         if entry["completed"] == 0 and entry["last_success_tick"] is None:
             yield (
                 "部署已持久化并注册，调度仍是 scheduled、completed 0、没有 "
@@ -734,8 +734,8 @@ async def test_timeout_with_failed_queries_reports_unknown_without_new_ids(
             "purpose": "gameplay",
             "code": 'if (__ev.id !== "breakout:tick") { return; }',
         }),
-        ("list_js_subscriptions", {}),
-        ("list_js_deployments", {}),
+        ("list_js_runtime", {"target": "schedule"}),
+        ("list_js_runtime", {"target": "world"}),
     ]
 
     async def stream(messages: Any, info: Any) -> AsyncIterator[Any]:
@@ -779,9 +779,8 @@ async def test_timeout_with_failed_queries_reports_unknown_without_new_ids(
         assert first[1]["status"] == "unknown"
         assert first[1]["reason"] == "TIMEOUT"
         assert first[1]["side_effects"] == "possible"
-        assert [receipt.get("reason") for _, receipt in receipts[1:]] == [
-            "HANDLER_FAILED", "HANDLER_FAILED",
-        ], receipts
+        assert receipts[1][1]["data"]["schedule"]["reason"] == "HANDLER_FAILED"
+        assert receipts[2][1]["data"]["world"]["reason"] == "HANDLER_FAILED"
         # 只保留原始 ID，没有 brick1 / brick2 之类的新部署。
         assert deployment_ids == ["breakout"]
         for _method, params in calls:
