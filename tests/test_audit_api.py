@@ -846,3 +846,50 @@ def test_context_order_diff_and_redaction(audit_server) -> None:
     with pytest.raises(HTTPError) as exc:
         _get_json(f"{root}/context/span-tool")
     assert exc.value.code == 404
+
+
+def test_context_output_and_instruction_provenance_stay_on_selected_span(audit_server) -> None:
+    store, base = audit_server
+    url = f"{base}/api/requests/req-1/context"
+    instructions = [{"type": "text", "content": "相同正文"}] * 3
+    meta = [
+        {"source": {"kind": "agent"}, "name": None, "dynamic": False},
+        {"source": None, "name": "技能目录", "dynamic": False},
+        {"source": {"kind": "capability", "id": "announce_working_directory"}, "dynamic": True},
+    ]
+    inputs = [{"role": "user", "parts": [{"type": "text", "content": "继续"}]}]
+    common = {"gen_ai.system_instructions": json.dumps(instructions),
+              "gen_ai.input.messages": inputs, "pydantic_ai.instructions": meta}
+
+    def chat(span: str, second: int, attributes: dict) -> None:
+        store.upsert_span({
+            "trace_id": "trace-1", "span_id": span, "parent_id": "span-root",
+            "request_id": "req-1", "name": "chat", "kind": "CLIENT", "operation": "chat",
+            "scope": "pydantic-ai", "status": "OK", "start_ns": second * 10**9,
+            "end_ns": second * 10**9 + 1, "attributes_json": json.dumps(attributes),
+            "events_json": "[]",
+        })
+
+    def output(text: str) -> list:
+        return [{"role": "assistant", "parts": [{"type": "text", "content": text}]}]
+
+    chat("first", 1, {**common, "gen_ai.output.messages": output("初答")})
+    chat("summary", 2, {"gen_ai.output.messages": output("摘要")})
+    store.record_event("req-1", "step.compaction_started", {"t0": 2})
+    store.record_event("req-1", "step.compaction_finished", {"t1": 3})
+    chat("last", 3, {**common, "gen_ai.output.messages": output("答复 #login private-pass"),
+                     "pydantic_ai.instructions": meta[1:]})
+    chat("cut", 4, {**common, "gen_ai.output.messages": [{"__truncated__": True}]})
+    first = _get_json(f"{url}/first")[1]
+    assert [r["instruction"] for r in first["values"]["instructions"]] == meta
+    assert _get_json(f"{url}/first?format=inspector")[1]["instruction_meta"] == meta
+    summary = _get_json(f"{url}/summary")[1]
+    assert "previous" not in summary and "messages" in summary["missing"]
+    assert summary["output"][0]["value"]["content"] == "摘要"
+    last = _get_json(f"{url}/last")[1]
+    assert last["previous"] == "first" and last["changes"] == {"instructions": [], "messages": []}
+    assert last["values"]["instructions"] == [{"value": item} for item in instructions]
+    assert "private-pass" not in str(last) and "答复" in last["output"][0]["value"]["content"]
+    cut = _get_json(f"{url}/cut")[1]
+    assert cut["missing"]["output"] == "已截断" and "output" not in cut
+    assert cut["values"]["messages"][0]["value"]["content"] == "继续"

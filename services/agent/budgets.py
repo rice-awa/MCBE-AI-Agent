@@ -117,6 +117,7 @@ class RunBudget(AbstractCapability[AgentDeps]):
         ) if config.compaction.enabled else None
         self.failure: tuple[str | None, str] | None = None
         self.streak = 0
+        self.has_warning = self.has_turn_reminder = False
 
     async def wrap_run_event_stream(
         self, ctx: RunContext[AgentDeps], *, stream: AsyncIterable[AgentStreamEvent]
@@ -162,7 +163,9 @@ class RunBudget(AbstractCapability[AgentDeps]):
     def reminder(self, ctx: RunContext[AgentDeps]) -> str | None:
         """在本次工具失败计数更新后，由 SystemReminders 统一注入。"""
 
-        return with_budget_warning(ctx.deps.take_reminder(), self._warning(ctx))
+        turn, warning = ctx.deps.take_reminder(), self._warning(ctx)
+        self.has_turn_reminder, self.has_warning = bool(turn), bool(warning)
+        return with_budget_warning(turn, warning)
 
     async def before_model_request(
         self, ctx: RunContext[AgentDeps], request_context: ModelRequestContext

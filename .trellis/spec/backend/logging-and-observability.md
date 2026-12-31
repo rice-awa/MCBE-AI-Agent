@@ -49,17 +49,46 @@ transport_failed、received 等阶段，包含请求/trace ID、帧类型和字�
 这是按连接生成的低级调试日志，问题复现后应关闭；不要为诊断打开 `enable_ws_raw_log`，后者会写
 原始 WebSocket 报文。
 
-## 逐请求核对模型输入
+## 逐请求核对模型输入和输出
 
-- `GET /api/requests/{request_id}/context/{span_id}` 只读对应请求的 `chat` span，使用
-  `gen_ai.system_instructions`、`gen_ai.tool.definitions` 和 `gen_ai.input.messages`。
-  首次请求没有前序。相邻差异按实际顺序对齐，缺失或截断的区段不得推导为删除。
+### 适用范围
+
+对话轨迹、模型上下文和右侧实录共享来源判断。每个 `request_id` 对应一轮对话，`span_id` 标识本轮的一次调用。
+
+### 读取入口
+
+`GET /api/requests/{request_id}/context/{span_id}` 按轮次读取 `chat` span；`?format=inspector` 返回限长实录。未关联到该轮的 span 返回 404。
+
+### 返回契约
+
+- `values` 只含 `gen_ai.system_instructions`、`gen_ai.tool.definitions` 和 `gen_ai.input.messages` 对应的三组输入。`output` 单独读取 `gen_ai.output.messages`。同轮相邻主请求只比较输入，压缩请求单列。
+- `values.instructions[].instruction` 从 `pydantic_ai.instructions` 按原下标取得。`values.messages[].injection` 描述已确认的注入；`message`、`part` 从零开始，`end_part` 含尾。实录保留原始角色和片段，另附 `instruction_meta`、`injections` 和 `semantics`。`values.messages[].semantic` 将压缩摘要、重试提示和框架说明与玩家发言区分开。新来源记录不得复制诊断、正文或凭据到 SSE。
 - 轨迹的 `result` 保留原始证据；`model_source=chat` 才能将 `model_result` 标为观测输入。
   例如原始列表有 hits 说明，下一次请求已去掉，二者分别展示。调用 ID 仅在请求内匹配；
   重复 ID 不猜测归属，未观测到下一次请求不能从历史或当前精简函数补造。
 - `step.bridge_ready` 只记录本连接协商的 `version` 与 `features`。它不是 Addon 构建、
   Guard 版本或游戏效果证据。审计关闭时不采集。见 `tests/test_harness_audit.py`、
   `tests/test_audit_integration.py` 与 `tests/test_audit_api.py`。
+
+### 缺失与错误
+
+| 情况 | 处理 |
+|---|---|
+| 指令身份数组缺失或长度不符 | 保留分段和中性编号，不根据正文猜测来源 |
+| 输入或输出缺失、截断 | 仅标注受影响区段，不能推导为删除，不以整轮输出补某次回答 |
+| `visible: false`、只有组装或入队事件 | 不计为本次可见输入；不可见片段只在实录标注 |
+
+### 典型记录
+
+一次工具查询后，第二次调用输出最终回答。第一次的 `output` 是工具调用；第二次的 `values.messages` 含已观测的工具结果。没有下一次请求时仍能查看第二次的 `output`。只有一条主请求时不返回前序差异。
+
+### 回归断言
+
+`tests/test_audit_context.py`、`tests/test_audit_integration.py` 对照 `FunctionModel` 实参和观测记录。`tests/test_audit_trajectory.py`、`tests/test_audit_api.py` 核对混合角色、注入归属和输入对比。`tools/audit/web/dev/` 验证默认请求、可读标签和跳转。
+
+### 易错点
+
+不要按 `user` 文本里的标签判定作者。玩家能原样输入 `<system-reminder>`；脚本数据也可能由 `user` 通道承载。只在有来源证据且能定位到可见片段时标注注入，展示时才处理外层包装。
 
 ## 动态 JS 回执审计
 

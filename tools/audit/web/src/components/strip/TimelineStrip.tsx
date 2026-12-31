@@ -134,6 +134,7 @@ function turnT1(turn: TrajectoryTurn, now: number | null): number {
   if (!turn.steps.length) return turn.ended_at ?? turn.started_at;
   let max = -Infinity;
   for (const s of turn.steps) {
+    if (s.kind === "remind") continue;
     // 运行中的步骤右端是「此刻」——真实流逝的时间，不是假进度。
     const end = s.t1 ?? now ?? s.t0;
     if (end > max) max = end;
@@ -186,6 +187,7 @@ function turnVis(turn: TrajectoryTurn, now: number | null): TurnVis {
   let prevOpen = false;
   let vis = 0;
   for (const st of steps) {
+    if (st.kind === "remind") continue;
     const gap = st.t0 - prevEnd;
     if (prevOpen) {
       // 上一步还没结束（t1 为 null）：这里不是「空闲等待」，只是结束时间未知，

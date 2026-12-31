@@ -10,6 +10,7 @@
  */
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import { api } from "./api";
+import { invalidatesContext } from "./context";
 import type {
   AuditEventFrame,
   AuditEventType,
@@ -83,7 +84,7 @@ type Action =
   | { type: "requests/loading" }
   | { type: "requests/loaded"; items: RequestRecord[]; total: number }
   | { type: "turns/loading" }
-  | { type: "turns/loaded"; session: SessionSummary; turns: TrajectoryTurn[]; serverTime: number }
+  | { type: "turns/loaded"; baseline: TrajectoryTurn[]; session: SessionSummary; turns: TrajectoryTurn[]; serverTime: number }
   | { type: "turns/error"; message: string }
   | { type: "turn/steps"; requestId: string; steps: TrajectoryStep[]; serverTime: number }
   | { type: "serverTime"; serverTime: number }
@@ -321,7 +322,7 @@ function applyTextDelta(turn: TrajectoryTurn, delta: StepTextDelta, createdAt: n
 }
 
 function applySpan(turn: TrajectoryTurn, span: SpanDelta): TrajectoryTurn {
-  if (span.end_ns == null) return turn;
+  if (!span.end_ns) return turn;
   let index = -1;
   if (span.call_id) {
     // `step.tool_started` 产生的运行中行还没有 span_id，只能靠 call_id 并回去。
@@ -400,8 +401,9 @@ function applyFrame(state: AuditState, frame: AuditEventFrame): AuditState {
         ? applyThinkEvent(turn, frame.step, frame.event, frame.created_at)
         : applyStepEvent(turn, frame.step, frame.event, frame.created_at);
   }
-  if (frame.delta) turn = applyTextDelta(turn, frame.delta, frame.created_at);
+  if (frame.delta && turn.status === "running") turn = applyTextDelta(turn, frame.delta, frame.created_at);
   if (frame.span) turn = applySpan(turn, frame.span);
+  if (invalidatesContext(frame)) turn = { ...turn, contextRevision: (turn.contextRevision ?? 0) + 1 };
 
   const turns =
     index >= 0 ? state.turns.map((t, i) => (i === index ? (turn as TrajectoryTurn) : t)) : sortTurns([...state.turns, turn]);
@@ -423,9 +425,9 @@ function mergeAuthoritativeSteps(
 ): TrajectoryTurn {
   if (terminal) return { ...turn, steps: sortSteps(incoming) };
   const byId = new Set(incoming.map((s) => s.id));
-  // HTTP 子行来自后端，归属变化时不能继续保留旧的会话汇总。
+  // HTTP 子行、注入均由后端投影，归属变化时不能继续保留旧行。
   const ambiguous = new Set(incoming.filter(s => s.model_source === "ambiguous" && s.call_id).map(s => s.call_id));
-  const kept = turn.steps.filter(s => s.kind !== "sub" && !byId.has(s.id) && !ambiguous.has(s.call_id));
+  const kept = turn.steps.filter(s => s.kind !== "sub" && s.kind !== "remind" && !byId.has(s.id) && !ambiguous.has(s.call_id));
   if (!kept.length) return { ...turn, steps: sortSteps(incoming) };
   return { ...turn, steps: sortSteps([...incoming, ...kept]) };
 }
@@ -518,15 +520,24 @@ function reducer(state: AuditState, action: Action): AuditState {
       // 刷新 / 断线重连时不能整份替换：已经消费掉的 step.* 事件不会重放，
       // 整份替换会把运行中轮次的本地行全丢掉。按轮次合并。
       const existing = new Map(state.turns.map((t) => [t.request_id, t]));
+      const baseline = new Map(action.baseline.map(t => [t.request_id, t.contextRevision]));
       const turns = action.turns.map((turn) => {
         const previous = existing.get(turn.request_id);
         if (!previous) return turn;
-        const terminal = TERMINAL_TURN.has(turn.status);
+        existing.delete(turn.request_id);
+        // 若并行的 chat 或终态帧已触发单轮刷新，整份快照不能回写旧片段。
+        const changed = previous.contextRevision !== baseline.get(turn.request_id);
+        // 读取会话摘要和各轮轨迹之间可能已经收到了结束帧，不能退回运行中。
+        const current = turn.status === "running" && TERMINAL_TURN.has(previous.status) ? previous : turn;
         return {
-          ...turn,
-          steps: mergeAuthoritativeSteps(previous, turn.steps, terminal).steps,
+          ...current,
+          contextRevision: (previous.contextRevision ?? 0) + 1,
+          steps: changed && previous.steps.some(s => s.kind === "model") ? previous.steps :
+            mergeAuthoritativeSteps(previous, turn.steps, TERMINAL_TURN.has(turn.status)).steps,
         };
       });
+      // 请求列表读取后才开始的轮次不在这次快照里。
+      for (const [id, turn] of existing) if (!baseline.has(id)) turns.push(turn);
       return {
         ...state,
         session: action.session,
@@ -612,6 +623,8 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
   const refetchTimer = useRef<number | undefined>(undefined);
   const listTimer = useRef<number | undefined>(undefined);
   const firstOpen = useRef(true);
+  const sessionLoad = useRef<AbortController | null>(null);
+  const turnLoads = useRef(new Map<string, AbortController>());
 
   const loadStats = useCallback(async () => {
     try {
@@ -648,7 +661,12 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
     }
   }, []);
 
-  const loadSession = useCallback(async (player: string, conversation: string, signal?: AbortSignal) => {
+  const loadSession = useCallback(async (player: string, conversation: string) => {
+    sessionLoad.current?.abort();
+    const baseline = stateRef.current.turns;
+    const controller = new AbortController();
+    sessionLoad.current = controller;
+    const { signal } = controller;
     dispatch({ type: "turns/loading" });
     try {
       const detail = await api.session(player, conversation, signal);
@@ -661,22 +679,27 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
           return turnFromRecord(record, []);
         }
       });
-      if (signal?.aborted) return;
-      dispatch({ type: "turns/loaded", session: detail.session, turns, serverTime: detail.server_time });
+      if (signal.aborted) return;
+      dispatch({ type: "turns/loaded", baseline, session: detail.session, turns, serverTime: detail.server_time });
     } catch (error) {
-      if ((error as Error).name === "AbortError") return;
+      if (signal.aborted) return;
       dispatch({ type: "turns/error", message: String(error) });
     }
   }, []);
 
   const refetchTurn = useCallback(async (requestId: string) => {
-    const current = stateRef.current;
-    if (!current.turns.some((t) => t.request_id === requestId)) return;
+    const loads = turnLoads.current;
+    loads.get(requestId)?.abort();
+    const controller = new AbortController();
+    loads.set(requestId, controller);
     try {
-      const traj = await api.trajectory(requestId);
+      const traj = await api.trajectory(requestId, controller.signal);
+      if (controller.signal.aborted) return;
       dispatch({ type: "turn/steps", requestId, steps: traj.steps, serverTime: traj.server_time });
     } catch {
       /* 静默：后续事件还会再触发 */
+    } finally {
+      if (loads.get(requestId) === controller) loads.delete(requestId);
     }
   }, []);
 
@@ -734,11 +757,13 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
 
       if (terminal) {
         scheduleRefetch(requestId, true);
-      } else if (frame.event === "script.runtime_error" || frame.event === "step.script_feedback") {
+      } else if (frame.event === "script.runtime_error" || frame.event === "step.script_feedback" || frame.event === "step.reminder") {
         // 脚本运行期可超出发布轮次，结束后仍要接收故障和提醒回执。
         scheduleRefetch(requestId);
-      } else if (frame.event === "request.updated" && frame.span && !hasStepForSpan(before, requestId, frame.span)) {
-        scheduleRefetch(requestId);
+      } else if (frame.event === "request.updated" && frame.span) {
+        // 同一 chat 结束也要补齐输出、工具关系及注入，不能只给时间条写终点。
+        if (invalidatesContext(frame)) scheduleRefetch(requestId, true);
+        else if (!hasStepForSpan(before, requestId, frame.span)) scheduleRefetch(requestId);
       }
     },
     [scheduleListRefresh, scheduleRefetch],
@@ -766,9 +791,16 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
   const target = state.target;
   useEffect(() => {
     if (!target) return;
-    const controller = new AbortController();
-    void loadSession(target.player, target.conversation, controller.signal);
-    return () => controller.abort();
+    const loads = turnLoads.current;
+    const queued = pendingRefetch.current;
+    void loadSession(target.player, target.conversation);
+    return () => {
+      window.clearTimeout(refetchTimer.current);
+      queued.clear();
+      sessionLoad.current?.abort();
+      for (const controller of loads.values()) controller.abort();
+      loads.clear();
+    };
   }, [target, loadSession]);
 
   // SSE

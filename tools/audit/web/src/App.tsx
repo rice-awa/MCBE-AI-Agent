@@ -12,6 +12,8 @@ import { SessionList } from "./components/SessionList";
 import { TimelineStrip } from "./components/strip/TimelineStrip";
 import { UsagePanel } from "./components/UsagePanel";
 import { TopBar } from "./components/TopBar";
+import { stepTarget, type ContextTarget } from "./context";
+import { locatedInjection } from "./format";
 import { useHotkeys } from "./hooks/useHotkeys";
 import { NARROW_INSPECTOR, NARROW_SIDE, useMediaQuery } from "./hooks/useMediaQuery";
 import {
@@ -79,26 +81,30 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
   const stripStepId = useMemo(() => {
     if (!selected) return null;
     const { step, turn } = selected;
-    if ((step.kind === "think" || step.kind === "remind") && step.span_id) {
+    if ((step.kind === "think" || locatedInjection(step)) && step.span_id) {
       const models = turn.steps.filter(s => s.kind === "model" && s.span_id === step.span_id);
       return models.length === 1 ? models[0].id : null;
     }
     return step.id;
   }, [selected]);
 
-  const [evidence, setEvidence] = useState<{ view: EvidenceView; request?: string; span?: string }>({ view: "trajectory" });
-  const view = state.turns.some(turn => turn.request_id === evidence.request) ? evidence.view : "trajectory";
+  const [evidence, setEvidence] = useState<{ view: EvidenceView; target?: ContextTarget }>({ view: "trajectory" });
+  const view = state.turns.length && (!evidence.target?.request || state.turns.some(t => t.request_id === evidence.target?.request))
+    ? evidence.view : "trajectory";
   const inspecting = view === "trajectory" && selected;
-  const changeView = (view: EvidenceView, request?: string, span?: string) => {
-    setEvidence({ view, request, span });
+  const changeView = (view: EvidenceView, target: ContextTarget) => {
+    setEvidence(view === "trajectory" ? { view } : { view, target });
     if (view !== "trajectory") setFollow(false);
   };
+  useEffect(() => {
+    setEvidence({ view: "trajectory" });
+  }, [state.target]);
   const selectedId = selected?.step.id;
   // Ledger 在提交 DOM 前展开内部父级。时间轴重复单击同一行也要居中，普通选行则
   // 只滚到可见位置。不能依赖 turns：实时数据更新不应把用户拉回选中行。
   useLayoutEffect(() => {
     const id = selectedId;
-    if (!id || !scrollEl) return;
+    if (!id || !scrollEl || view !== "trajectory") return;
     const row = scrollEl.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`);
     if (!row) return;
     const box = scrollEl.getBoundingClientRect();
@@ -112,7 +118,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
       scrollEl.scrollTop += rect.bottom - box.bottom;
     }
     setFollow(false);
-  }, [selectedId, scrollEl, revealStep, setFollow]);
+  }, [selectedId, scrollEl, revealStep, setFollow, view]);
 
   const reveal = (stepId: string) => {
     setEvidence({ view: "trajectory" });
@@ -176,16 +182,23 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
     onNext: () => move(1),
     onPrev: () => move(-1),
     onEscape: () => {
-      if (state.selectedStepId) actions.selectStep(null);
+      if (view !== "trajectory") setEvidence({ view: "trajectory" });
+      else if (state.selectedStepId) actions.selectStep(null);
       else if (state.range) actions.setRange(null);
     },
     onSearch: () => searchRef.current?.focus(),
-  }, !usage);
+  }, !usage, view === "trajectory");
 
-  const rangeIds = useMemo(
-    () => (state.range ? new Set(state.range.stepIds) : null),
-    [state.range],
-  );
+  const rangeIds = useMemo(() => {
+    if (!state.range) return null;
+    const ids = new Set(state.range.stepIds);
+    // 注入不占泳道，框选模型时一起保留它的注入。
+    for (const turn of state.turns) {
+      const spans = new Set(turn.steps.filter(step => step.kind === "model" && ids.has(step.id)).map(step => step.span_id));
+      for (const step of turn.steps) if (locatedInjection(step) && spans.has(step.span_id)) ids.add(step.id);
+    }
+    return ids;
+  }, [state.range, state.turns]);
   // 会话摘要未载入时给 Ledger 一个稳定的占位，避免每次渲染都换对象引用。
   const ledgerSession = useMemo(
     () => state.session ?? fallbackSession(state.target),
@@ -216,6 +229,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
     if (!state.turns.some((turn) => turn.request_id === id)) return;
     const el = scrollEl.querySelector<HTMLElement>(`#turn-${CSS.escape(id)}`);
     pendingTurnRef.current = null;
+    setEvidence({ view: "trajectory", target: { request: id } });
     if (!el) return; // 被搜索 / 区间过滤掉了：保持默认位置
     const box = scrollEl.getBoundingClientRect();
     const rect = el.getBoundingClientRect();
@@ -340,6 +354,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
                   currentStepId={state.selectedStepId ?? revealStep?.id ?? null}
                   onReveal={reveal}
                   follow={follow}
+                  ledger={view === "trajectory"}
                   onToggleFollow={() => setFollow(!follow)}
                   allCollapsed={allCollapsed}
                   onToggleAll={() =>
@@ -351,8 +366,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
                   onUsage={() => actions.setView("session-usage")}
                 />
                 <Evidence turns={state.turns} view={view} onView={changeView} onReveal={reveal}
-                  request={view === "trajectory" ? selected?.turn.request_id : evidence.request}
-                  span={view === "trajectory" ? selected?.step.model_spans?.[0] ?? selected?.step.span_id ?? undefined : evidence.span} />
+                  target={inspecting ? stepTarget(inspecting.turn, inspecting.step) : evidence.target ?? {}} />
                 {view === "trajectory" && state.turns.length > 0 ? (
                   <TimelineStrip
                     turns={state.turns}
@@ -400,7 +414,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
       {state.view === "sessions" ? (
         <Inspector
           step={inspecting ? selected.step : null}
-          onContext={span => changeView("context", selected?.turn.request_id, span)}
+          onContext={span => selected && changeView("context", stepTarget(selected.turn, selected.step, span))}
           turn={selected?.turn ?? null}
           session={state.session}
           turns={state.turns}

@@ -15,14 +15,29 @@ export function reminderBody(text: string): string {
   return unwrap(text) ?? text;
 }
 
-/** 同一条 user 消息内也可能同时有玩家原文和框架注入的提醒。 */
-export function requestText(role: "user" | "system", text: string, legacyAbort = false) {
-  if (legacyAbort) return { label: "历史中断标记", content: text };
-  const body = unwrap(text);
-  if (body !== null) return { label: "系统提醒", content: `<system-reminder>\n${body}\n</system-reminder>` };
-  return { label: role === "user" ? "玩家输入" : "系统", content: text };
-}
-
-export function reminderText(text: string): string {
-  return requestText("system", text).content;
+/** 只摘录已有来源与位置的注入。说明和边界标签在原始记录中按片段保留。 */
+export function injectionSummary(label: string, texts: string[]): string {
+  const wrapped = texts.findIndex(text => /^<pyai:data\b[^>]*>$/.test(text.trim()));
+  const body = wrapped >= 0 && texts.at(-1)?.trim() === "</pyai:data>"
+    ? texts.slice(wrapped + 1, -1).join("\n").trim() : texts.join("\n").trim();
+  if (label !== "运行时反馈") return reminderBody(body);
+  return body.split("\n").map(line => {
+    try {
+      const fault = JSON.parse(line);
+      if (typeof fault?.message !== "string") return line;
+      const file = typeof fault.file === "string" ? fault.file : "";
+      let loc = file;
+      if (typeof fault.line === "number") {
+        loc = file ? `${file}:${fault.line}` : `第 ${fault.line} 行`;
+        if (typeof fault.column === "number") loc += file ? `:${fault.column}` : `第 ${fault.column} 列`;
+      } else if (!file && typeof fault.generated_line === "number") {
+        loc = `生成代码第 ${fault.generated_line} 行`;
+      }
+      const name = typeof fault.name === "string" ? `${fault.name}: ` : "";
+      return [name + fault.message, loc || (typeof fault.location === "string" && fault.location),
+        typeof fault.occurrences === "number" && fault.occurrences > 1 && `×${fault.occurrences}`].filter(Boolean).join(" · ");
+    } catch {
+      return line;
+    }
+  }).join("\n");
 }

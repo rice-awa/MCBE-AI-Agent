@@ -11,7 +11,7 @@ export interface HotkeyHandlers {
  * 全局键盘：↑ ↓ 选行、Esc 关闭 inspector、`/` 聚焦搜索。
  * 输入框聚焦时不拦截（Esc 只让输入框失焦）。
  */
-export function useHotkeys(handlers: HotkeyHandlers, enabled = true): void {
+export function useHotkeys(handlers: HotkeyHandlers, enabled = true, navigate = true): void {
   const ref = useRef(handlers);
   ref.current = handlers;
 
@@ -19,6 +19,7 @@ export function useHotkeys(handlers: HotkeyHandlers, enabled = true): void {
     if (!enabled) return;
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
+      if (target?.tagName === "SELECT" || e.defaultPrevented || e.isComposing) return;
       const inField =
         !!target &&
         (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
@@ -36,7 +37,7 @@ export function useHotkeys(handlers: HotkeyHandlers, enabled = true): void {
         ref.current.onEscape();
         return;
       }
-      if (inField || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (!navigate || inField || e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "ArrowDown") {
         e.preventDefault();
         ref.current.onNext();
@@ -47,5 +48,5 @@ export function useHotkeys(handlers: HotkeyHandlers, enabled = true): void {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [enabled]);
+  }, [enabled, navigate]);
 }

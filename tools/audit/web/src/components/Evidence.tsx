@@ -1,6 +1,9 @@
-import { useEffect, useState } from "react";
-import { api, type ContextPart, type ModelContext } from "../api";
+import { useLayoutEffect, useRef, useState } from "react";
+import { api, type ModelContext } from "../api";
 import type { TrajectoryStep, TrajectoryTurn } from "../types";
+import { focusGroup, groupChanges, groupParts, outputState, selectModel, type ContextTarget } from "../context";
+import { useModelRecord } from "../hooks/useModelRecord";
+import { Definition, Fold, Part } from "./ContextParts";
 import { fmtClock } from "../format";
 import { JsonBlock } from "./atoms";
 import "../styles/evidence.css";
@@ -43,107 +46,161 @@ export function Execution({ step }: { step: TrajectoryStep }) {
   </div>;
 }
 
-function Part({ row }: { row: ContextPart }) {
-  const value = row.value as { type?: string; name?: string; content?: unknown } | null;
-  const label = value?.type === "compaction" ? "压缩摘要" : row.role === "system" ? "系统提醒" : value?.type;
-  return <div className="audit-part">
-    <strong>{row.role && `${(row.message ?? 0) + 1}.${(row.part ?? 0) + 1} · ${row.role} / `}
-      {label} {value?.name}</strong>
-    {value?.type === "text" && typeof value.content === "string" && Object.keys(value).length === 2
-      ? <pre>{value.content}</pre> : <JsonBlock value={row.value} />}
-  </div>;
+function Changes({ data }: { data: ModelContext }) {
+  return Object.entries(sections).map(([field, name]) => {
+    const missing = data.missing[field] || (data.previous_missing?.[field] && `上次${data.previous_missing[field]}`);
+    const changes = data.changes?.[field];
+    if (missing || !changes) return <p key={field}>{name} · {missing || "无法对比"}</p>;
+    if (!changes.length) return <p key={field}>{name} · 无变化</p>;
+    const groups = groupChanges(changes);
+    return <Fold key={field} expanded={field === "messages"} title={`${name} · ${groups.length} 处变化${changes.length !== groups.length ? `（${changes.length} 条原始差异）` : ""}`}>
+      {groups.map((group, i) => <div key={i}>
+        {group[0].op === "replace" && <strong>替换</strong>}
+        {(["old", "new"] as const).map(side => {
+          const rows = group.flatMap(change => change[side] ?? []);
+          if (!rows.length) return null;
+          return <div key={side} className={side === "new" ? "audit-added" : "audit-removed"}>
+            {side === "new" ? "+ 新增" : "− 删除"}
+            {field === "messages" ? groupParts(rows).map((item, j) => <Part key={j} group={item} />)
+              : <Definition row={rows[0]} tool={field === "tools"} />}
+          </div>;
+        })}
+      </div>)}
+    </Fold>;
+  });
 }
 
-function Input({ id, span, diff }: { id: string; span: string; diff: boolean }) {
-  const [data, setData] = useState<ModelContext>();
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    const controller = new AbortController();
-    api.context(id, span, controller.signal).then(setData).catch(() => {
-      if (!controller.signal.aborted) setFailed(true);
-    });
-    return () => controller.abort();
-  }, [id, span]);
-  if (failed) return <p>读取失败，请刷新本轮。</p>;
-  if (!data) return <p>正在读取模型输入…</p>;
-  const compare = diff && data.previous;
+function Input({ data, target, model }: { data: ModelContext; target: ContextTarget; model: TrajectoryStep }) {
+  const { values, turn_start: start, missing } = data;
+  const groups = groupParts(values.messages ?? []);
+  const focus = focusGroup(groups, target);
+  const known = start != null && start >= 0 && !model.auxiliary;
+  const boundary = known ? groups.findIndex(g => g.parts[0].message! >= start) : 0;
+  const split = boundary === -1 ? groups.length : boundary;
+  const history = groups.slice(0, split);
+  const count = new Set(history.map(g => g.parts[0].message)).size;
+  const rows = (items: typeof groups) => items.map(group => {
+    const { message, part } = group.parts[0];
+    return <Part key={`${message}:${part}`} group={group} target={focus === group}
+      legacyAbort={message != null && model.legacy_abort_parts?.[message] === part} />;
+  });
   return <>
-    <p>框架观测输入 · {span}{compare && ` ← ${data.previous}`}</p>
-    {Object.entries(sections).map(([field, name]) => {
-      const missing = data.missing[field] || (compare && data.previous_missing?.[field]);
-      const items = data.values[field] ?? [];
-      const changes = data.changes?.[field] ?? [];
-      if (missing) return <p key={field}>{name} · {compare && !data.missing[field] && "上次"}{missing}</p>;
-      if (compare) return <section key={field}>
-        <h3>{name} · {changes.length ? `${changes.length} 处变化` : "无变化"}</h3>
-        {changes.map(({ op, old, new: after }, i) => <div key={i}>
-          {op === "replace" && <strong>替换</strong>}
-          {old && <div className="audit-removed">− 删除<Part row={old} /></div>}
-          {after && <div className="audit-added">+ 新增<Part row={after} /></div>}
-        </div>)}
-      </section>;
-      return <details key={field} open={field === "messages"}>
-        <summary>{name} · {items.length}</summary>
-        {items.map((row, i) => <Part key={i} row={row} />)}
-      </details>;
+    {(["instructions", "tools"] as const).map(field => {
+      const items = values[field] ?? [];
+      if (missing[field]) return <p key={field}>{sections[field]} · {missing[field]}</p>;
+      return <Fold key={field} title={`${sections[field]} · ${items.length}`}>
+        {items.map((item, i) => <Definition key={i} row={item} index={i} tool={field === "tools"} />)}
+      </Fold>;
     })}
+    {count > 0 && <Fold title={`历史消息 · ${count}`} expanded={!!focus && history.includes(focus)}>
+      {rows(history)}
+    </Fold>}
+    <h3>{known ? "本轮输入" : "输入消息"}</h3>
+    {(target.injection || target.call) && !focus && <p>这次输入中未能定位目标片段。</p>}
+    {missing.messages ? <p>{missing.messages}</p> : split === groups.length ? <p>无可见消息</p> : rows(groups.slice(split))}
   </>;
+}
+
+function ModelRecord({ turn, model, target, previous, diff }: {
+  turn: TrajectoryTurn; model: TrajectoryStep; target: ContextTarget; previous?: string | null; diff: boolean;
+}) {
+  const { data, failed } = useModelRecord(api.context, turn, model, previous);
+  const root = useRef<HTMLDivElement>(null);
+  const positioned = useRef(false);
+  const compare = diff && !!previous && data?.previous === previous;
+  const output = groupParts(data?.output ?? []);
+  const state = outputState(model, turn, data?.missing.output ?? (!output.length ? "未记录输出" : undefined));
+  // 首次加载才移动视口；同 span 补齐终态、重连及差异切换不打断阅读。
+  useLayoutEffect(() => {
+    if (!root.current || positioned.current || !data) return;
+    const fragment = root.current.querySelector<HTMLElement>(".audit-part--target");
+    const result = root.current.querySelector<HTMLElement>(".audit-output");
+    if (target.injection || target.call) {
+      if (!fragment) return;
+      fragment.scrollIntoView({ block: fragment.offsetHeight > root.current.parentElement!.clientHeight ? "start" : "center" });
+    } else {
+      const viewport = root.current.parentElement!;
+      if (result && result.getBoundingClientRect().bottom > viewport.getBoundingClientRect().bottom) {
+        result.scrollIntoView({ block: result.offsetHeight > viewport.clientHeight * 0.8 ? "start" : "end" });
+      }
+    }
+    positioned.current = true;
+  }, [data, target]);
+  if (failed) return <p>读取模型上下文失败，请刷新本轮。</p>;
+  if (!data) return <p>正在读取模型上下文…</p>;
+  return <div ref={root} className="audit-record">
+    <div className="audit-origin">框架观测 · {model.span_id}{compare && ` ← ${data.previous}`}</div>
+    {diff && !compare && <p>无法确认相邻主请求，以下为完整上下文。</p>}
+    {compare ? <Changes data={data} /> : <Input data={data} target={target} model={model} />}
+    <section className="audit-output" aria-label="本次模型输出">
+      <h3>本次模型输出</h3>
+      <div role="status" className={model.status === "error" ? "audit-output-error" : "audit-origin"}>{state}</div>
+      {output.map((group, i) => <Part key={i} group={group} />)}
+    </section>
+  </div>;
 }
 
 interface Props {
   turns: TrajectoryTurn[];
   view: EvidenceView;
-  request?: string;
-  span?: string;
-  onView: (view: EvidenceView, request?: string, span?: string) => void;
+  target: ContextTarget;
+  onView: (view: EvidenceView, target: ContextTarget) => void;
   onReveal: (id: string) => void;
 }
 
-export function Evidence({ turns, view, request, span, onView, onReveal }: Props) {
+export function Evidence({ turns, view, target, onView, onReveal }: Props) {
   const [diff, setDiff] = useState(false);
-  const turn = turns.find(t => t.request_id === request) ?? turns.at(-1);
+  const content = useRef<HTMLDivElement>(null);
+  const { turn, models, main, model, previous } = selectModel(turns, target);
+  const comparing = !!previous && diff && !target.injection && !target.call;
   if (!turn) return null;
-  const models = turn.steps.filter(s => s.kind === "model" && s.span_id);
-  const main = models.filter(s => !s.auxiliary);
-  const model = models.find(s => s.span_id === span) ?? main[0] ?? models[0];
-  const canDiff = main.indexOf(model) > 0;
+  const request = turn.request_id;
+  const changeMode = (enabled: boolean) => {
+    setDiff(enabled);
+    onView("context", { request, span: model?.span_id ?? undefined });
+  };
   return <>
     <nav className="audit-views" aria-label="审计视图">
       {([['trajectory', '对话轨迹'], ['context', '模型上下文'], ['internal', '内部事件']] as const)
         .map(([key, label]) => <button key={key} aria-pressed={key === view}
-          onClick={() => onView(key, turn.request_id, span)}>{label}</button>)}
+          onClick={() => onView(key, target)}>{label}</button>)}
     </nav>
     {view !== "trajectory" && <div className="audit-evidence">
       <div className="audit-evidence-controls">
-        <select aria-label="轮次" value={turn.request_id} onChange={e => onView(view, e.target.value)}>
+        <select aria-label="轮次" value={request} onChange={e => onView(view, { request: e.target.value })}>
           {turns.map((t, i) => <option key={t.request_id} value={t.request_id}>第 {i + 1} 轮 · {fmtClock(t.started_at)}</option>)}
         </select>
-        {view === "context" && model && <>
-          <select aria-label="模型请求" value={model.span_id ?? ""} onChange={e => onView(view, turn.request_id, e.target.value)}>
+        {view === "context" && models.length > 0 && <>
+          <select aria-label="模型请求" value={model?.span_id ?? ""} onChange={e => onView(view, { request, span: e.target.value })}>
+            {!model && <option disabled value="">请求未定位</option>}
             {models.map(m => <option key={m.id} value={m.span_id ?? ""}>
               {m.auxiliary ? "压缩请求" : `模型请求 ${main.indexOf(m) + 1} / ${main.length}`} · {fmtClock(m.t0)}
             </option>)}
           </select>
-          <button className="audit-btn" aria-pressed={!canDiff || !diff} onClick={() => setDiff(false)}>完整输入</button>
-          <button className="audit-btn" aria-pressed={canDiff && diff} disabled={!canDiff} onClick={() => setDiff(true)}>与上次对比</button>
+          {model && <>
+            <div className="audit-read-mode">
+              <button className="audit-btn" aria-pressed={!comparing} onClick={() => changeMode(false)}>完整上下文</button>
+              <button className="audit-btn" aria-pressed={comparing} disabled={!previous} onClick={() => changeMode(true)}>与上次对比</button>
+            </div>
+            <button className="audit-jump" onClick={() => content.current?.querySelector(".audit-output")?.scrollIntoView()}>本次输出 ↓</button>
+            <button className="audit-jump" onClick={() => onReveal(model.id)}>定位到对话轨迹 →</button>
+          </>}
         </>}
       </div>
-      <div className="audit-evidence-content" key={turn.request_id + model?.id}>
-        {view === "context" ? model?.span_id ? <>
-          <button className="audit-btn" onClick={() => onReveal(model.id)}>定位到对话轨迹 →</button>
-          <Input key={models.map(s => s.span_id).join(":")} id={turn.request_id} span={model.span_id} diff={canDiff && diff} />
-        </> : <p>{turn.status === "running" ? "运行中，尚未采集模型输入" : "未记录模型输入"}</p> : <>
-          <p>请求 {turn.request_id} · Trace {turn.trace_id || "未记录"}</p>
+      <div className="audit-evidence-content" ref={content} key={`${view}:${request}:${model?.id}`}>
+        {view === "context" ? model?.span_id ?
+          <ModelRecord turn={turn} model={model} target={target} previous={previous} diff={comparing} />
+          : <p>{target.span ? "未定位到指定的模型请求" : turn.status === "running" ? "运行中，尚未采集模型请求" : "未记录模型请求"}</p> : <>
+          <p>请求 {request} · Trace {turn.trace_id || "未记录"}</p>
           {turn.steps.filter(s => !["user", "answer", "think", "remind"].includes(s.kind)).map(s =>
-            <details key={s.id}>
-              <summary>{fmtClock(s.t0, true)} · {s.tool ?? s.model ?? s.code ?? s.kind} · {s.status}
-                {s.t1 != null && ` · ${Math.max(0, (s.t1 - s.t0) * 1000).toFixed(2)} ms`}</summary>
+            <Fold key={s.id} title={<>{fmtClock(s.t0, true)} · {s.tool ?? s.model ?? s.code ?? s.kind} · {s.status}
+                {s.t1 != null && ` · ${Math.max(0, (s.t1 - s.t0) * 1000).toFixed(2)} ms`}</>}>
               <button className="audit-btn" onClick={() => onReveal(s.id)}>定位到对话轨迹 →</button>
               {s.kind === "tool" ? <><h3>调用参数</h3><JsonBlock value={s.args} />
                 <h3>内部执行详情</h3><Execution step={s} />
                 {s.model_source === "chat" && <><h3>首次观测到的模型结果</h3><JsonBlock value={s.model_result} /></>}
               </> : <JsonBlock value={s} />}
-            </details>)}
+            </Fold>)}
         </>}
       </div>
     </div>}

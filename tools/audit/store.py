@@ -311,6 +311,9 @@ class AuditStore:
                 and bool(row["error_code"])
             )
             for key, value in updates.items():
+                # Host 在受理时记录的玩家原文优先，根 span 末尾可能是补充、重试或脚本诊断。
+                if key == "input_preview" and values.get(key) and "input_messages_json" in updates:
+                    continue
                 if value is None and values.get(key) not in (None, ""):
                     continue
                 if (

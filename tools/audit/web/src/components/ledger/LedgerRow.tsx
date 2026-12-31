@@ -1,6 +1,6 @@
 import { memo, type KeyboardEvent, type ReactNode } from "react";
-import { compactJson, fmtClock, missingModelResult, scriptDelivery, stepStatus } from "../../format";
-import { reminderBody } from "../../reminder";
+import { compactJson, fmtClock, locatedInjection, missingModelResult, scriptDelivery, stepStatus } from "../../format";
+import { injectionSummary } from "../../reminder";
 import { toolSummary } from "../../summary";
 import type { TrajectoryStep } from "../../types";
 import { Duration, KindTag, LiveDuration } from "../atoms";
@@ -82,8 +82,12 @@ function rowContent(
     case "answer":
       return <span className="audit-row__text">{step.text ?? ""}</span>;
 
-    case "remind":
-      return <span className="audit-row__dim">{reminderBody(step.text ?? "")}</span>;
+    case "remind": {
+      const meta = locatedInjection(step);
+      if (!meta) return <span className="audit-row__dim">提醒未定位 · {step.text}</span>;
+      const summary = injectionSummary(meta.label, [step.text ?? ""]).replace(/^- +/, "");
+      return <><strong>{meta.label}</strong><span className="audit-row__dim"> · {summary}</span></>;
+    }
 
     case "think": {
       const text = step.text ?? "";
@@ -260,7 +264,7 @@ function LedgerRowImpl({
       >
         <span className="audit-row__idx">{step.n}</span>
         <span className="audit-row__kind">
-          <KindTag kind={step.kind} pulsing={running} />
+          <KindTag kind={step.kind} pulsing={running} unlocated={step.kind === "remind" && !locatedInjection(step)} />
         </span>
         <span className="audit-row__content">
           <span className="audit-row__content-main">{rowContent(step, running, thinkOpen, nested)}</span>
