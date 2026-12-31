@@ -25,22 +25,20 @@ def version_from_source(source: str) -> str:
     raise ValueError("找不到 _version.py 中的 __version__")
 
 
-def changelog_section(changelog: str, version: str) -> tuple[str, str]:
-    sections = re.split(r"(?m)^## +", changelog)[1:]
+def changelog_section(changelog: str, version: str) -> str:
+    sections = re.split(r"(?m)(?=^## +\[)", changelog)
     versions = [
-        s for s in sections if re.match(rf"\[{re.escape(version)}\](?:[ \t]|$)", s.splitlines()[0])
+        section for section in sections
+        if re.match(rf"^## +\[{re.escape(version)}\](?:\s|$)", section)
     ]
     if len(versions) != 1:
         raise ValueError(f"CHANGELOG.md 需要且只能有一个 [{version}] 小节")
-    headings = re.split(r"(?m)^### +", versions[0])[1:]
-    entries = {}
-    for section in headings:
-        name, _, body = section.partition("\n")
-        entries[name.strip()] = body.strip()
-    highlights = entries.get("版本亮点", "")
-    if not re.search(r"(?m)^- \S", highlights):
-        raise ValueError(f"CHANGELOG.md [{version}] 缺少「### 版本亮点」条目")
-    return entries.get("升级必读", ""), highlights
+    section = versions[0].rstrip()
+    for subsection in re.split(r"(?m)^### +", section)[1:]:
+        name, _, body = subsection.partition("\n")
+        if name.strip() == "版本亮点" and re.search(r"(?m)^- \S", body):
+            return section
+    raise ValueError(f"CHANGELOG.md [{version}] 缺少「### 版本亮点」条目")
 
 
 def previous_tag(tag: str, published_tags: list[str]) -> str | None:
@@ -71,7 +69,7 @@ def release_notes(tag: str, repository_url: str, published_tags: list[str]) -> s
     source_version = version_from_source(Path("_version.py").read_text(encoding="utf-8"))
     if source_version != version:
         raise ValueError(f"tag {tag} 与 Host 版本 {source_version} 不一致")
-    upgrade, highlights = changelog_section(
+    section = changelog_section(
         Path("CHANGELOG.md").read_text(encoding="utf-8"), version
     )
     previous = previous_tag(tag, published_tags)
@@ -80,9 +78,8 @@ def release_notes(tag: str, repository_url: str, published_tags: list[str]) -> s
         if previous
         else ""
     )
-    upgrade_section = f"## 升级必读\n\n{upgrade}\n\n" if upgrade else ""
     return (
-        f"{upgrade_section}## 版本亮点\n\n{highlights}\n\n"
+        f"{section}\n\n"
         "## 安装与下载\n\n"
         f"- `MCBE-AI-Agent-{tag}.mcaddon`：导入基岩版，在世界设置中启用行为包、资源包和「测试版 API」。\n"
         f"- `MCBE-AI-Agent-{version}-src.zip`：包含 Python Host 的完整源码。"

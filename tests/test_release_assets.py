@@ -14,21 +14,26 @@ from tools.release_assets import (
 )
 
 
-def test_notes_only_include_requested_version_summary(tmp_path, monkeypatch):
+def test_notes_include_entire_requested_version_in_order(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     Path("_version.py").write_text('__version__ = "2.8.0"\n')
+    section = (
+        "## [2.8.0] - 2026-12-15\nRelease intro\n\n"
+        "### 升级必读\n- Upgrade both\n"
+        "### 版本亮点\n- Relevant highlight\n"
+        "### 细节\n#### 工具\n- Internal detail\n\n"
+        "### 修复\n- Bug fix"
+    )
     Path("CHANGELOG.md").write_text(
-        "## [Unreleased]\n- Next version\n"
-        "## [2.8.0] - 2026-12-15\n### 升级必读\n- Upgrade both\n"
-        "### 版本亮点\n- Relevant highlight\n### 细节\n- Internal detail\n"
+        f"## [Unreleased]\n- Next version\n\n{section}\n\n"
         "## [2.7.0]\n### 版本亮点\n- Old feature\n",
         encoding="utf-8",
     )
     body = release_notes("v2.8.0", "https://github.com/example/project", [])
-    assert body.startswith("## 升级必读")
-    assert "Relevant highlight" in body and "v2.8.0.mcaddon" in body
+    assert body.startswith(f"{section}\n\n## 安装与下载\n")
+    assert "v2.8.0.mcaddon" in body
     assert "/blob/v2.8.0/CHANGELOG.md" in body and "/compare/" not in body
-    assert all(text not in body for text in ("Next version", "Internal detail", "Old feature"))
+    assert "Next version" not in body and "Old feature" not in body
     with pytest.raises(ValueError, match="Host"):
         release_notes("v2.9.0", "", [])
     with pytest.raises(ValueError, match="vX.Y.Z"):
