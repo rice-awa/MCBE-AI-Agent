@@ -135,11 +135,13 @@ class AuditContext(AbstractCapability[AgentDeps]):
                             size = _text_count(part)
                             players.extend(range(offset, offset + size))
                             offset += size
-                        elif isinstance(part, (CapabilityPart, RetryFeedbackPart, CompactionPart)):
-                            if not isinstance(part, InstructionCapabilityPart) or not isinstance(
-                                part.source, OperatorSource
-                            ):
-                                offset += 1
+                        elif isinstance(
+                            part, (CapabilityPart, RetryFeedbackPart, CompactionPart)
+                        ) and not (
+                            isinstance(part, InstructionCapabilityPart)
+                            and isinstance(part.source, OperatorSource)
+                        ):
+                            offset += 1
                 if offset != len(players):
                     span.add_event("mcbe.player_parts", {"count": offset, "players": players})
         except Exception as exc:
