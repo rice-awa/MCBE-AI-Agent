@@ -32,6 +32,7 @@ from services.gateway.broadcast import (
     BroadcastStateWriteError,
 )
 from services.gateway.command_handlers import HostCommandHandlers
+from services.gateway.delivery import TextDelivery
 from services.gateway.events import EventBusRegistry
 from services.gateway.hook import HostConnectionHook
 from services.gateway.session_store import HostSessionStore
@@ -232,8 +233,8 @@ def _prepared(
         buses=buses,
         handlers=handlers,
         agent_app=app,
-        snapshots=None,
-        flow=_flow(settings),  # type: ignore[arg-type]
+        snapshots=None,  # type: ignore[arg-type]
+        flow=_flow(settings),
     )
     recorder = recorder or _State()
     sessions.create(recorder.state.id)
@@ -411,13 +412,34 @@ async def test_chat_streams_public_text_once_but_keeps_tools_private(tmp_path: P
 
 
 @pytest.mark.asyncio
+async def test_broadcast_prefix_only_starts_each_reply() -> None:
+    messages: list[str] = []
+
+    async def broadcast(text: str, color: str) -> None:
+        assert color == "§a"
+        messages.append(text)
+
+    sink = TextDelivery(player_name="Alice", conversation_id="c-1", broadcast=broadcast)
+    chunks = ["目录结构：\n", "├── src/\n", "│   └── main.ts\n", "\n", "长" * 80, "。", "尾行"]
+    for chunk in chunks:
+        await sink(TextDelta("Alice", "c-1", "r-1", chunk))
+    await sink(_completed("".join(chunks)))
+
+    prefix = "AI §7→ §bAlice§7：§a"
+    assert messages == [prefix + chunks[0], *chunks[1:]]
+    sink.reset()
+    await sink(_completed("下一轮"))
+    assert messages[-1] == prefix + "下一轮"
+
+
+@pytest.mark.asyncio
 async def test_long_question_precedes_immediate_reply_and_final_only_text(tmp_path: Path) -> None:
     app = FakeAgentApp()
     recorder = _State()
     send = _prepared(_settings(dev_mode=True), _policy(tmp_path), agent_app=app, recorder=recorder)
     await send("Alice", "#broadcast on")
     question = "木屋🌲" * 120 + "提问结束"
-    asking = asyncio.create_task(send("Alice", f"AI {question}"))
+    asking = asyncio.ensure_future(send("Alice", f"AI {question}"))
     await asyncio.sleep(0)
     sink = app.submits[0]["sink"]
     assert callable(sink)

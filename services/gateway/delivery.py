@@ -148,17 +148,21 @@ class TextDelivery:
 
     async def _send_answer(self, text: str) -> None:
         if self._broadcast is None:
+            self._sent_text = True
             await self._send_tellraw(text, self._agent_color, "agent")
             return
-        prefix = f"AI §7→ {self._info_color}{self._player_name}§7：{self._agent_color}"
         async with self._broadcast_lock:
-            await self._broadcast(prefix + text, self._agent_color)
+            # 换行、标点或长度触发的续发仍属于同一条回复。
+            if not self._sent_text and text.strip():
+                text = f"AI §7→ {self._info_color}{self._player_name}§7：{self._agent_color}{text}"
+                self._sent_text = True
+            await self._broadcast(text, self._agent_color)
 
     def reset(self) -> None:
         """Clear the previous run's streaming state before a queued follow-up."""
 
         self._pending = ""
-        self._has_text = False
+        self._sent_text = False
         self._thinking_pending = ""
         self._thinking_open = False
 
@@ -182,8 +186,6 @@ class TextDelivery:
     async def _on_delta(self, event: TextDelta) -> None:
         # 正文开始前先收尾思考块，避免答案被包在标记里面。
         await self._finish_thinking()
-        if event.text:
-            self._has_text = True
         self._pending += event.text
         self._publish(
             {
@@ -219,7 +221,7 @@ class TextDelivery:
         )
         if event.state == "started":
             # 工具前的说明不算下一次模型回复的流式正文。
-            self._has_text = False
+            self._sent_text = False
             await self._send_tellraw(
                 _format_tool_notice(event.tool_name, event.detail), _TOOL_COLOR
             )
@@ -227,7 +229,7 @@ class TextDelivery:
     async def _on_completed(self, event: RunCompleted) -> None:
         await self._finish_thinking()
         await self._flush()
-        if not self._has_text and event.text:
+        if not self._sent_text and event.text:
             # Some non-streaming paths only surface the text on the final
             # result; make sure the in-game answer is not lost.
             await self._send_answer(event.text)
