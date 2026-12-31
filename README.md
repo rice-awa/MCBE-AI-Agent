@@ -194,7 +194,7 @@ Host 不再按整轮或单次流式回复的累计时长中断对话。模型服
 
 [配置与兼容接口](docs/configuration.md) · [Android / Termux](docs/termux.md) · [本地审计](docs/audit-platform.md) · [命令升级与回退](docs/configuration.md#迁移游戏内命令)
 
-欢迎[反馈问题](https://github.com/rice-awa/MCBE-AI-Agent/issues)。参与开发请读[开发指南](docs/dev/development.md)和[贡献规范](AGENTS.md)，PR 提交到 `dev`。
+欢迎[反馈问题](https://github.com/rice-awa/MCBE-AI-Agent/issues)。参与开发请读[开发指南](.trellis/README.md)和[贡献规范](AGENTS.md)，PR 提交到 `dev`。
 
 ## 致谢
 

@@ -1,6 +1,6 @@
 # 动态 JS 与模型工具调用审查
 
-审查 `dev@d87b3dc` 的工具选择、入参、回执及重复逻辑。交付[审查报告](../../../../../docs/dev/review/dynamic-js-tools-20261224.md)，不修改运行行为，不请求付费模型或写入游戏。
+审查 `dev@d87b3dc` 的工具选择、入参、回执及重复逻辑。交付[审查报告](../../../../../.trellis/archive/reviews/dynamic-js-tools-20261224.md)，不修改运行行为，不请求付费模型或写入游戏。
 
 ## Acceptance Criteria
 

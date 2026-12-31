@@ -1,5 +1,7 @@
 # MCBE 动态 JS 执行设计文档
 
+> 历史草案。现行实现见[动态 JS 链路](../../spec/backend/runtime-architecture.md#动态-js-链路)。
+
 > LLM 生成 JS → Host 通过 MCBEWS/2 request 下发 → Addon 用 `eval` / `new Function` 执行 → response / stream 回传
 >
 > 状态：草案 / 待实测（P0 未在目标环境「普通 MCBE 客户端托管世界」上跑过之前，本文所有"可行"都是文档与源码层面的结论）
@@ -1098,7 +1100,7 @@ script-watchdog-memory-limit=250         # 脚本总内存上限 MB
 | Host Python 测试 | `pytest -q` → 636 passed（含 4 个 `tests/test_dynamic_js_*.py`，共 109 项；合并 MCP/Skill/工作区后） |
 | Addon 测试 | `pnpm test` → 192 passed（18 个测试文件） |
 | 生产构建 | `pnpm build` 通过，`dist/scripts/main.js` 174439 B（dev 合并后） |
-| 真实 MCBE 客户端 | **未实机验证**：P0 的 `eval` 可用性、READY_V2 时序、订阅/取消、长代码分片均未在真实客户端跑过。步骤与回填表见 [`docs/dev/dynamic-js-probe.md`](dev/dynamic-js-probe.md) |
+| 真实 MCBE 客户端 | **未实机验证**：P0 的 `eval` 可用性、READY_V2 时序、订阅/取消、长代码分片均未在真实客户端跑过。见[历史探针表](dynamic-js-probe.md)与[当时的验收要求](../../tasks/archive/2026-12/12-11-dynamic-js-eval/prd.md) |
 | P4 流式执行 | 未实现（本期非目标） |
 | P6 / P8 / P9 | 未验证 |
 

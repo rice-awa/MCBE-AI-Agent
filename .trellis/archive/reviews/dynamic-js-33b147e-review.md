@@ -1,6 +1,6 @@
 # 动态 JS 与工作区复审
 
-对照 [原始 Review](../../../docs/dev/review/dynamic-js-workspace-review-20261219-original.md)，我检查了从 `b5df508` 到当前 `dev` 分支 `33b147e` 的代码变化，包括已经合入的 PR #52 和 #53，并重新运行了相关测试和针对性复现。
+对照 [原始 Review](dynamic-js-workspace-review-20261219-original.md)，我检查了从 `b5df508` 到当前 `dev` 分支 `33b147e` 的代码变化，包括已经合入的 PR #52 和 #53，并重新运行了相关测试和针对性复现。
 
 **总体判断：之前提出的核心问题大部分已经解决，修复质量整体不错，但工作区编译与导出仍然没有真正统一，部分过度设计也仍然存在。**
 
@@ -313,7 +313,7 @@ Host 再按照实际被停止的执行记录结束跟踪，而不是直接根据
 
 ## 4. 写锁：已经基本达到预期
 
-[workspace_lock.py:42](../../../services/agent/workspace_lock.py#L42) · [workspace.py:197](../../../services/agent/workspace.py#L197)
+[workspace_lock.py:42](https://github.com/rice-awa/MCBE-AI-Agent/blob/33b147eaea62ea9c9b48a2c95baa94c49dd4791b/services/agent/workspace_lock.py#L42) · [workspace.py:197](../../../services/agent/workspace.py#L197)
 
 目前写入授权统一依赖：
 
@@ -363,7 +363,7 @@ and self.request_id == request_id
 
 ## 1. 持久化编译缓存：我仍然倾向于简化
 
-之前的任务已经实际进行过性能测量，记录在 [工作区导出验收证据](../../../.trellis/tasks/archive/2026-12/12-19-workspace-export/evidence.md)。
+之前的任务已经实际进行过性能测量，记录在 [工作区导出验收证据](../../tasks/archive/2026-12/12-19-workspace-export/evidence.md)。
 
 修复后的测量数据如下，单位为毫秒：
 
@@ -556,7 +556,7 @@ Addon 的重复检查已经删除，但 Host 仍然有两处：
 
 还有一个需要单独说明的地方：原报告是不可变的历史审查材料，里面的 `[ ]` 不能直接代表当前完成情况。后续 Trellis 任务已经记录了大量实施和离线验证证据。
 
-目前明确尚未完成的是 [双玩家与世界实机验收](../../../.trellis/tasks/12-19-script-world-acceptance/prd.md)。
+目前明确尚未完成的是 [双玩家与世界实机验收](../../tasks/archive/2026-12/12-19-script-world-acceptance/prd.md)。
 
 ---
 
