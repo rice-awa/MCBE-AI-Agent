@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -16,11 +17,14 @@ from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
+from test_workspace_execution import binary as binary
 
 from config.settings import Settings
 from services.agent.application import AgentApplication
 from services.agent.contracts import (
     DynamicCodeBinding,
+    DynamicCodeOutcome,
+    DynamicCodeStatus,
     PlayerSnapshotOutcome,
     SnapshotStatus,
 )
@@ -28,7 +32,7 @@ from services.agent.export.service import WorkspaceExporter
 from services.agent.tools import AgentDeps
 from services.agent.tools.workspace import workspace_status as status_tool
 from services.agent.wiki import UnavailableWikiGateway
-from services.agent.workspace import WorkspaceToolsetGuard
+from services.agent.workspace import WorkspaceToolsetGuard, build_workspace
 from services.gateway.agent_gateway import V2SnapshotGateway
 
 FILE_TOOL_NAMES = {
@@ -401,9 +405,77 @@ def _deps(
 
 
 async def test_status_requires_authorized_workspace() -> None:
-    assert Tool(status_tool).function_schema.json_schema["properties"] == {}
+    schema = Tool(status_tool).function_schema.json_schema
+    assert schema["properties"]["entry"]["type"] == "string"
+    assert "entry" not in schema.get("required", [])
     assert (await status_tool(_deps()))["status"] == "unavailable"
-    assert (await status_tool(_deps(admin=False)))["status"] == "rejected"
+    assert (await status_tool(_deps(admin=False), entry="game.ts"))["status"] == "rejected"
+
+
+async def test_status_compares_only_matching_world_artifacts_without_publishing(
+    tmp_path: Path, binary: Path,
+) -> None:
+    settings = _settings(tmp_path, admin=True)
+    settings.agent.workspace.export.esbuild_path = str(binary)
+    runtime = build_workspace(settings)
+    assert runtime is not None
+    runtime.ensure_root()
+    ctx = _deps()
+    deps = ctx.deps
+    deps.workspace_runtime = runtime
+    deps.workspace_draft = draft = runtime.new_draft()
+    deps.conversation_id = "game-chat"
+    deps.dynamic_js = AsyncMock()
+    query = deps.dynamic_js.list_deployments
+    entry = "src/game.ts"
+    await draft.write_bytes(entry, b'console.log("PRIVATE_SOURCE");')
+
+    original = await status_tool(ctx)
+    assert original["entry"] == runtime.entry and "compile_hash" not in original
+    local = await status_tool(ctx, entry="./src/game.ts")
+    assert local["entry"] == entry and local["preflight_status"] == "succeeded", local
+    assert local["list_status"] == "disabled" and local["source_changed"] is None
+    query.assert_not_awaited()
+
+    deps.workspace_list_allowed = True
+    row = {"kind": "workspace", "entry": entry, "deployment_id": "game", "version": 3,
+           "compile_hash": local["compile_hash"], "status": "ready", "runtime_status": "running"}
+    rows = [
+        {**row, "code": "PRIVATE_SOURCE", "runtime": {"instance_id": "PRIVATE_INSTANCE"}},
+        {**row, "entry": "src/other.ts"}, {**row, "kind": "event"},
+        {"kind": "workspace", "deployment_id": "legacy", "version": 1},
+    ]
+    query.return_value = DynamicCodeOutcome(
+        DynamicCodeStatus.EXECUTED, data={"deployments": rows, "errors": ["PRIVATE_ERROR"]},
+    )
+    await draft.write_bytes(entry, b'// comment\nconsole.log("PRIVATE_SOURCE");')
+    same = await status_tool(ctx, entry=entry)
+    query.assert_awaited_once_with(deps.connection_id, "Alice", conversation_id="game-chat")
+    assert same["source_changed"] is False and same["comparison"] == "compile_hash"
+    assert same["deployments"] == [{
+        "entry": entry, "deployment_id": "game", "version": 3, "compile_hash": local["compile_hash"],
+        "status": "ready", "runtime_status": "running", "source_changed": False,
+    }]
+    assert "PRIVATE" not in str(same) and str(tmp_path) not in str(same)
+
+    await draft.write_bytes(entry, b'console.log("changed");')
+    rows.append({"kind": "workspace", "deployment_id": "older", "entry": entry, "version": 1})
+    changed = await status_tool(ctx, entry=entry)
+    assert [item["source_changed"] for item in changed["deployments"]] == [True, None]
+    assert changed["source_changed"] is None
+    assert draft.pending and not (runtime.root / entry).exists()
+
+    query.return_value = DynamicCodeOutcome(
+        DynamicCodeStatus.UNKNOWN, reason="TIMEOUT", message="PRIVATE_ERROR",
+    )
+    failed = await status_tool(ctx, entry=entry)
+    assert failed["list_status"] == "unknown" and failed["reason"] == "TIMEOUT"
+    assert failed["source_changed"] is None and "PRIVATE_ERROR" not in str(failed)
+    query.reset_mock()
+    invalid = await status_tool(ctx, entry=str(tmp_path / "private.ts"))
+    assert invalid["reason"] == "INVALID_ENTRY" and invalid["source_changed"] is None
+    assert str(tmp_path) not in str(invalid)
+    query.assert_not_awaited()
 
 
 class _EchoToolset(AbstractToolset[AgentDeps]):

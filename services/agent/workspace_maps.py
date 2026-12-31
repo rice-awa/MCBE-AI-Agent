@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from copy import deepcopy
 from dataclasses import dataclass
@@ -11,6 +12,11 @@ from typing import Any, TypeGuard
 from services.agent.dynamic_js.guards import GuardRules, GuardViolation, check_code
 
 _DIGITS = {c: i for i, c in enumerate('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/')}
+
+
+def artifact_version(code: str) -> str:
+    """标识实际下发的工作区编译产物。"""
+    return hashlib.blake2s(code.encode("utf-8")).hexdigest()
 
 
 def _vlq(segment: str) -> list[int]:

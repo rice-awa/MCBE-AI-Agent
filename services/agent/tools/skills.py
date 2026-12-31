@@ -35,6 +35,8 @@ async def read_skill(
             "message": f"没有名为 {skill_name or name} 的 Skill。",
             "available": sorted(available),
         }
+    if skill_name == "dynamic-js":
+        ctx.deps.dynamic_js_guide_read = True
     return {
         "ok": True,
         "status": "loaded",

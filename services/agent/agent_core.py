@@ -300,9 +300,16 @@ async def _visible_tools(
     ctx: RunContext[AgentDeps], tools: list[ToolDefinition],
 ) -> list[ToolDefinition]:
     """按当轮身份和可读指南过滤，不改动玩家间共享的工具定义。"""
+    hidden: set[str] = set()
+    if not ctx.deps.is_admin:
+        hidden.update(DYNAMIC_JS_TOOL_NAMES, LIST_TOOLS)
+    elif "dynamic-js" in ctx.deps.skills and not ctx.deps.dynamic_js_guide_read:
+        hidden.update(("subscribe_js", "unsubscribe_js"))
+        if ctx.deps.workspace_runtime is not None:
+            hidden.add("put_js_deployment")
     return [
         tool for tool in tools
-        if (ctx.deps.is_admin or tool.name not in DYNAMIC_JS_TOOL_NAMES)
+        if tool.name not in hidden
         and (tool.name != "read_skill" or (ctx.deps.is_admin and ctx.deps.skills))
     ]
 

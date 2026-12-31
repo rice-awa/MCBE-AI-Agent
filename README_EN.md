@@ -195,7 +195,7 @@ Startup prepares esbuild once: `agent.workspace.export.esbuild_path` first (by d
 
 Offline with no cache, startup still succeeds: `workspace_status` reports `compiler_available: false` with the reason, so the model sees it before writing code. Chat, source editing, and `dev` exports keep working; `run_workspace` and `runtime` exports return `ESBUILD_MISSING`. Restore the network, or point `agent.workspace.export.esbuild_path` at an existing esbuild, then restart.
 
-Dynamic JS can also let the game framework handle timing while the model writes only the per-step logic: `ctx.every(key, ticks, step)` repeats on ticks, `ctx.after(ticks, step)` delays once, `ctx.batch(key, items, step)` works through items in batches, and `ctx.stop(key)` stops a schedule from inside the script. By default, passing a stable `deployment_id` to `run_workspace` or `execute_js` registers a **personal schedule**. A successful registration under the same player and ID replaces the old version. It survives the turn but not a world reload. Temporary jobs without an ID end with the turn. In the `schedules` returned by `list_js_subscriptions`, `scheduled` only means queued; `last_success_tick`, `completed`, `total`, and `error` are the actual evidence.
+With the workspace and Dynamic JS enabled, ask for a replayable table tennis game. The assistant prefers to keep the TypeScript source in the workspace and deploy the game so it resumes on world load. Ask for a temporary trial to skip persistence. One-off setup runs separately with `execute_js` so a reload won't rebuild the court. Later you can ask whether the running version includes your changes. See [Choose a lifetime](docs/dynamic-js.en.md#choose-a-lifetime).
 
 ## More resources
 

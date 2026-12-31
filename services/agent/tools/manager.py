@@ -21,6 +21,7 @@ from services.agent.tools.deployment_actions import (
 from services.agent.tools.dynamic_js import (
     execute_js,
     list_js_deployments,
+    list_js_runtime,
     list_js_subscriptions,
     put_js_deployment,
     subscribe_js,
@@ -231,10 +232,18 @@ class ToolManager:
             hidden_note_names=frozenset(hidden_note_names),
         )
 
-    def functions(self) -> list[ToolFunc]:
-        """交给 ``Agent(tools=...)`` 的工具函数，顺序与注册表一致。"""
+    @property
+    def workspace_persist_allowed(self) -> bool:
+        """用配置期授权判断持久化能力，独立于模型当步可见的内联写入工具。"""
+        return any(spec.name == "put_js_deployment" for spec in self.enabled)
 
-        return [spec.func for spec in self.enabled]
+    def functions(self) -> list[ToolFunc]:
+        """两个查询均获准时合并模型入口，单独启用的查询仍按原配置提供。"""
+        functions = [spec.func for spec in self.enabled]
+        if list_js_subscriptions in functions and list_js_deployments in functions:
+            functions[functions.index(list_js_subscriptions)] = list_js_runtime
+            functions.remove(list_js_deployments)
+        return functions
 
     def disabled_names(self) -> tuple[str, ...]:
         return tuple(spec.name for spec in self.disabled)

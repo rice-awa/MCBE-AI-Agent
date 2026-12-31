@@ -32,9 +32,13 @@
   审计文件。工作区文件工具来自
   Harness `FileSystem` capability，不经 `TOOL_REGISTRY`；同样仅管理员可见。修改已有文件先读，
   版本冲突返回 `FILE_CHANGED` 和相对路径，禁止自动覆盖。
-- 跨轮调度：`execute_js` 使用稳定 `deployment_id`，同玩家同 ID 成功注册才替换；
-  查 `list_js_subscriptions` 的 `schedules` 核实运行，停用时指定 `target="schedule"`。
-  不与持久事件部署混用。临时作业在轮次结束时清理。详见[动态 JS 指南](../../../docs/dynamic-js.md)。
+## 脚本决策与工具展示
+
+**Harness 负责边界和兜底，模型负责最终决策。** Harness 校验身份、配置、参数、文件版本与运行预算，返回实际回执。模型根据目标选择一次性执行、试玩或持久化，并决定如何处理旧实例。不要按玩家措辞强制改写生命周期、自动停用旧实例或在失败后切换路径。
+
+- 一次性操作用 `execute_js`。可重复玩法优先写入工作区 TypeScript，显式使用 `lifecycle="persistent"` 和稳定 ID。现有个人调度更新保留原作用域，同玩家同 ID 成功登记才替换。停止个人调度用 `disable_js_deployment(target="schedule", ...)`。
+- 配置先决定能力，工具展示再按轮次收敛。两个列表均启用时由 `ToolManager.functions()` 提供统一视图 `list_js_runtime`。只启用其一时提供原查询。合并查询仍由各自的 Gateway 验权，`list_history` 分别过滤各作用域的私有字段。
+- `read_skill("dynamic-js")` 成功后，本轮后续请求显示获准的临时订阅与退订。挂载工作区时，内联持久事件写入也按需显示。没有可读指南时保留原配置提供的工具。收起工具不改变 `workspace_persist_allowed`。
 
 ## 长程进度
 

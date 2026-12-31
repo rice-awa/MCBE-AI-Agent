@@ -11,6 +11,7 @@ import {
   world,
 } from "@minecraft/server";
 import { encode } from "../../../mcbe-ws-sdk/addon/scripts/bridge/v2/codec";
+import { CapabilityRegistry } from "../../../mcbe-ws-sdk/addon/scripts/bridge/capabilityRegistry";
 import {
   deployWorldScript,
   deployWorkspaceDeployment,
@@ -22,7 +23,7 @@ import {
   WORLD_DEPLOYMENTS_MAX_BYTES,
   WORLD_DEPLOYMENTS_PROPERTY,
 } from "../../scripts/bridge/capabilities/eval/deployments";
-import { registryResult } from "../../scripts/bridge/capabilities/eval";
+import { registerEvalCapabilities, registryResult } from "../../scripts/bridge/capabilities/eval";
 import * as workspace from "../../scripts/bridge/capabilities/eval/workspaceDeployments";
 import { markWorldReady, resetLifecycleForTests } from "../../scripts/bridge/capabilities/eval/lifecycle";
 import { resetProbeForTests } from "../../scripts/bridge/capabilities/eval/probe";
@@ -95,7 +96,59 @@ describe("workspace world deployments", () => {
     vi.restoreAllMocks();
     delete worldRecord.getDynamicProperty;
     delete worldRecord.setDynamicProperty;
-    delete worldRecord.getDynamicPropertyTotalByteCount;
+  });
+
+  it("keeps metadata with its published version across recovery and replacement", async () => {
+    const registry = new CapabilityRegistry();
+    registerEvalCapabilities(registry.register.bind(registry));
+    const context = { caller: { kind: "server" }, requestVersion: 2 } as const;
+    const put = (metadata: Record<string, unknown>) => registry.dispatch("eval_deployment_put", {
+      kind: "workspace", deployment_id: "game", code: '/* private-source */' + LOOP_CODE,
+      player: "PrivatePlayer", execution_id: "private-execution", ...metadata,
+    }, context);
+    const metadata = { entry: "src/玩法🌍.ts", compile_hash: "a1".repeat(32) };
+    expect(await put(metadata)).toMatchObject({ ok: true, version: 1 });
+    const raw = String(values.get(WORLD_DEPLOYMENTS_PROPERTY));
+    const [stored] = JSON.parse(raw).deployments;
+    expect(stored).toMatchObject(metadata);
+    resetDeploymentStateForTests();
+    await restoreWorldDeployments();
+    const wire = encodeResult(await registry.dispatch("eval_deployment_list", {}, context));
+    expect(wire).not.toMatch(/private-source|PrivatePlayer|private-execution/);
+    expect(decodeResult(wire)).toMatchObject({
+      deployment_storage_bytes: Buffer.byteLength(raw),
+      storage_limit_bytes: WORLD_DEPLOYMENTS_MAX_BYTES,
+      storage_remaining_bytes: WORLD_DEPLOYMENTS_MAX_BYTES - Buffer.byteLength(raw),
+      deployments: [{ ...metadata, version: 1, runtime_status: "ready", storage_bytes: Buffer.byteLength(JSON.stringify(stored)) }],
+    });
+
+    expect(await put({ entry: "main.ts" })).toMatchObject({ ok: true, version: 2 });
+    const [replacement] = (await listWorldDeployments()).deployments as Record<string, unknown>[];
+    expect(replacement).toMatchObject({ entry: "main.ts", version: 2 });
+    expect(replacement).not.toHaveProperty("compile_hash");
+  });
+
+  it.each(["ts", "tsx", "mts", "js", "mjs", "jsx"])("persists the normalized .%s workspace entry", async suffix => {
+    const entry = `src/game.${suffix}`;
+    const result = await deployWorkspaceDeployment({
+      deployment_id: "game", entry: ` ./src//./game.${suffix} `, code: LOOP_CODE,
+    });
+    expect(result).toMatchObject({ ok: true });
+    expect(await listWorldDeployments()).toMatchObject({ deployments: [{ entry }] });
+  });
+
+  it.each([
+    { entry: "/main.ts" }, { entry: "src/../main.ts" }, { entry: "C:\\main.ts" },
+    { entry: "types.d.ts" }, { entry: "types.d.mts" }, { entry: "main.cjs" }, { entry: null },
+    { entry: "src/.tsx" }, { entry: "src/main.js\n" }, { entry: "src/a?.jsx" },
+    { compile_hash: "a".repeat(63) }, { compile_hash: "A".repeat(64) }, { compile_hash: 1 },
+  ])("rejects invalid workspace metadata before execution: %j", async metadata => {
+    const result = await deployWorldScript({
+      kind: "workspace", deployment_id: "bad", code: 'world.setDynamicProperty("ran", true);', ...metadata,
+    });
+    expect(result).toMatchObject({ ok: false, reason: "INVALID_PARAMS" });
+    expect(values.has("ran")).toBe(false);
+    expect(values.has(WORLD_DEPLOYMENTS_PROPERTY)).toBe(false);
   });
 
   it("keeps legacy schema-1 event records readable and preserves them when adding a workspace", async () => {
@@ -145,6 +198,8 @@ describe("workspace world deployments", () => {
       ["project", "workspace"],
     ]);
     expect(rows[1]).toMatchObject({ runtime_status: "ready", listeners: 0, active_tasks: 1 });
+    expect(rows[1]).not.toHaveProperty("entry");
+    expect(rows[1]).not.toHaveProperty("compile_hash");
   });
 
   it("rejects the same deployment_id across event and workspace kinds", async () => {
@@ -184,7 +239,9 @@ describe("workspace world deployments", () => {
 
     const prefix = "/*🌍";
     const suffix = '*/world.setDynamicProperty("starts", Number(world.getDynamicProperty("starts") ?? 0) + 1);' + LOOP_CODE;
+    const metadata = { entry: "src/游戏.ts", compile_hash: "b".repeat(64) };
     const probe = {
+      ...metadata,
       deployment_id: "fit",
       schema: 1,
       kind: "workspace",
@@ -208,13 +265,13 @@ describe("workspace world deployments", () => {
     );
     expect(exactBytes).toBe(WORLD_DEPLOYMENTS_MAX_BYTES - 20);
 
-    await expect(deployWorkspaceDeployment({ deployment_id: "fit", code: exactCode }))
+    await expect(deployWorkspaceDeployment({ deployment_id: "fit", code: exactCode, ...metadata }))
       .resolves.toMatchObject({ ok: true, kind: "workspace", version: 1 });
     const stored = String(values.get(WORLD_DEPLOYMENTS_PROPERTY));
     expect(Buffer.byteLength(stored, "utf8")).toBe(exactBytes);
 
     const oversizedCode = prefix + "界".repeat(multibyte) + "a".repeat(remainder + 1) + suffix;
-    const over = await deployWorkspaceDeployment({ deployment_id: "fit", code: oversizedCode });
+    const over = await deployWorkspaceDeployment({ deployment_id: "fit", code: oversizedCode, ...metadata });
     expect(over).toMatchObject({ ok: false, reason: "STORAGE_BUDGET_EXCEEDED" });
     expect(String(values.get(WORLD_DEPLOYMENTS_PROPERTY))).toBe(stored);
     expect(values.get("starts")).toBe(1);
@@ -223,6 +280,7 @@ describe("workspace world deployments", () => {
     expect(vi.getTimerCount()).toBe(0);
     await expect(setWorldDeploymentEnabled("base", false)).resolves.toMatchObject({ok: true});
     expect(Buffer.byteLength(String(values.get(WORLD_DEPLOYMENTS_PROPERTY)))).toBe(WORLD_DEPLOYMENTS_MAX_BYTES);
+    expect(await listWorldDeployments()).toMatchObject({ storage_remaining_bytes: 0 });
     resetDeploymentStateForTests();
     await restoreWorldDeployments();
     expect(__listenerCount(base.signal)).toBe(0);

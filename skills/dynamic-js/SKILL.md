@@ -1,7 +1,7 @@
 ---
 name: dynamic-js
-description: 一次性脚本、本轮诊断，以及已有调度和世界部署的查询与维护。
-when_to_use: 单条命令不够时用动态 JS 做即时操作；可复用的新玩法优先写入工作区。
+description: 一次性脚本、诊断和已有内联部署维护。可修改的玩法优先写工作区。
+when_to_use: 需要临时订阅、退订或维护内联事件时，read_skill("dynamic-js") 在本轮解锁已配置的工具。
 ---
 
 # dynamic-js
@@ -9,15 +9,12 @@ when_to_use: 单条命令不够时用动态 JS 做即时操作；可复用的新
 把玩家的一句话需求变成可在当前世界执行的 `@minecraft/server` 脚本。动态 JS 与附加包同权限，
 没有沙箱，仅限管理员使用。
 
-## 先选执行形态，再写代码
+## 按用途选工具
 
-- **一次性、有限动作或只读核验**：用 `execute_js`，直接 `return` 可核对的结果。少量同步循环可用
-  `for...of` 或 `ctx.repeat(n, fn)`。放一次特效、搭一次场或本轮诊断不传 `deployment_id`。
-  已有只读工具能查到或一条命令能完成时，优先用它们。
-- **只查状态**：查原记录，不执行脚本或重新部署。只有本轮内能触发并核对的临时监听才用
-  `subscribe_js`，本轮结束自动清理。
-- **每次使用道具都放特效、开局后还能重玩**：即使单文件也优先按 `script-workspace` 将新玩法
-  写入工作区，独立试玩可指定 `entry`。仅能编辑就交付源码；文件冲突、权限拒绝或预检失败不改用内联脚本绕过。
+- “造一栋小屋”“放一次特效”用 `execute_js`，不传 `deployment_id`，直接 `return` 可核对的结果。查世界优先用现有只读工具。
+- “每次用道具都放特效”“做个画板”按 `script-workspace` 写 TypeScript。新玩法默认用 `run_workspace` 显式传 `lifecycle="persistent"` 和稳定 ID，独立入口也适用。只有明确要临时试玩才新建 `lifecycle="schedule"`。文件冲突、权限拒绝或预检失败不改用内联脚本绕过。
+- 只查状态用 `list_js_runtime()`，默认 `target="all"`，按 `data.world` 和 `data.schedule` 分别判断查询结果。只启用一个列表时用原名 `list_js_deployments`（世界）或 `list_js_subscriptions`（本人），不重新执行脚本。
+- 临时订阅和退订默认隐藏，挂载工作区时也隐藏 `put_js_deployment`。`read_skill("dynamic-js")` 只在本轮展开已配置的工具。仅在本轮能触发并核对时用 `subscribe_js`，可用 `unsubscribe_js` 提前解绑，本轮结束自动清理。
 
 每次下发前 Host 会用锁定的 TypeScript Compiler API 与匹配版本的 SAPI 声明做真实类型检查；`typecheck_status=failed` 时按诊断修源码，不会下发。`unavailable` / `timeout` 表示检查器不可用，不是通过：按 `typecheck_recovery` 准备检查器后重试。类型检查只证明源码符合声明，不证明事件触发或玩法有效。脚本超时或回执未知时，先查对应 ID 的状态和可区分的只读结果；不原样重放有副作用的脚本，也不另起 ID。
 
@@ -67,22 +64,17 @@ when_to_use: 单条命令不够时用动态 JS 做即时操作；可复用的新
 
 ## 调度与部署的生命周期
 
-### 维护已有内联脚本，或没有可用工作区时实现新玩法
+### 维护已有内联脚本
 
-内联脚本不会写入工作区，也不会随整包导出。更新时沿用原类型和 `deployment_id`，先确认源码和
-作用域；列表不含源码。要迁入工作区或切换作用域，先确认如何处理旧版，避免两份同时触发。
+内联脚本不会写入工作区或随整包导出。列表不含源码。更新时核对源码，沿用原类型、作用域和 `deployment_id`。迁入工作区或切换作用域时先查旧实例，按授权停旧并核对已停止，再发布，避免重复触发。
 
-- 本人跨轮调度：`execute_js` 传稳定 ID，可直接注册事件监听供回复后触发。只有同一玩家同 ID
-  成功登记受管资源才替换旧版。`#stop` 和 Host 断线都不会自动停止个人调度，世界重载后不恢复。
-- 世界事件：已有 `kind="event"` 用 `put_js_deployment` 按原 ID 更新。只有明确要求世界重载后
-  仍生效才新建持久事件，正式功能指定 `purpose="gameplay"`。世界 ID 用 1–128 个 ASCII 字母、
-  数字、下划线或连字符，不能覆盖 `kind="workspace"` 的持久工程。
-- 停用和删除都必须指定 `target`：本人调度用 `schedule`，世界事件或持久工程用 `world`。
-  停用世界部署保留记录，删除会移除记录。已知来源就直接操作；确实分不清时先问玩家，不切换目标重试。
+- 已有本人调度用 `execute_js` 传原 ID。只有同一玩家同 ID 成功登记受管资源才替换旧版。`#stop` 和 Host 断线不会自动停止个人调度，世界重载后不恢复。
+- 已有 `kind="event"` 用 `put_js_deployment` 按原 ID 更新，正式玩法传 `purpose="gameplay"`。工作区未挂载且明确要求重载恢复时，可按授权新建内联事件。世界 ID 用 1–128 个 ASCII 字母、数字、下划线或连字符，不能覆盖 `kind="workspace"` 的持久工程。
+- 停用和删除按原作用域指定 `target`。本人调度用 `schedule`，世界事件或持久工程用 `world`。停用世界部署保留记录，删除会移除记录。归属不清时先核实，不切换目标重试。
 
 周期用 `ctx.every(key, ticks, step)`；一次延迟用 `ctx.after(ticks, step)`；施工用
 `ctx.batch("court", blocks, (block, index) => place(block))`。单项工作要短，每刻可能处理多项。
-注册后就返回，不等待任务跑完。用 `list_js_subscriptions` 核对：
+注册后就返回，不等待任务跑完。本人调度用 `list_js_runtime(target="schedule")` 核对。
 
 - 只登记监听器时，查 `instances` 中本次实例的 `waiting_event` 和 `listeners`，再触发目标事件验证。此时 `schedules` 可以为空。
 - 有调度任务时，查 `schedules`。`scheduled` 只代表排程，检查 `last_success_tick`、`completed`、`total`、`error` 和实际效果。注册成功、事件命中、过滤通过、首拍成功是不同阶段；只有可区分的游戏状态变化才证明玩法生效。
@@ -91,16 +83,16 @@ when_to_use: 单条命令不够时用动态 JS 做即时操作；可复用的新
 
 玩家说“没用”时，先看上次用了什么工具。`subscribe_js` 的 `active=true` 只在当时有效，
 下轮列表为空符合预期，不能推断玩家退过世界。
-`list_js_subscriptions` 的 `data.size` 和 `data.schedule_size` 分别是本人订阅和调度总数；
-`data.truncated=true` 时即使返回空行也不能认定目标不存在。`filtered` 是未派给本人回调的次数。
+本人列表的 `size` 和 `schedule_size` 分别是本人订阅和调度总数。
+`truncated=true` 时即使返回空行也不能认定目标不存在。`filtered` 是未派给本人回调的次数。
 重复解绑收到 `remote_receipt=true` 和 `NOT_FOUND`，表示附加包未找到本人的订阅，不是本地拒绝。
 
-已有持久绑定就用 `list_js_deployments` 查原 ID。比较同一版本、同一次加载内玩家操作前后的记录：
+已有持久绑定就用 `list_js_runtime(target="world")` 查原 ID。比较同一版本、同一次加载内玩家操作前后的记录：
 
 - `hits` 没增加：没观察到该事件，先核对触发动作和事件语义。缺少计数表示未知，不能当成零。
 - `failures` 增加：看 `last_error`，修正原部署。其他事件能触发，不能证明这个事件也会触发。
 - `successes` 增加：回调可能因玩家或物品不匹配而提前返回。再核对目标玩家和可区分的世界变化。
-- `kind="workspace"` 的行来自工作区持久工程；看 `runtime_status`、`runtime.instance_id`、`listeners`、`active_tasks` 和 `last_success_tick`，与事件部署的 `hits`/`failures` 分开解读。恢复出的新实例沿用原版本与执行关联，旧版本实例的故障不应用于当前版本。
+- `kind="workspace"` 的行来自工作区持久工程。要核对本地编译版本，用 `workspace_status(entry=...)` 对照相同入口的 `compile_hash`。运行情况看 `runtime_status`、`runtime.instance_id`、`listeners`、`active_tasks` 和 `last_success_tick`，与事件部署的 `hits`/`failures` 分开解读。恢复出的新实例沿用原版本与执行关联，旧版本实例的故障不应用于当前版本。
 
 诊断用途 `purpose="diagnostic"` 禁止持久化，不要改标为正式功能重试。诊断优先只读；确需定时验证时用受管调度，不传 `deployment_id`，
 设置有限次数和自停条件。需要玩家操作时，只保留正式绑定，给出一个动作和预期效果。
@@ -319,7 +311,7 @@ return {
 `status` 为 `unknown`、`reason` 为 `TIMEOUT` / `REQUEST_CLOSED`，或查询接口失败时，写操作
 可能已经送达：
 
-- 用原 `deployment_id` / key 核对：`list_js_deployments`、`list_js_subscriptions`，或
+- 用 `list_js_runtime` 查原 `deployment_id` / key，或
   重载后再读；不要换名新建同用途部署（`brick1` / `brick2` 之类会并行写入）。
 - 需要新的诊断时，每次只能有一个，且必须能区分至少两种可能原因（例如“未送达、没有
   执行”与“已执行、只是回执丢失”）；没有新增证据就停止同类试错。

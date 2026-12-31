@@ -86,12 +86,18 @@
 | 用途 | 工具 | 生命周期 |
 | --- | --- | --- |
 | 立刻运行一次 | `execute_js` | 未指定 ID 的临时任务在本轮结束时清理；已改动的世界不会自动还原 |
-| 本次世界加载期间持续运行 | 工作区用 `run_workspace`，内联脚本用 `execute_js`，均传稳定的 `deployment_id`。同一玩家更新整包时沿用原 ID，成功登记后整体替换 | `#stop` 和 Host 断线都不会自动停止已登记的个人调度；世界重载后不恢复。用 `disable_js_deployment` 指定 `target="schedule"` 停止自己的调度 |
-| 本轮临时监听 | `subscribe_js`、`list_js_subscriptions`、`unsubscribe_js` | 仅用于本轮内能触发并核实的事件，回复后不再监听 |
-| 世界规则 | `put_js_deployment`、`list_js_deployments`、`disable_js_deployment`、`delete_js_deployment` | 用稳定 ID 保存事件代码，在世界加载时尝试恢复；停用保留记录，删除移除记录 |
-| 工作区持久工程 | `run_workspace(lifecycle="persistent", deployment_id="…")`、`list_js_deployments`、`disable_js_deployment`、`delete_js_deployment` | 显式保存通过预检的完整工作区编译产物；世界加载就绪后无需 Host、工作区磁盘或玩家即可恢复顶层周期任务与事件监听。默认省略生命周期仍只是临时执行或跨轮 schedule，不保存部署记录，但脚本仍可能改动世界 |
+| 新增可反复使用的玩法 | `run_workspace(entry="players/Alex/pong.ts", lifecycle="persistent", deployment_id="alex-pong")` | 保存编译产物，世界就绪后恢复监听和周期任务。省略 `entry` 可运行整包 |
+| 临时试玩 | `run_workspace(entry="players/Alex/pong.ts", lifecycle="schedule", deployment_id="alex-pong")` | 跨轮运行，重载后不恢复。`#stop` 和 Host 断线不会停止调度 |
+| 本轮临时监听 | `subscribe_js`、`unsubscribe_js` | 仅用于本轮内能触发并核实的事件 |
+| 维护内联世界事件 | `put_js_deployment` | 沿用原 ID，停用保留记录，删除移除记录 |
 
-回复后还要触发的动作可以用跨轮调度，无需保存世界规则。用 `list_js_subscriptions` 查看 `schedules`；只有监听器时查 `instances` 的 `waiting_event` 和监听数，再实际触发一次。需要重开世界后恢复时，请明确告诉 AI。
+**修改玩法时沿用原入口、作用域和 ID。** 独立玩法并入整包前，先确认主入口的引用，停用原来的独立实例并核对结果，避免同一动作触发两次。直接调用 `run_workspace` 省略生命周期时，带 ID 是个人调度，不带 ID 仅本轮有效。
+
+`list_js_runtime()` 同时查世界部署与本人调度，已知目标可传 `target="world"` 或 `target="schedule"`。只启用其中一类时用对应的 `list_js_deployments` 或 `list_js_subscriptions`。个人调度看 `schedules`，只登记监听器时看 `instances` 的 `waiting_event` 和监听数。用实际触发验证效果。
+
+同步更新 Host 和 Addon 后，新发布的持久工程会记录入口和编译版本。`workspace_status(entry="players/Alex/pong.ts")` 可用当前草稿核对同入口的部署，`source_changed` 为 `true` 表示编译产物不同，`false` 表示相同，`null` 表示未知。仅修改注释可能不改变产物。
+
+世界事件和持久工程共用 24 KiB。列表给出部署占用 `deployment_storage_bytes`、上限 `storage_limit_bytes`、剩余 `storage_remaining_bytes` 和每条记录的 `storage_bytes`。发布还要预留停用空间。容量不足时可查看各项占用，再决定要清理哪些旧记录。
 
 世界部署列表用 `kind` 区分 `event`（事件部署）与 `workspace`（工作区工程），记录版本、运行实例、监听数、活动任务和最近成功刻。替换或重载后计数重新开始，缺失不代表零。回调即使只过滤掉其他玩家也可能计为成功。
 重新进入世界后检查状态并重新测试。保存规则不等于保存分数，跨重启续玩需要另行设计进度存储。工作区工程使用 `@minecraft/agent` 调度，没有动态 JS 的命令通道。
@@ -161,7 +167,7 @@ ctx.every("dance", 2, () => {
 - 默认单段代码上限 16 KiB。入口默认限时 3 秒，网关最多等 15 秒接收桥接回执。同步代码阻塞时无法保证强制停止。
 - 事件和工作区部署共用一个世界动态属性，按序列化后的 UTF-8 计算，上限 24 KiB（24,576 字节）。发布时为每条启用记录预留停用空间：时间戳等长时，从 `ready` 改为 `disabled` 并关闭启用标记共增加 4 字节；旧时间戳变长还要另计。替换时先写入并读回校验，再释放旧实例。
 - **旧存档报空间不足时，停用失败的部署仍在运行。** 先确认哪些部署不再需要，删除它们释放空间，再重试停用。系统不会自动删除部署，也不会覆盖损坏或版本未知的记录。详见[配置参考](configuration.md)和[部署实现](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts)。
-- `run_workspace` 回执分开返回 `persistent`（本次保存已确认）、`restore_on_reload`（是否安排恢复）、版本、运行实例、监听数、活动任务和最近成功刻。未知状态返回 `"unknown"`，先用 `list_js_deployments` 核对原部署 ID、版本与发布执行 ID，不要盲目重放。恢复出的实例发生异常时沿用原发布账本、版本与执行关联进入故障诊断。
+- `run_workspace` 回执分开返回 `persistent`（本次保存已确认）、`restore_on_reload`（是否安排恢复）、版本、运行实例、监听数、活动任务和最近成功刻。未知状态返回 `"unknown"`，先用 `list_js_runtime(target="world")` 核对原部署 ID、版本与发布执行 ID，不要盲目重放。恢复出的实例发生异常时沿用原发布账本、版本与执行关联进入故障诊断。
 - `python cli.py info` 显示配置启用的工具。普通玩家的模型看不到动态 JS 工具；本轮没有可读指南时，模型也看不到 `read_skill`。工具不可用时，核对功能开关、版本、Beta API 和管理员玩家名。自定义工具白名单须包含所需工具，但不能替代功能开关。
 - 超时可能发生在写入之后，先检查世界和 `data/dynamic_js_audit.jsonl`，再决定是否重试。
 - **脚本报错会主动找你。** 同轮后续请求仍会先拿到故障；如果活动实例的异常发生在最后一次模型请求之后、或回复已经结束时，服务会为发布者补一次诊断（不要求你再发消息），说明位置、已停止的任务和排查方向。诊断不调用工具，不修改世界，也不写入对话历史；关闭 `agent.dynamic_js.fault_feedback.enabled` 后，仍可在原对话的后续请求中读取故障。故障只回原对话和发布者本人：新连接不会自动选旧对话。同一 Host 进程内，显式恢复原对话后，会先核实世界身份再补查；切换对话或撤权后不投递。模型消费和私聊提交分别记录，提交并不表示客户端已读。

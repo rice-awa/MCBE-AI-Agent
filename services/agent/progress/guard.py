@@ -12,18 +12,19 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 
+from services.agent.dynamic_js.public import LIST_TOOLS
 from services.agent.progress.store import ProgressRun, ScriptDispatch, summary
 from services.agent.tool_feedback import ToolTiming
 from services.agent.tools.deps import AgentDeps
 from services.agent.tools.run_workspace import (
-    artifact_version,
     prepare_workspace,
     validate_workspace_run,
 )
+from services.agent.workspace_maps import artifact_version
 
 _FILES = {"write_file", "edit_file", "create_directory"}
 _READS = {
-    "list_js_subscriptions", "list_js_deployments", "get_player_snapshot",
+    *LIST_TOOLS, "get_player_snapshot",
     "get_inventory_snapshot", "get_look_block", "find_entities",
     "read_file", "file_info", "search_files", "list_directory", "find_files",
     "todo", "wiki_search", "wiki_get_page", "read_skill", "workspace_status",
@@ -168,9 +169,13 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
             return await super().call_tool(name, tool_args, ctx, tool)
         if is_read_only(name, tool_args, tool):
             result = await super().call_tool(name, tool_args, ctx, tool)
-            if name == "list_js_subscriptions" and isinstance(result, dict) and result.get("ok") is True:
-                async with run.dispatch_lock:
-                    await _observe(run, result)
+            if name in ("list_js_subscriptions", "list_js_runtime") and isinstance(result, dict):
+                report = result
+                if name == "list_js_runtime":
+                    report = result.get("data", {}).get("schedule")
+                if report and report.get("ok") is True:
+                    async with run.dispatch_lock:
+                        await _observe(run, report)
             return result
         timing = ctx.deps.tool_timings.get(ctx.tool_call_id or "")
         if timing:

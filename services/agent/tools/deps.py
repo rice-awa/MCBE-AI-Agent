@@ -59,6 +59,8 @@ class AgentDeps:
     export_service: WorkspaceExporter | None = None
     # 持久化写入权限沿用 put_js_deployment 的工具开关；None 表示直接调用未经过工具门禁。
     workspace_persist_allowed: bool | None = None
+    workspace_list_allowed: bool = False
+    dynamic_js_guide_read: bool = False
     # 启动期解析出的 Skill 正文（名称 → 已渲染文本）；read_skill 只读这里。
     skills: Mapping[str, str] = field(default_factory=dict)
     progress: ProgressRun | None = None
