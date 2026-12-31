@@ -1,6 +1,6 @@
 # Changelog
 
-本文件手工维护版本历史。GitHub 发布页读取对应版本的「版本亮点」和可选的「升级必读」；详细改动留在这里。
+本文件手工维护版本历史。GitHub 发布页会完整展示对应版本的内容，并附上安装包和版本对比链接。
 
 ## [Unreleased]
 
@@ -31,9 +31,9 @@
 ### 工作区与动态 JS
 
 - 一次性操作仍使用内联脚本。新部署的玩法可在运行列表查看入口、版本和容量。需要临时试玩时，直接告诉 AI 重开世界后不用保留。
-- 已有文件被他人修改时，写入会返回 `FILE_CHANGED` 和文件路径。重新读取后再合并；中断时未提交的草稿可[手动恢复](docs/configuration.md#多人工作区与旧配置迁移)。
+- 已有文件被他人修改时，写入会返回 `FILE_CHANGED` 和文件路径。重新读取后再合并；中断时未提交的草稿可[手动恢复](https://github.com/rice-awa/MCBE-AI-Agent/blob/v2.11.0/docs/configuration.md#多人工作区与旧配置迁移)。
 - `run_workspace` 和 `export_workspace` 可用 `entry` 指定独立入口。省略时沿用配置的主入口，默认导出的 `.mcaddon` 包含已接入主入口的所有玩法。
-- 内联 JS 在顶层直接注册的 `ctx.every`、`ctx.after` 回调支持有界 `for` 循环。入口和每个符合规则的回调分别计算，循环体累计最多执行 256 次。见[循环示例与诊断](docs/dynamic-js.md#计数循环在哪里能用)。
+- 内联 JS 在顶层直接注册的 `ctx.every`、`ctx.after` 回调支持有界 `for` 循环。入口和每个符合规则的回调分别计算，循环体累计最多执行 256 次。见[循环示例与诊断](https://github.com/rice-awa/MCBE-AI-Agent/blob/v2.11.0/docs/dynamic-js.md#计数循环在哪里能用)。
 
 ### 启动、模型请求与审计
 
