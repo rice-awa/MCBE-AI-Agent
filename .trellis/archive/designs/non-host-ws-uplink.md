@@ -1,6 +1,6 @@
 # 非房主连接：MCBEWS/2 上行修复方案
 
-**状态：提案，尚未实现。** 目标是让有权执行 `/wsserver` 的非房主也能从自己的电脑连接 Python Host，同时保住房主和其他玩家的普通聊天。优先在独立 `mcbe-ws-sdk` 仓库验证命令回执上行。聊天回归排除前，不把测试包或轮询命令并入正式 Addon。
+**状态：已终止。** 房主连接的多人联机已由维护者实测可用。项目只支持房主执行 `/wsserver`，不再开发非房主连接。以下为历史实验设计与验收设想，不属于[社区发布计划](../../design/proposals/community-release.md)。
 
 ## 断点在握手回包
 
@@ -36,7 +36,7 @@ SDK 的 `addon/scripts/bridge/toolPlayer.ts` 用模拟玩家执行 `tell @s` 发
 ## 实施与交付
 
 - **独立 SDK 仓库**：在 `addon/scripts/bridge/router.ts` 管理握手和队列，替换 `toolPlayer.ts` 的私聊发送职责；在 `src/mcbe_ws_sdk/server.py` 管理命令回执和拉取任务，`profiles/mcbews_v2/runtime.py` 复用协商、重组与分发。同步载体契约、测试向量、跨语言测试和版本说明。
-- **主项目**：SDK 契约、wheel 和实机验收通过且对应版本发布后，更新 [requirements.txt](../../requirements.txt)，按[构建指南](../build-addon.md)使用同标签源码构建 Addon。升级时成对替换 Host 依赖和 Addon；异常时成对回退到原版本，由房主连接。不要修改已安装 SDK 或在 Gateway 重写传输。
+- **主项目**：SDK 契约、wheel 和实机验收通过且对应版本发布后，更新 [requirements.txt](../../../requirements.txt)，按[构建指南](../../../docs/build-addon.md)使用同标签源码构建 Addon。升级时成对替换 Host 依赖和 Addon；异常时成对回退到原版本，由房主连接。不要修改已安装 SDK 或在 Gateway 重写传输。
 
 ## 验收清单（新方案均未实机验证）
 

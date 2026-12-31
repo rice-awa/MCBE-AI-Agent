@@ -2023,7 +2023,7 @@ class AgentApplication:
         self._pending.pop(player_key, None)
         for task in self._tasks.pop(player_key, ()):
             self._stoppable_tasks.discard(task)
-        # 运行时随连接/会话重置：上一轮错误提醒不跨重连保留（见 docs/dev/development.md）。
+        # 运行时随连接/会话重置：上一轮错误提醒不跨重连保留（见 .trellis/spec/backend/context.md）。
         self._last_outcome.pop(player_key, None)
         self._steer_inboxes.pop(player_key, None)
         self._active_responses.pop(player_key, None)

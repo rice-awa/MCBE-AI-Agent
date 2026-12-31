@@ -2,7 +2,7 @@
 
 **交付目标**：管理员在世界里验证过的入口，在同一份源码下导出 runtime 或独立构建 dev 后，使用相同的业务模块、数据和调度逻辑。无法确认时明确指出原因，不交付另一套悄悄替换的实现。
 
-基线：dev / `33b147e`（PR #53）。[本次复审原文](../../../../../docs/dev/review/dynamic-js-33b147e-review.md) · [12 月 19 日原报告](../../../../../docs/dev/review/dynamic-js-workspace-review-20261219-original.md) · [设计与决策](design.md) · [实施顺序](implement.md) · [验收记录](evidence.md)
+基线：dev / `33b147e`（PR #53）。[本次复审原文](../../../../../.trellis/archive/reviews/dynamic-js-33b147e-review.md) · [12 月 19 日原报告](../../../../../.trellis/archive/reviews/dynamic-js-workspace-review-20261219-original.md) · [设计与决策](design.md) · [实施顺序](implement.md) · [验收记录](evidence.md)
 
 ## 范围与决策
 

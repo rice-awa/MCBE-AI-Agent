@@ -2,7 +2,7 @@
 
 **目标**：玩家停用后脚本确实停止，部署换版后故障只回正确的发布者，导出成功后能拿到与当前工程一致、可独立使用的产物。
 
-依据：[正式审查](../../../../../docs/dev/review/dynamic-js-workspace-review-20261219.md) · [报告原文](../../../../../docs/dev/review/dynamic-js-workspace-review-20261219-original.md)。审查基线 dev / b5df508，报告收录于 7eb1086。原有 Host 379 项、Addon 172 项通过，仅说明审查时的离线基线。额外反例须进入相邻测试。
+依据：[正式审查](../../../../../.trellis/archive/reviews/dynamic-js-workspace-review-20261219.md) · [报告原文](../../../../../.trellis/archive/reviews/dynamic-js-workspace-review-20261219-original.md)。审查基线 dev / b5df508，报告收录于 7eb1086。原有 Host 379 项、Addon 172 项通过，仅说明审查时的离线基线。额外反例须进入相邻测试。
 
 ## 需求归属
 

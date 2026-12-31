@@ -2,7 +2,7 @@
 
 **建议先修两件事：让通过工作区预检的工程能在导出后独立构建；让管理员在停用失败时知道旧脚本仍在运行。** 前者会直接交付无法构建的工程，后者会让玩家误判世界状态。其余问题按触发条件处理，不建议为此重写 Gateway 或增加常驻检查。
 
-审查对象：`dev` / `f292dd6dcc58c166c8bb09a5d7e3d101594a63cb`（2026-12-19，PR #52）。以第一父提交 `d9a77d9` 为基线，核对合并差异、[上次审查](dynamic-js-workspace-review-20261219.md)和[本次验收条件](../../../.trellis/tasks/12-19-script-workspace-repair/prd.md)。当前 HEAD 就是该合并提交。下文区分新回归、修复未覆盖的路径与既有问题。
+审查对象：`dev` / `f292dd6dcc58c166c8bb09a5d7e3d101594a63cb`（2026-12-19，PR #52）。以第一父提交 `d9a77d9` 为基线，核对合并差异、[上次审查](dynamic-js-workspace-review-20261219.md)和[本次验收条件](../../tasks/archive/2026-12/12-19-script-workspace-repair/prd.md)。当前 HEAD 就是该合并提交。下文区分新回归、修复未覆盖的路径与既有问题。
 
 ## 上次的六项 P1，现在怎样了
 
@@ -74,7 +74,7 @@ console.log(x);
 
 ### S1 · P2 · 发布后清理快照失败，却提示“导出未开始”
 
-**本次合并扩大了异常捕获范围。** [发布点](../../../services/agent/export/service.py#L536)已经执行 `staging.rename(final)`，退出[快照上下文](../../../services/agent/workspace_io.py#L44)时如果出现 `OSError`，仍会进入[创建失败分支](../../../services/agent/export/service.py#L315)。这与[外部状态处理约定](../../../.trellis/spec/backend/error-handling.md#L37)不符。
+**本次合并扩大了异常捕获范围。** [发布点](../../../services/agent/export/service.py#L536)已经执行 `staging.rename(final)`，退出[快照上下文](../../../services/agent/workspace_io.py#L44)时如果出现 `OSError`，仍会进入[创建失败分支](../../../services/agent/export/service.py#L315)。这与[外部状态处理约定](../../spec/backend/error-handling.md#L37)不符。
 
 故障注入只让快照退出时报错：新目录中已有两份 manifest，工具却返回 `ok=false` 并建议重试。正常清理不受影响。**修复：** 区分创建和退出阶段；已发布则保留路径与原结果，清理失败另记警告。追加退出时报错的测试即可，无需引入事务系统。
 
@@ -99,6 +99,6 @@ console.log(x);
 - Python：`.venv/bin/python -m pytest -q tests/test_{dynamic_js,workspace,export,script,preflight}*.py tests/test_agent_{budget,prompts,minimal}.py tests/test_skills.py tests/test_mcp_wiring.py --tb=short`，**539 通过**。
 - Addon 目录：`node_modules/.bin/vitest run tests/bridge/eval-*.test.ts tests/bridge/script-replay.test.ts`，**8 个文件，184 通过**。
 - 上述数字只统计已有测试。正文反例来自独立临时工程、真实 esbuild 0.27.7、离线 FunctionModel、模拟桥回执及 Addon 回调；未把它们算进通过数。
-- **未实机验证**：[T12 验收表](../../../.trellis/tasks/12-19-script-world-acceptance/evidence.md)中的双玩家行为、世界重载、独立包导入和发布 smoke 仍待授权测试世界验证。
+- **未实机验证**：[T12 验收表](../../tasks/archive/2026-12/12-19-script-world-acceptance/evidence.md)中的双玩家行为、世界重载、独立包导入和发布 smoke 仍待授权测试世界验证。
 
 **结论：** Spec 5 项，最影响交付的是 dev 工程构建失败；Standards 2 项，最容易诱发错误重试的是已发布却报告未开始。

@@ -3,7 +3,7 @@
 MCBE AI Agent 的 Minecraft Bedrock 侧组件：提供脚本桥接（Script Bridge）与游戏内聊天 UI，通过 WebSocket 与 Python 服务端（`/wsserver`）通信。
 
 完整的系统说明、安装与使用文档见仓库根目录 [README](../README.md) 与
-[docs/dev/development.md](../docs/dev/development.md)。
+[.trellis/docs/development.md](../.trellis/docs/development.md)。
 
 ## 功能
 
@@ -58,7 +58,7 @@ CUSTOM_DEPLOYMENT_PATH="/absolute/path/to/games/com.mojang"
 发布前真实 MCBE smoke 需覆盖：`READY_V2` 后业务才执行、共享连接下的两名玩家、
 CJK+emoji 分片、`get_player_snapshot` 往返、断线重连不重放，以及旧 Addon/无 Addon 被拒绝。
 自动化测试不等于实机通过。协议细节以 `mcbe-ws-sdk` 的 MCBEWS/2 文档和本仓库
-`docs/dev/development.md` 为准。
+`.trellis/docs/development.md` 为准。
 
 ## 版本
 

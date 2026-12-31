@@ -1,6 +1,6 @@
 # 重构前后功能差异（MCBEWS/2 + 最小 Agent）
 
-> **历史记录**：下文的“当前”指当时的重构分支。升级现行版本请按[配置迁移指南](../configuration.md#迁移游戏内命令)操作，旧命令树和别名已失效。
+> **历史记录**：下文的“当前”指当时的重构分支。升级现行版本请按[配置迁移指南](../../../docs/configuration.md#迁移游戏内命令)操作，旧命令树和别名已失效。
 
 本文档对照 **重构前基线** 与 **当前实现**，逐项说明命令、会话、工具、认证、审计、配置
 六个维度的「保留 / 保留但行为变化 / 删除」，供从旧版本升级的用户与后续开发者查阅，避免按
@@ -159,7 +159,7 @@ harness + 审批流 + 独立 AgentWorker 队列）→ **MCBEWS/2** 单一线协�
   `c8a4300:services/agent/tools.py`。
 - 重构路线：`dfc93bd`（`docs/agent` 建立渐进式重构任务）、`acab7c8`（修订为 MCBEWS/2 +
   最小 Agent）、`67413d4`（重写最小 Agent 内核与应用）。
-- 当前实现：[`AGENTS.md`](../../AGENTS.md)（当前）、`config.example.json`（当前）、
+- 当前实现：[`AGENTS.md`](../../../AGENTS.md)（当前）、`config.example.json`（当前）、
   `services/agent/tools/manager.py`、`services/gateway/broadcast.py`、
   `services/agent/reminders.py`、`services/agent/error_feedback.py`、
   `services/agent/steering.py`。

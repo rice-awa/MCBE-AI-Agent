@@ -251,7 +251,7 @@ else:
 
 我实际捕获了发送参数，持久化路径的进度执行 ID 与实际下发 ID 不一致。
 
-这违反了仓库已有的[执行关联规范](.trellis/spec/backend/session-and-identity.md#L107)，也会使未知回执的后续核对更加困难。
+这违反了仓库已有的[执行关联规范](../../../../spec/backend/session-and-identity.md#L107)，也会使未知回执的后续核对更加困难。
 
 ### 5. 核心模块职责开始膨胀
 

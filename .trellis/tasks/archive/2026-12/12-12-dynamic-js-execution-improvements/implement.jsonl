@@ -6,4 +6,4 @@
 {"file": ".trellis/spec/addon/bridge-protocol.md", "reason": "Relevant implementation guidance and original review findings for this change."}
 {"file": ".trellis/spec/addon/state-testing-and-build.md", "reason": "Relevant implementation guidance and original review findings for this change."}
 {"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Relevant implementation guidance and original review findings for this change."}
-{"file": ".trellis/tasks/12-12-dynamic-js-execution-improvements/research/dynamic-js-execution-review-20261212.md", "reason": "Relevant implementation guidance and original review findings for this change."}
+{"file": ".trellis/archive/reviews/dynamic-js-execution-review-20261212.md", "reason": "Relevant implementation guidance and original review findings for this change."}

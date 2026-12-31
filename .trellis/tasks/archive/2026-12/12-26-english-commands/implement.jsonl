@@ -3,4 +3,4 @@
 {"file":".trellis/spec/backend/session-and-identity.md","reason":"保留逐玩家登录、停止、队列和会话归属，旧命令拼写按本任务迁移"}
 {"file":".trellis/spec/backend/configuration-and-secrets.md","reason":"旧配置拒绝、密钥保护与配置迁移基线"}
 {"file":".trellis/spec/addon/state-testing-and-build.md","reason":"DDUI 会话同步与 Addon 构建"}
-{"file":"docs/dev/command-design.md","reason":"第一阶段命令和简写的设计依据；不提前实现第二阶段权限系统"}
+{"file":".trellis/design/decisions/command-design.md","reason":"第一阶段命令和简写的设计依据；不提前实现第二阶段权限系统"}

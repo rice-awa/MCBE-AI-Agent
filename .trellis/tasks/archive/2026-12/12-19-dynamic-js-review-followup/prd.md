@@ -2,7 +2,7 @@
 
 让管理员拿到能独立构建的工程，知道哪次操作已经生效，并在下一轮仍能判断自己的调度是否存在。
 
-依据：[PR #52 合并后复审](../../../../../docs/dev/review/dynamic-js-f292dd6-review.md)（`dev` / `f292dd6`）。本轮跟进 2 项 P1、5 项 P2。报告中的 539 项 Python 和 184 项 Addon 测试是修复前基线，未覆盖这七个反例。
+依据：[PR #52 合并后复审](../../../../../.trellis/archive/reviews/dynamic-js-f292dd6-review.md)（`dev` / `f292dd6`）。本轮跟进 2 项 P1、5 项 P2。报告中的 539 项 Python 和 184 项 Addon 测试是修复前基线，未覆盖这七个反例。
 
 ## 验收条件（Acceptance Criteria）
 

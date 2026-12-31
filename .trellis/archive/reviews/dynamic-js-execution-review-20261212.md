@@ -2,7 +2,7 @@
 
 **审查日期**：2026-12-12　·　**代码基线**：`dev` / `1b111d5`　·　**目标环境**：普通基岩版客户端托管的单人或 LAN 世界
 
-**验收依据**：玩家原始需求 §2.1–2.5、[动态 JS 执行设计](../../mcbe-dynamic-js-eval.md)、[Trellis 父任务](../../../.trellis/tasks/archive/2026-12/12-11-dynamic-js-eval/prd.md)及四个子任务。下文区分基线已有行为、复现结果和建议改动。新增工具、返回字段与验收用例均为提案。
+**验收依据**：玩家原始需求 §2.1–2.5、[动态 JS 执行设计](../designs/mcbe-dynamic-js-eval.md)、[Trellis 父任务](../../tasks/archive/2026-12/12-11-dynamic-js-eval/prd.md)及四个子任务。下文区分基线已有行为、复现结果和建议改动。新增工具、返回字段与验收用例均为提案。
 
 ## 1. 审查结论
 
@@ -61,23 +61,23 @@
 
 | 任务 | 基线状态 | 顶层已勾选 | 建议处理 |
 |---|---|---:|---|
-| [dynamic-js-eval](../../../.trellis/tasks/archive/2026-12/12-11-dynamic-js-eval/prd.md#L120) | completed，归档 | 0/8 | 恢复跨任务验收跟踪，更新任务地图和实际依赖 |
-| [dynamic-js-executor](../../../.trellis/tasks/archive/2026-12/12-11-dynamic-js-executor/prd.md#L235) | completed，归档 | 0/7 | 分开登记离线通过、待修复、待实机 |
-| [dynamic-js-sapi-skill-mcp](../../../.trellis/tasks/archive/2026-12/12-11-dynamic-js-sapi-skill-mcp/prd.md) | completed，归档 | 0/7 | 回填真实 MCP/Skill 证据，保留游戏内调用待验 |
-| [dynamic-js-workspace](../../../.trellis/tasks/archive/2026-12/12-11-dynamic-js-workspace/prd.md#L70) | completed，归档 | 0/6 | 核对锁的所有权与离开清理；给 TS 运行明确归属 |
-| [dynamic-js-export](../../../.trellis/tasks/12-11-dynamic-js-export/prd.md#L66) | in_progress | 0/10 | 保持进行中，将完整 ts-starter 和真实部署、打包列入开发模式验收 |
+| [dynamic-js-eval](../../tasks/archive/2026-12/12-11-dynamic-js-eval/prd.md#L120) | completed，归档 | 0/8 | 恢复跨任务验收跟踪，更新任务地图和实际依赖 |
+| [dynamic-js-executor](../../tasks/archive/2026-12/12-11-dynamic-js-executor/prd.md#L235) | completed，归档 | 0/7 | 分开登记离线通过、待修复、待实机 |
+| [dynamic-js-sapi-skill-mcp](../../tasks/archive/2026-12/12-11-dynamic-js-sapi-skill-mcp/prd.md) | completed，归档 | 0/7 | 回填真实 MCP/Skill 证据，保留游戏内调用待验 |
+| [dynamic-js-workspace](../../tasks/archive/2026-12/12-11-dynamic-js-workspace/prd.md#L70) | completed，归档 | 0/6 | 核对锁的所有权与离开清理；给 TS 运行明确归属 |
+| [dynamic-js-export](../../tasks/archive/2026-12/12-11-dynamic-js-export/prd.md#L66) | in_progress | 0/10 | 保持进行中，将完整 ts-starter 和真实部署、打包列入开发模式验收 |
 
 ### 3.1 TS 运行在哪一步丢失
 
-[父任务 R2/R3](../../../.trellis/tasks/archive/2026-12/12-11-dynamic-js-eval/prd.md#L74) 要求编译后交给 `eval_execute`，且导出与运行来自同一编译结果。[工作区任务](../../../.trellis/tasks/archive/2026-12/12-11-dynamic-js-workspace/prd.md#L9) 把编译移到后续任务，[导出 R4](../../../.trellis/tasks/12-11-dynamic-js-export/prd.md#L38) 只让两种导出复用缓存，明确运行时不读缓存。没有其他任务接手“当前世界运行”。
+[父任务 R2/R3](../../tasks/archive/2026-12/12-11-dynamic-js-eval/prd.md#L74) 要求编译后交给 `eval_execute`，且导出与运行来自同一编译结果。[工作区任务](../../tasks/archive/2026-12/12-11-dynamic-js-workspace/prd.md#L9) 把编译移到后续任务，[导出 R4](../../tasks/archive/2026-12/12-11-dynamic-js-export/prd.md#L38) 只让两种导出复用缓存，明确运行时不读缓存。没有其他任务接手“当前世界运行”。
 
 **应恢复原始行为，单独修订内部产物契约。** 建议把父任务的“同一编译结果”改为“同一源码快照、相同入口和业务效果，按目标分别生成代码”。这是建议变更，需在父任务中明确确认；现状不能据此判为已满足原要求。
 
 ### 3.2 哪些旧设计应同步修订
 
-- 父任务仍写本地 d.ts 索引、不开 MCP；[设计 §17](../../mcbe-dynamic-js-eval.md#L1158) 和实现已采用内置 SAPI MCP。保留现有 MCP，更新父任务的决策表和子任务名。
-- [设计首页](../../mcbe-dynamic-js-eval.md#L7) 的旧引擎基线为 1.21.80；产品 manifest 与 [导出兼容表](../../../config/templates/addon/compat.json) 均为 1.26.30。实机验收按后者记录。
-- [父任务归档条件](../../../.trellis/tasks/archive/2026-12/12-11-dynamic-js-eval/prd.md#L129) 要求所有子任务完成、跨任务验收通过。回填时同步核对 PRD、实施清单、设计执行项和任务状态；未验证项写明阻塞原因，不按归档日期补勾。
+- 父任务仍写本地 d.ts 索引、不开 MCP；[设计 §17](../designs/mcbe-dynamic-js-eval.md#L1158) 和实现已采用内置 SAPI MCP。保留现有 MCP，更新父任务的决策表和子任务名。
+- [设计首页](../designs/mcbe-dynamic-js-eval.md#L7) 的旧引擎基线为 1.21.80；产品 manifest 与 [导出兼容表](../../../config/templates/addon/compat.json) 均为 1.26.30。实机验收按后者记录。
+- [父任务归档条件](../../tasks/archive/2026-12/12-11-dynamic-js-eval/prd.md#L129) 要求所有子任务完成、跨任务验收通过。回填时同步核对 PRD、实施清单、设计执行项和任务状态；未验证项写明阻塞原因，不按归档日期补勾。
 
 ## 4. 执行器与订阅：先保证结果可信
 
@@ -118,7 +118,7 @@
 
 ### R4 · 订阅已注册、命中和成功是三种状态
 
-[订阅回调](../../../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/subscriptions.ts#L196) 在执行前递增 `hits`，同步异常被吞掉，注册表没有成功数或错误数。回调上下文使用空 grants，不含 `ctx.cmd`；[设计 §8.4](../../mcbe-dynamic-js-eval.md#L881) 却使用 `ctx.grant("world_write")` 和未注入的 `dimension`。照抄会提前返回或出错。
+[订阅回调](../../../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/subscriptions.ts#L196) 在执行前递增 `hits`，同步异常被吞掉，注册表没有成功数或错误数。回调上下文使用空 grants，不含 `ctx.cmd`；[设计 §8.4](../designs/mcbe-dynamic-js-eval.md#L881) 却使用 `ctx.grant("world_write")` 和未注入的 `dimension`。照抄会提前返回或出错。
 
 建议：
 
@@ -199,7 +199,7 @@
 
 ### L1 · 普通解锁可以释放其他玩家的新租约
 
-[锁实现](../../../services/agent/workspace_lock.py#L90) 已具备持有人、剩余时间、同人续期和过期处理。问题出在[解锁工具](../../../services/agent/tools/workspace.py#L88)：调用者必须是管理员，释放时又直接使用 `force=ctx.deps.is_admin`。因此每个正常解锁都具有强制释放权限。
+[锁实现](https://github.com/rice-awa/MCBE-AI-Agent/blob/1b111d5294f6aca4392c5a2aa22106bbeea1875c/services/agent/workspace_lock.py#L90) 已具备持有人、剩余时间、同人续期和过期处理。问题出在[解锁工具](../../../services/agent/tools/workspace.py#L88)：调用者必须是管理员，释放时又直接使用 `force=ctx.deps.is_admin`。因此每个正常解锁都具有强制释放权限。
 
 | 可控时钟复现 | 正确行为 | 基线实际行为 |
 |---|---|---|
@@ -266,7 +266,7 @@ Could not resolve "../players/A/a"
 
 **已明确的交付标准**：用户拿到 `dev` 包后，可以在独立目录打开工程、安装依赖、修改 TS、检查类型、调试、持续部署到本地游戏，并生成可分享的 `.mcaddon`。以上操作不依赖 MCBE AI Agent 仓库或运行中的 Host。
 
-**基线差距**：[本地 package.json 模板](../../../config/templates/addon/dev/package.json.tmpl) 只有 `build: node esbuild.config.mjs`。[开发包测试](../../../tests/test_export_dev.py#L35) 还把这个命令作为成功断言。[导出 PRD R3](../../../.trellis/tasks/12-11-dynamic-js-export/prd.md#L32) 中的“just-scripts / esbuild”容易被解释为二选一。应将验收改为 **必须有可运行的 just-scripts 任务链**。只安装一个同名依赖、保留空配置或把旧构建脚本换个名字都不满足要求。
+**基线差距**：[本地 package.json 模板](../../../config/templates/addon/dev/package.json.tmpl) 只有 `build: node esbuild.config.mjs`。[开发包测试](../../../tests/test_export_dev.py#L35) 还把这个命令作为成功断言。[导出 PRD R3](../../tasks/archive/2026-12/12-11-dynamic-js-export/prd.md#L32) 中的“just-scripts / esbuild”容易被解释为二选一。应将验收改为 **必须有可运行的 just-scripts 任务链**。只安装一个同名依赖、保留空配置或把旧构建脚本换个名字都不满足要求。
 
 #### 官方对照与模板策略
 
@@ -348,7 +348,7 @@ Host 可以继续使用 esbuild 做快速编译校验及生成纯使用包。开
 
 ### 8.4 把“长按钻石”变成行为验收，而不是延时示例
 
-[现有示例 7](../../../skills/dynamic-js/SKILL.md#L165) 只检查 `itemUse` 和物品类型，随后延迟 20 tick。它没有判断是否一直按住。即便事件触发，松手后也可能照常执行。[设计 §8](../../mcbe-dynamic-js-eval.md#L829) 已指出原版钻石的使用行为需要实测。
+[现有示例 7](../../../skills/dynamic-js/SKILL.md#L165) 只检查 `itemUse` 和物品类型，随后延迟 20 tick。它没有判断是否一直按住。即便事件触发，松手后也可能照常执行。[设计 §8](../designs/mcbe-dynamic-js-eval.md#L829) 已指出原版钻石的使用行为需要实测。
 
 建议把示例改为下面的决策过程：
 
@@ -391,7 +391,7 @@ Host 可以继续使用 esbuild 做快速编译校验及生成纯使用包。开
 
 ## 9. 建议的 Trellis 执行顺序
 
-以下任务名和分工为建议。优先级表示修复顺序，与[设备探针表](../dynamic-js-probe.md)中的 P0/P1 阶段编号分开。
+以下任务名和分工为建议。优先级表示修复顺序，与[设备探针表](../designs/dynamic-js-probe.md)中的 P0/P1 阶段编号分开。
 
 | 优先级 | 建议任务及责任范围 | 完成条件 |
 |---|---|---|
@@ -403,7 +403,7 @@ Host 可以继续使用 esbuild 做快速编译校验及生成纯使用包。开
 | P1 | `dynamic-js-agent-skills` 第二批：工作区、导出 Skill 与工具可见性 | 三条工作流按需加载；关闭功能不诱导调用；按实际产物指导使用 |
 | 验收 | `dynamic-js-device-validation`：客户端托管世界 | 修正探针后先做能力验证，随后完成以下端到端用例，回填证据和版本 |
 
-**建议尽早验证设备，不等所有开发结束。** [现有设备记录](../dynamic-js-probe.md)中的 MCBE 1.21.132.1 无法创建目标脚本上下文；临时降低模块版本又缺少 DDUI 导出。需要符合 1.26.30 基线、能加载产品 Addon 的客户端。若动态函数不可用，暂停当前世界执行验收，独立工作区和导出仍可继续。
+**建议尽早验证设备，不等所有开发结束。** [现有设备记录](../designs/dynamic-js-probe.md)中的 MCBE 1.21.132.1 无法创建目标脚本上下文；临时降低模块版本又缺少 DDUI 导出。需要符合 1.26.30 基线、能加载产品 Addon 的客户端。若动态函数不可用，暂停当前世界执行验收，独立工作区和导出仍可继续。
 
 ### 端到端验收清单
 
@@ -437,5 +437,5 @@ Host 可以继续使用 esbuild 做快速编译校验及生成纯使用包。开
 
 - [导出测试夹具](../../../tests/conftest.py#L78)默认使用假 esbuild。此次额外在临时工作区使用 Addon 已安装的真实 esbuild 0.25.12，导出后运行生成的构建脚本，复现 W1、E1、E2。常规测试通过与这些失败可以同时成立。
 - R1、R3 使用实际 Addon 执行器及模拟 SAPI；L1 使用真实锁工具与可控时钟。上述复现场景尚未加入仓库回归测试。
-- [历史主机冒烟记录](../../../.trellis/tasks/archive/2026-12/12-11-dynamic-js-sapi-skill-mcp/implement.md#L73)显示 MCP 握手成功、发现 11 个工具，模型调用过 `search_docs`、`get_symbol` 和 `load_capability`。当时动态 JS 工具关闭，不能据此认定游戏内执行已通过。
-- 原基线检查没有调用真实模型或启动 Minecraft；晚间补充分析使用玩家已有审计记录。最终实机结果统一回填到[实机探针文档](../dynamic-js-probe.md)，父任务只在原始需求通过或范围变更得到明确确认后关闭。
+- [历史主机冒烟记录](../../tasks/archive/2026-12/12-11-dynamic-js-sapi-skill-mcp/implement.md#L73)显示 MCP 握手成功、发现 11 个工具，模型调用过 `search_docs`、`get_symbol` 和 `load_capability`。当时动态 JS 工具关闭，不能据此认定游戏内执行已通过。
+- 原基线检查没有调用真实模型或启动 Minecraft；晚间补充分析使用玩家已有审计记录。最终实机结果统一回填到[实机探针文档](../designs/dynamic-js-probe.md)，父任务只在原始需求通过或范围变更得到明确确认后关闭。

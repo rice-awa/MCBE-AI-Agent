@@ -4,7 +4,7 @@
 
 **建议先修复可能交付错误产物、无法停用脚本或丢失故障反馈的问题，再删减重复检查。** 保留管理员权限、世界隔离、受管资源清理和持久化写后验证。最值得直接删除的是取消订阅前的全量查询：它没有增加归属保护，反而让部分真实存在的订阅无法取消。
 
-本次按完整功能审查，覆盖 Agent 工具与 Skill、Host Gateway、Addon 执行与持久化、故障反馈、工作区租约、TypeScript 预检、编译和两种导出模式。使用约定见[动态 JS 指南](../../dynamic-js.md)；[12 月 12 日的审查](dynamic-js-execution-review-20261212.md)记录的是更早的实现。
+本次按完整功能审查，覆盖 Agent 工具与 Skill、Host Gateway、Addon 执行与持久化、故障反馈、工作区租约、TypeScript 预检、编译和两种导出模式。使用约定见[动态 JS 指南](../../../docs/dynamic-js.md)；[12 月 12 日的审查](dynamic-js-execution-review-20261212.md)记录的是更早的实现。
 
 ## 1. 优先修复的六类问题
 
@@ -71,7 +71,7 @@ console.log(data.title);
 
 ### P1-5　展示持有人和授权写入应采用不同判断
 
-[WorkspaceLock.held_by](../../../services/agent/workspace_lock.py#L173)允许 token 为空时仅匹配玩家名；[文件写入入口](../../../services/agent/workspace.py#L195)也使用该方法。
+[WorkspaceLock.held_by](https://github.com/rice-awa/MCBE-AI-Agent/blob/b5df5088c493930605a5cd597d308db7cfbac3ac/services/agent/workspace_lock.py#L173)允许 token 为空时仅匹配玩家名；[文件写入入口](../../../services/agent/workspace.py#L195)也使用该方法。
 
 同一世界中，请求 A 以 Alex 身份获得锁，请求 B 同名但 request ID 不同。B 申请锁返回失败，随后调用 `held_by("Alex", None)` 却返回 True。这里验证的是写入判定，不是两台真实客户端并发写盘。
 
@@ -158,4 +158,4 @@ console.log(data.title);
 
 以上计数来自审查基线的既有测试。额外复现使用真实 esbuild 0.27.7、临时目录、FakeBridge 和模拟引擎，未计入 551 项，也尚未加入仓库测试。
 
-**未实机验证**：双人事件过滤与权限隔离、同 ID 并发替换后故障归属、满额停用与世界重载、异常清理后再次执行，以及导出双包在客户端内的实际加载和玩法效果。涉及游戏行为的修复发布前，仍需在隔离测试世界按仓库[实机验收要求](../../../AGENTS.md#发布与实机验收)核对。
+**未实机验证**：双人事件过滤与权限隔离、同 ID 并发替换后故障归属、满额停用与世界重载、异常清理后再次执行，以及导出双包在客户端内的实际加载和玩法效果。涉及游戏行为的修复发布前，仍需在隔离测试世界按仓库[实机验收要求](../../docs/testing.md#实机验收)核对。

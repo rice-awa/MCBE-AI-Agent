@@ -57,10 +57,10 @@
 
 **相关代码：**
 
-- [export/compiler.py:48–57](services/agent/export/compiler.py#L48)
-- [export/compiler.py:382–390](services/agent/export/compiler.py#L382)
-- [script_preflight.py:139–149](services/agent/script_preflight.py#L139)
-- [export/dev_project.py:61](services/agent/export/dev_project.py#L61)
+- [export/compiler.py:48–57](../../../services/agent/export/compiler.py#L48)
+- [export/compiler.py:382–390](../../../services/agent/export/compiler.py#L382)
+- [script_preflight.py:139–149](../../../services/agent/script_preflight.py#L139)
+- [export/dev_project.py:61](../../../services/agent/export/dev_project.py#L61)
 
 目前三个环节识别的源码集合不同：
 
@@ -122,9 +122,9 @@ console.log(data.title);
 
 **相关代码：**
 
-- [deployments.ts:223–226](MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts#L223)
-- [deployments.ts:647–665](MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts#L647)
-- [deployments.ts:694–710](MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts#L694)
+- [deployments.ts:223–226](../../../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts#L223)
+- [deployments.ts:647–665](../../../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts#L647)
+- [deployments.ts:694–710](../../../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts#L694)
 
 当前世界持久化记录共用 24 KiB 存储预算。
 
@@ -175,7 +175,7 @@ active_tasks: 1
 
 **相关代码：**
 
-[execute.ts:359–365](MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/execute.ts#L359)
+[execute.ts:359–365](../../../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/execute.ts#L359)
 
 当前执行器的清理逻辑大致为：
 
@@ -197,7 +197,7 @@ finally {
 - `running` 没有复位；
 - 后续请求返回 `BUSY`。
 
-工作区持久化执行器也存在相关问题：[workspaceDeployments.ts:159–184](MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/workspaceDeployments.ts#L159)。
+工作区持久化执行器也存在相关问题：[workspaceDeployments.ts:159–184](../../../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/workspaceDeployments.ts#L159)。
 
 它捕获了清理异常，但遗留的超时回调仍可能在稍后取消已经成功启动的工程。
 
@@ -218,8 +218,8 @@ finally {
 
 **相关代码：**
 
-- [dynamic_code.py:900–912](services/gateway/dynamic_code.py#L900)
-- [script_feedback.py:282–289](services/agent/script_feedback.py#L282)
+- [dynamic_code.py:900–912](../../../services/gateway/dynamic_code.py#L900)
+- [script_feedback.py:282–289](../../../services/agent/script_feedback.py#L282)
 
 即使最近的 PR #51 已经修复了部分并发补查问题，停用和删除操作仍然存在另一条竞态路径。
 
@@ -257,8 +257,8 @@ Host 按 deployment_id 停止跟踪新版
 
 **相关代码：**
 
-- [workspace_lock.py:173–184](services/agent/workspace_lock.py#L173)
-- [workspace.py:195–201](services/agent/workspace.py#L195)
+- [workspace_lock.py:173–184](https://github.com/rice-awa/MCBE-AI-Agent/blob/b5df5088c493930605a5cd597d308db7cfbac3ac/services/agent/workspace_lock.py#L173)
+- [workspace.py:195–201](../../../services/agent/workspace.py#L195)
 
 当前判断：
 
@@ -307,7 +307,7 @@ owns_lease(player, lease_token, request_id)
 
 **相关代码：**
 
-[export/service.py:390–400](services/agent/export/service.py#L390)、[630–651](services/agent/export/service.py#L630)
+[export/service.py:390–400](../../../services/agent/export/service.py#L390)、[630–651](../../../services/agent/export/service.py#L630)
 
 导出 ID 格式为：
 
@@ -352,7 +352,7 @@ owns_lease(player, lease_token, request_id)
 
 ## 1. 导出依赖识别依赖正则，存在漏判和误判
 
-[export/compiler.py:119–155](services/agent/export/compiler.py#L119)
+[export/compiler.py:119–155](../../../services/agent/export/compiler.py#L119)
 
 目前通过正则扫描整个工作区中的 import。
 
@@ -379,7 +379,7 @@ players/Zed/old.ts          ← 另一个玩家以前的工程
 
 ## 2. 已安装的 Minecraft 模块版本实际上没有被正确使用
 
-[workspace.py:87–141](services/agent/workspace.py#L87)、[export/service.py:458](services/agent/export/service.py#L458)、[templates.py:193–226](services/agent/export/templates.py#L193)
+[workspace.py:87–141](../../../services/agent/workspace.py#L87)、[export/service.py:458](../../../services/agent/export/service.py#L458)、[templates.py:193–226](../../../services/agent/export/templates.py#L193)
 
 这里存在一个逻辑矛盾：
 
@@ -402,7 +402,7 @@ package.json 声明：^2.6.0
 
 ## 3. 导出绕过了工作区编译器的统一可用性判断
 
-[workspace_compiler.py:55–86](services/agent/workspace_compiler.py#L55)、[export/service.py:424–425](services/agent/export/service.py#L424)
+[workspace_compiler.py:55–86](../../../services/agent/workspace_compiler.py#L55)、[export/service.py:424–425](../../../services/agent/export/service.py#L424)
 
 工作区编译器已经负责检查：
 
@@ -425,7 +425,7 @@ esbuild = find_esbuild(path or config.esbuild_path)
 
 ## 4. 个人事件订阅并不总能正确识别提问玩家
 
-[subscriptions.ts:359–376](MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/subscriptions.ts#L359)
+[subscriptions.ts:359–376](../../../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/subscriptions.ts#L359)
 
 目前主要识别：
 
@@ -462,7 +462,7 @@ failures = 0
 
 ## 5. 查询列表截断后，Host 可能错误地告诉模型没有任务
 
-[eval/index.ts:25–51](MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/index.ts#L25)、[dynamic_code.py:1050–1067](services/gateway/dynamic_code.py#L1050)
+[eval/index.ts:25–51](../../../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/index.ts#L25)、[dynamic_code.py:1050–1067](../../../services/gateway/dynamic_code.py#L1050)
 
 Addon 对状态查询设置了 60 KiB 预算，并提供：
 
@@ -511,7 +511,7 @@ Addon 对状态查询设置了 60 KiB 预算，并提供：
 
 **这是目前最典型的过度防御。**
 
-[dynamic_code.py:950–1024](services/gateway/dynamic_code.py#L950)
+[dynamic_code.py:950–1024](../../../services/gateway/dynamic_code.py#L950)
 
 现有流程：
 
@@ -531,7 +531,7 @@ Addon 再根据 owner + key 删除
 
 实际上 Addon 已经使用组合键准确删除：
 
-[subscriptions.ts:449–453](MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/subscriptions.ts#L449)
+[subscriptions.ts:449–453](../../../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/subscriptions.ts#L449)
 
 ```ts
 removeEntry(registryKey(owner, key))
@@ -564,7 +564,7 @@ eval_unsubscribe(owner, key)
 
 ## 2. 预检失败后仍然向游戏发送清理请求 —— 建议删除
 
-[dynamic_code.py:544](services/gateway/dynamic_code.py#L544)、[669](services/gateway/dynamic_code.py#L669)
+[dynamic_code.py:544](../../../services/gateway/dynamic_code.py#L544)、[669](../../../services/gateway/dynamic_code.py#L669)
 
 当前在真正完成预检之前，就登记了临时执行的清理需求。
 
@@ -606,8 +606,8 @@ Addon 工作区候选实例检查
 
 其中 Addon 内：
 
-- [deployments.ts:439–449](MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts#L439)
-- [workspaceDeployments.ts:110–117](MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/workspaceDeployments.ts#L110)
+- [deployments.ts:439–449](../../../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts#L439)
+- [workspaceDeployments.ts:110–117](../../../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/workspaceDeployments.ts#L110)
 
 对同一份不可变代码重复执行字节限制和 `checkCode()`。
 
@@ -619,7 +619,7 @@ Addon 工作区候选实例检查
 
 ## 4. 工作区快照的处理成本偏高
 
-[workspace.py:90–141](services/agent/workspace.py#L90)
+[workspace.py:90–141](../../../services/agent/workspace.py#L90)
 
 目前创建快照：
 
@@ -674,7 +674,7 @@ esbuild 编译
 
 例如：
 
-[export/service.py:361–371](services/agent/export/service.py#L361)
+[export/service.py:361–371](../../../services/agent/export/service.py#L361)
 
 导出检查租约时，先调用 `held_by()`，再调用 `status()`，最后又手动比较持有人、token 和 request ID。
 
@@ -698,7 +698,7 @@ lock.status()
 
 ## 6. Agent Skill 的展示条件过度严格
 
-[skills.py:74–98](services/agent/skills.py#L74)
+[skills.py:74–98](../../../services/agent/skills.py#L74)
 
 当前动态 JS Skill 要求同时拥有：
 
@@ -744,8 +744,8 @@ lock.status()
 
 涉及：
 
-- [skills/dynamic-js/SKILL.md:125](skills/dynamic-js/SKILL.md#L125)
-- [skills/script-workspace/SKILL.md:19](skills/script-workspace/SKILL.md#L19)
+- [skills/dynamic-js/SKILL.md:125](../../../skills/dynamic-js/SKILL.md#L125)
+- [skills/script-workspace/SKILL.md:19](../../../skills/script-workspace/SKILL.md#L19)
 
 这些位置告诉模型可以调用 `eval_registry` 补查。
 

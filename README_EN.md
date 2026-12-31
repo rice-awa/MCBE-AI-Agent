@@ -203,7 +203,7 @@ Dynamic JS can also let the game framework handle timing while the model writes 
 
 In Chinese: [Commands](docs/commands.md) · [Configuration](docs/configuration.md) · [Troubleshooting](docs/troubleshooting.md) · [Android / Termux](docs/termux.md) · [Local audit](docs/audit-platform.md) · [Migration](docs/configuration.md#迁移游戏内命令)
 
-[Report an issue](https://github.com/rice-awa/MCBE-AI-Agent/issues) or see the [developer guide](docs/dev/development.md) and [contribution guidelines](AGENTS.md). Target `dev` for pull requests.
+[Report an issue](https://github.com/rice-awa/MCBE-AI-Agent/issues) or see the [developer guide](.trellis/README.md) and [contribution guidelines](AGENTS.md). Target `dev` for pull requests.
 
 ## Acknowledgements
 
