@@ -38,13 +38,12 @@ ruff check .                           # 静态检查（以仓库配置为准）
 | `services/gateway/settings_map.py` | 将服务配置映射到 SDK 设置 |
 | `services/gateway/commands/` | 内置命令清单、SDK 首词注册、参数解析、访问条件与帮助用法 |
 | `services/gateway/command_handlers.py` | 游戏内命令动作、帮助输出、会话、模型切换与广播管理 |
-| `services/gateway/broadcast.py` | 广播策略持久化、`BroadcastSink` 包装器与管理员判定 |
+| `services/gateway/broadcast.py` | 按世界持久化广播策略、聊天栏与面板统一提交 |
 | `services/agent/` | Model registry、摘要式压缩 / 上下文裁剪、Agent 内核、AgentApplication |
 | `services/agent/compaction.py` | 摘要式上下文压缩：惰性触发、尾部轮次保留、摘要落盘与失败降级 |
 | `services/agent/reminders.py` | `<system-reminder>` 注入通道：去重 / 优先级 / 预算、渲染与持久化前剔除 |
 | `services/agent/error_feedback.py` | 上一轮失败/取消/超时的终态缓存与 `volatile` 提醒渲染 |
 | `services/agent/steering.py` | 回合中途消息：`SteerInbox` 与注入当前 run 的 `SteeringCapability` |
-| `services/gateway/broadcast.py` | AI 消息广播：策略持久化与 `BroadcastSink` sink 包装 |
 | `services/agent/tools/` | 工具定义（`deps` / `world` / `command` / `wiki`）与 `manager.py` 的 `ToolManager` 注册表 |
 | `services/agent/prompts.py` | 加载 `agent.system_prompt_file` 指定的单个文件；启动时读取一次 |
 | `services/agent/history.py` | JSONL 会话存储：meta 头、轮次追加、数字 ID、列表与历史读取 |

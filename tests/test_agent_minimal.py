@@ -1853,6 +1853,64 @@ class BlockingSnapshotGateway(FakeSnapshotGateway):
 
 
 @pytest.mark.asyncio
+async def test_world_identity_prefetch_is_shared_until_disconnect(tmp_path: Path) -> None:
+    release = asyncio.Event()
+    calls: list[UUID] = []
+    world = str(uuid4())
+    cid = uuid4()
+
+    class Snapshots(FakeSnapshotGateway):
+        async def world_identity(self, connection_id: UUID) -> str:
+            calls.append(connection_id)
+            await release.wait()
+            return world
+
+    app = AgentApplication(_settings(tmp_path), Snapshots())
+    assert app.world_id_nowait(cid) is None
+    assert app.world_id_nowait(cid) is None
+    release.set()
+    assert await app._resolve_world(cid) == world
+    assert app.world_id_nowait(cid) == world
+    assert calls == [cid]
+    await app.cancel_connection(cid)
+    assert app.world_id_nowait(cid) is None
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_private_follow_up_does_not_steer_public_run(tmp_path: Path) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        prompt = _last_user_text(messages)
+        if prompt == "公开提问":
+            entered.set()
+            await release.wait()
+        yield f"回答：{prompt}"
+
+    app = AgentApplication(
+        _settings(tmp_path), FakeSnapshotGateway(), model_factory=_model_factory(stream)
+    )
+    cid = uuid4()
+    public, private = Collector(), Collector()
+    app.submit(
+        connection_id=cid, player_name="Alice", conversation_id=None,
+        text="公开提问", sink=public, is_public=True,
+    )
+    await asyncio.wait_for(entered.wait(), 5)
+    second = app.submit(
+        connection_id=cid, player_name="Alice", conversation_id=None,
+        text="私人补充", sink=private,
+    )
+    release.set()
+    assert second.reason == "ACCEPTED"
+    await private.wait_terminal(1)
+    assert public.terminals()[0].text == "回答：公开提问"
+    assert private.terminals()[0].text == "回答：私人补充"
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_steer_mode_injects_second_message_into_active_run(
     tmp_path: Path,
 ) -> None:

@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- AI 广播改为按世界独立保存，旧全局设置不自动继承。管理员在目标世界输入 `#broadcast on` 即可公开聊天栏和面板的提问。AI 中间回复和最终回复实时显示，提问者只收一份，工具提示仍为私聊。`#broadcast off` 保留名单，`#broadcast reset` 彻底关闭。
 - 开启动态 JS 和工作区后，新玩法优先写成 TypeScript 并持久部署，重开世界后恢复。一次性操作仍用内联脚本。同步更新 Host 和 Addon 后，可以从运行列表找到新部署的入口、版本和容量，按需核对当前工作区与已部署版本。
 - 新增 Windows 启动脚本 `.\start.ps1`。它和 `start.sh` 首次运行时自动安装依赖、补齐配置并生成 `SECRET_KEY`。新建 `.env` 时随机生成登录密码。两个脚本都读取 `config.json` 的 `server.host` 和 `server.port`，原 `HOST`、`PORT` 环境变量改用 `--host`、`--port` 临时覆盖。
 - OpenAI 兼容模型网关返回 502、503、504 时，在原请求时限内短暂退避后重试，避免等待重试耗尽首次输出时间。

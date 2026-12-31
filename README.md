@@ -103,7 +103,7 @@ DEEPSEEK_API_KEY=填入你的密钥
 | 切换自己的模型 | `#use main`（`#model use main`） |
 | 查看帮助 | `#help` 或 `#help session` |
 
-每位玩家单独登录。重连后会尝试恢复登录，直接提问会开始新对话。所有已登录玩家都能切换模型，只有管理员能用 `#broadcast global status` 查看广播策略或更改设置。[全部命令](docs/commands.md)
+每位玩家单独登录。重连后会尝试恢复登录，直接提问会开始新对话。所有已登录玩家都能切换模型，管理员可用 `#broadcast on` 在当前世界实时公开提问和 AI 回复，`#broadcast status` 查看设置。[全部命令](docs/commands.md)
 
 ## 切换模型
 
