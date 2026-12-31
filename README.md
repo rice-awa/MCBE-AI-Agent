@@ -51,46 +51,26 @@ https://github.com/user-attachments/assets/894f823c-8a2e-43f8-8e96-95831ae956b0
 默认使用明文 WS，请只在可信网络中使用。按下文快速开始时，在游戏中启用 WebSocket，
 关闭“需要加密的 WebSocket”。需要 TLS 时，见[启用 WSS](docs/configuration.md#启用游戏连接-wss)。
 
-### 2. 安装并初始化
+### 2. 运行启动脚本
 
-在包含 `cli.py` 的目录打开终端，按系统选择一组命令：
+在包含 `cli.py` 的目录打开终端，运行对应的命令。首次启动会创建 `.venv`、安装依赖、生成缺失的 `config.json` 和 `.env`，然后启动服务和[本机审计面板](http://127.0.0.1:8765)。以后用同一条命令启动即可。
 
-**Windows PowerShell**
+| 系统 | 启动 | 临时改用端口 `25566` |
+| --- | --- | --- |
+| Windows PowerShell | `.\start.ps1` | `.\start.ps1 --port 25566` |
+| Linux / macOS（Bash） | `bash start.sh` | `bash start.sh --port 25566` |
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-```
+脚本读取 `config.json` 中的 `server.host` 和 `server.port`，示例配置为 `0.0.0.0:8080`。只在本机使用时可将 `server.host` 改为 `127.0.0.1`。临时传入 `--host` 或 `--port` 只对本次启动生效。
 
-**Linux / macOS**
+### 3. 填写模型密钥并重启
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-```
-
-激活环境后，安装依赖并创建配置和数据目录：
-
-```bash
-python -m pip install -r requirements.txt
-python cli.py init
-python -c "from pathlib import Path; Path('data').mkdir(exist_ok=True)"
-```
-
-### 3. 配置模型并启动
-
-打开 `.env`，保留自动生成的 `SECRET_KEY`，修改以下两项：
+按 `Ctrl+C` 停止服务，打开 `.env`。新建的文件里有随机生成的 `SECRET_KEY` 和登录密码 `WEBSOCKET_PASSWORD`。保留签名密钥，记下登录密码，填入你的模型密钥。
 
 ```dotenv
-WEBSOCKET_PASSWORD=换成自己的登录密码
 DEEPSEEK_API_KEY=填入你的密钥
 ```
 
-其他模型的密钥可以留空。如果你用的是 DeepSeek，直接启动服务即可。使用其他服务时，先[切换模型](#切换模型)。
-
-```bash
-python cli.py serve
-```
+其他模型的密钥可以留空。使用其他服务时，先[切换模型](#切换模型)。保存文件后重新运行第 2 步的启动命令。
 
 ### 4. 回到游戏
 
@@ -102,7 +82,7 @@ python cli.py serve
 @ai 我现在在哪个维度？
 ```
 
-跨设备连接时，把 `127.0.0.1` 换成运行服务的电脑的局域网 IP。[连接或回复有问题？](docs/troubleshooting.md)
+如果换了端口，把 `8080` 改成实际端口。跨设备连接时，把 `127.0.0.1` 换成运行服务的电脑的局域网 IP。[连接或回复有问题？](docs/troubleshooting.md)
 
 收到回复后，试着在聊天栏或游戏内面板连续问两个问题：
 
