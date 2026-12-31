@@ -26,7 +26,6 @@ from services.agent.progress import ProgressCapability, ProgressStore
 from services.agent.tools import AgentDeps, ToolManager
 from services.agent.wiki import UnavailableWikiGateway
 from services.agent.workspace import WorkspaceCompileResult
-from services.agent.workspace_lock import WorkspaceLock
 from services.agent.workspace_maps import SourceMap, WorkspaceCode
 
 
@@ -117,7 +116,7 @@ async def test_script_view_across_requests(
     deps = AgentDeps(
         connection_id=uuid4(), player_name="Alice", snapshots=SnapshotBinding(),
         world=WorldBinding(), wiki=UnavailableWikiGateway(), progress=run, is_admin=True,
-        request_id="turn", workspace_runtime=workspace, workspace_lock=WorkspaceLock(),
+        request_id="turn", workspace_runtime=workspace,
         dynamic_js=gateway,
     )
     requests: list[list[Any]] = []
@@ -147,16 +146,16 @@ async def test_script_view_across_requests(
     assert outcome.success, outcome
     checked, saved = requests[-1]
     assert requests[1] == [checked]
-    fields = {"status", "message", "code_bytes"}
+    fields = {"status", "execution_phase", "side_effects", "code_bytes"}
     if warnings:
         fields.update({"diagnostics", "truncated"})
         assert checked["diagnostics"] == [warning] and checked["truncated"] is True
     assert set(checked) == fields
     assert checked["status"] == "checked" and checked["code_bytes"] == 3
-    assert "未下发" in checked["message"]
+    assert checked["execution_phase"] == "not_started" and checked["side_effects"] == "none"
     assert saved["status"] == "failed" and saved["side_effects"] == "possible"
     assert saved["remote_receipt"] and saved["persistent"] and saved["version"] == 2
-    assert "list_js_deployments" in saved["message"] and "勿盲目重试" in saved["message"]
+    assert saved["message"] == "ENTRY_FAILED 新版本已保存。"
     assert "remote_receipt" not in saved["data"] and "compile_status" not in saved
     gateway.put_workspace_deployment.assert_awaited_once()
     op, = run.task.operations
@@ -261,3 +260,59 @@ def test_preview_depth_and_workspace_diagnostic_truncation():
     assert model_result('run_workspace', checked) == {
         'truncated': True, 'data': {'truncated': False}, 'value': {'qty': 0},
     }
+
+
+def test_registration_and_diagnostics_keep_execution_facts() -> None:
+    raw = {"ok": True, "status": "executed", "execution_phase": "registered",
+           "data": {"deployment_id": "snake", "execution_id": "x", "execution_ms": 0}}
+    view = model_result("execute_js", raw)
+    assert view["lifecycle"] == "schedule" and view["deployment_id"] == "snake"
+    assert view["execution_phase"] == "registered" and view["data"] == {"execution_id": "x"}
+    assert raw["data"]["execution_ms"] == 0
+    failure = {"ok": False, "status": "rejected", "reason": "TYPECHECK_FAILED",
+               "message": "string | Block", "execution_phase": "not_started",
+               "diagnostics": [{"file": "a.ts", "line": 3, "column": 2, "code": "TS2339",
+                                "actual": "string | Block", "expected": "Block"}]}
+    assert model_result("run_workspace", {**failure, "compile_ms": 0, "typecheck_ms": 3}) == failure
+
+
+async def test_runtime_list_preserves_partial_failure_and_scrubs_nested_history() -> None:
+    from services.agent.tools import list_js_runtime
+
+    gateway = AsyncMock()
+    gateway.list_subscriptions.return_value = DynamicCodeOutcome(
+        DynamicCodeStatus.UNKNOWN, reason="TIMEOUT",
+    )
+    gateway.list_deployments.return_value = DynamicCodeOutcome(
+        DynamicCodeStatus.EXECUTED,
+        data={"deployment_storage_bytes": 2816, "storage_limit_bytes": 24576,
+              "storage_remaining_bytes": 21760,
+              "deployments": [{"kind": "workspace", "entry": "players/A/pong.ts",
+                               "version": 1, "storage_bytes": 2800}],
+              "errors": [{"message": "PRIVATE"}]},
+    )
+    deps = AgentDeps(
+        connection_id=uuid4(), player_name="A", snapshots=SnapshotBinding(),
+        world=WorldBinding(), wiki=UnavailableWikiGateway(), is_admin=True,
+        dynamic_js=gateway, conversation_id="abc",
+    )
+    ctx = AsyncMock(deps=deps)
+    result = await list_js_runtime(ctx)
+    assert result["ok"] is False
+    gateway.list_subscriptions.assert_awaited_once_with(
+        deps.connection_id, "A", conversation_id="abc",
+    )
+    gateway.list_deployments.assert_awaited_once_with(
+        deps.connection_id, "A", conversation_id="abc",
+    )
+    timeout = {"ok": False, "status": "timeout", "reason": "TOOL_TIMEOUT"}
+    assert model_result("list_js_runtime", timeout) == timeout
+    step = model_result("list_js_runtime", result)
+    assert step["data"]["schedule"]["reason"] == "TIMEOUT"
+    assert "PRIVATE" in str(step)
+    history = list_history("list_js_runtime", result)
+    assert "PRIVATE" not in str(history)
+    world = history["data"]["world"]["data"]
+    assert world["deployment_storage_bytes"] == 2816
+    assert world["storage_remaining_bytes"] == 21760
+    assert world["deployments"][0]["entry"] == "players/A/pong.ts"

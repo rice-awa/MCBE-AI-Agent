@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from test_export_runtime import read_mcaddon_script
 
 from config.settings import Settings
 from services.agent.export.models import ExportErrorCode
@@ -92,27 +93,42 @@ def build_dev(project: Path) -> str:
     return (project / "dist/scripts/main.js").read_text()
 
 
-async def test_explicit_ts_import(make_exporter, workspace_root, binary):
-    src = workspace_root / "src"
-    (src / "helper.ts").write_text("export const x = 42;")
-    (src / "main.ts").write_text('import { x } from "./helper.ts"; console.log(x);')
+async def test_explicit_ts_import_keeps_both_games_after_update(make_exporter, workspace_root, binary):
+    entry = workspace_root / "src/games.ts"
+    games = workspace_root / "players/Alex"
+    games.mkdir(parents=True)
+    pong = games / "pong.ts"
+    pong.write_text('export function pong() { console.log("pong:stick"); }')
+    entry.write_text('import { pong } from "../players/Alex/pong.ts"; pong();\n')
+    config = {"entry": "src/games.ts", "esbuild_path": binary}
     runtime = build_workspace(Settings.model_validate({"agent": {"workspace": {
-        "enabled": True, "root_dir": str(workspace_root), "export": {"esbuild_path": binary},
+        "enabled": True, "root_dir": str(workspace_root), "export": config,
     }}}))
     assert runtime is not None
     runtime.ensure_root()
     ctx = SimpleNamespace(deps=SimpleNamespace(
-        is_admin=True, workspace_runtime=runtime, workspace_lock=runtime.lock, progress=None,
+        is_admin=True, workspace_runtime=runtime, workspace_draft=None, progress=None,
     ))
     checked = await run_workspace(ctx, check_only=True)
     assert checked["status"] == "checked", checked
 
-    service = make_exporter(esbuild_path=binary)
-    pack = payload(await export(service))
-    project = next(payload(await export(service, "dev")).iterdir())
+    (games / "paint.ts").write_text('export function paint() { console.log("paint:canvas"); }')
+    with entry.open("a") as main:
+        main.write('import { paint } from "../players/Alex/paint.ts"; paint();\n')
+    original = entry.read_bytes()
+    pong.write_text(pong.read_text().replace("stick", "diamond"))
+    compiled = await runtime.compile_execution_target()
+    assert compiled.code, compiled
+    expected = "pong:diamond\npaint:canvas"
+    assert execute_marker(compiled.code) == expected
+
+    service = make_exporter(**config)
+    assert execute_marker(read_mcaddon_script(await export(service))) == expected
+    assert entry.read_bytes() == original
+    [project] = payload(await export(service, "dev")).iterdir()
+    assert entry.read_bytes() == (project / "scripts/src/games.ts").read_bytes() == original
     workspace_root.rename(workspace_root.with_name("removed"))
-    assert "42" in next(pack.glob("behavior_packs/*/scripts/main.js")).read_text()
-    assert "42" in build_dev(project)
+    assert execute_marker(build_dev(project)) == expected
 
 
 async def test_resolution_changes(make_exporter, workspace_root, binary):
@@ -335,7 +351,7 @@ async def test_cancel_waits_for_snapshot(make_exporter, workspace_root):
     closed = threading.Event()
 
     @contextmanager
-    def snapshot():
+    def snapshot(draft, *, publish):
         loop.call_soon_threadsafe(copying.set)
         assert release.wait(5)
         try:
@@ -355,7 +371,7 @@ async def test_cancel_waits_for_snapshot(make_exporter, workspace_root):
     assert closed.is_set() and not list(service.output_root.glob("*"))
 
 
-def execute_marker(code):
+def execute_marker(code: str) -> str:
     return subprocess.run(
         ["node", "--input-type=module"], input=code, capture_output=True,
         text=True, check=True, timeout=10,
@@ -513,3 +529,46 @@ async def test_type_and_value_same_specifier(make_exporter, workspace_root, bina
     assert execute_marker(checked.code) == "init\nfrom-JS"
     assert execute_marker(next(pack.glob("behavior_packs/*/scripts/main.js")).read_text()) == "init\nfrom-JS"
     assert execute_marker(build_dev(project)) == "init\nfrom-JS"
+
+
+async def test_explicit_entry_exports_only_runtime_and_type_closure(
+    make_exporter, workspace_root, binary, monkeypatch,
+):
+    entry = "players/A/snake.ts"
+    game = workspace_root / entry
+    game.parent.mkdir(parents=True)
+    game.write_text(
+        'import type {Label} from "../../types"; import {name} from "../../shared"; '
+        'const title: Label = name; console.log(title);'
+    )
+    (workspace_root / "types.ts").write_text("export type Label = string;")
+    shared = workspace_root / "shared.ts"
+    shared.write_text('export const name = "snake";')
+    main = workspace_root / "src/main.ts"
+    main.write_text('import "../players/A/snake"; console.log("reflex");')
+    (workspace_root / "broken.ts").write_text("const broken: = ;")
+    service = make_exporter(esbuild_path=binary)
+    args = {"connection_id": uuid4(), "player_name": "Alex", "is_admin": True, "entry": entry}
+    runtime = await service.export(**args)
+    assert execute_marker(read_mcaddon_script(runtime)) == "snake"
+    assert execute_marker(read_mcaddon_script(await export(service))) == "snake\nreflex"
+    dev = await service.export(**args, mode="dev")
+    [project] = payload(dev).iterdir()
+    scripts = project / "scripts"
+    assert {p.relative_to(scripts).as_posix() for p in scripts.rglob("*.ts")} == {
+        entry, "shared.ts", "types.ts",
+    }
+    assert execute_marker(build_dev(project)) == "snake"
+    source_only = make_exporter(esbuild_path="missing-esbuild")
+    source = await source_only.export(**args, mode="dev")
+    assert source.ok and source.warnings and not source.compile_hash
+    assert not next(payload(source).iterdir()).joinpath("scripts/src/main.ts").exists()
+    shared.unlink()
+    for mode in ("dev", "runtime"):
+        failure = await service.export(**args, mode=mode)
+        assert failure.reason == ExportErrorCode.COMPILE_FAILED
+        assert failure.diagnostics[0].file == entry
+    monkeypatch.setattr("services.agent.export.compiler._type_parser", lambda: None)
+    unavailable = await source_only.export(**args, mode="dev")
+    assert unavailable.reason == ExportErrorCode.COMPILE_FAILED
+    assert not list(service.output_root.glob(".tmp-*"))

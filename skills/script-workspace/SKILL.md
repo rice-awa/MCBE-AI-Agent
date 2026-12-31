@@ -1,99 +1,62 @@
 ---
 name: script-workspace
-description: 在管理员工作区能力可用时，读取、修改和维护多文件 TypeScript 工程，并按需要编译、运行或交付。
-when_to_use: 玩家要求维护现有脚本工程、拆分模块、处理编译错误或在当前世界运行工作区代码，且本轮提供相应工作区工具。
+description: 可反复触发、以后要改的玩法，单文件也优先写工作区 TypeScript。
+when_to_use: 独立入口和整包都可直接持久部署，整包用主入口。明确临时试玩才新建个人调度。
 ---
 
 # script-workspace
 
-## 先确认本轮能力
+## 按玩家目的选择入口和生命周期
 
-只使用工具列表中实际出现的工作区文件工具与运行入口。工作区共享同一根目录，个人项目放在
-`players/<玩家名>/`，共享资源放根目录。普通读取不加锁；写入前取得工作区写锁，写完后释放。
-工具不可用或权限拒绝时停止，不通过动态 JS 或命令工具绕过。
+- “做个能反复玩的乒乓球”可以独立发布，不用改主入口。新玩法默认显式持久化，使用稳定 ID，例如 `run_workspace(entry="players/Alex/pong.ts", lifecycle="persistent", deployment_id="alex-pong")`。世界就绪后会恢复编译产物，无需 Host 或玩家在线。
+- “只想临时试玩，别存到世界”才新建个人调度，例如 `run_workspace(entry="players/Alex/pong.ts", lifecycle="schedule", deployment_id="alex-pong")`。它能跨轮监听，`#stop` 和 Host 断线不会自动停止，世界重载后不恢复。
+- “只检查一下”用 `run_workspace(entry="players/Alex/pong.ts", check_only=true)`。`status="checked"` 只表示预检通过。正常运行自带预检，无需另查。只有文件工具时交付源码，说明未运行。
 
-## 编辑与验证
+更新已有玩法沿用原作用域、入口和 ID。世界 ID 用 1–128 个 ASCII 字母、数字、下划线或连字符，不能覆盖同名世界事件。个人调度只有同一玩家同 ID 成功登记受管资源才替换旧版。另一位管理员用相同 ID 会另开一份。
 
-- `workspace_status` 可查看入口（默认 `src/main.ts`）及预检器准备状态。Host 使用锁定的 TypeScript Compiler API 与项目锁定的 Bedrock SAPI 声明对源码做语义检查；这不是仅打包。若预检器未准备，读取 `typecheck_recovery` 并按指引恢复，不能把 unavailable 当通过或绕过检查。按需查看已有代码，保留项目约定。
-- 只改满足请求所需的文件。写入遇到版本冲突时，合并当前文件的改动，不用旧快照覆盖新内容。
-- `run_workspace(check_only=true)` 返回 `status="checked"` 和编译产物大小 `code_bytes`，只表示预检通过，未下发执行、未写世界、未分配版本。预检失败时先按诊断修正源码。
-- 执行后分别核实事件等待、过滤命中、首拍成功和实际玩法效果。超时、取消或收到 `script.runtime_error` 时，按原 ID 和实例核对：跨轮调度查 `list_js_subscriptions`，世界部署查 `list_js_deployments`。查询工具不可用或列表截断且未找到目标时，说明无法核实，不换 ID、不盲目重放。
-- 要在当前世界游玩时验证实际行为；要交付工程时参照 addon-export 指南。
+## 从独立玩法并入整包
 
-## 模块与运行
+工作区由同世界玩家共享。修改前读目标文件，遇到 `FILE_CHANGED` 重读并合并。运行、导出或本轮正常结束时成组提交草稿，运行失败不会撤销已提交的源码。导出见 `addon-export`。
 
-- TypeScript 模块由入口显式导入。新增文件后检查入口引用和相对路径大小写。
-- 运行前确认目标入口、源码快照和编译结果对应同一版本。编译失败不得声称已下发或运行。
-- 个人事件功能按事件对象过滤提问玩家。订阅创建者只决定谁可管理订阅，不会自动限制触发者。
-- 更新长期行为时替换对应功能，不叠加重复回调；先检查已有状态，再决定更新或清理。
-- 若当前工具只支持文件编辑而没有工作区运行入口，说明代码仍未在当前世界运行。
-
-## 工作区调度
-
-用命名导入获得调度器，别写浏览器定时器、递归计时或手动维护 SAPI 句柄。
-
-```ts
-import { ctx } from "@minecraft/agent";
-import { updateBall, serve, place, blocks } from "./court";
-
-ctx.every("ball", 1, updateBall);
-ctx.after(20, serve);
-ctx.batch("floor", blocks, (block) => place(block));
-```
-
-这里只示范三种用法；分批施工完成、核实场地后再启动游戏。每项保持短小，用
-`ctx.status("floor")` 查看进度，`ctx.stop("ball")` 停指定循环。单次延迟和周期的单位是游戏刻。
-正式游戏用 `run_workspace` 传稳定 `deployment_id`，成功注册后整体替换该部署；事件触发后再启动受管循环，局末停止循环但保留监听，以允许下一局重开。临时任务随整轮清理。
-这只属于本人跨轮 schedule，不是世界持久工程，`#stop` 和 Host 断线都不会自动停掉已登记的个人调度，世界重载后不恢复。用 `list_js_subscriptions` 查 `schedules` 的最近成功 tick；仅登记监听器时查 `instances` 的 `waiting_event` 和监听数，再触发目标事件验证。
-停用该调度用 `disable_js_deployment` 并显式指定 `target="schedule"`。
-没有留下受管资源时，`completed` 仅表示入口完成，未替换同名旧调度。旧调度 ID（如 `球场.v1`）继续有效。注册成功不代表游戏已可玩。
-
-## 世界持久工程
-
-只有玩家明确要求“部署到世界，离线/重开世界也能运行”时，才用
-`run_workspace(lifecycle="persistent", deployment_id="<稳定 ID>")`。省略 `lifecycle` 不保存部署记录，但入口仍可能改变世界；
-`persistent` 必须提供稳定 ID，只能用 1–128 个 ASCII 字母、数字、下划线或连字符。持久写入沿用 `put_js_deployment` 的工具开关，被禁用时会拒绝。
-
-- 保存的是通过工作区预检的同一份编译产物，支持多文件导入、顶层 `ctx.every` / `ctx.after` / `ctx.batch`
-  和事件触发后再启动循环。世界加载就绪后无需 Host、工作区磁盘或玩家即可恢复。
-  工作区 `@minecraft/agent` 的 `ctx` 只提供调度能力，不提供普通动态 JS 的命令接口。
-- 顶层初始化按幂等编写（重载或替换会重新执行顶层代码；替换先运行候选入口，写入验证后才切换受管资源）。每个启用版本只启动一份；
-  同 ID 更新先验证保存再替换，只有确实回读到旧值时才能确认旧记录仍在；存储未知时先核对。顶层已经产生的世界修改无法回滚。
-- 用 `list_js_deployments` 核对 `kind="workspace"` 记录的 `version`、`runtime_status`、`runtime.instance_id`、
-  `listeners`、`active_tasks` 和 `last_success_tick`。回执中的 `persistent=true` 只表示本次保存已确认，
-  `restore_on_reload` 只表示已安排恢复；两者都不证明首拍、事件触发或实际效果。
-- 入口失败仍可能已保存新版本或部分改动世界；`side_effects="possible"` 或回执 `unknown` 时先用原 `deployment_id` 和版本核对列表，不要换 ID 或盲目重放。恢复后的实例异常
-  沿用原发布账本与版本进入诊断；用 `disable_js_deployment` 或 `delete_js_deployment` 时必须指定
-  `target="world"`。停用或删除成功后，重载不会恢复该工程。
-
-最小多文件示例（`src/main.ts` 与 `src/tick.ts`）：
-
-```ts
-// src/tick.ts
-import { world } from "@minecraft/server";
-
-let ticks = 0;
-export function step(): void {
-  ticks += 1;
-  if (ticks % 10 === 0) {
-    world.setDynamicProperty("workspace_ticks", String(ticks));
-  }
-}
-```
+并入整包时读 `workspace_status()` 指出的主入口和相关源码。沿用现有初始化方式，每个模块只启动一次。假设画板已接入，加入乒乓球只需补第二行。
 
 ```ts
 // src/main.ts
-import { ctx } from "@minecraft/agent";
-import { step } from "./tick";
-
-ctx.every("workspace-loop", 40, step);
+import "../players/Alex/paint";
+import "../players/Alex/pong";
 ```
 
-顶层只注册受管任务，不写依赖 Host 的命令或一次性世界改动。
+切换入口或作用域前查旧实例和主入口引用，确认切换已获授权。按原 ID 用 `disable_js_deployment` 停旧，个人调度指定 `target="schedule"`，世界部署指定 `target="world"`。核对已停止再发布，避免同一动作触发两次。归属不清或停用结果未知时，不另开一份。
 
-导出时调度器随包交付，不需要宿主或安装名为 `@minecraft/agent` 的依赖。
+整包省略 `entry`，例如用原 ID 更新整包 `run_workspace(lifecycle="persistent", deployment_id="world-games")`。以后只改球速就改 `pong.ts` 并更新原整包，保留画板。一次性搭场、发物品用 `execute_js`，放在模块顶层会随更新或重载重复执行。
 
-## 报告
+## 事件与循环
 
-优先告诉玩家功能代码现在处于什么状态，以及如何触发和观察结果。仅在玩家询问时展开文件布局、
-代码或编译诊断。外部效果无法确认时明确说结果未知。
+个人玩法按事件对象核对目标玩家和物品，发布者身份不会自动限制触发者。每个功能用独立的循环 key。
+例如在 `players/Alex/pong.ts` 中，开局事件匹配后调用 `start`，局末只停循环，保留监听以便重开：
+
+```ts
+import { ctx } from "@minecraft/agent";
+import { updateBall } from "./court";
+
+function start() {
+  ctx.every("pong-ball", 1, updateBall);
+}
+
+function finish() {
+  ctx.stop("pong-ball");
+}
+```
+
+同 key 重启会替换原循环。周期和一次延迟（`ctx.after`）以游戏刻计。分批施工用 `ctx.batch("pong-floor", blocks, place)`，
+单项工作保持短小，用 `ctx.status("pong-floor")` 核对完成后再开局。工作区 `ctx` 只提供调度能力，
+不用浏览器计时器或递归调度。工作区回调不适用内联脚本的单拍计数例外，遍历集合用 `for...of`。导出时调度器随包交付，无需另装 `@minecraft/agent`。
+
+## 按回执判断运行效果
+
+`list_js_runtime()` 默认查全部。只启用一个列表时用对应的 `list_js_deployments`（世界）或 `list_js_subscriptions`（本人）。
+
+- `list_js_runtime(target="world")` 中找 `kind="workspace"` 的原 ID。要核对版本，给 `workspace_status` 传实际部署入口，例如独立玩法用 `workspace_status(entry="players/Alex/pong.ts")`，整包用主入口路径。按原 ID 看 `source_changed`，它比较 `compile_hash`，`false` 表示产物一致，`null` 表示未知。不能凭 `version` 或文件时间推断。
+- `persistent=true` 只证明已保存，`restore_on_reload` 只表示安排恢复。看 `runtime_status`、`runtime.instance_id`、`listeners`、`active_tasks` 和 `last_success_tick`。本人试玩查 `list_js_runtime(target="schedule")`，只监听时看 `instances` 的 `waiting_event`，周期任务看 `schedules`。需要玩家触发时给出一个动作和可观察的预期效果。
+- 预检失败按诊断修源码，检查器不可用时看 `typecheck_recovery`。`SIZE_EXCEEDED` 对照产物 `code_bytes` 与 `max_code_bytes`。世界存储不足看 `storage_remaining_bytes` 和各部署的 `storage_bytes`。持久化受 `put_js_deployment` 配置控制。权限不足、容量不足或预检失败时说明限制，不擅自清理、拆包或改用个人调度、内联脚本和命令。
+- 候选入口失败也可能已改动世界。超时、取消、`unknown`、`side_effects="possible"` 或 `script.runtime_error` 时按原 ID、版本和实例核对。查询工具不可用或列表截断且未找到目标时，说明无法核实，不换 ID、不盲目重放。

@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from pydantic_ai.messages import ModelResponse
+from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.tools import RunContext
+from pydantic_ai.usage import RunUsage
 
-from services.agent.contracts import SnapshotBinding
+from config.settings import Settings
+from services.agent.contracts import SnapshotBinding, WorldBinding
 from services.agent.dynamic_js.guards import check_code, load_guard_rules
 from services.agent.skills import (
     REPO_ROOT,
@@ -29,6 +33,7 @@ from services.agent.tools.dynamic_js import (
     subscribe_js,
 )
 from services.agent.wiki import UnavailableWikiGateway
+from services.agent.workspace import WorkspaceRuntime, build_workspace
 
 SKILL_FILE = REPO_ROOT / "skills/dynamic-js/SKILL.md"
 RULES_FILE = (
@@ -106,10 +111,8 @@ def test_dynamic_js_tool_descriptions_match_skill_contract() -> None:
     assert "持久部署不会自动过滤玩家" in (put_js_deployment.__doc__ or "")
     assert "自行过滤目标触发玩家" in subscribe_doc
     assert "本轮结束自动清理" in subscribe_doc
-    assert "put_js_deployment" in subscribe_doc
     assert "ready 仅表示已注册" in (put_js_deployment.__doc__ or "")
     assert "instances" in list_doc
-    assert "list_js_deployments" in list_doc
     assert "缺失的计数表示未知" in (list_js_deployments.__doc__ or "")
     assert "hits`` 表示事件派发次数" in list_doc
     assert "不代表回调成功或业务效果已发生" in list_doc
@@ -130,12 +133,11 @@ def test_skill_has_at_least_four_examples() -> None:
 
 def test_item_use_example_does_not_claim_to_detect_holding() -> None:
     text = SKILL_FILE.read_text(encoding="utf-8")
-    example = text.split("### 7. 订阅提问玩家的物品使用事件", 1)[1].split(
-        "### 8.", 1
-    )[0]
+    example = next(section for section in text.split("### ") if "world.afterEvents.itemUse" in section)
 
     assert 'source.name !== "OWNER_NAME"' in example
-    assert "put_js_deployment" in example
+    assert "subscribe_js" in example
+    assert "put_js_deployment" not in text.split("## 示例", 1)[1]
     assert "world.afterEvents.itemUse" in example
     assert "__ev.beforeItemStack" in example
     assert "不能把右键任意方块当作等价替代" in example
@@ -227,12 +229,45 @@ async def test_model_skills_returns_rendered_body() -> None:
     assert set(bodies) == {"addon-export", "dynamic-js", "script-workspace"}
     assert "ctx.repeat(n, fn)" in bodies["dynamic-js"]
     assert "ctx.cmd(command)" in bodies["dynamic-js"]
+    assert "script-workspace" in bodies["dynamic-js"]
+    assert "本轮结束自动清理" in bodies["dynamic-js"]
+    workspace = bodies["script-workspace"]
+    for term in (
+        "workspace_status", "src/main.ts", "FILE_CHANGED", "pong", "paint", "原作用域",
+        "deployment_id", 'lifecycle="persistent"', 'target="schedule"', 'target="world"',
+        "check_only=true", "SIZE_EXCEEDED", "预检失败", 'entry="players/Alex/pong.ts"',
+        "storage_remaining_bytes", "source_changed", "compile_hash", "核对已停止再发布",
+    ):
+        assert term in workspace
+    for term in ("主入口", "内联脚本", "不改入口", "mcaddon_path", 'mode="dev"', "warnings"):
+        assert term in bodies["addon-export"]
     assert "ctx.cmd" not in bodies["script-workspace"]
+    for body in bodies.values():
+        assert "workspace_lock" not in body and "workspace_unlock" not in body
     for name in ("dynamic-js", "script-workspace"):
         body = bodies[name]
         assert "eval_registry" not in body
+        assert 'list_js_runtime(target="world")' in body
+        assert 'list_js_runtime(target="schedule")' in body
+        assert "只启用一个列表" in body
         assert "list_js_subscriptions" in body and "list_js_deployments" in body
         assert "查询工具不可用或列表截断" in body and "无法核实" in body
+
+
+@pytest.mark.asyncio
+async def test_workspace_examples_use_explicit_lifecycles_and_stable_ids() -> None:
+    catalog = await load_skill_catalog(build_skills())
+    workspace = model_skills(catalog)["script-workspace"]
+    examples = re.findall(r"`run_workspace\((.*?)\)`", workspace)
+    entry = 'entry="players/Alex/pong.ts"'
+    assert any(entry in call and "check_only=true" in call for call in examples)
+    runs = [call for call in examples if "check_only=true" not in call]
+    assert all("deployment_id=" in call and "lifecycle=" in call for call in runs)
+    assert entry in runs[0] and 'lifecycle="persistent"' in runs[0]
+    assert any("entry=" not in call and 'lifecycle="persistent"' in call for call in runs)
+    assert any(
+        "临时试玩" in line and 'lifecycle="schedule"' in line for line in workspace.splitlines()
+    )
 
 
 @pytest.mark.asyncio
@@ -245,7 +280,7 @@ async def test_skill_selection_follows_admin_and_current_tool_set() -> None:
     workspace_tools = {
         "read_skill",
         "read_file", "read_many_files", "list_directory", "search", "write_file",
-        "edit_file", "create_directory", "workspace_lock", "workspace_unlock",
+        "edit_file", "create_directory",
         "workspace_status",
     }
 
@@ -266,21 +301,20 @@ async def test_skill_selection_follows_admin_and_current_tool_set() -> None:
 
 
 def _tool_ctx(
-    skills: dict[str, str], *, is_admin: bool = True, workspace: bool = False,
-    export: bool = False,
-) -> SimpleNamespace:
+    skills: dict[str, str], *, is_admin: bool = True, workspace: WorkspaceRuntime | None = None,
+) -> RunContext[AgentDeps]:
     deps = AgentDeps(
         connection_id=uuid4(),
         player_name="Alex",
         snapshots=SnapshotBinding(),
-        world=SnapshotBinding(),  # type: ignore[arg-type]
+        world=WorldBinding(),
         wiki=UnavailableWikiGateway(),
         skills=skills,
         is_admin=is_admin,
-        workspace_lock=object() if workspace else None,
-        export_service=object() if export else None,
+        workspace_runtime=workspace,
     )
-    return SimpleNamespace(deps=deps)
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[]))
+    return RunContext(deps=deps, model=model, usage=RunUsage())
 
 
 @pytest.mark.asyncio
@@ -318,7 +352,9 @@ async def test_read_skill_with_no_skills_available() -> None:
 
 
 @pytest.mark.asyncio
-async def test_read_skill_enforces_player_permission_and_feature_availability() -> None:
+async def test_read_skill_enforces_player_permission_and_feature_availability(
+    tmp_path: Path,
+) -> None:
     skills = {
         "dynamic-js": "动态",
         "script-workspace": "工作区",
@@ -327,11 +363,12 @@ async def test_read_skill_enforces_player_permission_and_feature_availability() 
 
     non_admin = await read_skill(_tool_ctx(skills, is_admin=False), "dynamic-js")
     assert non_admin["ok"] is False
-    no_workspace = await read_skill(
-        _tool_ctx(skills, workspace=False), "script-workspace"
-    )
+    no_workspace = await read_skill(_tool_ctx(skills), "script-workspace")
     assert no_workspace["ok"] is False
-    no_exporter = await read_skill(
-        _tool_ctx(skills, workspace=True, export=False), "addon-export"
-    )
+    settings = Settings()
+    settings.agent.workspace.enabled = True
+    settings.agent.workspace.root_dir = tmp_path / "ws"
+    workspace = build_workspace(settings)
+    assert workspace is not None
+    no_exporter = await read_skill(_tool_ctx(skills, workspace=workspace), "addon-export")
     assert no_exporter["ok"] is False

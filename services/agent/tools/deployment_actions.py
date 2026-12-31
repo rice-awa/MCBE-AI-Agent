@@ -20,7 +20,9 @@ async def disable_js_deployment(
 async def delete_js_deployment(
     ctx: RunContext[AgentDeps], deployment_id: str, target: DeploymentTarget
 ) -> dict[str, object]:
-    """删除本人调度（target=schedule）或世界持久部署（target=world，含事件与工作区工程）。
+    """删除世界持久部署（target=world，含事件与工作区工程）。
+
+    本人调度只需停止，优先用 disable_js_deployment，target=schedule 也只会停止。
 
     来源明确时直接指定目标；无法区分时先问玩家。失败后不要换目标重试。
     """

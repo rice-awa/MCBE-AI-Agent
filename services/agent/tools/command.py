@@ -27,7 +27,7 @@ async def run_command(
         executor: ``server``（默认）通过原生 commandRequest 在服务端执行；
             ``addon`` 通过附加包以当前玩家为上下文执行。
 
-    回执保留 executor、command；看 ok 或具体 status，失败原因见 error。unknown 先核实再重试。
+    回执保留 executor、command；看 ok 或具体 status，失败原因见 error。
     ``server`` 没有玩家上下文，``@s``、``~`` 这类选择器不会指向提问的玩家；
     需要玩家上下文时使用 ``addon``。命令被宿主策略拒绝时不会发送到游戏。
     """
@@ -77,7 +77,7 @@ async def run_command(
             status=CommandStatus.UNKNOWN,
             executor=channel,
             command=text,
-            message="命令回执超时，结果未知。请先核实实际效果，不要直接重放。",
+            message="命令回执超时。",
         )
     except Exception as exc:  # noqa: BLE001 - 世界能力异常转为结构化结果
         outcome = CommandOutcome(

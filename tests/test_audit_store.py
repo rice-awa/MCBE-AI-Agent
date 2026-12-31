@@ -675,3 +675,38 @@ def test_span_export_cannot_overwrite_host_terminal_error(tmp_path: Path) -> Non
         assert store.get_request("r-span")["error_code"] == "asyncio.exceptions.CancelledError"
     finally:
         store.close()
+
+
+def test_late_model_success_cannot_commit_a_failed_workspace(tmp_path: Path) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    try:
+        store.upsert_request("r", {"status": "error", "error_code": "FILE_CHANGED",
+                                   "error_message": "src/main.ts", "ended_at": 20})
+        store.upsert_request("r", {"status": "ok", "output_text": "已提交", "ended_at": 18,
+                                   "trace_id": "trace", "input_tokens": 123})
+        row = store.get_request("r")
+        assert row and row["status"] == "error" and row["error_code"] == "FILE_CHANGED"
+        assert row["output_text"] is None and row["ended_at"] == 20
+        assert row["input_tokens"] == 123 and row["trace_id"] == "trace"
+    finally:
+        store.close()
+
+
+def test_audit_scrubs_nested_credentials_without_losing_usage(tmp_path: Path) -> None:
+    store = AuditStore(tmp_path / "audit.sqlite3")
+    try:
+        store.record_event("r", "step.tool_finished", {
+            "result": {"password": 12345, "authorization": {"value": "EXAMPLE"},
+                       "token": ["EXAMPLE"], "author": "Alex", "input_tokens": 42,
+                       "gen_ai.usage.details.reasoning_tokens": 5},
+            "args": json.dumps({"text": "PROVIDER_API_KEY=EXAMPLE API key: EXAMPLE"}),
+        })
+        event = store.get_events("r")[0]["payload"]
+        assert "EXAMPLE" not in str(event)
+        assert json.loads(event["args"])["text"] == "PROVIDER_API_KEY=[REDACTED] API key: [REDACTED]"
+        assert event["result"] == {
+            "password": "[REDACTED]", "authorization": "[REDACTED]", "token": "[REDACTED]",
+            "author": "Alex", "input_tokens": 42, "gen_ai.usage.details.reasoning_tokens": 5,
+        }
+    finally:
+        store.close()

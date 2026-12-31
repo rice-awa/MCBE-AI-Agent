@@ -1,5 +1,5 @@
 import { memo, type KeyboardEvent, type ReactNode } from "react";
-import { compactJson, fmtClock, scriptDelivery } from "../../format";
+import { compactJson, fmtClock, missingModelResult, scriptDelivery, stepStatus } from "../../format";
 import { reminderBody } from "../../reminder";
 import { toolSummary } from "../../summary";
 import type { TrajectoryStep } from "../../types";
@@ -34,9 +34,9 @@ function isRunning(step: TrajectoryStep): boolean {
 }
 
 function resultNode(step: TrajectoryStep, running: boolean): ReactNode {
-  const result = step.result;
+  const result = step.kind === "tool" ? step.model_result : step.result;
   if (result === undefined || result === null) {
-    return <span className="audit-row__dim">{running ? "运行中…" : "—"}</span>;
+    return <span className="audit-row__dim">{running ? "运行中…" : step.kind === "tool" ? missingModelResult(step, "ledger") : "—"}</span>;
   }
   if (typeof result === "string") {
     return <span className={step.status === "error" ? "audit-row__err" : "audit-row__res"}>{result}</span>;
@@ -192,11 +192,9 @@ function rowMetrics(step: TrajectoryStep, running: boolean): ReactNode {
     case "compact":
     case "tool":
     case "sub": {
-      const state = step.business_status === "unknown" ? "结果未知" :
-        running ? "运行中" : step.status === "error" ? "失败" : "成功";
       return (
         <>
-          <span className={step.status === "error" ? "audit-row__err" : "audit-row__state"}>{state}</span>
+          <span className={step.status === "error" ? "audit-row__err" : "audit-row__state"}>{running ? "运行中" : stepStatus(step)}</span>
           <Duration ms={running || step.t1 == null ? null : (step.t1 - step.t0) * 1000} />
         </>
       );

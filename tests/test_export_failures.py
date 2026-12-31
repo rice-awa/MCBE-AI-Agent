@@ -20,7 +20,6 @@ from services.agent.export.service import (
     WorkspaceExporter,
 )
 from services.agent.tools.export import export_workspace
-from services.agent.workspace_lock import WorkspaceLock
 
 
 async def _export(exporter: WorkspaceExporter):
@@ -89,69 +88,6 @@ async def test_third_party_import_is_rejected_before_esbuild(
 
 
 @pytest.mark.asyncio
-async def test_export_renews_and_preserves_callers_workspace_lease(
-    make_exporter,
-) -> None:
-    lock = WorkspaceLock(300)
-    request_id = "response-1"
-    acquired = await lock.acquire("Admin", request_id=request_id)
-    assert acquired.acquired is True
-    lease_token = acquired.state.lease_token
-    assert lease_token is not None
-    exporter = make_exporter(lock=lock)
-    exporter.ensure_output_root()
-
-    outcome = await exporter.export(
-        connection_id=uuid4(),
-        player_name="Admin",
-        is_admin=True,
-        mode="runtime",
-        lease_token=lease_token,
-        request_id=request_id,
-    )
-
-    assert outcome.ok is True
-    assert await lock.held_by("Admin", lease_token, request_id)
-    assert (await lock.status()).request_id == request_id
-
-
-@pytest.mark.asyncio
-async def test_export_does_not_renew_another_request_lease(make_exporter) -> None:
-    lock = WorkspaceLock(300)
-    acquired = await lock.acquire("Admin", request_id="response-old")
-    exporter = make_exporter(lock=lock)
-
-    outcome = await exporter.export(
-        connection_id=uuid4(),
-        player_name="Admin",
-        is_admin=True,
-        mode="runtime",
-        lease_token=acquired.state.lease_token,
-        request_id="response-new",
-    )
-
-    assert outcome.reason is ExportErrorCode.BUSY
-    assert (await lock.status()).request_id == "response-old"
-
-
-@pytest.mark.asyncio
-async def test_export_releases_its_own_workspace_lease(make_exporter) -> None:
-    lock = WorkspaceLock(300)
-    exporter = make_exporter(lock=lock)
-    exporter.ensure_output_root()
-
-    outcome = await exporter.export(
-        connection_id=uuid4(),
-        player_name="Admin",
-        is_admin=True,
-        mode="runtime",
-    )
-
-    assert outcome.ok is True
-    assert (await lock.status()).held is False
-
-
-@pytest.mark.asyncio
 async def test_export_compiles_and_copies_from_workspace_snapshot(
     make_exporter, workspace_root: Path, tmp_path: Path
 ) -> None:
@@ -163,7 +99,7 @@ async def test_export_compiles_and_copies_from_workspace_snapshot(
     snapshot_lifecycle: list[str] = []
 
     @contextmanager
-    def snapshot():
+    def snapshot(draft, *, publish):
         snapshot_lifecycle.append("enter")
         try:
             yield snapshot_root
@@ -292,41 +228,23 @@ async def test_invalid_manifest_removes_staging(
 
 
 @pytest.mark.asyncio
-async def test_busy_when_lock_is_held_by_another_player(
-    make_exporter,
-) -> None:
-    lock = WorkspaceLock(300)
-    await lock.acquire("Other")
-    exporter = make_exporter(lock=lock)
-    try:
-        outcome = await _export(exporter)
-    finally:
-        await lock.release("Other")
-
-    assert outcome.reason is ExportErrorCode.BUSY
-    _assert_no_partial_output(exporter)
-
-
-@pytest.mark.asyncio
 async def test_snapshot_creation_failure(make_exporter) -> None:
     @contextmanager
-    def snapshot():
+    def snapshot(draft, *, publish):
         raise OSError("cannot create snapshot")
         yield
 
-    lock = WorkspaceLock(300)
-    exporter = make_exporter(snapshot=snapshot, lock=lock)
+    exporter = make_exporter(snapshot=snapshot)
     outcome = await _export(exporter)
     assert outcome.reason is ExportErrorCode.IO_ERROR
     assert "导出未开始" in outcome.message and not outcome.warnings
-    assert not (await lock.status()).held
     _assert_no_partial_output(exporter)
 
 
 @pytest.fixture
 def broken_cleanup(workspace_root):
     @contextmanager
-    def snapshot():
+    def snapshot(draft, *, publish):
         yield workspace_root
         raise OSError("cannot clean up snapshot")
 
@@ -336,13 +254,12 @@ def broken_cleanup(workspace_root):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["runtime", "dev"])
 async def test_snapshot_exit_preserves_export(make_exporter, broken_cleanup, mode) -> None:
-    lock = WorkspaceLock(300)
-    exporter = make_exporter(snapshot=broken_cleanup, lock=lock)
+    exporter = make_exporter(snapshot=broken_cleanup)
     if mode == "dev":
         exporter._compiler_path = lambda: None
     ctx = SimpleNamespace(deps=SimpleNamespace(
         export_service=exporter, is_admin=True, connection_id=uuid4(), player_name="Admin",
-        workspace_lease_token=None, request_id="export",
+        workspace_draft=None, request_id="export",
     ))
     result = await export_workspace(ctx, mode=mode)
     assert result["ok"] and result["status"] == "exported"
@@ -355,7 +272,6 @@ async def test_snapshot_exit_preserves_export(make_exporter, broken_cleanup, mod
     for kind in ("behavior_packs", "resource_packs"):
         [manifest] = (directory / "payload").glob(f"**/{kind}/*/manifest.json")
         assert json.loads(manifest.read_text())["header"]["uuid"]
-    assert not (await lock.status()).held
 
 
 @pytest.mark.asyncio
@@ -374,9 +290,7 @@ async def test_snapshot_exit_preserves_cancellation(make_exporter, broken_cleanu
         raise asyncio.CancelledError
 
     monkeypatch.setattr(export_service, "compile_workspace", cancel)
-    lock = WorkspaceLock(300)
-    exporter = make_exporter(snapshot=broken_cleanup, lock=lock)
+    exporter = make_exporter(snapshot=broken_cleanup)
     with pytest.raises(asyncio.CancelledError):
         await _export(exporter)
-    assert not (await lock.status()).held
     _assert_no_partial_output(exporter)

@@ -55,7 +55,7 @@ class _TimedToolset(WrapperToolset[AgentDeps]):
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDeps],
         tool: ToolsetTool[AgentDeps],
     ) -> Any:
-        # 取消等待不能停止底层文件或 SQLite 写线程，不能因此提前释放写锁。
+        # 取消等待不能停止底层文件或 SQLite 写线程，写入必须有明确结果。
         local_write = name in WRITE_FILE_TOOL_NAMES or (
             name == "todo" and tool_args.get("action") == "update"
         )
@@ -74,8 +74,6 @@ class _TimedToolset(WrapperToolset[AgentDeps]):
                 f"工具执行超时（{seconds:g} 秒）。" if timer.expired()
                 else "工具内部请求超时。"
             )
-            if not read_only:
-                message += "写入结果未知，请先核实实际效果，不要直接重放。"
             return {
                 "ok": False,
                 "status": "timeout" if read_only else "unknown",
@@ -86,7 +84,7 @@ class _TimedToolset(WrapperToolset[AgentDeps]):
 
 @dataclass
 class ToolTimeout(AbstractCapability[AgentDeps]):
-    """运行时挂在 ProgressGuard 内层，不计写锁排队、进度记录及通知用时。"""
+    """运行时挂在 ProgressGuard 内层，不计同轮调度排队、进度记录及通知用时。"""
 
     seconds: float
 

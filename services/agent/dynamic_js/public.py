@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from services.agent.script_feedback import Publication
 
-LIST_TOOLS = ("list_js_deployments", "list_js_subscriptions")
+RUNTIME_LISTS = {"world": "list_js_deployments", "schedule": "list_js_subscriptions"}
+LIST_TOOLS = (*RUNTIME_LISTS.values(), "list_js_runtime")
 ENTRY_FIELDS = ("key", "signal", "owner", "owner_only", "hits", "filtered", "successes", "failures",
                 "async_tasks", "version", "last_trigger_tick")
 SCHEDULE_FIELDS = ("deployment_id", "owner", "key", "kind", "status", "last_success_tick",
@@ -19,7 +20,7 @@ def public(row: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
     return {k: row[k] for k in fields if k in row and not isinstance(row[k], (dict, list))}
 
 
-_TIMINGS = ("round_trip_ms", "queue_ms", "execution_ms", "transport_estimate_ms")
+_TIMINGS = ("round_trip_ms", "queue_ms", "execution_ms", "transport_estimate_ms", "compile_ms", "typecheck_ms")
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -66,9 +67,6 @@ def _execution_view(tool: str, result: dict[str, Any], data: dict[str, Any]) -> 
         _decode_preview(result)
     if result.get("status") != "executed" or result.get("ok") is not True:
         return
-    for row in (result, data):
-        for key in _TIMINGS:
-            row.pop(key, None)
     if result.get("execution_phase") != "completed" or result.get("side_effects") not in ("possible", "none"):
         return
     signals = (
@@ -91,8 +89,15 @@ def _execution_view(tool: str, result: dict[str, Any], data: dict[str, Any]) -> 
 
 def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
     """仅精简模型请求副本。不同层的同名字段可能代表不同状态。"""
+    if tool == "list_js_runtime" and isinstance(reports := receipt.get("data"), dict):
+        return {**receipt, "data": {
+            scope: model_result(name, reports[scope])
+            for scope, name in RUNTIME_LISTS.items() if scope in reports
+        }}
     if tool == "run_workspace" and receipt.get("status") == "checked":
-        checked = public(receipt, ("status", "code_bytes", "message"))
+        checked = public(receipt, (
+            "status", "code_bytes", "execution_phase", "side_effects", "entry", "source_published",
+        ))
         if receipt.get("diagnostics"):
             checked["diagnostics"] = receipt["diagnostics"]
         if receipt.get("truncated") is True:
@@ -104,7 +109,7 @@ def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
         result.pop("message", None)
     if tool == "run_workspace" and result.get("preflight_status") == "succeeded":
         for key in (
-            "type_profile", "typecheck_status", "typecheck_ms", "typecheck_cold",
+            "type_profile", "typecheck_status", "typecheck_cold",
             "compile_status", "preflight_status", "compile_hash", "run_status",
         ):
             result.pop(key, None)
@@ -113,11 +118,21 @@ def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
             result.pop("truncated", None)
 
     data = result.get("data")
+    if isinstance(data, dict):
+        data = data.copy()
+    for key in _TIMINGS:
+        result.pop(key, None)
+        if isinstance(data, dict):
+            data.pop(key, None)
     if tool in ("execute_js", "run_workspace") and (data is None or isinstance(data, dict)):
-        data = data.copy() if isinstance(data, dict) else {}
+        data = data if isinstance(data, dict) else {}
+        if tool == "execute_js" and data.get("deployment_id"):
+            result["deployment_id"] = data["deployment_id"]
+            result["lifecycle"] = "schedule"
         _execution_view(tool, result, data)
     if isinstance(data, dict):
         if tool in LIST_TOOLS and result.get("ok") is True and result.get("status") == "executed":
+            result.pop("message", None)
             # 公开列表按历史白名单排序；私有实例、故障等只保留在当前轮。
             # hits 的含义已在工具说明中给出，无需重复附带网关的成功提示。
             if tool == "list_js_subscriptions" and data.get("instances") == []:
@@ -143,11 +158,14 @@ def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
 
 
 def public_deployments(result: dict[str, Any], owned: tuple[Publication, ...] = ()) -> dict[str, Any]:
-    summary = public(result, ("schema", "storage_bytes", "size"))
+    summary = public(result, (
+        "schema", "storage_bytes", "deployment_storage_bytes", "storage_limit_bytes",
+        "storage_remaining_bytes", "size",
+    ))
     fields = ("deployment_id", "schema", "kind", "version", "signal", "enabled", "status",
               "updated_at", "runtime_status", "hits", "successes", "failures", "async_tasks",
               "last_trigger_tick", "listeners", "active_tasks", "completed", "last_success_tick",
-              "task_failures", "event_failures")
+              "task_failures", "event_failures", "entry", "compile_hash", "storage_bytes")
     rows = []
     for raw in result.get("deployments", []):
         if not isinstance(raw, dict):
@@ -186,7 +204,12 @@ def list_history(tool: str, content: object) -> dict[str, Any]:
     data = content.get("data")
     if not isinstance(data, dict):
         return result
-    if tool == "list_js_deployments":
+    if tool == "list_js_runtime":
+        result["data"] = {
+            scope: list_history(name, data[scope])
+            for scope, name in RUNTIME_LISTS.items() if scope in data
+        }
+    elif tool == "list_js_deployments":
         if isinstance(data.get("deployments"), list):
             result["data"] = public_deployments(data)
     else:

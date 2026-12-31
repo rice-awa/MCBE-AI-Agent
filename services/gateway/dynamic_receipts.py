@@ -97,10 +97,10 @@ def _failure(
 def _request_failure(report: Receipt, error: Exception) -> DynamicCodeOutcome:
     if isinstance(error, (RequestTimeoutError, TimeoutError)):
         report.receipt = "timeout"
-        return _failure(DynamicCodeStatus.UNKNOWN, "TIMEOUT", "等待执行结果超时，无法确认是否已执行。")
+        return _failure(DynamicCodeStatus.UNKNOWN, "TIMEOUT", "等待执行结果超时。")
     if isinstance(error, RequestClosedError):
         report.receipt = "closed"
-        return _failure(DynamicCodeStatus.UNKNOWN, "REQUEST_CLOSED", "连接断开，执行结果未知。")
+        return _failure(DynamicCodeStatus.UNKNOWN, "REQUEST_CLOSED", "连接断开。")
     if isinstance(error, NegotiationError):
         return _failure(DynamicCodeStatus.UNAVAILABLE, "UNAVAILABLE", "动态 JS 能力当前不可用。")
     if isinstance(error, RemoteCallError):
@@ -109,12 +109,12 @@ def _request_failure(report: Receipt, error: Exception) -> DynamicCodeOutcome:
         return _failure(status, reason, error.message or "动态 JS 请求失败。", remote=True)
     if isinstance(error, FrameTooLargeError):
         return _failure(DynamicCodeStatus.REJECTED, "FRAME_TOO_LARGE",
-                        "代码超过传输字节预算，未发送；不要原样重试。")
+                        "代码超过传输字节预算，未发送。")
     if isinstance(error, (RequestLimitError, SendQueueFullError, SendClosedError)):
         return _failure(DynamicCodeStatus.UNAVAILABLE, type(error).__name__,
                         "请求未能发送，动态 JS 能力暂不可用。")
     logger.warning("dynamic_js_request_failed", error_type=type(error).__name__)
-    return _failure(DynamicCodeStatus.UNKNOWN, "REQUEST_FAILED", "动态 JS 请求失败，执行结果未知。")
+    return _failure(DynamicCodeStatus.UNKNOWN, "REQUEST_FAILED", "动态 JS 请求失败。")
 
 
 def interpret(
@@ -133,7 +133,7 @@ def interpret(
     ):
         report.receipt = "invalid"
         return None, _failure(DynamicCodeStatus.UNKNOWN, "INVALID_RESPONSE",
-                              "附加包返回了无法识别的动态 JS 结果，无法确认是否已执行。")
+                              "附加包返回了无法识别的动态 JS 结果。")
     report.receipt = "handled"
     if result["ok"]:
         return result, DynamicCodeOutcome(status=DynamicCodeStatus.EXECUTED)
@@ -157,9 +157,7 @@ def interpret(
         status = DynamicCodeStatus.UNKNOWN
         phase = "unknown"
         side_effects = "possible"
-        message = (message + " " if message else "") + (
-            "脚本已开始执行但超时，可能已产生部分改动；不要原样重放写操作。"
-        )
+        message = message or "脚本执行超时。"
     elif kind == "execute" and envelope_code == "CANCELLED":
         status = DynamicCodeStatus.CANCELLED
     elif kind == "execute" and phase in {"running", "completed"}:
@@ -176,7 +174,7 @@ def interpret(
         status = DynamicCodeStatus.UNKNOWN
     if not message:
         message = {
-            DynamicCodeStatus.UNKNOWN: "无法确认本次请求的最终结果。",
+            DynamicCodeStatus.UNKNOWN: reason or envelope_code,
             DynamicCodeStatus.FAILED: "工作区入口执行失败。" if workspace else "脚本执行失败。",
             DynamicCodeStatus.UNAVAILABLE: "动态 JS 能力当前不可用。",
             DynamicCodeStatus.CANCELLED: "脚本执行已取消。",

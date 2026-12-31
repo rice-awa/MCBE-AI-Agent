@@ -66,7 +66,7 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
 | `@ai #new 怎么用`、`#stop @ai` | 只聊天；移除首个提及，再剥离开头的独立 `AI` |
 | `#news`、`AI你好` | 普通消息，仍尝试恢复 JWT |
 | `#resume 0`、`#session clear`、`#new 多余` | 只提示用法，不变更会话 |
-| `#broadcast world reset`、省略范围或姓名引号不配对 | 拒绝；不得改写全局策略，普通玩家看不到管理用法 |
+| `#broadcast global reset`、`#broadcast world reset` 或姓名引号不配对 | 拒绝；不得改写当前世界策略，普通玩家看不到管理用法 |
 
 ### 成功、默认与失败示例
 
@@ -77,7 +77,7 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
 
 `test_gateway_commands.py` 验证完整写法与简写命中同一声明、参数和冲突；
 `test_gateway_v2.py` 经 SDK 匹配与钩子核对双玩家、登录、会话事件和帮助分片；
-`test_stop_command.py`、`test_broadcast.py` 分别核对取消终态和成功轮次的广播范围。
+`test_stop_command.py`、`test_broadcast.py` 分别核对取消终态和按世界实时广播与私聊边界。
 
 ### 避免二次分派
 
@@ -160,10 +160,6 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
   （`ctx.usage.requests`），阈值与轮前压缩共用 `resolve_threshold` / `compact_request`。
   为什么：一轮可能跨几十次请求，只在轮前压缩会让长轮撑爆窗口。违反：在工具调用与结果之间
   裁剪会留下没有配对结果的 `ToolCallPart`。
-- `maintain_lease` 只在本轮确实持有工作区租约（`AgentDeps.workspace_lease_token` 非空）时
-  启动后台续租，周期为 `lease_seconds / 3`，结束、取消或异常时取消该任务；释放仍由
-  `AgentApplication` 的收尾路径按 token 完成。为什么：长轮会超过 300 秒租约，但不持锁的
-  轮次不能替别人续租。违反：无条件续租会把别人的锁一直续下去；漏掉取消会留下后台任务。
 - 终态区分模型等待超时（`REQUEST_TIMEOUT`）、模型流停滞（`IDLE_TIMEOUT`）、其他未分类
   超时（`TIMEOUT`）与用量耗尽（`USAGE_LIMIT`）。用量还要按 `request_limit` / `tool_calls_limit`
   给出不同说明。单工具超时是失败回执，不是整轮终态。
@@ -197,23 +193,22 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
 工作区关闭（默认）时 `AgentApplication` 不构造任何工作区对象。启用时：
 
 - `WorkspaceManager` 复用 `AgentApplication._world_ids` 的身份，按世界延迟构造并缓存
-  Agent、文件能力、写锁和导出器。非管理员或无有效世界身份时使用无工作区工具的 Agent。
-- 每次 `run_agent` 通过 `workspace=LocalWorkspaceBackend(root)` 挂载当前世界目录；文件路径
-  规范化、越界拒绝、只读模式与体积上限全部由 Harness 负责，宿主不自造第二套路径校验。
-- `WorkspaceAccessCapability.get_wrapper_toolset` 包装本次运行已组装的工具集：
-  `get_tools` 对非管理员隐藏文件工具与三个锁工具；`call_tool` 对 `write_file` /
-  `edit_file` / `create_directory` 要求 `AgentDeps.workspace_lock` 由当前玩家持有，否则抛
-  `ToolFailed`。读类工具不加锁。
-- `AgentDeps.is_admin` 由 `services/gateway/auth.py:is_admin` 在每轮组装时计算；
-  轮次结束时用本轮租约令牌释放对应世界的写锁。最后一个连接断开时移除世界缓存，保留磁盘工程。
+  Agent、文件能力和导出器。非管理员或无有效世界身份时使用无工作区工具的 Agent。
+- 每轮的草稿、读取版本都属于本次请求，不能挂在共享 Agent 或世界级工具对象上。旧文件必须先读，
+  提交时按规范化路径校验全部基线。同一路径并发创建也须检查；冲突只返回 `ok=false`、
+  `reason=FILE_CHANGED` 和相对 `path`。测试要交错两份草稿的读取与提交，不能只测顺序写入。
+- 预检读取本轮草稿与已发布依赖。实际运行、导出和正常轮末成组提交，快照不得包含其他请求的草稿。
+  编译、打包和调用模型都在临界区外。调用失败不回滚已发布源码，取消不能提前释放仍在写盘的文件。
+- `AgentDeps.is_admin` 由 `services/gateway/auth.py:is_admin` 在每轮组装时计算。
+  最后一个连接断开时移除世界缓存，保留磁盘工程和未发布的草稿。
 
 ## 工作区导出链路
 
 `export_workspace` 只从 `AgentDeps.export_service` 取 `WorkspaceExporter`；开关关闭时服务为
 `None`，工具也已被强制禁用（fail closed）。启用时：
 
-- `services/agent/export/service.py` 依次执行开关、管理员、mode、entry 与写锁门禁；非管理员
-  在触碰文件系统前返回 `NOT_ADMIN`，锁被其他玩家持有时立即 `BUSY`。
+- `services/agent/export/service.py` 依次执行开关、管理员、mode 和 entry 检查；非管理员
+  在触碰文件系统前返回 `NOT_ADMIN`。
 - 编译由 `compiler.py` 调用 esbuild（不经 shell），仅本次使用编译结果与入口依赖图。找不到
   esbuild 时 `runtime` 返回 `ESBUILD_MISSING` 且不产出目录，`dev` 照常导出源码并写
   `compile.status="unavailable"`。
@@ -226,6 +221,13 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
   不改变导出结果。
 
 ### 入口选择与独立构建
+
+系统提示、Skill 目录与正文、工具说明和临时订阅回执按复用需求区分脚本：单次特效可用
+`execute_js`；可反复触发的道具即使只有一个文件，也优先写入工作区。
+独立试玩或导出以 `entry` 指定相对路径，只处理其依赖；接入整包再修改主入口。
+新玩法优先显式 `run_workspace(lifecycle="persistent", deployment_id=…)`。保留省略生命周期时带 ID 为个人调度、无 ID 为临时执行的接口语义。更新整包沿用整包原作用域和 ID。导出提交本轮源码，不改配置入口，也不部署到游戏。
+用 `test_agent_prompts.py` 核对本轮模型输入，用 `test_export_inputs.py` 核对两个模块在
+一次整包更新后各初始化一次。离线模型按预设顺序调用工具不能证明真实模型会自主选对。
 
 同一源码版本的 `run_workspace`、`export_workspace(mode="runtime")` 和 `dev` 重建须选中
 相同的业务模块。比较键是「引用文件 + 模块说明符」，不是全局文件名。运行仍产出受限
@@ -256,9 +258,25 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 `HostBusiness` 内复用认证、管理员判定、denylist 与 `WorldGateway`。接收端也必须检查
 `dynamic_js.enabled` 与 `allow_commands`；任一关闭都返回 `DISABLED`，不得调用世界。
 
+### 工作区持久版本与容量
+
+**适用范围**  同一世界的持久工作区工程。新对话通过世界列表找部署，无需读取历史日志。
+
+**接口**  `eval_deployment_put(kind="workspace", entry?, compile_hash?, …)` 保存当前编译入口和产物标识。`eval_deployment_list` 报告这些字段与当前版本。模型用 `list_js_runtime(target="all" | "world" | "schedule")` 查看相应作用域的独立回执。
+
+**数据契约**  `entry` 为工作区相对路径。`compile_hash` 沿用 `artifact_version`。列表中的 `deployment_storage_bytes` 是部署属性 UTF-8 字节数，`storage_limit_bytes` 为 24576，`storage_remaining_bytes` 为两者之差。每条 `storage_bytes` 按记录 JSON 计量。顶层可选 `storage_bytes` 仍是引擎报告的全部动态属性用量。
+
+**校验和错误**  无效发布元数据返回 `INVALID_PARAMS`。发布预算包含停用预留，超出时返回 `STORAGE_BUDGET_EXCEEDED`。列表部分失败保留另一作用域的实际回执。无法核对版本时 `source_changed=null`。
+
+**使用场景**  `workspace_status()` 只查本地环境。指定 `entry` 时用当前草稿预检并对照获准查询的世界记录。单个匹配返回顶层比较结果，多条匹配按 ID 分别判断，旧记录缺元数据时不按名称猜测。
+
+**验证**  `test_workspace_tools.py` 覆盖草稿版本和禁用世界查询。`test_script_model_view.py` 核对部分失败与历史脱敏。`eval-workspace-deployments.test.ts` 核对保存、替换、恢复和计量。
+
+**易错点**  不要把版本号相同当成内容相同。只比较相同入口的编译产物，注释变化可能不改变产物。保留 `persistent` 和 `effect_verified` 的区分。
+
 ### 模型工具与执行权限
 
-`ToolManager` 决定配置上限。每轮按当前 `player_name` 的管理员权限过滤动态 JS 工具，按同一轮的可读正文生成 Skill 目录；无正文则隐藏 `read_skill`。不要修改共享 Agent 的工具列表，也不要用可见性代替 Gateway 鉴权和拒绝审计。用 `test_agent_prompts.py` 的 `FunctionModel` 查看实际请求：默认名单且关闭工作区与 MCP 时，开启动态 JS 后管理员看到 17 个工具、普通玩家 8 个；撤权或关闭动态 JS 后仅 8 个。
+`ToolManager` 决定配置上限。每轮按当前 `player_name` 的管理员权限过滤动态 JS 工具，按同一轮的可读正文生成 Skill 目录；无正文则隐藏 `read_skill`。不要修改共享 Agent 的工具列表，也不要用可见性代替 Gateway 鉴权和拒绝审计。用 `test_agent_prompts.py` 的 `FunctionModel` 核对初始请求、按需工具和撤权后的实际名单，详见[脚本决策与工具展示](agent-tools.md#脚本决策与工具展示)。
 
 模型调用 `disable_js_deployment(deployment_id, target)` 和 `delete_js_deployment(deployment_id, target)` 必须传 `schedule`（本人）或 `world`（世界事件或持久工程）。只有 Python 直调保留 `target="world"` 默认值。`test_dynamic_js_tools.py` 须同时验证模型漏参零下发和显式作用域只下发一次，不能只检查描述或 schema。
 
@@ -290,6 +308,9 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 - Host `dynamic_js/loops.py` 和 Addon `eval/loops.ts` 对最终代码独立判断。每层计数循环体的
   进入次数乘以外层倍率再求和（16 × 13 计 224），上限 256。规则、分词器改动必须扩展
   `tests/fixtures/dynamic_js_guards.json` 并用两端运行；不能靠超时停止同步循环。
+  内联 JS 顶层直接注册的 `ctx.every("key", 2, () => { ... })`、`ctx.after(2, () => { ... })`
+  单次回调独立计量；任意高阶函数、嵌套调度仍不能推定次数。`tiles[i] = x` 和 `[i] = xs`
+  分别写入元素和计数器，只有后者属于计数器改写。
 - 仅完整、类型匹配且无损的对象或数组预览可转 `value`，不递归清洗业务字段。登记不是完成；
   超时保留 `data.execution_id`，工作区预检和运行截断分开。见 `tests/test_model_receipts.py`。
 

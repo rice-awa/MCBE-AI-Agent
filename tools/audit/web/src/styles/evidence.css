@@ -1,0 +1,23 @@
+.audit-views, .audit-evidence-controls { display: flex; gap: 6px; padding: 6px 12px; flex-wrap: wrap; background: var(--surface); border-bottom: 1px solid var(--border); }
+.audit-views button, .audit-evidence select { background: var(--surface); color: var(--text-2); border: 0; padding: 7px 10px; font: inherit; border-radius: var(--radius-md); cursor: pointer; }
+.audit-views button:hover, .audit-evidence select { background: var(--surface-2); }
+.audit-views button[aria-pressed=true], .audit-evidence button[aria-pressed=true] { color: var(--brand); background: var(--brand-soft); font-weight: 600; }
+.audit-evidence { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.audit-evidence-content { overflow: auto; padding: 14px 18px 64px; font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+.audit-evidence-content p, .audit-execution { color: var(--text-2); overflow-wrap: anywhere; }
+.audit-evidence details { border-bottom: 1px solid var(--border); padding: 4px 0; }
+.audit-evidence summary, .audit-insp summary { padding: 8px 0; color: var(--text); font-weight: 600; cursor: pointer; }
+.audit-evidence h3 { font-size: 14px; margin: 12px 0; }
+.audit-part, .audit-added, .audit-removed { padding: 10px 12px; margin-bottom: 8px; background: var(--surface); border-radius: var(--radius-md); }
+.audit-part strong { color: var(--text-2); font: 13px var(--mono); }
+.audit-part pre { white-space: pre-wrap; font: inherit; margin: 6px 0; }
+.audit-added { color: var(--user); background: var(--user-soft); }
+.audit-removed { color: var(--error); background: var(--error-soft); }
+.audit-part { color: var(--text); }
+.audit-execution dl { display: flex; flex-wrap: wrap; gap: 12px 24px; }
+.audit-execution dd { margin: 0; font: 14px var(--mono); color: var(--text); }
+.audit-execution { padding-top: 8px; }
+.audit-evidence button:disabled { opacity: .5; cursor: default; }
+.audit-view--evidence > .audit-ledger-scroll { display: none; }
+.audit-execution .audit-guard { color: var(--tool); background: var(--tool-soft); padding: 10px; border-radius: var(--radius-md); }
+.audit-evidence .audit-json { font-size: 13px; }

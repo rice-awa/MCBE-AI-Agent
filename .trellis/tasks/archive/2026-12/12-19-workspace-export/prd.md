@@ -1,6 +1,6 @@
 # 工作区写锁、构建与导出
 
-[父任务](../../../12-19-script-workspace-repair/prd.md) · [审查依据](../../../../../docs/dev/review/dynamic-js-workspace-review-20261219.md) · 前置：无
+[父任务](../../../12-19-script-workspace-repair/prd.md) · [审查依据](../../../../../.trellis/archive/reviews/dynamic-js-workspace-review-20261219.md) · 前置：无
 
 从写入到交付，确保只有有效租约能发布，双包与源码反映当前工程，清理不误删最新产物。
 

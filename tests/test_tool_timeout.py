@@ -138,8 +138,8 @@ async def test_write_queue_keeps_each_budget_and_unknown_receipts(tmp_path: Path
     )
     assert result.success, result
     assert calls == ["first", "second", "third"]
-    assert seen["first"]["status"] == "unknown" and "核实" in seen["first"]["error"]
-    assert seen["second"]["status"] == "unknown" and "超时" in seen["second"]["error"]
+    assert seen["first"]["status"] == "unknown" and seen["first"]["error"] == "工具执行超时（0.2 秒）。"
+    assert seen["second"]["status"] == "unknown" and seen["second"]["error"] == "命令回执超时。"
     assert seen["third"]["ok"]
     assert [op["state"] for op in progress.task.operations] == [
         "unknown", "unknown", "acknowledged",

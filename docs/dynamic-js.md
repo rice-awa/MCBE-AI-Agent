@@ -2,11 +2,11 @@
 
 [简体中文](dynamic-js.md) · [English](dynamic-js.en.md) · [返回首页](../README.md)
 
-把触发条件、效果和适用玩家告诉 AI。它会写出 JavaScript，交给当前世界的 Addon 执行。调整玩法时继续在聊天栏描述变化即可。
+想放一次烟花，直接告诉 AI 在哪里放。想做一把每次挥动都能发射剑气的剑，建议先开启工作区。下次说“把剑气的范围缩小一半”，AI 就能读取原来的源码接着改。
 
 ## 在 config.json 中启用功能
 
-**动态 JS 执行、工作区和工作区导出默认都关闭，仅限管理员使用。** 在服务端的 `config.json` 中手动将需要的开关设为 `true`，保存后重启服务。试玩双人乒乓球只需开启第一项。
+**动态 JS 执行、工作区和工作区导出默认都关闭，仅限管理员使用。** 在服务端的 `config.json` 中手动将需要的开关设为 `true`，保存后重启服务。试玩双人乒乓球只需开启第一项。想保留源码就同时开启第二项，想试玩后打包分享就三项都开。
 
 | 想做什么 | 需要开启的配置 | 依赖 |
 | --- | --- | --- |
@@ -69,15 +69,35 @@
 
 停赛后球台会留在原地。想恢复场地，最稳妥的办法是回到试玩前的世界副本。
 
+## 把多个玩法放进一个 Addon
+
+从一开始就开启动态 JS、工作区和导出，搭好球台后可以接着说：
+
+> @ai 保留乒乓球，再加一个像素画板。
+>
+> @ai 只把球速调慢一点。
+>
+> @ai 导出整个 Addon。
+
+可反复使用的玩法优先写进同一工程。主入口（默认 `src/main.ts`）加载乒乓球和画板；调整球速只需改乒乓球的代码。**重新运行主入口会一起初始化两个玩法**，正在进行的对局可能重置。只想保存修改时，可以说“先别运行”。
+
 ## 哪些规则会留下来？
 
 | 用途 | 工具 | 生命周期 |
 | --- | --- | --- |
 | 立刻运行一次 | `execute_js` | 未指定 ID 的临时任务在本轮结束时清理；已改动的世界不会自动还原 |
-| 跨轮游戏调度 | `execute_js` 指定 `deployment_id`，用 `list_js_subscriptions` 查看 `schedules`；仅登记监听器时查 `instances` 的 `waiting_event` 和监听数 | `#stop` 和 Host 断线都不会自动停止已登记的个人调度；世界重载后不恢复。用 `disable_js_deployment` 指定 `target="schedule"` 停止自己的调度 |
-| 本轮临时监听 | `subscribe_js`、`list_js_subscriptions`、`unsubscribe_js` | 本轮结束自动清理。要在回复后触发，即使只针对自己，也用世界规则 |
-| 世界规则 | `put_js_deployment`、`list_js_deployments`、`disable_js_deployment`、`delete_js_deployment` | 用稳定 ID 保存事件代码，在世界加载时尝试恢复；停用保留记录，删除移除记录 |
-| 工作区持久工程 | `run_workspace(lifecycle="persistent", deployment_id="…")`、`list_js_deployments`、`disable_js_deployment`、`delete_js_deployment` | 显式保存通过预检的完整工作区编译产物；世界加载就绪后无需 Host、工作区磁盘或玩家即可恢复顶层周期任务与事件监听。默认省略生命周期仍只是临时执行或跨轮 schedule，不保存部署记录，但脚本仍可能改动世界 |
+| 新增可反复使用的玩法 | `run_workspace(entry="players/Alex/pong.ts", lifecycle="persistent", deployment_id="alex-pong")` | 保存编译产物，世界就绪后恢复监听和周期任务。省略 `entry` 可运行整包 |
+| 临时试玩 | `run_workspace(entry="players/Alex/pong.ts", lifecycle="schedule", deployment_id="alex-pong")` | 跨轮运行，重载后不恢复。`#stop` 和 Host 断线不会停止调度 |
+| 本轮临时监听 | `subscribe_js`、`unsubscribe_js` | 仅用于本轮内能触发并核实的事件 |
+| 维护内联世界事件 | `put_js_deployment` | 沿用原 ID，停用保留记录，删除移除记录 |
+
+**修改玩法时沿用原入口、作用域和 ID。** 独立玩法并入整包前，先确认主入口的引用，停用原来的独立实例并核对结果，避免同一动作触发两次。直接调用 `run_workspace` 省略生命周期时，带 ID 是个人调度，不带 ID 仅本轮有效。
+
+`list_js_runtime()` 同时查世界部署与本人调度，已知目标可传 `target="world"` 或 `target="schedule"`。只启用其中一类时用对应的 `list_js_deployments` 或 `list_js_subscriptions`。个人调度看 `schedules`，只登记监听器时看 `instances` 的 `waiting_event` 和监听数。用实际触发验证效果。
+
+同步更新 Host 和 Addon 后，新发布的持久工程会记录入口和编译版本。`workspace_status(entry="players/Alex/pong.ts")` 可用当前草稿核对同入口的部署，`source_changed` 为 `true` 表示编译产物不同，`false` 表示相同，`null` 表示未知。仅修改注释可能不改变产物。
+
+世界事件和持久工程共用 24 KiB。列表给出部署占用 `deployment_storage_bytes`、上限 `storage_limit_bytes`、剩余 `storage_remaining_bytes` 和每条记录的 `storage_bytes`。发布还要预留停用空间。容量不足时可查看各项占用，再决定要清理哪些旧记录。
 
 世界部署列表用 `kind` 区分 `event`（事件部署）与 `workspace`（工作区工程），记录版本、运行实例、监听数、活动任务和最近成功刻。替换或重载后计数重新开始，缺失不代表零。回调即使只过滤掉其他玩家也可能计为成功。
 重新进入世界后检查状态并重新测试。保存规则不等于保存分数，跨重启续玩需要另行设计进度存储。工作区工程使用 `@minecraft/agent` 调度，没有动态 JS 的命令通道。
@@ -94,11 +114,15 @@
 
 ## 把工作区交给别人
 
-让 AI 用 `export_workspace` 导出：玩游戏选 `runtime`，继续开发选 `dev` 工程。只需开启工作区和导出。导出会自动申请并续期写锁；如果本轮已经持锁，导出后仍可继续编辑。同名玩家的另一连接不能借用这把锁。
+开启导出后，说“导出整个 Addon”即可拿到一个包含主入口所加载玩法的 `.mcaddon`（`runtime`）。要继续开发就说“导出源码工程”（`dev`）。未接入主入口的草稿和只在世界中运行的内联脚本不会自动成为包里的玩法。
+
+`export_workspace` 只需开启工作区和导出。想单独试玩或分享贪吃蛇，可给 `run_workspace` 或 `export_workspace` 传 `entry="players/A/snake.ts"`，无需改主入口。省略 `entry` 时仍以配置的主入口为准。
+
+本轮修改先存为草稿。正常结束、实际运行或导出前，系统会自动核对并成组发布；`check_only=true` 只预检，不发布。若其他人已改动同一文件，`FILE_CHANGED` 会指出冲突路径，需重新读取并合并。发布源码不等于运行成功，运行失败也不会回滚已发布的文件。
 
 `runtime` 导出后，打开 `mcaddon_path` 指向的 `payload/<包名>.mcaddon` 即可导入双包。手动部署时使用同目录下的 `behavior_packs/` 和 `resource_packs/` 即可。文件数、总字节数和 `max_export_bytes` 限额都包含归档和解包文件。
 
-每次导出都从当前入口重新构建。运行后如果改过文件，导出的是改动后的版本。旧 `build/` 目录不会被读取或清理。
+每次导出都从选定入口的源码快照重新构建，不会在世界中启动玩法。运行后如果改过文件，导出的是改动后的版本。旧 `build/` 目录不会被读取或清理。
 
 - 同目录有 `helper.js` 和 `helper.ts` 时，`import { x } from "./helper.js"` 使用 JS，省略扩展名则优先 TS。删除 JS 后，原来的 `./helper.js` 引用也能找到 TS。需要指定 TS 时可直接写 `./helper.ts`。
 - 只负责初始化的模块请写成 `import "./init"`。三个目标都忽略包里的 `sideEffects` 和源码的纯函数标注，避免导出时漏掉初始化。
@@ -111,15 +135,41 @@
 
 [Agent](../services/agent/tools/dynamic_js.py) → [Gateway](../services/gateway/dynamic_code.py) → [Addon](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/)
 
-- **同步升级 Host 和 Addon** 后，可用 `for(let i=0;i<8;i++){...}` 做小范围扫描。起止值必须是十进制安全整数字面量；`<`、`<=` 配 `++` 或 `+= 1`，`>`、`>=` 配 `--` 或 `-= 1`，最后一次更新也不能越界。循环体必须加花括号，不改写本层或外层计数器，不嵌入 `for...of` 或调用参数中的回调。每段脚本累计最多进入 256 次计数循环体，顺序相加、嵌套逐层计入：16 × 13 计 224，16 × 16 计 272，会在执行前拒绝。大规模作业用 `ctx.batch`。
+### 计数循环在哪里能用？
+
+[同步升级 Host 和 Addon](build-addon.md#排查脚本规则不一致)。`for(let i=0;i<8;i++){...}` 的起止值必须是十进制安全整数字面量；`<`、`<=` 配 `++` 或 `+= 1`，`>`、`>=` 配 `--` 或 `-= 1`，最后一次更新也不能越界。循环体必须加花括号，不得改写任一层计数器。顺序相加、嵌套逐层计入：13 × 13 访问 169 个点，计 13 + 169 = 182 次；16 × 16 计 272，超过 256 会拒绝。大规模作业用 `ctx.batch`。
+
+**单拍预算只适用于内联 JS。** 在 `execute_js` 脚本或 `subscribe_js`、`put_js_deployment` 的事件处理器正文顶层直接注册 `ctx.every` 或 `ctx.after` 时，入口和每个受管回调分别有 256 次静态展开预算。可以读取 `ctx.ownerName` 和 `ctx.request_id`。用正整数 tick 字面量和无参箭头函数块；`every` 的键用字符串字面量：
+
+```js
+ctx.every("dance", 2, () => {
+  for (let i = 24; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1)), saved = tiles[i];
+    tiles[i] = tiles[j];
+    tiles[j] = saved;
+  }
+});
+```
+
+这里 `tiles` 是已准备好的 25 个元素。每 2 tick 最多洗牌一次，上一次未完成不会重入；一次性延迟用 `ctx.after(2, () => { ... })`。周期任务没有终身次数上限，结束时用 `ctx.stop("dance")`。每个执行实例最多 16 个资源位（含根监听），受管调度和跟踪的原生资源全局合计最多 64 个。静态预算不是 CPU 限时。不要把计数循环放在 `for...of`、任意高阶函数或嵌套注册的回调中，也不要给 `ctx` 起别名或改写其方法。
+
+**工作区仍可使用调度，但回调内的计数循环不享受上述例外。** `run_workspace` 检查的是 esbuild 编译产物。源码顶层的注册会被包进立即执行函数（IIFE），`@minecraft/agent` 的 `ctx` 通过 `__ctx` 绑定。此时直接在回调里写计数循环会在下发前被拒绝。遍历已有集合时可用 `for...of`。
+
+### 怎样读脚本诊断？
+
+- 循环错误中的 `行:列` 指向出错的 `for`。`remote_receipt=true` 表示收到远端回执；`not_started` 和 `side_effects=none` 只说明这次代码未执行。若结果未知或已经开始执行，先核对实际状态，不直接重放。
+- `TS2339` 若提示 `string | Block`，检查是否用 `[block, type]` 存储了两种不同类型。JS 可改用 `tiles.push({block, type})`，再用 `for (const {block, type} of tiles) { block.setType(type); }`。工作区 TS 可显式声明 `const tiles: [Block, string][] = [];`（从 `@minecraft/server` 导入 `Block` 类型）。真正的字符串不能调用 `setType`。
+
+### 执行、部署和故障排查
+
 - 宿主检查开关、管理员和代码规则，经 MCBEWS/2 发送到 Addon。一次执行可以读取当前玩家和维度；订阅使用事件对象 `__ev`，接受 `world.beforeEvents.*`、`world.afterEvents.*` 或 `system.afterEvents.*`（不支持 `system.beforeEvents.*`）。`beforeEvents` 可同步设置 `__ev.cancel = true` 取消事件，改世界需经 `system.run` 延后到可写阶段。个人订阅按触发玩家过滤，世界部署需要自行限定影响范围。
 - `world.beforeEvents.itemUse` 从 `__ev.source` 取玩家；临时订阅和持久事件回调不注入 `@minecraft/server-ui`。订阅默认上限 32 个，满额时拒绝新键，同键仍可替换。
 - 默认单段代码上限 16 KiB。入口默认限时 3 秒，网关最多等 15 秒接收桥接回执。同步代码阻塞时无法保证强制停止。
 - 事件和工作区部署共用一个世界动态属性，按序列化后的 UTF-8 计算，上限 24 KiB（24,576 字节）。发布时为每条启用记录预留停用空间：时间戳等长时，从 `ready` 改为 `disabled` 并关闭启用标记共增加 4 字节；旧时间戳变长还要另计。替换时先写入并读回校验，再释放旧实例。
 - **旧存档报空间不足时，停用失败的部署仍在运行。** 先确认哪些部署不再需要，删除它们释放空间，再重试停用。系统不会自动删除部署，也不会覆盖损坏或版本未知的记录。详见[配置参考](configuration.md)和[部署实现](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts)。
-- `run_workspace` 回执分开返回 `persistent`（本次保存已确认）、`restore_on_reload`（是否安排恢复）、版本、运行实例、监听数、活动任务和最近成功刻。未知状态返回 `"unknown"`，先用 `list_js_deployments` 核对原部署 ID、版本与发布执行 ID，不要盲目重放。恢复出的实例发生异常时沿用原发布账本、版本与执行关联进入故障诊断。
+- `run_workspace` 回执分开返回 `persistent`（本次保存已确认）、`restore_on_reload`（是否安排恢复）、版本、运行实例、监听数、活动任务和最近成功刻。未知状态返回 `"unknown"`，先用 `list_js_runtime(target="world")` 核对原部署 ID、版本与发布执行 ID，不要盲目重放。恢复出的实例发生异常时沿用原发布账本、版本与执行关联进入故障诊断。
 - `python cli.py info` 显示配置启用的工具。普通玩家的模型看不到动态 JS 工具；本轮没有可读指南时，模型也看不到 `read_skill`。工具不可用时，核对功能开关、版本、Beta API 和管理员玩家名。自定义工具白名单须包含所需工具，但不能替代功能开关。
 - 超时可能发生在写入之后，先检查世界和 `data/dynamic_js_audit.jsonl`，再决定是否重试。
 - **脚本报错会主动找你。** 同轮后续请求仍会先拿到故障；如果活动实例的异常发生在最后一次模型请求之后、或回复已经结束时，服务会为发布者补一次诊断（不要求你再发消息），说明位置、已停止的任务和排查方向。诊断不调用工具，不修改世界，也不写入对话历史；关闭 `agent.dynamic_js.fault_feedback.enabled` 后，仍可在原对话的后续请求中读取故障。故障只回原对话和发布者本人：新连接不会自动选旧对话。同一 Host 进程内，显式恢复原对话后，会先核实世界身份再补查；切换对话或撤权后不投递。模型消费和私聊提交分别记录，提交并不表示客户端已读。
 - **退订后**，若引擎解绑失败，只有原发布者在原对话中能读到旧实例的清理错误和尝试次数。通知丢失时，Host 在恢复对话或开始新一轮时按原执行 ID 最多补查两次，不会因此触发新版诊断。
-- [动态脚本编写约束](../skills/dynamic-js/SKILL.md) · [技术设计与早期验证记录](dev/mcbe-dynamic-js-eval.md)
+- [动态脚本编写约束](../skills/dynamic-js/SKILL.md) · [技术设计与早期验证记录](../.trellis/archive/designs/mcbe-dynamic-js-eval.md)

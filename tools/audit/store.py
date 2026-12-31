@@ -16,11 +16,12 @@ import json
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from tools.audit.redaction import scrub
 from tools.audit.usage import CHAT_USAGE_INDEX, query_usage
 
 DEFAULT_DB_PATH = Path("data/audit.sqlite3")
@@ -238,7 +239,9 @@ def safe_json(value: Any, *, limit: int = MAX_ATTRIBUTES_CHARS) -> str | None:
         text = json.dumps(value, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         text = json.dumps(str(value), ensure_ascii=False)
-    return truncate(text, limit)
+    if len(text) > limit:
+        return json.dumps({"__truncated__": True, "size": len(text)})
+    return text
 
 
 def parse_json(value: Any, default: Any = None) -> Any:
@@ -276,7 +279,7 @@ class AuditStore:
             self._conn.close()
 
     @contextmanager
-    def _write(self):
+    def _write(self) -> Iterator[sqlite3.Connection]:
         with self._lock, self._conn:
             yield self._conn
 
@@ -286,7 +289,7 @@ class AuditStore:
     ) -> None:
         """写入或更新一次请求；``None`` 不会覆盖已有非空值。"""
 
-        updates = {k: v for k, v in (fields or {}).items() if k in REQUEST_FIELDS}
+        updates = {k: scrub(v) for k, v in (fields or {}).items() if k in REQUEST_FIELDS}
         for key in ("input_messages_json", "attributes_json"):
             value = updates.get(key)
             if value is not None and not isinstance(value, str):
@@ -322,7 +325,12 @@ class AuditStore:
                 # 终态行上的 error_code / error_message 不允许被 span 覆盖，否则
                 # 「玩家主动停止」会被改写成 ``asyncio.exceptions.CancelledError``，
                 # 原始异常消息也会绕过 sanitize_error 落库。
-                if key in ("error_code", "error_message") and existing_terminal_error:
+                # 模型成功后，宿主提交草稿仍可能失败。晚到的根 span 只能补充观测数据。
+                if existing_terminal_error and key in ("status", "error_code", "error_message"):
+                    continue
+                if existing_terminal_error and updates.get("status") == "ok" and key in (
+                    "output_text", "ended_at", "duration_ms",
+                ):
                     continue
                 values[key] = value
             values["trace_id"] = values.get("trace_id") or ""
@@ -402,7 +410,7 @@ class AuditStore:
                     attributes_json=excluded.attributes_json,
                     events_json=excluded.events_json
                 """,
-                span,
+                scrub(dict(span)),
             )
 
     def attach_spans(self, request_id: str, trace_id: str) -> None:
@@ -441,7 +449,7 @@ class AuditStore:
         """追加变更事件并返回自增序号；SSE 用它做断线续传。"""
 
         now = time.time()
-        body = truncate(safe_json(dict(payload or {})), MAX_EVENT_PAYLOAD_CHARS)
+        body = safe_json(scrub(dict(payload or {})), limit=MAX_EVENT_PAYLOAD_CHARS)
         with self._write() as conn:
             cursor = conn.execute(
                 "INSERT INTO events (request_id, type, payload_json, created_at) "
@@ -473,7 +481,7 @@ class AuditStore:
                 "seq": row["seq"],
                 "request_id": row["request_id"],
                 "type": row["type"],
-                "payload": parse_json(row["payload_json"], {}) or {},
+                "payload": scrub(parse_json(row["payload_json"], {}) or {}),
                 "created_at": row["created_at"],
             }
             for row in rows
@@ -525,7 +533,7 @@ class AuditStore:
             {
                 "seq": row["seq"],
                 "type": row["type"],
-                "payload": parse_json(row["payload_json"], {}) or {},
+                "payload": scrub(parse_json(row["payload_json"], {}) or {}),
                 "created_at": row["created_at"],
             }
             for row in rows
@@ -906,7 +914,7 @@ def _session_row(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "player": row["player"],
         "conversation": conversation,
-        "title": title,
+        "title": scrub(title),
         "turn_count": int(row["turn_count"] or 0),
         "first_activity_at": row["first_activity_at"],
         "last_activity_at": row["last_activity_at"],
@@ -927,8 +935,8 @@ def _turn_row(row: sqlite3.Row) -> dict[str, Any]:
         "player": row["player"],
         "conversation": normalize_conversation(row["conversation"]),
         "status": row["status"] or "unknown",
-        "input_preview": row["input_preview"],
-        "output_preview": _compact_preview(row["output_text"]),
+        "input_preview": scrub(row["input_preview"]),
+        "output_preview": _compact_preview(scrub(row["output_text"])),
         "started_at": row["started_at"],
         "ended_at": row["ended_at"],
         "duration_ms": row["duration_ms"],
@@ -936,7 +944,7 @@ def _turn_row(row: sqlite3.Row) -> dict[str, Any]:
         "output_tokens": output_tokens,
         "total_tokens": input_tokens + output_tokens,
         "error_code": row["error_code"],
-        "error_message": row["error_message"],
+        "error_message": scrub(row["error_message"]),
         "trace_id": row["trace_id"] or "",
         "created_at": row["created_at"],
     }
@@ -947,14 +955,17 @@ def _request_row(row: sqlite3.Row) -> dict[str, Any]:
     for key in ("input_messages_json", "attributes_json"):
         if key in item:
             item[key] = parse_json(item[key])
-    return item
+    return {key: scrub(value) for key, value in item.items()}
 
 
 def _span_row(row: sqlite3.Row) -> dict[str, Any]:
     item = dict(row)
-    item["attributes"] = parse_json(item.pop("attributes_json", None), {}) or {}
+    raw = item.pop("attributes_json", None)
+    item["attributes"] = parse_json(raw, {}) or {}
+    if isinstance(raw, str) and raw.endswith("…[truncated]"):
+        item["attributes"] = {"__truncated__": True}
     item["events"] = parse_json(item.pop("events_json", None), []) or []
-    return item
+    return {key: scrub(value) for key, value in item.items()}
 
 
 def iter_request_items(items: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:

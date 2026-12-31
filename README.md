@@ -51,46 +51,26 @@ https://github.com/user-attachments/assets/894f823c-8a2e-43f8-8e96-95831ae956b0
 默认使用明文 WS，请只在可信网络中使用。按下文快速开始时，在游戏中启用 WebSocket，
 关闭“需要加密的 WebSocket”。需要 TLS 时，见[启用 WSS](docs/configuration.md#启用游戏连接-wss)。
 
-### 2. 安装并初始化
+### 2. 运行启动脚本
 
-在包含 `cli.py` 的目录打开终端，按系统选择一组命令：
+在包含 `cli.py` 的目录打开终端，运行对应的命令。首次启动会创建 `.venv`、安装依赖、生成缺失的 `config.json` 和 `.env`，然后启动服务和[本机审计面板](http://127.0.0.1:8765)。以后用同一条命令启动即可。
 
-**Windows PowerShell**
+| 系统 | 启动 | 临时改用端口 `25566` |
+| --- | --- | --- |
+| Windows PowerShell | `.\start.ps1` | `.\start.ps1 --port 25566` |
+| Linux / macOS（Bash） | `bash start.sh` | `bash start.sh --port 25566` |
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-```
+脚本读取 `config.json` 中的 `server.host` 和 `server.port`，示例配置为 `0.0.0.0:8080`。只在本机使用时可将 `server.host` 改为 `127.0.0.1`。临时传入 `--host` 或 `--port` 只对本次启动生效。
 
-**Linux / macOS**
+### 3. 填写模型密钥并重启
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-```
-
-激活环境后，安装依赖并创建配置和数据目录：
-
-```bash
-python -m pip install -r requirements.txt
-python cli.py init
-python -c "from pathlib import Path; Path('data').mkdir(exist_ok=True)"
-```
-
-### 3. 配置模型并启动
-
-打开 `.env`，保留自动生成的 `SECRET_KEY`，修改以下两项：
+按 `Ctrl+C` 停止服务，打开 `.env`。新建的文件里有随机生成的 `SECRET_KEY` 和登录密码 `WEBSOCKET_PASSWORD`。保留签名密钥，记下登录密码，填入你的模型密钥。
 
 ```dotenv
-WEBSOCKET_PASSWORD=换成自己的登录密码
 DEEPSEEK_API_KEY=填入你的密钥
 ```
 
-其他模型的密钥可以留空。如果你用的是 DeepSeek，直接启动服务即可。使用其他服务时，先[切换模型](#切换模型)。
-
-```bash
-python cli.py serve
-```
+其他模型的密钥可以留空。使用其他服务时，先[切换模型](#切换模型)。保存文件后重新运行第 2 步的启动命令。
 
 ### 4. 回到游戏
 
@@ -102,7 +82,7 @@ python cli.py serve
 @ai 我现在在哪个维度？
 ```
 
-跨设备连接时，把 `127.0.0.1` 换成运行服务的电脑的局域网 IP。[连接或回复有问题？](docs/troubleshooting.md)
+如果换了端口，把 `8080` 改成实际端口。跨设备连接时，把 `127.0.0.1` 换成运行服务的电脑的局域网 IP。[连接或回复有问题？](docs/troubleshooting.md)
 
 收到回复后，试着在聊天栏或游戏内面板连续问两个问题：
 
@@ -123,7 +103,7 @@ python cli.py serve
 | 切换自己的模型 | `#use main`（`#model use main`） |
 | 查看帮助 | `#help` 或 `#help session` |
 
-每位玩家单独登录。重连后会尝试恢复登录，直接提问会开始新对话。所有已登录玩家都能切换模型，只有管理员能用 `#broadcast global status` 查看广播策略或更改设置。[全部命令](docs/commands.md)
+每位玩家单独登录。重连后会尝试恢复登录，直接提问会开始新对话。所有已登录玩家都能切换模型，管理员可用 `#broadcast on` 在当前世界实时公开提问和 AI 回复，`#broadcast status` 查看设置。[全部命令](docs/commands.md)
 
 ## 切换模型
 
@@ -180,19 +160,21 @@ Host 不再按整轮或单次流式回复的累计时长中断对话。模型服
 
 ### 工作区与调度
 
-开启 `agent.workspace.enabled` 后，管理员首次在某个世界对话时，服务会在 `<root_dir>/<world_id>/` 创建工程和入口目录。`root_dir` 默认是 `data/workspaces`。同一世界的管理员共享源码和写锁，重连后继续使用原工程。导出按 `<output_dir>/<server_id>/<world_id>/` 分别保留。若 Addon 无法提供世界 UUID，聊天仍可用，工作区工具暂不可用。
+想以后继续改球速、加玩法，先开启工作区。可以先说“只试玩贪吃蛇，别重启乒乓球”，再说“把贪吃蛇接入整包”。独立试玩无需改主入口（默认 `src/main.ts`）。要分享时，[导出一个包含全部已接入玩法的 `.mcaddon`](docs/dynamic-js.md#把工作区交给别人)。
+
+开启 `agent.workspace.enabled` 后，管理员首次在某个世界对话时，服务会在 `<root_dir>/<world_id>/` 创建工程和入口目录。`root_dir` 默认是 `data/workspaces`。同一世界的管理员能同时修改不同文件。修改同一文件发生冲突时，需重读合并，不能直接覆盖。重连后仍使用原工程。导出按 `<output_dir>/<server_id>/<world_id>/` 分别保留。若 Addon 无法提供世界 UUID，聊天仍可用，工作区工具暂不可用。
 
 服务启动时统一准备 esbuild：先找 `agent.workspace.export.esbuild_path`（默认在 `PATH` 上查找），再用缓存 `~/.cache/mcbe-ai-agent/esbuild/0.27.7/`，都没有时用 npm 安装固定版本 0.27.7 并校验。安装发生在工作区之外的缓存目录，不执行工作区内的安装脚本。
 
 断网且没有缓存时启动不会失败：`workspace_status` 返回 `compiler_available: false` 和原因，模型在写代码前就能看到；聊天、源码编辑和 `dev` 模式导出照常可用，`run_workspace` 与 `runtime` 导出返回 `ESBUILD_MISSING`。恢复网络，或把 `agent.workspace.export.esbuild_path` 指向本机已有的 esbuild，重启即可。
 
-动态 JS 还能让游戏框架负责计时，模型只写单次逻辑：`ctx.every(key, ticks, step)` 按刻重复、`ctx.after(ticks, step)` 延后一次、`ctx.batch(key, items, step)` 分批推进、`ctx.stop(key)` 在脚本内停止。给 `execute_js` 传稳定的 `deployment_id`（如 `pong-main`）注册的是**正式部署**，本轮请求结束后继续运行，同玩家同 ID 再次成功注册会整体替换旧版；不传 ID 的是**临时作业**，本轮结束就清理。`list_js_subscriptions` 返回的 `schedules` 里，`scheduled` 只代表已排程，`last_success_tick`、`completed`、`total`、`error` 才是运行证据。
+开启工作区和动态 JS 后，说“做一个能反复玩的乒乓球”，AI 会优先把 TypeScript 源码留在工作区，持久部署到世界。只想临时试试就说“重开世界后不用保留”。一次性搭场用 `execute_js`，避免每次重载重复施工。以后可以问“乒乓球现在运行的是我改过的版本吗？”见[运行与部署](docs/dynamic-js.md#哪些规则会留下来)。
 
 ## 更多文档
 
 [配置与兼容接口](docs/configuration.md) · [Android / Termux](docs/termux.md) · [本地审计](docs/audit-platform.md) · [命令升级与回退](docs/configuration.md#迁移游戏内命令)
 
-欢迎[反馈问题](https://github.com/rice-awa/MCBE-AI-Agent/issues)。参与开发请读[开发指南](docs/dev/development.md)和[贡献规范](AGENTS.md)，PR 提交到 `dev`。
+欢迎[反馈问题](https://github.com/rice-awa/MCBE-AI-Agent/issues)。参与开发请读[开发指南](.trellis/README.md)和[贡献规范](AGENTS.md)，PR 提交到 `dev`。
 
 ## 致谢
 

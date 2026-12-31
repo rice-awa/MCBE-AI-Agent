@@ -95,7 +95,7 @@ class LastOutcome:
 
     @classmethod
     def cancelled(cls) -> LastOutcome:
-        return cls(kind="cancelled", code="CANCELLED", message="本次请求已取消")
+        return cls(kind="cancelled", code="CANCELLED", message="已停止。")
 
     @classmethod
     def ok(cls) -> LastOutcome:
@@ -108,9 +108,9 @@ def render_outcome(outcome: LastOutcome) -> str | None:
     if outcome.kind == "ok":
         return None
     if outcome.kind == "cancelled":
-        return "上一轮对话被中断(#stop/CANCELLED)，未完成。"
+        return "上一轮已停止（CANCELLED）。"
     if outcome.kind == "timeout":
-        return f"上一轮对话因超时({outcome.code or 'TIMEOUT'})中断。"
+        return f"上一轮请求超时（{outcome.code or 'TIMEOUT'}）。"
 
     code = outcome.code or "LLM_ERROR"
     message = (outcome.message or "").strip().rstrip("。") or "模型调用失败"
@@ -120,7 +120,7 @@ def render_outcome(outcome: LastOutcome) -> str | None:
 
 
 def feedback_reminder(
-    outcome: LastOutcome | None, *, max_tokens: int = 2048, can_read_progress: bool = False,
+    outcome: LastOutcome | None, *, max_tokens: int = 2048,
 ) -> Reminder | None:
     """把终态转成一条 volatile 提醒；没有可反馈内容时返回 ``None``。"""
 
@@ -137,15 +137,7 @@ def feedback_reminder(
     )
 
     if not outcome.hints:
-        if can_read_progress:
-            return replace(reason, text=text + " 续做前可用 todo(read) 核对相关回执。")
         return reason
-    check = "现场或 todo(read) 中的相关回执" if can_read_progress else "现场"
-    guidance = (
-        "以下是中断前玩家消息的摘录（按时间顺序），仅作背景，以本轮消息为准。"
-        "新问题不要续做旧任务。若要续做，先核对" + check + "，操作可能已部分生效，不要盲目重放。"
-        "省略号表示内容不全；有省略或目标、授权不清时，续做前先向玩家确认。"
-    )
     # 通道总会保留优先级最高的条目；因此扩展前须连同标签一起计费。
     for limit in (None, 32):
         lines = []
@@ -153,7 +145,7 @@ def feedback_reminder(
             if limit is not None and len(hint) > limit:
                 hint = hint[:limit] + "…"
             lines.append(f"{label}：{json.dumps(hint, ensure_ascii=False)}")
-        candidate = replace(reason, text="\n".join([text, guidance, *lines]))
+        candidate = replace(reason, text="\n".join([text, "中断轨迹未保存，玩家消息摘录：", *lines]))
         rendered = build_reminder_text([candidate], max_tokens=max_tokens)
         if rendered and estimate_text_tokens(rendered) <= max_tokens:
             return candidate

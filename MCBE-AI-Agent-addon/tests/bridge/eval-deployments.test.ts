@@ -144,11 +144,14 @@ describe("world-level eval deployments", () => {
     expect(failedRecord).not.toBe(before);
   });
 
-  it("encodes an empty list without an unavailable storage_bytes field", async () => {
+  it("reports the entire deployment budget as available before the first write", async () => {
     const result = await listWorldDeployments();
     expect(result).not.toHaveProperty("storage_bytes");
-    expect(() => encodeResult(result)).not.toThrow();
-    expect(decodeResult(encodeResult(result))).toMatchObject({ ok: true, schema: 2, deployments: [] });
+    expect(decodeResult(encodeResult(result))).toMatchObject({
+      ok: true, schema: 2, deployments: [], deployment_storage_bytes: 0,
+      storage_limit_bytes: WORLD_DEPLOYMENTS_MAX_BYTES,
+      storage_remaining_bytes: WORLD_DEPLOYMENTS_MAX_BYTES,
+    });
   });
 
   it("projects public fields through the real codec and never exposes stored code", async () => {
@@ -160,16 +163,20 @@ describe("world-level eval deployments", () => {
     });
 
     const result = await listWorldDeployments();
-    expect(result).toMatchObject({ storage_bytes: 321 });
+    const raw = String(values.get(WORLD_DEPLOYMENTS_PROPERTY));
     const wire = encodeResult(result);
     expect(wire).not.toContain("SOURCE_MARKER");
     expect(wire).not.toContain('"code"');
     expect(decodeResult(wire)).toMatchObject({
       ok: true,
+      storage_bytes: 321,
+      deployment_storage_bytes: Buffer.byteLength(raw),
+      storage_remaining_bytes: WORLD_DEPLOYMENTS_MAX_BYTES - Buffer.byteLength(raw),
       deployments: [
         {
           deployment_id: "daily",
           schema: 1,
+          storage_bytes: Buffer.byteLength(JSON.stringify(JSON.parse(raw).deployments[0])),
           version: 1,
           signal: "world.afterEvents.itemUse",
           enabled: true,
@@ -182,6 +189,33 @@ describe("world-level eval deployments", () => {
     expect(row).not.toHaveProperty("code");
     expect(row).not.toHaveProperty("error");
     expect(typeof row.updated_at).toBe("number");
+  });
+
+  it("shuffles 25 entries on a managed event tick and stops on disable", async () => {
+    vi.useFakeTimers();
+    try {
+      const steps: number[] = [];
+      const code = `const tiles = Array.from({length:25}, (_, i) => i);
+        ctx.every("dance", 2, () => {
+          for(let i=24;i>0;i--){
+            const j=Math.floor(Math.random()*(i+1)), a=tiles[i];
+            tiles[i]=tiles[j]; tiles[j]=a;
+            __ev.steps.push(i);
+          }
+        });`;
+      const input = { deployment_id: "shuffle", signal: "world.afterEvents.itemUse", code };
+      expect(await deployWorldScript(input)).toMatchObject({ ok: true });
+      __emitAfterEvent("itemUse", { steps });
+      vi.advanceTimersByTime(1);
+      expect(steps).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(steps).toEqual(Array.from({ length: 24 }, (_, i) => 24 - i));
+      expect(await setWorldDeploymentEnabled("shuffle", false)).toMatchObject({ ok: true });
+      vi.advanceTimersByTime(4);
+      expect(steps).toHaveLength(24);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reports live version stats without names, exceptions or stale counters", async () => {

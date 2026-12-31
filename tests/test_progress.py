@@ -30,7 +30,7 @@ def _ctx(run: ProgressRun) -> Any:
         tool_call_id="test",
         deps=SimpleNamespace(
             tool_timings={}, progress=run, request_id="turn", notify_execution=None,
-            is_admin=True, workspace_lock=object(), workspace_runtime=SimpleNamespace(
+            is_admin=True, workspace_draft=None, workspace_runtime=SimpleNamespace(
                 compile_execution_target=AsyncMock(return_value=SimpleNamespace(code=None, preflight={},
                     reason="COMPILE_FAILED", diagnostics=[]))
             ),
@@ -87,8 +87,7 @@ async def test_unknown_schedule_requires_matching_evidence(tmp_path: Path) -> No
     with pytest.raises(asyncio.CancelledError):
         await _call(run, write, "execute_js", deployment_id="ball", code="not-stored")
     assert b"not-stored" not in path.read_bytes()
-    note = await run.finish(success=False)
-    assert note and "进度已保存" in note and "尚未确认" in note and "继续" not in note
+    assert await run.finish(success=False) is None
     resumed = await _run(path, "接着做")
     assert len(resumed.task.pending()) == 1
     assert (await _call(resumed, write, "run_workspace"))["reason"] == "COMPILE_FAILED"
@@ -138,7 +137,7 @@ async def test_unbound_scope_blocks_only_progress(tmp_path: Path) -> None:
         write = AsyncMock(return_value={"ok": True, "status": "executed"})
         assert (await _call(run, write, "execute_js"))["ok"]
         write.assert_awaited_once()
-        assert "未能保存" in str(await run.finish(success=False))
+        assert await run.finish(success=False) == "进度保存失败。"
     assert (await _run(path)).task.instructions == ["建场"]
 
 
@@ -165,7 +164,7 @@ async def test_persistence_failure_never_replaces_tool_result(
     result = await _call(run, write, "execute_js", code="private-source")
     assert result is receipt
     write.assert_awaited_once()
-    assert "未能保存" in str(await run.finish(success=ok))
+    assert await run.finish(success=ok) == "进度保存失败。"
     assert not (await run.read())["ok"]
     log = logger.warning.call_args_list[-1]
     assert log.args == ("checkpoint_record_failed",)
@@ -203,7 +202,10 @@ async def test_not_sent_and_file_update_without_forced_reread(tmp_path: Path) ->
     await _call(run, write, "write_file", path="main.ts", content="old")
     resumed = await _run(path, "继续")
     assert resumed.task.operations[-1]["version"] == "deadbeef"
+    write.return_value = {"ok": True, "status": "draft_saved", "result": "Wrote file. [hash:cafe]"}
     await _call(resumed, write, "write_file", path="main.ts", content="new")
+    assert resumed.task.operations[-1]["version"] == "cafe"
+    assert resumed.task.operations[-1]["status"] == "draft_saved"
     assert write.await_count == 2
 
 

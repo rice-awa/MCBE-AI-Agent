@@ -25,6 +25,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 
 from config.settings import ProviderConfig, Settings
+from services.agent.gateway_retry import install_retry_hooks
 
 
 def _credential_fingerprint(api_key: str | None) -> str:
@@ -123,6 +124,8 @@ class ModelRegistry:
     def _build_model(name: str, config: ProviderConfig, client: httpx2.AsyncClient) -> Model:
         if config.is_openai_compatible:
             provider = _openai_provider(name, config, client)
+            provider.client.max_retries = 2
+            install_retry_hooks(client, name)
             if config.protocol == "openai-responses":
                 return OpenAIResponsesModel(config.model, provider=provider)
             return OpenAIChatModel(config.model, provider=provider)

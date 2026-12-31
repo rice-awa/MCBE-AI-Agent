@@ -56,28 +56,8 @@ from services.agent.history import ConversationStore
 from services.agent.providers import ModelRegistry
 from services.agent.reminders import Reminder, build_reminder_text
 from services.agent.tools.manager import DYNAMIC_JS_TOOL_NAMES
-from services.agent.workspace_lock import WorkspaceLock
 
 SNAPSHOT_DATA = {"position": "100, 64, 200", "dimension": "主世界", "health": 20}
-
-
-@pytest.mark.asyncio
-async def test_lease_renewal_never_reacquires_or_extends_a_new_generation() -> None:
-    now = 0.0
-    lock = WorkspaceLock(10, clock=lambda: now)
-    first = (await lock.acquire("Alice", request_id="a")).state.lease_token
-    assert first
-    now = 8
-    assert await lock.renew("Alice", first, "a")
-    now = 12
-    assert await lock.held_by("Alice", first, "a")
-    now = 20
-    assert not await lock.renew("Alice", first, "a")
-    second = (await lock.acquire("Alice", request_id="b")).state.lease_token
-    assert second and second != first
-    assert not await lock.renew("Alice", first, "a")
-    assert not await lock.release("Alice", lease_token=first, request_id="a")
-    assert await lock.held_by("Alice", second, "b")
 
 
 # ---------------------------------------------------------------------------
@@ -936,7 +916,7 @@ async def test_model_timeout_emits_timeout_failure(
     failed = collector.terminals()[0]
     assert isinstance(failed, RunFailed)
     assert failed.code == code
-    assert ("首次输出" if code == "REQUEST_TIMEOUT" else "输出停滞") in failed.message
+    assert failed.message == "模型请求超时。"
     # 超时只写轨迹，不写最终答复。
     store = ConversationStore(settings.storage.conversations_dir)
     entries = store.list("Alice")
@@ -987,8 +967,7 @@ async def test_failed_stream_keeps_prompt_without_partial_answer(
     history_texts = [
         text for text in seen[-1] if "system-reminder" not in text
     ]
-    assert history_texts[:2] == ["A1", "坏"]
-    assert history_texts[2].startswith("<turn_aborted>") and history_texts[3:] == ["A2"]
+    assert history_texts == ["A1", "坏", "A2"]
     assert any("上一轮对话失败(LLM_ERROR)" in text for text in seen[-1])
     conversation = app.active_conversation(connection_id, "Alice")
     assert conversation
@@ -1874,6 +1853,64 @@ class BlockingSnapshotGateway(FakeSnapshotGateway):
 
 
 @pytest.mark.asyncio
+async def test_world_identity_prefetch_is_shared_until_disconnect(tmp_path: Path) -> None:
+    release = asyncio.Event()
+    calls: list[UUID] = []
+    world = str(uuid4())
+    cid = uuid4()
+
+    class Snapshots(FakeSnapshotGateway):
+        async def world_identity(self, connection_id: UUID) -> str:
+            calls.append(connection_id)
+            await release.wait()
+            return world
+
+    app = AgentApplication(_settings(tmp_path), Snapshots())
+    assert app.world_id_nowait(cid) is None
+    assert app.world_id_nowait(cid) is None
+    release.set()
+    assert await app._resolve_world(cid) == world
+    assert app.world_id_nowait(cid) == world
+    assert calls == [cid]
+    await app.cancel_connection(cid)
+    assert app.world_id_nowait(cid) is None
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_private_follow_up_does_not_steer_public_run(tmp_path: Path) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        prompt = _last_user_text(messages)
+        if prompt == "公开提问":
+            entered.set()
+            await release.wait()
+        yield f"回答：{prompt}"
+
+    app = AgentApplication(
+        _settings(tmp_path), FakeSnapshotGateway(), model_factory=_model_factory(stream)
+    )
+    cid = uuid4()
+    public, private = Collector(), Collector()
+    app.submit(
+        connection_id=cid, player_name="Alice", conversation_id=None,
+        text="公开提问", sink=public, is_public=True,
+    )
+    await asyncio.wait_for(entered.wait(), 5)
+    second = app.submit(
+        connection_id=cid, player_name="Alice", conversation_id=None,
+        text="私人补充", sink=private,
+    )
+    release.set()
+    assert second.reason == "ACCEPTED"
+    await private.wait_terminal(1)
+    assert public.terminals()[0].text == "回答：公开提问"
+    assert private.terminals()[0].text == "回答：私人补充"
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_steer_mode_injects_second_message_into_active_run(
     tmp_path: Path,
 ) -> None:
@@ -2323,7 +2360,7 @@ async def test_residual_steer_during_slow_cleanup(tmp_path: Path, stop: bool) ->
 
     def factory(config: Any) -> FunctionModel:
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            texts = [t for t in _user_texts(messages) if not t.startswith(("<system>", "<turn_aborted>"))]
+            texts = [t for t in _user_texts(messages) if not t.startswith("<system>")]
             requests.append((config.model, texts))
             if texts == ["first"]:
                 result = app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
@@ -2434,8 +2471,7 @@ async def test_residual_steer_is_requeued_after_completion(
     assert entries[0]["message_count"] == 2
     conversation = str(entries[0]["conversation_id"])
     texts = _user_texts(store.load("Alice", conversation))
-    assert [t for t in texts if not t.startswith("<turn_aborted>")] == requests
-    assert sum(t.startswith("<turn_aborted>") for t in texts) == int(fail)
+    assert texts == requests
     assert app._steer_inboxes == {}
     await app.shutdown()
 

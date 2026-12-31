@@ -89,7 +89,7 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 | `agent.tool_timeout` | 单次异步工具默认等待时间（正数，秒）。模型可传 `timeout_seconds` 调整本次等待时间，省略或传 `null` 时用配置值。工具自身较短的时限仍有效；本地文件写入和计划更新不强制中断 | `120` |
 | `agent.run_timeout` | 已停用，整轮不限时；旧值仍可读取，重启后不生效，可删除 | 无 |
 | `agent.reminder_max_tokens` | 每轮 `<system-reminder>` 注入文本的 token 预算。已有配置中的显式值（如 `400`）优先于默认值 | `2048` |
-| `agent.agent_retries` | Agent 重试次数 | `5` |
+| `agent.agent_retries` | Agent 纠错重试次数，与模型网关的 HTTP 重试分开计数 | `5` |
 | `agent.max_pending_per_player` | 每玩家排队上限 | `4` |
 | `agent.wiki_base_url` / `agent.wiki_timeout_seconds` | Wiki 服务地址与请求超时 | `https://mcwiki.rice-awa.top` / `10` |
 | `agent.wiki_max_chars` | 单次 `wiki_get_page` 返回字符上限 | `8000` |
@@ -112,29 +112,45 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 | `minecraft.welcome_message_template` | 连接欢迎语；`{login_hint}` 提示首次使用 `#login <密码>`，开发模式下提示已自动登录；`{help_command}` 显示为 `#help` | 见示例 |
 | `storage.conversations_dir` | JSONL 对话历史根目录 | `data/conversations_v2` |
 | `storage.tokens_file` | 按玩家持久化的 JWT 文件 | `data/tokens.json` |
-| `storage.broadcast_file` | AI 广播策略文件（原子写入，启动时加载一次） | `data/broadcast.json` |
+| `storage.broadcast_file` | 按世界 UUID 保存的 AI 广播策略（原子写入，启动时加载一次） | `data/broadcast.json` |
 | `auth.admins` | 管理员玩家名列表（大小写不敏感，`dev_mode` 下无需配置） | `[]` |
 | `logging.*` | 级别、文件、原始日志开关 | `INFO`；raw log 默认 `false` |
 | `logfire.*` | Logfire 上传与本地审计（`audit_db`）开关 | 启用；本地审计写 `data/audit.sqlite3` |
 | `dev_mode` | 开发模式（跳过登录） | `false` |
 
 `dev_mode` 会跳过登录并将所有玩家视为管理员，仅限隔离的本地调试。
-工作区与导出设置见示例中的 `agent.workspace`，与动态 JS 分开启用。
-`run_workspace` 的默认行为仍是临时执行（省略生命周期且无 ID）或跨轮 schedule（带 `deployment_id`）；
-只有显式 `lifecycle="persistent"` 且提供合法 `deployment_id` 才保存为世界部署。持久化沿用
-`put_js_deployment` 的工具开关，禁用该工具时持久路径也会拒绝；`check_only=true` 不写世界、不分配版本。
-世界部署记录保存在同一动态属性中（事件与工作区联合记录，共用 24 KiB 预算）。
+
+## 多人工作区与旧配置迁移
+
+`agent.workspace.enabled` 和 `agent.workspace.export.enabled` 默认关闭，与动态 JS 分开启用。
+`agent.workspace.lock_lease_seconds` 已弃用，旧值可删除。若自定义了工具名单，移除已下线的 `workspace_lock` 和 `workspace_unlock`。
+
+同世界管理员可以并行修改不同文件。修改已有文件前先读；遇到 `FILE_CHANGED`，重新读取返回路径再合并。
+本轮草稿在运行、导出或正常结束时成组提交。中断后管理员可在 `<root_dir>/.drafts/<world_id>/` 中找到未提交的草稿（日志 `workspace_draft_retained` 按请求号记录恢复路径），
+与 `<root_dir>/<world_id>/` 的最新源码比对，手动合并需要的改动。恢复源码不会启动脚本。
+
+`run_workspace` 和 `export_workspace` 默认使用 `agent.workspace.export.entry`（`src/main.ts`）。
+独立试玩或导出可传相对路径 `entry="players/Alex/pong.ts"`，不修改默认入口。
+
+新玩法优先用 `run_workspace(lifecycle="persistent", deployment_id="alex-pong")`。模型显式选择生命周期。省略 `lifecycle` 时，带 ID 是个人调度，不带 ID 仅在本轮运行。`check_only=true` 只预检。
+
+配置工具名单时保留原来的能力名称。
+
+- 工作区持久化需要 `run_workspace` 和 `put_js_deployment`。模型可在内联事件工具收起时直接持久化。禁用 `put_js_deployment` 仍会拒绝世界写入。
+- 同时启用 `list_js_subscriptions` 和 `list_js_deployments` 时，模型使用 `list_js_runtime`。只启用一项时保留原名。`list_js_runtime` 是模型入口，无需写入配置。`workspace_status(entry=...)` 核对世界版本需要 `list_js_deployments`。
+- 有 `dynamic-js` 指南时，模型按需读取后可在本轮使用已启用的临时订阅和退订工具。挂载工作区时，内联事件写入也按需显示。没有可读指南时按配置直接提供。
 
 ## 迁移游戏内命令
 
 [游戏内命令](commands.md)与提及标记由 Host 内置。**旧的 `AI 对话 list` 会变成聊天请求**，不会列出会话；自动化脚本若继续使用它，可能产生模型费用。
 
-1. 备份 `config.json`，留好当前 Host、Addon 与脚本版本。核对自定义别名、提及和删掉的入口。如果曾通过删除命令限制功能，先确认能否重新开放：例如现在所有已登录玩家都可以切换模型，广播仍仅管理员可用。
+1. 备份 `config.json` 和已有的 `storage.broadcast_file`，留好当前 Host、Addon 与脚本版本。核对自定义别名、提及和删掉的入口。如果曾通过删除命令限制功能，先确认能否重新开放：例如现在所有已登录玩家都可以切换模型，广播仍仅管理员可用。
 2. 删除 `minecraft` 下的 `command_tree`、`chat_mentions` 和更早版本的 `commands`（如有）。即使是默认值或空值也要删除整个字段。残留字段会让服务在监听前报错，程序不会自动改写配置。保留 `auth.admins`、`agent.command_denylist`、工具开关、密钥和 `storage` 路径。
 3. 已有的欢迎语不会自动更新。建议将 `minecraft.welcome_message_template` 的末行改为 `{login_hint}  ·  查看命令：{help_command}`。上线前通知玩家并[更新脚本中的旧命令](commands.md#从旧命令切换)，尤其是登录、会话和广播。无需创建额外的命令或权限文件。
-4. 使用配套的 Host 与 Addon，运行 `python cli.py info` 核对设置后重启。分别用普通玩家和管理员登录，检查 `#help`、`#list`、`#models`，确认只有管理员能查询 `#broadcast global status`。
+4. 使用配套的 Host 与 Addon，运行 `python cli.py info` 核对设置后重启。分别用普通玩家和管理员登录，检查 `#help`、`#list`、`#models`，确认只有管理员能查询 `#broadcast status`。
+5. 旧广播文件的全局开关和名单不会自动分配给任何世界。请在需要公开问答的世界中分别设置[广播](commands.md#管理员广播)。首次修改会将文件改写为按世界保存的格式。
 
-**回退**：停服，恢复备份的 Host、Addon、`config.json` 和对应脚本，再启动。会话历史、JWT 和广播文件原地保留，无需格式转换或还原旧数据。
+**回退**：停服，恢复备份的 Host、Addon、`config.json` 和对应脚本。回到全局广播版本时一并还原旧广播文件，再启动。会话历史和 JWT 原地保留。
 
 ## 启用游戏连接 WSS
 
@@ -162,6 +178,8 @@ WSS 加密传输，不认证连接方，也不实现游戏的 `enableencryption`
 开放监听端口，公开网络优先使用 VPN 或来源访问控制。
 
 ## 密钥
+
+`start.sh` 和 `start.ps1` 在 `SECRET_KEY` 缺失、留空或为示例值时自动补齐。已有有效密钥会保留。若使用系统环境变量提供密钥，脚本不会把它复制到 `.env`。新建 `.env` 时，未通过环境变量指定的 `WEBSOCKET_PASSWORD` 也会随机生成。
 
 `SECRET_KEY` 用于签发 JWT，不能留空或使用示例值：`python cli.py init` 会自动生成，
 手动创建时可用 `python -c "import secrets; print(secrets.token_urlsafe(48))"` 生成。

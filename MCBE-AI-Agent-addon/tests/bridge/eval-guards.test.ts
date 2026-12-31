@@ -20,6 +20,13 @@ describe("eval guards", () => {
     expect(checkCode(code).ok).toBe(false);
   });
 
+  it("locates the loop in an unknown callback using UTF-16 columns", () => {
+    expect(checkCode("xs.map(() => { // for\r\n/*🙂*/ for(let i=0;i<2;i++){} });")).toMatchObject({
+      ok: false,
+      message: expect.stringMatching(/^2:8 for 边界不明：外层迭代或回调次数未知/),
+    });
+  });
+
   it("allows for-await over an iterable", () => {
     expect(checkCode("for await (const item of items) { ctx.log(item); }")).toEqual({ ok: true });
   });

@@ -30,11 +30,12 @@ class SteerInbox:
 
     def __init__(
         self, capacity: int, *, provider_name: str | None = None,
-        checkpoint: Callable[[str], bool] | None = None,
+        is_public: bool = False, checkpoint: Callable[[str], bool] | None = None,
     ) -> None:
         if capacity < 1:
             raise ValueError("capacity must be at least 1")
         self.provider_name = provider_name
+        self.is_public = is_public
         self.accepting = True
         self.handoff = asyncio.Event()
         self._capacity = capacity

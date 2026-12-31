@@ -196,7 +196,7 @@ class V2SnapshotGateway:
             return PlayerSnapshotOutcome(
                 status=SnapshotStatus.UNKNOWN,
                 target=target,
-                message="等待玩家快照超时，无法确认请求是否已执行。",
+                message="等待玩家快照超时。",
             )
         except (RequestClosedError, NegotiationError):
             return PlayerSnapshotOutcome(
@@ -210,7 +210,7 @@ class V2SnapshotGateway:
                 return PlayerSnapshotOutcome(
                     status=SnapshotStatus.UNKNOWN,
                     target=target,
-                    message="等待玩家快照超时，无法确认请求是否已执行。",
+                    message="等待玩家快照超时。",
                 )
             if code == "UNSUPPORTED_METHOD":
                 return PlayerSnapshotOutcome(
@@ -392,7 +392,7 @@ class V2WorldGateway:
             return WorldQueryOutcome(
                 status=SnapshotStatus.UNKNOWN,
                 target=target,
-                message=f"等待{label}超时，无法确认请求是否已执行。",
+                message=f"等待{label}超时。",
             )
         except (RequestClosedError, NegotiationError):
             return WorldQueryOutcome(
@@ -406,7 +406,7 @@ class V2WorldGateway:
                 return WorldQueryOutcome(
                     status=SnapshotStatus.UNKNOWN,
                     target=target,
-                    message=f"等待{label}超时，无法确认请求是否已执行。",
+                    message=f"等待{label}超时。",
                 )
             if code == "UNSUPPORTED_METHOD":
                 return WorldQueryOutcome(
@@ -486,8 +486,8 @@ class V2WorldGateway:
                 status=CommandStatus.UNKNOWN,
                 executor=CommandExecutor.SERVER,
                 command=command,
-                message="连接中断，无法确认是否已执行。" if isinstance(exc, RequestClosedError)
-                else "等待命令响应超时，无法确认是否已执行。",
+                message="连接中断。" if isinstance(exc, RequestClosedError)
+                else "等待命令响应超时。",
             )
         except (SendClosedError, NegotiationError):
             return CommandOutcome(
@@ -522,14 +522,14 @@ class V2WorldGateway:
                 status=CommandStatus.UNKNOWN,
                 executor=CommandExecutor.SERVER,
                 command=command,
-                message="命令响应异常，无法确认是否已执行。",
+                message="命令响应异常。",
             )
 
         body = getattr(response, "body", None)
         if not isinstance(body, dict) or type(body.get("statusCode")) is not int:
             return CommandOutcome(
                 status=CommandStatus.UNKNOWN, executor=CommandExecutor.SERVER,
-                command=command, message="命令响应无效，无法确认是否已执行。",
+                command=command, message="命令响应无效。",
             )
         status_code = body.get("statusCode")
         raw_output = body.get("statusMessage")
@@ -561,8 +561,8 @@ class V2WorldGateway:
                 status=CommandStatus.UNKNOWN,
                 executor=CommandExecutor.ADDON,
                 command=command,
-                message="连接中断，无法确认是否已执行。" if isinstance(exc, RequestClosedError)
-                else "等待命令响应超时，无法确认是否已执行。",
+                message="连接中断。" if isinstance(exc, RequestClosedError)
+                else "等待命令响应超时。",
             )
         except (SendClosedError, NegotiationError):
             return CommandOutcome(
@@ -596,14 +596,14 @@ class V2WorldGateway:
                 status=CommandStatus.UNKNOWN,
                 executor=CommandExecutor.ADDON,
                 command=command,
-                message="命令响应异常，无法确认是否已执行。",
+                message="命令响应异常。",
             )
 
         result = response.get("result") if isinstance(response, dict) else None
         if not isinstance(result, dict) or type(result.get("ok")) is not bool:
             return CommandOutcome(
                 status=CommandStatus.UNKNOWN, executor=CommandExecutor.ADDON,
-                command=command, message="命令响应无效，无法确认是否已执行。",
+                command=command, message="命令响应无效。",
             )
         payload = result.get("payload")
         output = ""
@@ -634,7 +634,7 @@ class V2WorldGateway:
             output=output,
             success_count=success_count,
             message=addon_error_message(
-                result, "无法确认命令是否已执行。" if status is CommandStatus.UNKNOWN
+                result, (code or "附加包命令回执无效。") if status is CommandStatus.UNKNOWN
                 else "附加包命令执行失败。",
             ),
         )

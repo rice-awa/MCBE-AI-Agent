@@ -41,6 +41,8 @@ export type WorkspaceDeployment = {
   deployment_id: string;
   schema: 1;
   kind: "workspace";
+  entry?: string;
+  compile_hash?: string;
   version: number;
   code: string;
   enabled: boolean;
@@ -50,6 +52,9 @@ export type WorkspaceDeployment = {
   player?: string;
   execution_id?: string;
 };
+
+type WorkspaceInput = Pick<WorkspaceDeployment,
+  "deployment_id" | "code" | "player" | "execution_id" | "entry" | "compile_hash">;
 
 export type WorldDeployment = EventDeployment | WorkspaceDeployment;
 
@@ -146,13 +151,30 @@ function isCommonRecord(row: Record<string, unknown>): boolean {
   );
 }
 
+function workspaceMetadata(value: { entry?: unknown; compile_hash?: unknown }) {
+  const { entry, compile_hash } = value;
+  if (compile_hash !== undefined && (typeof compile_hash !== "string" || !/^[0-9a-f]{64}$/.test(compile_hash))) {
+    return null;
+  }
+  if (entry === undefined) return { entry, compile_hash };
+  // Match workspace_entry() in services/agent/export/compiler.py, including Path normalization.
+  if (typeof entry !== "string" || /[\\:"*?\x00-\x1f]/.test(entry)) return null;
+  const path = entry.trim();
+  if (path.startsWith("/")) return null;
+  const parts = path.split("/").filter(part => part && part !== ".");
+  const name = parts[parts.length - 1];
+  if (!name || parts.includes("..") || name.endsWith(".d.ts") || name.endsWith(".d.mts")) return null;
+  if (!/\.(ts|tsx|mts|js|mjs|jsx)$/.test(name.replace(/^\.+/, ""))) return null;
+  return { entry: parts.join("/"), compile_hash };
+}
+
 function isDeployment(value: unknown, legacy = false): value is WorldDeployment {
   if (typeof value !== "object" || value === null) return false;
   const row = value as Record<string, unknown>;
   if (!isCommonRecord(row)) return false;
   if (row.kind !== undefined && row.kind !== "event" && row.kind !== "workspace") return false;
   if (legacy && row.kind === "workspace") return false;
-  if (row.kind === "workspace") return true;
+  if (row.kind === "workspace") return workspaceMetadata(row) !== null;
   return typeof row.signal === "string";
 }
 
@@ -333,16 +355,15 @@ function eventRecord(
   };
 }
 
-function workspaceRecord(
-  input: { deployment_id: string; code: string; player?: string; execution_id?: string },
-  version: number,
-): WorkspaceDeployment {
+function workspaceRecord(input: WorkspaceInput, version: number): WorkspaceDeployment {
   return {
     deployment_id: input.deployment_id,
     schema: 1,
     kind: "workspace",
     version,
     code: input.code,
+    ...(input.entry !== undefined ? { entry: input.entry } : {}),
+    ...(input.compile_hash !== undefined ? { compile_hash: input.compile_hash } : {}),
     ...(input.player ? { player: input.player } : {}),
     ...(input.execution_id ? { execution_id: input.execution_id } : {}),
     enabled: true,
@@ -356,12 +377,16 @@ export async function deployWorldScript(input: {
   signal?: string;
   code: string;
   kind?: "event" | "workspace";
+  entry?: unknown;
+  compile_hash?: unknown;
   player?: string;
   execution_id?: string;
 }, context?: CapabilityContext): Promise<Record<string, unknown>> {
   const kind = input.kind ?? "event";
   if (kind === "workspace") {
-    return withAdmission(input.deployment_id, valid => deployWorkspaceScript(input, valid));
+    const metadata = workspaceMetadata(input);
+    if (!metadata) return { ok: false, reason: "INVALID_PARAMS" };
+    return withAdmission(input.deployment_id, valid => deployWorkspaceScript({ ...input, ...metadata }, valid));
   }
   return deployEventScript({ ...input, signal: input.signal ?? "" }, context);
 }
@@ -423,12 +448,9 @@ async function deployEventScript(input: {
   });
 }
 
-export async function deployWorkspaceDeployment(input: {
-  deployment_id: string;
-  code: string;
-  player?: string;
-  execution_id?: string;
-}, context?: CapabilityContext): Promise<Record<string, unknown>> {
+export async function deployWorkspaceDeployment(
+  input: WorkspaceInput, context?: CapabilityContext,
+): Promise<Record<string, unknown>> {
   return deployWorldScript({ ...input, kind: "workspace" }, context);
 }
 
@@ -443,13 +465,9 @@ async function withAdmission<T>(id: string, start: (valid: () => boolean) => Pro
   }
 }
 
-async function deployWorkspaceScript(input: {
-  deployment_id: string;
-  signal?: string;
-  code: string;
-  player?: string;
-  execution_id?: string;
-}, valid: () => boolean): Promise<Record<string, unknown>> {
+async function deployWorkspaceScript(
+  input: WorkspaceInput, valid: () => boolean,
+): Promise<Record<string, unknown>> {
   const generation = currentGeneration();
   const epoch = currentHostEpoch();
   if (!DEPLOYMENT_ID.test(input.deployment_id) || typeof input.code !== "string" || !input.code.trim()) {
@@ -888,13 +906,16 @@ export async function listWorldDeployments(): Promise<Record<string, unknown>> {
     if (unavailable) return unavailable;
     const store = storageOf(world);
     const storageBytes = world.getDynamicPropertyTotalByteCount?.();
-    const result: Record<string, unknown> = {
+    const deploymentBytes = utf8ByteLength(store.raw ?? "");
+    return {
       ok: true,
       schema: store.schema,
-      deployments: store.deployments.map((item) => listRow(item)),
+      ...(typeof storageBytes === "number" ? { storage_bytes: storageBytes } : {}),
+      deployment_storage_bytes: deploymentBytes,
+      storage_limit_bytes: WORLD_DEPLOYMENTS_MAX_BYTES,
+      storage_remaining_bytes: WORLD_DEPLOYMENTS_MAX_BYTES - deploymentBytes,
+      deployments: store.deployments.map(listRow),
     };
-    if (typeof storageBytes === "number") result.storage_bytes = storageBytes;
-    return result;
   } catch (error) {
     return { ok: false, reason: "STORAGE_INVALID", error: errorMessage(error) };
   }
@@ -906,6 +927,7 @@ export async function listWorldDeployments(): Promise<Record<string, unknown>> {
  * serialization, so optional fields are omitted instead of spread through.
  */
 function listRow(item: WorldDeployment): Record<string, unknown> {
+  const storage_bytes = utf8ByteLength(JSON.stringify(item));
   if (item.kind === "workspace") {
     const stats = item.enabled && item.status === "ready"
       ? workspaceStats(item.deployment_id, item.version)
@@ -915,6 +937,9 @@ function listRow(item: WorldDeployment): Record<string, unknown> {
       deployment_id: item.deployment_id,
       schema: item.schema,
       kind: "workspace",
+      storage_bytes,
+      ...(item.entry !== undefined ? { entry: item.entry } : {}),
+      ...(item.compile_hash !== undefined ? { compile_hash: item.compile_hash } : {}),
       version: item.version,
       enabled: item.enabled,
       status: item.status,
@@ -938,6 +963,7 @@ function listRow(item: WorldDeployment): Record<string, unknown> {
     deployment_id: item.deployment_id,
     schema: item.schema,
     kind: "event",
+    storage_bytes,
     version: item.version,
     signal: item.signal,
     enabled: item.enabled,

@@ -60,11 +60,12 @@ from pydantic_ai_harness.system_reminders import SystemReminders
 
 from config.logging import get_logger
 from config.settings import Settings
-from services.agent.budgets import ModelIdleTimeout, RunBudget, maintain_lease
+from services.agent.budgets import ModelIdleTimeout, RunBudget
 from services.agent.context import estimate_tokens, token_budget
 from services.agent.dynamic_js.public import LIST_TOOLS, list_history
 from services.agent.error_feedback import interrupted_prompt, request_hint
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
+from services.agent.gateway_retry import retry_audit
 from services.agent.reminders import (
     ScriptFaultPart,
     script_fault_part,
@@ -195,12 +196,12 @@ def interrupted_history(
         # 最终回答在提交前被取消，不作为成功答复保留。
         if rejected_batch or not trace[-1].tool_calls:
             trace.pop()
-    marker = UserPromptPart(
-        f"<turn_aborted>本轮中断（{code}）。未收到回执的操作结果未知，可能已部分生效。"
-        "以新消息为准，新问题不要续做旧任务；续做前先核对现场，不要盲目重放。</turn_aborted>"
-    )
-    trace.append(ModelRequest(parts=[marker], run_id=run_id))
-    return _history_messages(repair_messages(trace))
+    history = _history_messages(repair_messages(trace))
+    # 末尾补充即使逐字复述旧宿主标记，也仍是玩家原文。
+    last = history[-1] if history else None
+    if isinstance(last, ModelRequest) and last.parts and isinstance(last.parts[-1], UserPromptPart):
+        history[-1] = replace(last, metadata={**(last.metadata or {}), "player_prompt_tail": True})
+    return history
 
 
 def _historical_result(part: ToolReturnPart, skills: Mapping[str, str]) -> ToolReturnPart:
@@ -299,9 +300,16 @@ async def _visible_tools(
     ctx: RunContext[AgentDeps], tools: list[ToolDefinition],
 ) -> list[ToolDefinition]:
     """按当轮身份和可读指南过滤，不改动玩家间共享的工具定义。"""
+    hidden: set[str] = set()
+    if not ctx.deps.is_admin:
+        hidden.update(DYNAMIC_JS_TOOL_NAMES, LIST_TOOLS)
+    elif "dynamic-js" in ctx.deps.skills and not ctx.deps.dynamic_js_guide_read:
+        hidden.update(("subscribe_js", "unsubscribe_js"))
+        if ctx.deps.workspace_runtime is not None:
+            hidden.add("put_js_deployment")
     return [
         tool for tool in tools
-        if (ctx.deps.is_admin or tool.name not in DYNAMIC_JS_TOOL_NAMES)
+        if tool.name not in hidden
         and (tool.name != "read_skill" or (ctx.deps.is_admin and ctx.deps.skills))
     ]
 
@@ -578,7 +586,7 @@ async def run_agent(
     # request_timeout 会覆盖整条流（含消费耗时），只用于非流式请求。
     request_settings.pop("request_timeout", None)
     try:
-        async with maintain_lease(deps), agent.run_stream_events(
+        async with retry_audit(audit), agent.run_stream_events(
             prompt,
             message_history=list(history),
             instructions=skill_catalog or None,
@@ -760,7 +768,7 @@ async def run_agent(
                             response_id=response_id,
                             tool_name=tool_name,
                             state="completed" if success else "failed",
-                            detail="结果未知，操作可能已生效" if status == "unknown" else None,
+                            detail="无回执" if status == "unknown" else None,
                         ),
                     )
                 elif isinstance(event, EnqueuedMessagesEvent):
@@ -794,18 +802,16 @@ async def run_agent(
     except asyncio.CancelledError:
         # 取消语义交给任务所有者；调用方据此决定是否发 RunFailed。
         text_buffer.flush()
-        _audit_error("CANCELLED", "本次请求已取消")
+        _audit_error("CANCELLED", "已停止。")
         raise
-    except (ModelRequestTimeout, ModelTimeoutError, httpx2.TimeoutException) as exc:
+    except (ModelRequestTimeout, ModelTimeoutError, httpx2.TimeoutException):
         text_buffer.flush()
-        message = "模型网络请求超时"
-        if isinstance(exc, ModelRequestTimeout) and exc.setting == "first_event_timeout":
-            message = "等待模型首次输出超时"
+        message = "模型请求超时。"
         _audit_error("REQUEST_TIMEOUT", message)
         return RunOutcome.failed("REQUEST_TIMEOUT", message, "".join(streamed))
     except ModelIdleTimeout:
         text_buffer.flush()
-        message = "模型输出停滞，等待后续内容超时"
+        message = "模型请求超时。"
         _audit_error("IDLE_TIMEOUT", message)
         return RunOutcome.failed("IDLE_TIMEOUT", message, "".join(streamed))
     except TimeoutError:
@@ -817,13 +823,13 @@ async def run_agent(
         detail = str(exc)
         if "tool_calls_limit" in detail:
             limit_name = "tool_calls_limit"
-            message = "本轮工具调用次数已达上限，未执行超限工具批次。已完成的操作可能已生效。"
+            message = "本轮工具调用次数已达上限，未执行超限工具批次。"
         elif "request_limit" in detail:
             limit_name = "request_limit"
-            message = "本轮模型请求次数已达上限。已完成的操作可能已生效。"
+            message = "本轮模型请求次数已达上限。"
         else:
             limit_name = "unknown"
-            message = "本轮使用量已达上限。已完成的操作可能已生效。"
+            message = "本轮使用量已达上限。"
         _audit_emit(
             audit,
             "step.error",

@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/addon/bridge-protocol.md", "reason": "核对原有契约与回归风险"}
+{"file": ".trellis/spec/addon/state-testing-and-build.md", "reason": "核对原有契约与回归风险"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "核对原有契约与回归风险"}
+{"file": ".trellis/archive/reviews/harness-audit-20261227-original.md", "reason": "核对原始审计样本、方案取舍与证据边界"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "核对验证与交付要求"}

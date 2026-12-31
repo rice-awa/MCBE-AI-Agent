@@ -1,6 +1,6 @@
 # 脚本执行、停用与回执
 
-[父任务](../../../12-19-script-workspace-repair/prd.md) · [审查依据](../../../../../docs/dev/review/dynamic-js-workspace-review-20261219.md) · 前置：无
+[父任务](../../../12-19-script-workspace-repair/prd.md) · [审查依据](../../../../../.trellis/archive/reviews/dynamic-js-workspace-review-20261219.md) · 前置：无
 
 满额时仍能停用部署，执行结束后释放占用，迟到回执只影响原实例。
 

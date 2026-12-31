@@ -74,6 +74,21 @@ def test_info_command_lists_provider_instances(tmp_path, monkeypatch) -> None:
     assert "思考=默认强度 (agent.thinking)" in result.output
 
 
+def test_info_reports_world_broadcasts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    get_settings.cache_clear()
+    _example(tmp_path)
+    path = tmp_path / "data" / "broadcast.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text('{"worlds":{"a":{"all":true},"b":{"players":["Alice"]}}}', encoding="utf-8")
+    result = CliRunner().invoke(cli, ["info"])
+    assert result.exit_code == 0
+    assert "a  本世界 AI 广播：全员=开启" in result.output
+    assert "b  本世界 AI 广播：全员=关闭 / 指定玩家=Alice" in result.output
+
+
 def test_info_reports_instance_thinking_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

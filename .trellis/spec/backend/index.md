@@ -15,8 +15,8 @@ MCP 与 `skills/dynamic-js` Agent Skill 已接入，Wiki 检索工具已回归�
 
 开始涉及服务端的任务前，先阅读：
 
-1. [`AGENTS.md`](../../../AGENTS.md)，确认 SDK、多人会话、流控和 Agent 约束。
-2. [`docs/dev/development.md`](../../../docs/dev/development.md)，确认目录与 provider 配置方式。
+1. [`AGENTS.md`](../../../AGENTS.md)，确认协作规则与安全边界。
+2. [开发指南](../../docs/development.md)，确认目录与 provider 配置方式。
 3. 本索引中与改动路径对应的指南。
 
 涉及玩家消息、会话、上下文、模型切换或下行消息时，先标出当前事件的 `sender` /
@@ -26,6 +26,8 @@ MCP 与 `skills/dynamic-js` Agent Skill 已接入，Wiki 检索工具已回归�
 
 | 指南 | 内容 |
 |---|---|
+| [上下文与轮次](context.md) | 压缩、系统提醒、超时、中断恢复与补充消息 |
+| [工具与权限](agent-tools.md) | 注册、动态 JS、工作区、进度、MCP 与技能 |
 | [目录与模块边界](./directory-structure.md) | Python 模块职责、测试和文档位置 |
 | [运行时架构](./runtime-architecture.md) | MCBEWS/2、[游戏内命令](./runtime-architecture.md#游戏内命令)、业务方法、AgentApplication 与 Agent 的异步边界 |
 | [会话与身份](./session-and-identity.md) | 玩家隔离、对话键、锁和身份传递 |

@@ -174,3 +174,49 @@ def test_checker_resets_loop_bound_process_between_event_loops() -> None:
     first = asyncio.run(check())
     second = asyncio.run(check())
     assert first['typecheck_status'] == second['typecheck_status'] == 'passed'
+
+
+def test_block_pairs_keep_inference_errors_and_real_string_errors_distinct() -> None:
+    setup = (
+        'const block = dimension.getBlock({x:0,y:64,z:0});\n'
+        'if (block) {\n'
+        'const type = "minecraft:stone";\n'
+    )
+    pair = (
+        'const tiles = [];\n'
+        'tiles.push([block, type]);\n'
+        'for (const [b, t] of tiles) {\n'
+        '  b.setType(t);\n'
+        '  void b.typeId;\n'
+        '}\n'
+    )
+    objects = pair.replace('[block, type]', '{block, type}').replace('[b, t]', '{block:b, type:t}')
+    bad = 'type.setType(type);\n'
+    requests = [
+        {'id': name, 'kind': 'js', 'mode': 'function', 'grants': [], 'code': setup + body + '}'}
+        for name, body in [('pair', pair), ('objects', objects), ('bad-js', bad)]
+    ]
+    module = (
+        'import {world, type Block} from "@minecraft/server";\n'
+        'const dimension = world.getDimension("overworld");\n'
+    )
+    for name, body in [
+        ('tuple', pair.replace('tiles =', 'tiles: [Block, string][] =')),
+        ('typed', objects.replace('tiles =', 'tiles: {block: Block; type: string}[] =')),
+        ('bad-ts', bad),
+    ]:
+        requests.append({'id': name, 'kind': 'workspace', 'entry': 'src/main.ts',
+                         'files': {'src/main.ts': module + setup + body + '}'}})
+    results = {item['id']: item for item in inspect(requests)}
+    for name in ('objects', 'tuple', 'typed'):
+        assert not results[name].get('reason'), results[name]['diagnostics']
+    for name, file, locations in [
+        ('pair', 'execute.js', [(7, 5, 'setType'), (8, 10, 'typeId')]),
+        ('bad-js', 'execute.js', [(4, 6, 'setType')]),
+        ('bad-ts', 'src/main.ts', [(6, 6, 'setType')]),
+    ]:
+        assert results[name]['reason'] == 'SAPI_TYPE_ERROR'
+        for error, (line, column, member) in zip(results[name]['diagnostics'], locations, strict=True):
+            assert (error['file'], error['line'], error['column']) == (file, line, column)
+            assert error['code'] == 'TS2339' and member in error['message']
+            assert ('string | Block' if name == 'pair' else 'minecraft:stone') in error['message']

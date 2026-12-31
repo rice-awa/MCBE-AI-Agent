@@ -86,7 +86,7 @@ from services.agent.skills import (
 from services.agent.steering import SteerInbox
 from services.agent.tools import TOOL_REGISTRY, AgentDeps, ToolManager
 from services.agent.wiki import UnavailableWikiGateway
-from services.agent.workspace import WORKSPACE_TOOL_NAMES, WorkspaceRuntime
+from services.agent.workspace import WORKSPACE_TOOL_NAMES, WorkspaceFileConflict, WorkspaceRuntime
 from services.agent.workspace_manager import WorkspaceManager
 from services.gateway.auth import is_admin
 
@@ -150,6 +150,7 @@ class AgentApplication:
             Path(settings.storage.conversations_dir) / "progress.sqlite3"
         )
         self._world_ids: dict[UUID, str] = {}
+        self._world_lookups: dict[UUID, asyncio.Task[str | None]] = {}
         self._model_factory = model_factory
         self._registry = None if model_factory is not None else ModelRegistry(settings)
         # 启动时解析一次工具集合；未知工具名在这里（监听之前）失败。
@@ -270,7 +271,8 @@ class AgentApplication:
 
     async def shutdown(self) -> None:
         self._shutdown = True
-        tasks = [task for bucket in list(self._tasks.values()) for task in bucket]
+        tasks: list[asyncio.Task[Any]] = [task for bucket in self._tasks.values() for task in bucket]
+        tasks.extend(self._world_lookups.values())
         for task in tasks:
             task.cancel()
         if tasks:
@@ -304,6 +306,7 @@ class AgentApplication:
         text: str,
         sink: EventSink,
         provider_name: str | None = None,
+        is_public: bool = False,
     ) -> SubmitResult:
         """立即返回受理/繁忙/拒绝；LLM 在后台任务中运行。"""
 
@@ -339,6 +342,8 @@ class AgentApplication:
             and steer_inbox is not None
             and steer_inbox.accepting
             and steer_inbox.provider_name == resolved_provider
+            # 可见范围变化时独立排队，避免私聊补充被注入公开回答。
+            and steer_inbox.is_public == is_public
         ):
             if not steer_inbox.push(prompt):
                 return SubmitResult.busy()
@@ -357,13 +362,14 @@ class AgentApplication:
         self._active[player_key] = conversation
         return self._enqueue(
             player_key, conversation, prompt, sink, config, resolved_provider,
+            is_public=is_public,
             wait_for_handoff=steer_inbox.handoff if steer_inbox is not None and buffered else None,
         )
 
     def _enqueue(
         self, player_key: PlayerKey, conversation: str, prompt: str, sink: EventSink,
         config: ProviderConfig, resolved_provider: str,
-        *, wait_for_handoff: asyncio.Event | None = None, residual: bool = False,
+        *, is_public: bool, wait_for_handoff: asyncio.Event | None = None, residual: bool = False,
     ) -> SubmitResult:
         """已受理的玩家输入或未送达的补充，作为独立的可停止请求排队。"""
         connection_id, player = player_key
@@ -391,6 +397,7 @@ class AgentApplication:
                 config=config,
                 provider_name=resolved_provider,
                 residual=residual,
+                is_public=is_public,
                 wait_for_handoff=wait_for_handoff,
                 generation=generation,
                 response_id=response_id,
@@ -438,6 +445,7 @@ class AgentApplication:
         config: ProviderConfig,
         provider_name: str,
         residual: bool,
+        is_public: bool,
         wait_for_handoff: asyncio.Event | None,
         generation: int,
         response_id: str,
@@ -530,11 +538,8 @@ class AgentApplication:
 
         async def notify_execution(stage: str) -> None:
             messages = {
-                "scheduled": "已登记游戏回调，运行效果待确认。",
-                "failed": "本次操作未成功。",
-                "business": "脚本已执行，但业务返回失败。",
-                "partial": "部分操作可能已生效。",
-                "unknown": "尚未收到确切结果，操作可能已生效。",
+                "scheduled": "已登记游戏回调。",
+                "failed": "脚本执行失败。",
             }
             if stage in announced or self._is_stale(player_key, generation):
                 return
@@ -575,20 +580,15 @@ class AgentApplication:
                             reset()
                         self._enqueue(
                             player_key, conversation, "\n".join(steer_inbox.drain()),
-                            sink, config, provider_name, residual=True,
+                            sink, config, provider_name, is_public=is_public, residual=True,
                         )
                 finally:
                     # 续跑任务先排玩家锁；尚未启动的独立请求也必须等到它排好。
                     asyncio.get_running_loop().call_soon(steer_inbox.handoff.set)
-            if (
-                run_deps is not None
-                and run_deps.workspace_lock is not None
-                and run_deps.workspace_lease_token is not None
-            ):
-                await run_deps.workspace_lock.release(
-                    player_name,
-                    lease_token=run_deps.workspace_lease_token,
-                    request_id=response_id,
+            if run_deps and (draft := run_deps.workspace_draft) and draft.pending:
+                logger.warning(
+                    "workspace_draft_retained", response_id=response_id,
+                    player_name=player_name, recovery=str(draft.directory),
                 )
             if progress is not None:
                 try:
@@ -596,8 +596,9 @@ class AgentApplication:
                     progress_note = await progress.finish(success=succeeded)
                     if not saved:
                         logger.warning("steer_checkpoint_failed", response_id=response_id)
-                        progress_note = "部分补充指令未能保存到任务进度。"
+                        progress_note = "进度保存失败。"
                 except Exception as exc:
+                    progress_note = "进度保存失败。"
                     logger.warning("checkpoint_finish_failed", error_type=type(exc).__name__)
 
         try:
@@ -615,7 +616,7 @@ class AgentApplication:
                         request_id=response_id,
                         success=False,
                         code="CANCELLED",
-                        message="本次请求已取消",
+                        message="已停止。",
                     )
                     return
 
@@ -714,9 +715,6 @@ class AgentApplication:
                 error_feedback = feedback_reminder(
                     previous,
                     max_tokens=agent_cfg.reminder_max_tokens,
-                    can_read_progress=(
-                        "todo" in available_tools and progress.restored and not progress.blocked
-                    ),
                 )
                 if error_feedback is not None:
                     reminder_items.append(error_feedback)
@@ -763,6 +761,7 @@ class AgentApplication:
                 steer_inbox = SteerInbox(
                     capacity=self._settings.agent.max_pending_per_player,
                     provider_name=provider_name,
+                    is_public=is_public,
                     checkpoint=progress.steer,
                 )
                 self._steer_inboxes[player_key] = steer_inbox
@@ -795,10 +794,11 @@ class AgentApplication:
                     progress=progress,
                     notify_execution=notify_execution,
                     is_admin=run_is_admin,
-                    workspace_lock=workspace.lock if workspace else None,
+                    workspace_draft=workspace.new_draft() if workspace else None,
                     workspace_runtime=workspace,
                     export_service=binding.exporter if binding else None,
-                    workspace_persist_allowed="put_js_deployment" in available_tools,
+                    workspace_persist_allowed=tools.workspace_persist_allowed,
+                    workspace_list_allowed="list_js_deployments" in available_tools,
                     skills=run_skills,
                 )
                 captured = handoff.enter_context(capture_run_messages())
@@ -819,12 +819,27 @@ class AgentApplication:
                     provider_name=provider_name,
                     # 步骤级审计：审计关闭时是 None，Agent 事件循环直接跳过。
                     audit=step_event_recorder(response_id),
-                    workspace=workspace.backend if workspace else None,
+                    workspace=run_deps.workspace_draft,
                 )
 
                 # 落盘和发送终态期间不再接收补充；未送达消息仍占容量，直到锁内交接。
                 steer_inbox.accepting = False
 
+                draft = run_deps.workspace_draft
+                if outcome.success and draft and draft.pending and not self._is_stale(player_key, generation):
+                    try:
+                        await draft.publish()
+                    except WorkspaceFileConflict as exc:
+                        outcome = RunOutcome.failed(
+                            exc.reason, f"文件已变更，整组未发布：{exc.path}。草稿 {draft.directory.name}",
+                            outcome.text,
+                        )
+                    except OSError:
+                        outcome = RunOutcome.failed(
+                            "WORKSPACE_IO_ERROR", f"工作区发布失败。草稿 {draft.directory.name}", outcome.text,
+                        )
+                    else:
+                        record_step_event(response_id, "step.workspace_published", {"status": "published"})
                 release_reason = "turn_completed" if outcome.success else outcome.error_code or "LLM_ERROR"
 
                 # 失败/超时/使用量超限：立即记录失败终态，部分输出进入审计。
@@ -861,7 +876,7 @@ class AgentApplication:
                         success=False,
                         text=outcome.text,
                         code="CANCELLED",
-                        message="本次请求已取消",
+                        message="已停止。",
                     )
                     audit_finished = True
                     await save_interruption(LastOutcome.cancelled())
@@ -902,7 +917,7 @@ class AgentApplication:
                                 conversation_id=conversation,
                                 response_id=response_id,
                                 code="SESSION_ERROR",
-                                message="无法保存对话记录，请稍后重试",
+                                message="对话保存失败。",
                             ),
                         )
                     return
@@ -920,7 +935,7 @@ class AgentApplication:
                         success=False,
                         text=outcome.text,
                         code="CANCELLED",
-                        message="本次请求已取消",
+                        message="已停止。",
                     )
                     audit_finished = True
                     await save_interruption(LastOutcome.cancelled())
@@ -963,7 +978,7 @@ class AgentApplication:
                     success=False,
                     text="".join(streamed),
                     code="CANCELLED",
-                    message="本次请求已取消",
+                    message="已停止。",
                 )
             if not terminal_sent and not self._is_stale(player_key, generation):
                 terminal_sent = True
@@ -976,7 +991,7 @@ class AgentApplication:
                         ),
                         response_id=response_id,
                         code="CANCELLED",
-                        message="本次请求已取消",
+                        message="已停止。",
                     ),
                 )
             raise
@@ -1470,8 +1485,6 @@ class AgentApplication:
                     user = str(turn.get("user") or "")
                     assistant = str(turn.get("assistant") or "")
                     timestamp = turn.get("timestamp")
-                    if turn["status"] != "ok":
-                        user = f"[本轮中断：{turn['code']}] {user}"
                     if user:
                         messages.append(
                             {"role": "user", "content": user, "created_at": timestamp}
@@ -1509,18 +1522,17 @@ class AgentApplication:
         for key in player_keys:
             self._generations[key] += 1
 
-        tasks = list(self._connection_tasks.get(connection_id, ()))
+        tasks: list[asyncio.Task[Any]] = list(self._connection_tasks.get(connection_id, ()))
+        if lookup := self._world_lookups.get(connection_id):
+            tasks.append(lookup)
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
         world_id = self._world_ids.pop(connection_id, None)
-        binding = self._workspaces.current(world_id) if self._workspaces else None
         for key in player_keys:
             self._purge_player(key)
-            if binding:
-                await binding.runtime.lock.release_player(key[1])
         if self._workspaces and world_id and world_id not in self._world_ids.values():
             self._workspaces.discard(world_id)
 
@@ -1537,9 +1549,6 @@ class AgentApplication:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._purge_player(player_key)
-        world_id = self._world_ids.get(connection_id)
-        if self._workspaces and (binding := self._workspaces.current(world_id)):
-            await binding.runtime.lock.release_player(player)
 
     def request_stop(self, connection_id: UUID, player_name: str) -> bool:
         """取消该玩家在本连接上排队/运行中的轮次，立即返回是否确有轮次。
@@ -1613,11 +1622,7 @@ class AgentApplication:
         sink: Callable[[UUID, str, str], EventSink],
         provider: Callable[[UUID, str], str | None] | None = None,
     ) -> None:
-        """Gateway 注入故障诊断的归属复核与私聊交付（广播 sink 有广播策略时）。
-
-        ``access`` 复核连接、认证、管理员与原会话；``sink`` 只返回私聊交付，
-        不带广播包装。
-        """
+        """Gateway 复核连接、认证、管理员与原会话，故障诊断始终私聊交付。"""
 
         self._fault_access = access
         self._fault_sink = sink
@@ -1632,19 +1637,38 @@ class AgentApplication:
 
         self._schedule_fault_check(connection_id, player_name)
 
-    async def _resolve_world(self, connection_id: UUID) -> str | None:
+    def world_id_nowait(self, connection_id: UUID) -> str | None:
+        """连接就绪时预取；网关只读已确认的身份，不在消息钩子里等待桥回包。"""
         world_id = self._world_ids.get(connection_id)
+        if world_id or self._shutdown or connection_id in self._cancelled_connections:
+            return world_id
+        if connection_id not in self._world_lookups:
+            task = asyncio.create_task(self._fetch_world(connection_id))
+            self._world_lookups[connection_id] = task
+            task.add_done_callback(lambda _: self._world_lookups.pop(connection_id, None))
+        return None
+
+    async def _resolve_world(self, connection_id: UUID) -> str | None:
+        world_id = self.world_id_nowait(connection_id)
+        lookup = self._world_lookups.get(connection_id)
+        if not world_id and lookup is not None:
+            # 多名玩家共享查询，停止一人的轮次不取消其他人的查询。
+            return await asyncio.shield(lookup)
+        return world_id
+
+    async def _fetch_world(self, connection_id: UUID) -> str | None:
         resolve = getattr(self._snapshots, "world_identity", None)
-        if not world_id and resolve is not None:
-            try:
-                world_id = await resolve(connection_id)
-            except Exception as exc:
-                logger.warning("script_world_identity_unavailable", error_type=type(exc).__name__)
-                return None
-            if connection_id in self._cancelled_connections:
-                return None
-            if world_id:
-                self._world_ids[connection_id] = world_id
+        if resolve is None:
+            return None
+        try:
+            world_id: str | None = await resolve(connection_id)
+        except Exception as exc:
+            logger.warning("script_world_identity_unavailable", error_type=type(exc).__name__)
+            return None
+        if connection_id in self._cancelled_connections:
+            return None
+        if world_id:
+            self._world_ids[connection_id] = world_id
         return world_id
 
     def _fault_reserve(self, run_is_admin: bool) -> int:
@@ -1885,7 +1909,7 @@ class AgentApplication:
                 inbox.release("cancelled")
                 record_request_finished(
                     request_id=response_id, success=False, code="CANCELLED",
-                    message="脚本故障诊断已取消",
+                    message="已停止。",
                 )
                 record_step_event(
                     response_id, "step.script_followup", {"status": "cancelled"}
@@ -2026,7 +2050,7 @@ class AgentApplication:
         self._pending.pop(player_key, None)
         for task in self._tasks.pop(player_key, ()):
             self._stoppable_tasks.discard(task)
-        # 运行时随连接/会话重置：上一轮错误提醒不跨重连保留（见 docs/dev/development.md）。
+        # 运行时随连接/会话重置：上一轮错误提醒不跨重连保留（见 .trellis/spec/backend/context.md）。
         self._last_outcome.pop(player_key, None)
         self._steer_inboxes.pop(player_key, None)
         self._active_responses.pop(player_key, None)
@@ -2065,7 +2089,7 @@ class AgentApplication:
                 request_id=response_id,
                 success=False,
                 code="CANCELLED",
-                message="本次请求已取消",
+                message="已停止。",
             )
         self._finished_runs.discard(response_id)
 

@@ -5,7 +5,7 @@ It performs two independent jobs:
 
 * publish compact dictionaries on the connection's :class:`ConnectionEventBus`
   for the DDUI ``host.events`` stream;
-* stream the same answer to the requesting player as tellraw.
+* stream each answer once to the player or the world via tellraw.
 
 Tellraw flushes at sentence boundaries (or roughly every 80 characters) so a
 long answer starts appearing before the model finishes, while the completion
@@ -15,6 +15,7 @@ dictionaries are published.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
@@ -123,6 +124,8 @@ class TextDelivery:
         conversation_id: str,
         bus: ConnectionEventBus | None = None,
         tellraw: Callable[[str, str, str], Awaitable[None]] | None = None,
+        broadcast: TellrawSender | None = None,
+        info_color: str = "§b",
         agent_color: str = _DEFAULT_AGENT_COLOR,
         error_color: str = _DEFAULT_ERROR_COLOR,
     ) -> None:
@@ -130,18 +133,36 @@ class TextDelivery:
         self._conversation_id = conversation_id
         self._bus = bus
         self._tellraw = tellraw
+        self._broadcast = broadcast
+        # 提交和模型分别在两个任务中发送，短回复不能插进长提问的 SDK 分片。
+        self._broadcast_lock = asyncio.Lock()
+        self._info_color = info_color
         self._agent_color = agent_color
         self._error_color = error_color
-        self._pending = ""
-        self._has_text = False
-        self._thinking_pending = ""
-        self._thinking_open = False
+        self.reset()
+
+    async def announce_question(self, text: str) -> None:
+        if self._broadcast is not None:
+            async with self._broadcast_lock:
+                await self._broadcast(f"{self._player_name}§7 问 AI：§r{text}", self._info_color)
+
+    async def _send_answer(self, text: str) -> None:
+        if self._broadcast is None:
+            self._sent_text = True
+            await self._send_tellraw(text, self._agent_color, "agent")
+            return
+        async with self._broadcast_lock:
+            # 换行、标点或长度触发的续发仍属于同一条回复。
+            if not self._sent_text and text.strip():
+                text = f"AI §7→ {self._info_color}{self._player_name}§7：{self._agent_color}{text}"
+                self._sent_text = True
+            await self._broadcast(text, self._agent_color)
 
     def reset(self) -> None:
         """Clear the previous run's streaming state before a queued follow-up."""
 
         self._pending = ""
-        self._has_text = False
+        self._sent_text = False
         self._thinking_pending = ""
         self._thinking_open = False
 
@@ -165,8 +186,6 @@ class TextDelivery:
     async def _on_delta(self, event: TextDelta) -> None:
         # 正文开始前先收尾思考块，避免答案被包在标记里面。
         await self._finish_thinking()
-        if event.text:
-            self._has_text = True
         self._pending += event.text
         self._publish(
             {
@@ -188,6 +207,7 @@ class TextDelivery:
 
     async def _on_tool(self, event: ToolStatus) -> None:
         await self._finish_thinking()
+        await self._flush()
         self._publish(
             {
                 "type": "tool.status",
@@ -200,6 +220,8 @@ class TextDelivery:
             }
         )
         if event.state == "started":
+            # 工具前的说明不算下一次模型回复的流式正文。
+            self._sent_text = False
             await self._send_tellraw(
                 _format_tool_notice(event.tool_name, event.detail), _TOOL_COLOR
             )
@@ -207,10 +229,10 @@ class TextDelivery:
     async def _on_completed(self, event: RunCompleted) -> None:
         await self._finish_thinking()
         await self._flush()
-        if not self._has_text and event.text:
+        if not self._sent_text and event.text:
             # Some non-streaming paths only surface the text on the final
             # result; make sure the in-game answer is not lost.
-            await self._send_tellraw(event.text, self._agent_color, "agent")
+            await self._send_answer(event.text)
         self._publish(
             {
                 "type": "text.done",
@@ -236,9 +258,9 @@ class TextDelivery:
                 "message": event.message,
             }
         )
-        await self._send_tellraw(
-            f"{event.message}（{event.code}）", self._error_color, "agent_error"
-        )
+        # #stop 已向本人回复一次；每个取消的请求仍须独立结束 DDUI 文本流。
+        if event.code != "CANCELLED":
+            await self._send_tellraw(event.message, self._error_color, "agent_error")
 
     async def _on_notice(self, event: Notice) -> None:
         # 独立提示（压缩开始 / 降级等）：只发灰色 tellraw，不发布 DDUI 事件，
@@ -254,7 +276,7 @@ class TextDelivery:
         if not self._pending:
             return
         text, self._pending = self._pending, ""
-        await self._send_tellraw(text, self._agent_color, "agent")
+        await self._send_answer(text)
 
     async def _flush_thinking(self) -> None:
         if not self._thinking_pending:

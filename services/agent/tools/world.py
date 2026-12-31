@@ -41,7 +41,7 @@ async def get_player_snapshot(ctx: RunContext[AgentDeps]) -> dict[str, object]:
         outcome = PlayerSnapshotOutcome(
             status=SnapshotStatus.UNKNOWN,
             target=ctx.deps.player_name,
-            message=f"快照请求异常（{type(exc).__name__}），无法确认是否已执行。",
+            message=f"快照请求异常（{type(exc).__name__}）。",
         )
     return outcome.as_tool_result()
 

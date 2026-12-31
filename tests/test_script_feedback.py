@@ -523,6 +523,8 @@ async def test_list_history_private_once(tmp_path, monkeypatch, tool, summary, r
         "hits": 4, "filtered": 3, "successes": 1, "failures": 0,
     }
     settings = _admin_settings(tmp_path)
+    # 单项配置保留原工具名和回执，验证这两种历史仍能跨世界安全回放。
+    settings.agent.enabled_tools = [tool]
     binding, snapshot = DynamicCodeBinding(), SnapshotBinding()
 
     async def stream(messages, info):
@@ -1104,7 +1106,7 @@ async def test_natural_request_keeps_separate_budgets(tmp_path, active, reminder
         app._store.latest_durable_reminders = lambda *a: [Reminder("scene", "场景"+"甲"*315)]
         app.submit(connection_id=cid, player_name="Alex", conversation_id=c, text="查询", sink=collector)
         await collector.wait_terminal()
-        assert len(seen) == 1 and "测试故障" in seen[0] and "上一轮对话被中断" in seen[0]
+        assert len(seen) == 1 and "测试故障" in seen[0] and "上一轮已停止（CANCELLED）。" in seen[0]
         assert "场景" in seen[0] and not reg.pending(cid, "Alex") and gateway.diagnoses == 0
     finally:
         await app.shutdown()

@@ -49,6 +49,18 @@ transport_failed、received 等阶段，包含请求/trace ID、帧类型和字�
 这是按连接生成的低级调试日志，问题复现后应关闭；不要为诊断打开 `enable_ws_raw_log`，后者会写
 原始 WebSocket 报文。
 
+## 逐请求核对模型输入
+
+- `GET /api/requests/{request_id}/context/{span_id}` 只读对应请求的 `chat` span，使用
+  `gen_ai.system_instructions`、`gen_ai.tool.definitions` 和 `gen_ai.input.messages`。
+  首次请求没有前序。相邻差异按实际顺序对齐，缺失或截断的区段不得推导为删除。
+- 轨迹的 `result` 保留原始证据；`model_source=chat` 才能将 `model_result` 标为观测输入。
+  例如原始列表有 hits 说明，下一次请求已去掉，二者分别展示。调用 ID 仅在请求内匹配；
+  重复 ID 不猜测归属，未观测到下一次请求不能从历史或当前精简函数补造。
+- `step.bridge_ready` 只记录本连接协商的 `version` 与 `features`。它不是 Addon 构建、
+  Guard 版本或游戏效果证据。审计关闭时不采集。见 `tests/test_harness_audit.py`、
+  `tests/test_audit_integration.py` 与 `tests/test_audit_api.py`。
+
 ## 动态 JS 回执审计
 
 `agent.dynamic_js.audit_file` 每行是一条脱敏 JSON。`kind="execute"` 可带

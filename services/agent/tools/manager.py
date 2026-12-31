@@ -21,6 +21,7 @@ from services.agent.tools.deployment_actions import (
 from services.agent.tools.dynamic_js import (
     execute_js,
     list_js_deployments,
+    list_js_runtime,
     list_js_subscriptions,
     put_js_deployment,
     subscribe_js,
@@ -31,11 +32,7 @@ from services.agent.tools.run_workspace import run_workspace
 from services.agent.tools.skills import read_skill
 from services.agent.tools.todo import todo
 from services.agent.tools.wiki import wiki_get_page, wiki_search
-from services.agent.tools.workspace import (
-    workspace_lock,
-    workspace_status,
-    workspace_unlock,
-)
+from services.agent.tools.workspace import workspace_status
 from services.agent.tools.world import (
     find_entities,
     get_inventory_snapshot,
@@ -94,8 +91,6 @@ TOOL_REGISTRY: tuple[ToolSpec, ...] = _build_registry(
     list_js_deployments,
     disable_js_deployment,
     delete_js_deployment,
-    workspace_lock,
-    workspace_unlock,
     workspace_status,
     export_workspace,
     run_workspace,
@@ -116,9 +111,9 @@ DYNAMIC_JS_TOOL_NAMES = frozenset(
     }
 )
 
-# 同理：``agent.workspace.enabled=false`` 时锁工具必须不可见。
+# 同理：``agent.workspace.enabled=false`` 时工作区工具必须不可见。
 _WORKSPACE_TOOL_NAMES = frozenset(
-    {"workspace_lock", "workspace_unlock", "workspace_status", "run_workspace"}
+    {"workspace_status", "run_workspace"}
 )
 
 # ``agent.workspace.export.enabled=false`` 时导出工具必须不可见。
@@ -237,10 +232,18 @@ class ToolManager:
             hidden_note_names=frozenset(hidden_note_names),
         )
 
-    def functions(self) -> list[ToolFunc]:
-        """交给 ``Agent(tools=...)`` 的工具函数，顺序与注册表一致。"""
+    @property
+    def workspace_persist_allowed(self) -> bool:
+        """用配置期授权判断持久化能力，独立于模型当步可见的内联写入工具。"""
+        return any(spec.name == "put_js_deployment" for spec in self.enabled)
 
-        return [spec.func for spec in self.enabled]
+    def functions(self) -> list[ToolFunc]:
+        """两个查询均获准时合并模型入口，单独启用的查询仍按原配置提供。"""
+        functions = [spec.func for spec in self.enabled]
+        if list_js_subscriptions in functions and list_js_deployments in functions:
+            functions[functions.index(list_js_subscriptions)] = list_js_runtime
+            functions.remove(list_js_deployments)
+        return functions
 
     def disabled_names(self) -> tuple[str, ...]:
         return tuple(spec.name for spec in self.disabled)

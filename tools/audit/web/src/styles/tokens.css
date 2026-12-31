@@ -57,7 +57,9 @@
   --text-3: #8a93a0;
   --usage-in: #4177ed;
   --usage-out: #11ad99;
-  --usage-reason: #9260da;
+  --usage-rate: #7950d8;
+  --usage-read: #e59329;
+  --usage-write: #d45589;
   --brand: #4f46e5;
   --brand-soft: rgba(79, 70, 229, 0.08);
   --user: #1a8a52;
@@ -85,7 +87,9 @@ html[data-theme="dark"] {
   --text-3: #6c7686;
   --usage-in: #689aff;
   --usage-out: #35cfb6;
-  --usage-reason: #b390ff;
+  --usage-rate: #b198ff;
+  --usage-read: #ffbb64;
+  --usage-write: #f789af;
   --brand: #8f8bff;
   --brand-soft: rgba(143, 139, 255, 0.14);
   --user: #4cc38a;

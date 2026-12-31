@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
+from pydantic import ValidationError
 from pydantic_ai import Agent, Tool
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -20,13 +21,16 @@ from services.agent.contracts import (
 )
 from services.agent.tools import (
     AgentDeps,
+    ToolFunc,
     ToolManager,
     delete_js_deployment,
     disable_js_deployment,
     execute_js,
+    export_workspace,
     list_js_deployments,
     list_js_subscriptions,
     put_js_deployment,
+    run_workspace,
     subscribe_js,
     unsubscribe_js,
 )
@@ -207,6 +211,43 @@ def test_execute_schema_has_no_identity_or_grant_parameters() -> None:
     assert schema["properties"]["mode"]["default"] == "function"
 
 
+@pytest.mark.parametrize("function", [run_workspace, export_workspace])
+def test_workspace_entry_can_be_omitted_but_not_null(function: ToolFunc) -> None:
+    schema = Tool(function).function_schema
+    with pytest.raises(ValidationError, match="entry"):
+        schema.validator.validate_json('{"entry":null}')
+    assert schema.validator.validate_json("{}").get("entry") is None
+    assert schema.validator.validate_json('{"entry":"players/a.ts"}')["entry"] == "players/a.ts"
+    entry = schema.json_schema["properties"]["entry"]
+    assert entry["type"] == "string" and "default" not in entry
+
+
+async def test_model_sees_workspace_gameplay_routing(tmp_path: Path) -> None:
+    manager = _manager(
+        dynamic_js={"enabled": True, "audit_file": tmp_path / "audit.jsonl"},
+        workspace={"enabled": True, "export": {"enabled": True}},
+    )
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        docs = {tool.name: tool.description or "" for tool in info.function_tools}
+        assert "一次性" in docs["execute_js"] and "不传 deployment_id" in docs["execute_js"]
+        assert "本轮结束自动清理" in docs["subscribe_js"]
+        for name in ("execute_js", "subscribe_js"):
+            assert "put_js_deployment" not in docs[name]
+        for name in ("execute_js", "put_js_deployment"):
+            assert "优先写入工作区" in docs[name] and "独立试玩" in docs[name]
+        run = docs["run_workspace"]
+        assert "entry" in run and "独立试玩" in run
+        assert "同一作用域" in run and "整包的稳定 deployment_id" in run
+        assert "本人跨轮调度" in run and "世界重载后不恢复" in run
+        export = docs["export_workspace"]
+        assert "一次导出" in export and "全部玩法" in export and "mcaddon_path" in export
+        return ModelResponse(parts=[TextPart("ok")])
+
+    agent = Agent(FunctionModel(model), deps_type=AgentDeps, tools=manager.functions())
+    await agent.run("查看脚本工具", deps=make_ctx(FakeDynamicCode()).deps)
+
+
 async def test_python_deployment_stop_defaults_to_world() -> None:
     gateway = FakeDynamicCode()
     ctx = make_ctx(gateway)
@@ -226,9 +267,14 @@ async def test_python_deployment_stop_defaults_to_world() -> None:
 
 @pytest.mark.parametrize("action", ["disable", "delete"])
 @pytest.mark.parametrize("target", [None, "schedule", "world"])
-async def test_model_must_choose_deployment_target(action: str, target: str | None) -> None:
+async def test_model_must_choose_deployment_target(
+    action: str, target: str | None, tmp_path: Path,
+) -> None:
     name = f"{action}_js_deployment"
-    manager = _manager(dynamic_js={"enabled": True}, enabled_tools=[name])
+    manager = _manager(
+        dynamic_js={"enabled": True, "audit_file": tmp_path / "audit.jsonl"},
+        enabled_tools=[name],
+    )
     gateway = FakeDynamicCode()
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

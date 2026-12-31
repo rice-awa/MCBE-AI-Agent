@@ -12,7 +12,6 @@ from mcbe_ws_sdk.gateway.connection import ConnectionState
 
 from config.settings import Settings
 from core.session import PlayerRuntime
-from services.agent.events import EventSink
 from services.auth.jwt_handler import JWTHandler
 from services.gateway.auth import (
     ensure_authenticated,
@@ -21,15 +20,14 @@ from services.gateway.auth import (
 )
 from services.gateway.broadcast import (
     BroadcastPolicy,
-    BroadcastSink,
     BroadcastState,
     BroadcastStateWriteError,
     format_broadcast_state,
-    make_broadcast_sender,
     normalize_player,
+    submit_chat,
 )
 from services.gateway.commands import LOGIN_USAGE, Access, build_commands
-from services.gateway.delivery import TextDelivery, make_tellraw_sender
+from services.gateway.delivery import make_tellraw_sender
 from services.gateway.events import EventBusRegistry
 from services.gateway.session_store import HostSessionStore
 
@@ -184,14 +182,11 @@ class HostCommandHandlers:
             )
             return
         runtime.active_conversation_id = conversation_id
-        sink = self._build_sink(state, player_name, conversation_id, content)
-        result = self._agent_app.submit(
-            connection_id=state.id,
-            player_name=player_name,
-            conversation_id=conversation_id,
-            text=content,
-            sink=sink,
-            provider_name=runtime.current_provider,
+        result = await submit_chat(
+            self._agent_app, connection_id=state.id, state=state, player_name=player_name,
+            conversation_id=conversation_id, text=content, provider_name=runtime.current_provider,
+            policy=self._broadcast, bus=self._buses.get_or_create(state.id),
+            flow=self._flow, minecraft=self._settings.minecraft, log_raw=self._log_raw,
         )
         if not result.accepted:
             await self._reply(
@@ -362,16 +357,18 @@ class HostCommandHandlers:
 
         if self._agent_app.request_stop(state.id, player_name):
             await self._reply(
-                state, player_name, "已取消正在运行的请求", level="success"
+                state, player_name, "已停止。", level="success"
             )
             return
         await self._reply(state, player_name, "当前没有正在运行的请求")
 
     async def broadcast_status(self, state: ConnectionState, *, player_name: str) -> None:
-        if self._broadcast is None:
-            await self._reply(state, player_name, "广播策略不可用", level="error")
+        world_id = self._agent_app.world_id_nowait(state.id)
+        if self._broadcast is None or not world_id:
+            await self._reply(state, player_name, "世界身份尚未就绪，请稍后重试", level="error")
             return
-        await self._reply(state, player_name, format_broadcast_state(self._broadcast.state))
+        current = self._broadcast.state_for(world_id)
+        await self._reply(state, player_name, format_broadcast_state(current))
 
     async def broadcast_all(
         self, state: ConnectionState, *, player_name: str, enabled: bool
@@ -383,7 +380,7 @@ class HostCommandHandlers:
         if updated is not None:
             await self._reply(
                 state, player_name,
-                f"全服广播已{'开启' if enabled else '关闭'}\n" + format_broadcast_state(updated),
+                format_broadcast_state(updated),
                 level="success",
             )
 
@@ -397,7 +394,7 @@ class HostCommandHandlers:
             action = "加入" if enabled else "移出"
             reply = f"已{action}广播名单: {name}"
             if not enabled and updated.all:
-                reply += "\n全服广播已开启，该玩家的问答仍会广播。"
+                reply += "\n全员广播已开启，该玩家的问答仍会广播。"
             await self._reply(
                 state, player_name, f"{reply}\n" + format_broadcast_state(updated),
                 level="success",
@@ -407,7 +404,7 @@ class HostCommandHandlers:
         updated = await self._update_broadcast(state, player_name, lambda _: BroadcastState())
         if updated is not None:
             await self._reply(
-                state, player_name, "已重置广播策略（全服关闭、名单清空）", level="success"
+                state, player_name, "已重置广播策略（全员关闭、名单清空）", level="success"
             )
 
     async def _update_broadcast(
@@ -418,16 +415,30 @@ class HostCommandHandlers:
     ) -> BroadcastState | None:
         """Apply one policy mutation; a persistence failure leaves state as-is."""
         policy = self._broadcast
-        if policy is None:
-            await self._reply(state, player_name, "广播策略不可用", level="error")
+        world_id = self._agent_app.world_id_nowait(state.id)
+        if policy is None or not world_id:
+            await self._reply(state, player_name, "世界身份尚未就绪，请稍后重试", level="error")
             return None
         try:
-            return await policy.update(mutate)
+            before, after = await policy.update(world_id, mutate)
         except BroadcastStateWriteError:
             await self._reply(
                 state, player_name, "广播状态保存失败，策略未改变", level="error"
             )
             return None
+
+        if before.all != after.all or (before.players and not after.players and not after.all):
+            if after.all:
+                notice = "本世界已开启 AI 全员广播，提问和 AI 回复将公开显示。"
+            elif after.players:
+                notice = "本世界已关闭 AI 全员广播，名单内玩家的问答仍会公开。"
+            else:
+                notice = "本世界已关闭 AI 广播。"
+            send = make_tellraw_sender(
+                state, self._flow, target="@a", source="broadcast", log_raw=self._log_raw
+            )
+            await send(notice, self._settings.minecraft.info_color)
+        return after
 
     async def handle_help(
         self, state: ConnectionState, *, player_name: str, group: str
@@ -446,61 +457,6 @@ class HostCommandHandlers:
 
     def _player(self, state: ConnectionState, player_name: str) -> PlayerRuntime:
         return self._sessions.player(state.id, player_name)
-
-    def _build_sink(
-        self,
-        state: ConnectionState,
-        player_name: str,
-        conversation_id: str,
-        question: str,
-    ) -> EventSink:
-        tellraw = make_tellraw_sender(
-            state,
-            self._flow,
-            target=player_name,
-            log_raw=self._log_raw,
-        )
-        bus = self._buses.get_or_create(state.id)
-        delivery = TextDelivery(
-            player_name=player_name,
-            conversation_id=conversation_id,
-            bus=bus,
-            tellraw=tellraw,
-            agent_color=self._settings.minecraft.agent_color,
-            error_color=self._settings.minecraft.error_color,
-        )
-        return self._wrap_broadcast(state, player_name, question, delivery)
-
-    def _wrap_broadcast(
-        self,
-        state: ConnectionState,
-        player_name: str,
-        question: str,
-        delivery: TextDelivery,
-    ) -> EventSink:
-        """Wrap ``delivery`` when the policy matches the player at submit time.
-
-        The decision is made once here: a policy change mid-run applies to the
-        next turn, and the wrapped sinks stay identical to ``TextDelivery`` for
-        every event except a successful completion.
-        """
-        policy = self._broadcast
-        if policy is None:
-            return delivery
-        mode = policy.mode_for(player_name)
-        if mode is None:
-            return delivery
-        return BroadcastSink(
-            delivery,
-            player_name=player_name,
-            question=question,
-            sender=make_broadcast_sender(
-                state, self._flow, log_raw=self._log_raw
-            ),
-            info_color=self._settings.minecraft.info_color,
-            agent_color=self._settings.minecraft.agent_color,
-            mode=mode,
-        )
 
     async def _reply(
         self,

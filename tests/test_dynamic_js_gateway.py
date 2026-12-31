@@ -38,6 +38,7 @@ from services.agent.tools.dynamic_js import (
     put_js_deployment,
     unsubscribe_js,
 )
+from services.agent.workspace_maps import SourceMap, WorkspaceCode, artifact_version
 from services.gateway import dynamic_code
 from services.gateway.business import HostBusiness
 from services.gateway.dynamic_code import V2DynamicCodeGateway
@@ -216,6 +217,7 @@ async def test_guard_rejection_never_reaches_the_bridge(tmp_path: Path, code: st
 
     assert outcome.status is DynamicCodeStatus.REJECTED
     assert outcome.reason == "GUARD_REJECTED"
+    assert outcome.message.startswith("1:1 ")
     assert bridge.calls == []
     [line] = _audit(audit_path)
     assert line["kind"] == "reject"
@@ -480,7 +482,9 @@ async def test_subscribe_forces_the_player_owner(tmp_path: Path) -> None:
     )
 
     assert outcome.status is DynamicCodeStatus.EXECUTED
+    assert outcome.data and isinstance(outcome.data["typecheck_ms"], int)
     assert outcome.data == {
+        "typecheck_ms": outcome.data["typecheck_ms"],
         "key": "demo",
         "signal": "world.afterEvents.itemUse",
         "active": True,
@@ -666,10 +670,7 @@ async def test_only_full_world_disable_explains_running_tasks(
     assert len(bridge.calls) == 1 and old is not None and not old.superseded
     assert receipt["error"] not in str(result)
     if action == "world" and reason == "STORAGE_BUDGET_EXCEEDED":
-        assert result["message"] == (
-            "未能保存停用状态，原先运行的任务仍在运行。"
-            "请先确认并删除不再需要的部署，释放空间后再停用。"
-        )
+        assert result["message"] == "存储空间不足，停用状态未保存，原任务仍在运行。"
     else:
         assert "仍在运行" not in str(result["message"])
 
@@ -1121,6 +1122,7 @@ async def test_late_receipt_before_the_deadline_is_executed(
     assert execute["receipt"] == "handled"
     assert execute["ok"] is True
     assert execute["round_trip_ms"] >= 40
+    assert outcome.data and execute["typecheck_ms"] == outcome.data["typecheck_ms"]
     assert isinstance(execute["response_bytes"], int) and execute["response_bytes"] > 0
     assert "cancel_outcome" not in execute
     assert not any(call[1] == "eval_cancel" for call in bridge.calls)
@@ -1152,8 +1154,7 @@ async def test_execution_timeout_receipt_is_unknown_and_not_replayed(
     assert outcome.reason == "EXECUTION_TIMEOUT"
     assert outcome.execution_phase == "unknown"
     assert outcome.side_effects == "possible"
-    assert "execution timed out" in outcome.message
-    assert "不要原样重放写操作" in outcome.message
+    assert outcome.message == "execution timed out"
 
     [execute] = _audit(audit_path)
     assert execute["receipt"] == "handled"
@@ -1625,7 +1626,7 @@ async def test_temporary_subscription_cleanup_is_scoped_to_player_and_request(
     assert bridge.calls[0][2]["request_id"] == "turn-123"
     assert outcome.data and outcome.data["lifetime"] == "turn"
     assert outcome.data["expires_at"] == "turn_end"
-    assert "put_js_deployment" in outcome.message
+    assert not outcome.message
     assert bridge.calls[1] == (
         connection_id,
         "eval_cleanup",
@@ -1637,8 +1638,9 @@ async def test_temporary_subscription_cleanup_is_scoped_to_player_and_request(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("entry", [None, "players/A/game.ts", "/private/game.ts"])
 async def test_workspace_deployment_uses_world_kind_payload_and_reports_persistence(
-    tmp_path: Path,
+    tmp_path: Path, entry: str | None,
 ) -> None:
     bridge = FakeBridge()
     connection_id = uuid4()
@@ -1667,11 +1669,20 @@ async def test_workspace_deployment_uses_world_kind_payload_and_reports_persiste
     bridge.handler = handler
     gateway = _gateway(bridge, tmp_path)
 
+    code = "ctx.log('workspace');"
+    metadata = {}
+    if entry is not None:
+        code = WorkspaceCode(code, SourceMap(()), {
+            "entry": entry, "typecheck_status": "passed", "diagnostics": ["PRIVATE_SOURCE"],
+        })
+        assert code._admit(gateway._rules) is None
+        if entry == "players/A/game.ts":
+            metadata = {"entry": entry, "compile_hash": artifact_version(code)}
     outcome = await gateway.put_workspace_deployment(
         connection_id,
         "Admin",
         deployment_id="project",
-        code="ctx.log('workspace');",
+        code=code,
         request_id="turn-1",
     )
 
@@ -1684,7 +1695,9 @@ async def test_workspace_deployment_uses_world_kind_payload_and_reports_persiste
         "code": "ctx.log('workspace');",
         "player": "Admin",
         "execution_id": params["execution_id"],
+        **metadata,
     }
+    assert type(params["code"]) is str
     assert params["execution_id"]
     assert "signal" not in params
     assert outcome.data is not None
@@ -1697,7 +1710,7 @@ async def test_workspace_deployment_uses_world_kind_payload_and_reports_persiste
     assert outcome.data["runtime"]["instance_id"] == "i-workspace"
     assert outcome.execution_phase == "persisted"
     assert outcome.side_effects == "deployment_state"
-    assert "重载" in outcome.message and "尚未验证" in outcome.message
+    assert not outcome.message and outcome.data["effect_verified"] is False
 
     # Event deployments keep their existing payload shape without a kind field.
     bridge.calls.clear()
@@ -1714,7 +1727,7 @@ async def test_workspace_deployment_uses_world_kind_payload_and_reports_persiste
 
 
 @pytest.mark.parametrize(("reply", "status", "expected"), [
-    ({"reason": "STORAGE_STATE_UNKNOWN"}, "unknown", "无法确认"),
+    ({"reason": "STORAGE_STATE_UNKNOWN"}, "unknown", "STORAGE_STATE_UNKNOWN"),
     ({"reason": "ENTRY_FAILED", "phase": "running", "persisted": True}, "failed", "入口执行失败"),
     ({"reason": "ENTRY_FAILED", "phase": "running", "persisted": True,
       "error": {"message": "初始化失败：缺少记分板"}}, "failed", "初始化失败：缺少记分板"),
@@ -1779,6 +1792,8 @@ async def test_deployment_list_projects_workspace_fields_without_code(tmp_path: 
                         "schema": 1,
                         "kind": "workspace",
                         "version": 2,
+                        "entry": "players/A/game.ts",
+                        "compile_hash": "a" * 64,
                         "enabled": True,
                         "status": "ready",
                         "updated_at": 123,
@@ -1811,6 +1826,7 @@ async def test_deployment_list_projects_workspace_fields_without_code(tmp_path: 
     assert outcome.data is not None
     [row] = outcome.data["deployments"]
     assert row["kind"] == "workspace"
+    assert row["entry"] == "players/A/game.ts" and row["compile_hash"] == "a" * 64
     assert row["listeners"] == 2 and row["active_tasks"] == 1
     assert row["last_success_tick"] == 77
     assert row["runtime"] == {
@@ -2015,8 +2031,12 @@ async def test_registration_requires_current_runtime(tmp_path: Path, case: str) 
     bridge.handler = respond
     result = await gateway.execute(cid, "Admin", mode="function", code="return 1;", deployment_id="ball")
     assert result.execution_phase == ("registered" if registered else "completed")
+    assert result.data and isinstance(result.data["typecheck_ms"], int)
     assert previous.superseded is registered
-    assert ("instances" in result.message) is (case == "listener")
+    if registered:
+        assert result.data and isinstance(result.data["runtime"], dict)
+        assert result.data["runtime"]["state"] == ("waiting_event" if case == "listener" else "running")
+        assert "instances" not in result.message and "list_js_subscriptions" not in result.message
     if not registered:
         assert "未替换" in result.message
 
@@ -2038,7 +2058,7 @@ async def test_explicitly_foreign_runtime_is_not_a_registration(tmp_path, target
     out = await gw.execute(cid,"Admin", mode="function", code="ctx.log('ok');", execution_id="next",
                            **({"deployment_id":cid_key} if cid_key else {}))
     assert out.status is DynamicCodeStatus.UNKNOWN and out.execution_phase == "unknown"
-    assert out.side_effects == "possible" and "重放" in out.message and len(bridge.calls) == 1
+    assert out.side_effects == "possible" and out.message == "运行回执无法关联本次执行。" and len(bridge.calls) == 1
     assert existing.instance == "before" and not existing.superseded
     assert "foreign" not in str(out.data)
 

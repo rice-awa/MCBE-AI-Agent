@@ -1,4 +1,4 @@
-"""工作区文件工具与写锁工具：开关、管理员过滤、写锁门禁与路径边界。"""
+"""工作区文件工具：开关、管理员过滤、草稿发布与路径边界。"""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -16,28 +17,22 @@ from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
+from test_workspace_execution import binary as binary
 
 from config.settings import Settings
 from services.agent.application import AgentApplication
 from services.agent.contracts import (
     DynamicCodeBinding,
+    DynamicCodeOutcome,
+    DynamicCodeStatus,
     PlayerSnapshotOutcome,
     SnapshotStatus,
 )
 from services.agent.export.service import WorkspaceExporter
 from services.agent.tools import AgentDeps
-from services.agent.tools.workspace import (
-    workspace_lock as lock_tool,
-)
-from services.agent.tools.workspace import (
-    workspace_status as status_tool,
-)
-from services.agent.tools.workspace import (
-    workspace_unlock as unlock_tool,
-)
+from services.agent.tools.workspace import workspace_status as status_tool
 from services.agent.wiki import UnavailableWikiGateway
-from services.agent.workspace import WorkspaceToolsetGuard
-from services.agent.workspace_lock import WorkspaceLock
+from services.agent.workspace import WorkspaceToolsetGuard, build_workspace
 from services.gateway.agent_gateway import V2SnapshotGateway
 
 FILE_TOOL_NAMES = {
@@ -50,7 +45,7 @@ FILE_TOOL_NAMES = {
     "create_directory",
     "file_info",
 }
-LOCK_TOOL_NAMES = {"workspace_lock", "workspace_unlock", "workspace_status"}
+STATUS_TOOL_NAMES = {"workspace_status"}
 BASE_TOOL_NAMES = [
     "get_player_snapshot",
     "get_look_block",
@@ -163,7 +158,6 @@ def _settings(
                 "workspace": {
                     "enabled": workspace,
                     "root_dir": str(tmp_path / "ws"),
-                    "lock_lease_seconds": 300,
                 }
             },
             "dev_mode": admin,
@@ -222,12 +216,12 @@ async def test_disabled_workspace_offers_no_tools_and_creates_no_directory(
 
 
 @pytest.mark.asyncio
-async def test_admin_sees_harness_file_tools_and_lock_tools(tmp_path: Path) -> None:
+async def test_admin_sees_harness_file_tools_and_status(tmp_path: Path) -> None:
     app, driver = await _run(tmp_path, [], admin=True)
 
     offered = set(driver.offered[0])
     assert offered == (
-        set(BASE_TOOL_NAMES) | FILE_TOOL_NAMES | LOCK_TOOL_NAMES | {"read_skill"}
+        set(BASE_TOOL_NAMES) | FILE_TOOL_NAMES | STATUS_TOOL_NAMES | {"read_skill"}
     )
     assert str(tmp_path / "ws" / WORLD_ID) in driver.instructions[0]
     assert (tmp_path / "ws").is_dir()
@@ -246,93 +240,82 @@ async def test_non_admin_sees_no_workspace_tools(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 端到端：写锁门禁与 Harness 路径边界
+# 端到端：草稿边界与 Harness 路径边界
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_write_without_lock_is_rejected_but_read_is_allowed(
-    tmp_path: Path,
-) -> None:
-    app, driver = await _run(
-        tmp_path,
-        [
-            ("write_file", {"path": "a.txt", "content": "hi"}),
-            ("list_directory", {"path": "."}),
-        ],
-        admin=True,
-    )
-
-    write, listing = driver.results[0], driver.results[1]
-    assert write.outcome == "failed"
-    assert "workspace_lock" in str(write.content)
-    assert listing.outcome == "success"
-    assert not (tmp_path / "ws" / WORLD_ID / "a.txt").exists()
-    await app.shutdown()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["other", "expired", "replaced"])
-async def test_real_files_require_current_request_lease(tmp_path: Path, case: str) -> None:
-    driver = _ToolDriver([
-        ("workspace_lock", {}),
+async def test_harness_reads_own_draft_and_publishes_at_turn_end(tmp_path: Path) -> None:
+    root = tmp_path / "ws" / WORLD_ID
+    root.mkdir(parents=True)
+    (root / "base.txt").write_text("before")
+    app, driver = await _run(tmp_path, [
+        ("write_file", {"path": "base.txt", "content": "blind"}),
         ("read_file", {"path": "base.txt"}),
-        ("write_file", {"path": "new.txt", "content": "added"}),
-        ("edit_file", {"path": "base.txt", "old_text": "before", "new_text": "after"}),
-        ("create_directory", {"path": "added"}),
+        ("edit_file", {"path": "./base.txt", "old_text": "before", "new_text": "after"}),
+        ("create_directory", {"path": "p"}),
+        ("create_directory", {"path": "p"}),
+        ("write_file", {"path": "p/a.txt", "content": "hello"}),
+        ("list_directory", {"path": "p"}),
+        ("read_file", {"path": "p/a.txt"}),
         ("workspace_status", {}),
-        ("workspace_unlock", {}),
-    ])
-    now = 0.0
+    ], admin=True)
+    try:
+        blind, read, edit, mkdir, repeat, write, listing, own, status = driver.results
+        assert blind.content == {"ok": False, "reason": "FILE_CHANGED", "path": "base.txt"}
+        assert "before" in str(read.content)
+        for result in (edit, mkdir, repeat, write):
+            assert result.content["status"] == "draft_saved"
+        assert "a.txt" in str(listing.content) and "hello" in str(own.content)
+        assert status.content["entry"] == "src/main.ts" and "held" not in status.content
+        assert (root / "p/a.txt").read_text() == "hello"
+        assert (root / "base.txt").read_text() == "after"
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_unpublished_group_survives_conflict_or_disconnect(tmp_path: Path, disconnect: bool) -> None:
+    root = tmp_path / "ws" / WORLD_ID
+    driver = _ToolDriver([("write_file", {"path": "new.ts", "content": "draft"})])
+    saved = asyncio.Event()
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[Any]:
-        nonlocal now
-        if driver.index == 1 and case != "other":
-            now += lock.lease_seconds
-            if case == "replaced":
-                assert (await lock.acquire("Alice", request_id="another")).acquired
-        async for event in driver.stream(messages, info):
-            yield event
+        if driver.index:
+            saved.set()
+            if disconnect:
+                await asyncio.Event().wait()
+            (root / "new.ts").write_text("published")
+        async for part in driver.stream(messages, info):
+            yield part
 
     app = AgentApplication(
         _settings(tmp_path, admin=True), _Snapshots(),
         model_factory=lambda config: FunctionModel(stream_function=stream, model_name=config.model),
     )
     await app.start()
+    connection = uuid4()
+    collector = _Collector()
     try:
-        assert app._workspaces
-        binding = await app._workspaces.bind(WORLD_ID)
-        assert binding
-        lock = binding.runtime.lock
-        lock._clock = lambda: now
-        root = tmp_path / "ws" / WORLD_ID
-        (root / "base.txt").write_text("before")
-        if case == "other":
-            other = _deps(lock=lock)
-            other.deps.request_id = "another"
-            assert (await lock_tool(other))["ok"]
-        collector = _Collector()
-        app.submit(connection_id=uuid4(), player_name="Alice", conversation_id=None,
-                   text="开始", sink=collector)
-        await collector.wait_terminal()
-        acquire, read, write, edit, mkdir, status, unlock = driver.results
-        assert acquire.content["ok"] == (case != "other")
-        assert read.outcome == "success"
-        for result in (write, edit, mkdir):
-            assert result.outcome == "failed" and "workspace_lock" in str(result.content)
-        assert not (root / "new.txt").exists() and not (root / "added").exists()
-        assert (root / "base.txt").read_text() == "before"
-        assert status.content["mine"] is False
-        assert unlock.content["status"] == "not_held"
-        if case != "expired":
-            assert "Alice" in unlock.content["message"]
-            assert (await lock.status()).request_id == "another"
+        app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
+                   text="开发", sink=collector)
+        await asyncio.wait_for(saved.wait(), 5)
+        if disconnect:
+            await app.cancel_connection(connection)
+            assert not (root / "new.ts").exists()
+        else:
+            await collector.wait_terminal()
+            assert collector.terminals[0].code == "FILE_CHANGED"
+            assert "new.ts" in collector.terminals[0].message
+            assert (root / "new.ts").read_text() == "published"
+        recovery, = (root.parent / ".drafts" / WORLD_ID).glob("*/new.ts")
+        assert recovery.read_text() == "draft"
     finally:
         await app.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_disconnect_releases_automatic_export_lease(
+async def test_disconnect_cancels_export(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     entered = asyncio.Event()
@@ -341,7 +324,7 @@ async def test_disconnect_releases_automatic_export_lease(
         entered.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(WorkspaceExporter, "_export_locked", blocked)
+    monkeypatch.setattr(WorkspaceExporter, "_build_export", blocked)
     settings = _settings(tmp_path, admin=True)
     settings.agent.workspace.export.enabled = True
     settings.agent.workspace.export.output_dir = tmp_path / "exports"
@@ -365,41 +348,10 @@ async def test_disconnect_releases_automatic_export_lease(
         app.submit(connection_id=connection, player_name="Alice", conversation_id=None,
                    text="导出", sink=_Collector())
         await asyncio.wait_for(entered.wait(), timeout=10)
-        assert (await binding.runtime.lock.status()).holder == "Alice"
         await app.cancel_connection(connection)
-        assert not (await binding.runtime.lock.status()).held
         assert not list(binding.exporter.output_root.glob("*"))
     finally:
         await app.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_lock_then_write_succeeds_and_unlock_releases(tmp_path: Path) -> None:
-    app, driver = await _run(
-        tmp_path,
-        [
-            ("workspace_lock", {}),
-            ("write_file", {"path": "a.txt", "content": "hi"}),
-            ("workspace_unlock", {}),
-        ],
-        admin=True,
-    )
-
-    acquired, written, released = driver.results
-    assert acquired.outcome == "success"
-    assert isinstance(acquired.content, dict)
-    assert acquired.content["ok"] is True
-    assert acquired.content["holder"] == "Alice"
-    assert written.outcome == "success"
-    assert released.outcome == "success"
-
-    target = tmp_path / "ws" / WORLD_ID / "a.txt"
-    assert target.read_text(encoding="utf-8") == "hi"
-    assert app._workspaces is not None
-    binding = app._workspaces.current(WORLD_ID)
-    assert binding is not None
-    assert (await binding.runtime.lock.status()).held is False
-    await app.shutdown()
 
 
 @pytest.mark.asyncio
@@ -407,7 +359,6 @@ async def test_path_escape_is_rejected_by_harness(tmp_path: Path) -> None:
     app, driver = await _run(
         tmp_path,
         [
-            ("workspace_lock", {}),
             ("write_file", {"path": "../escape.txt", "content": "x"}),
         ],
         admin=True,
@@ -426,7 +377,7 @@ async def test_path_escape_is_rejected_by_harness(tmp_path: Path) -> None:
 
 
 def _deps(
-    *, admin: bool = True, lock: WorkspaceLock | None = None, player: str = "Alice"
+    *, admin: bool = True, player: str = "Alice"
 ) -> Any:
     class _UnusedWorld:
         async def fetch_look_block(self, *args: Any, **kwargs: Any) -> Any:
@@ -449,53 +400,86 @@ def _deps(
             world=_UnusedWorld(),
             wiki=UnavailableWikiGateway(),
             is_admin=admin,
-            workspace_lock=lock,
         )
     )
 
 
-def test_lock_tool_schemas_have_no_arguments() -> None:
-    for func in (lock_tool, unlock_tool, status_tool):
-        schema = Tool(func).function_schema.json_schema
-        assert schema["properties"] == {}
-        assert schema.get("required", []) == []
+async def test_status_requires_authorized_workspace() -> None:
+    schema = Tool(status_tool).function_schema.json_schema
+    assert schema["properties"]["entry"]["type"] == "string"
+    assert "entry" not in schema.get("required", [])
+    assert (await status_tool(_deps()))["status"] == "unavailable"
+    assert (await status_tool(_deps(admin=False), entry="game.ts"))["status"] == "rejected"
 
 
-@pytest.mark.asyncio
-async def test_lock_tools_report_unavailable_and_non_admin() -> None:
-    unavailable = await lock_tool(_deps(lock=None))
-    rejected = await lock_tool(_deps(admin=False, lock=WorkspaceLock(300)))
+async def test_status_compares_only_matching_world_artifacts_without_publishing(
+    tmp_path: Path, binary: Path,
+) -> None:
+    settings = _settings(tmp_path, admin=True)
+    settings.agent.workspace.export.esbuild_path = str(binary)
+    runtime = build_workspace(settings)
+    assert runtime is not None
+    runtime.ensure_root()
+    ctx = _deps()
+    deps = ctx.deps
+    deps.workspace_runtime = runtime
+    deps.workspace_draft = draft = runtime.new_draft()
+    deps.conversation_id = "game-chat"
+    deps.dynamic_js = AsyncMock()
+    query = deps.dynamic_js.list_deployments
+    entry = "src/game.ts"
+    await draft.write_bytes(entry, b'console.log("PRIVATE_SOURCE");')
 
-    assert unavailable["ok"] is False
-    assert unavailable["status"] == "unavailable"
-    assert rejected["ok"] is False
-    assert rejected["status"] == "rejected"
+    original = await status_tool(ctx)
+    assert original["entry"] == runtime.entry and "compile_hash" not in original
+    local = await status_tool(ctx, entry="./src/game.ts")
+    assert local["entry"] == entry and local["preflight_status"] == "succeeded", local
+    assert local["list_status"] == "disabled" and local["source_changed"] is None
+    query.assert_not_awaited()
 
+    deps.workspace_list_allowed = True
+    row = {"kind": "workspace", "entry": entry, "deployment_id": "game", "version": 3,
+           "compile_hash": local["compile_hash"], "status": "ready", "runtime_status": "running"}
+    rows = [
+        {**row, "code": "PRIVATE_SOURCE", "runtime": {"instance_id": "PRIVATE_INSTANCE"}},
+        {**row, "entry": "src/other.ts"}, {**row, "kind": "event"},
+        {"kind": "workspace", "deployment_id": "legacy", "version": 1},
+    ]
+    query.return_value = DynamicCodeOutcome(
+        DynamicCodeStatus.EXECUTED, data={"deployments": rows, "errors": ["PRIVATE_ERROR"]},
+    )
+    await draft.write_bytes(entry, b'// comment\nconsole.log("PRIVATE_SOURCE");')
+    same = await status_tool(ctx, entry=entry)
+    query.assert_awaited_once_with(deps.connection_id, "Alice", conversation_id="game-chat")
+    assert same["source_changed"] is False and same["comparison"] == "compile_hash"
+    assert same["deployments"] == [{
+        "entry": entry, "deployment_id": "game", "version": 3, "compile_hash": local["compile_hash"],
+        "status": "ready", "runtime_status": "running", "source_changed": False,
+    }]
+    assert "PRIVATE" not in str(same) and str(tmp_path) not in str(same)
 
-@pytest.mark.asyncio
-async def test_lock_tools_report_busy_status_without_force_release() -> None:
-    lock = WorkspaceLock(300)
-    await lock.acquire("Bob")
+    await draft.write_bytes(entry, b'console.log("changed");')
+    rows.append({"kind": "workspace", "deployment_id": "older", "entry": entry, "version": 1})
+    changed = await status_tool(ctx, entry=entry)
+    assert [item["source_changed"] for item in changed["deployments"]] == [True, None]
+    assert changed["source_changed"] is None
+    assert draft.pending and not (runtime.root / entry).exists()
 
-    busy = await lock_tool(_deps(lock=lock))
-    assert busy["ok"] is False
-    assert busy["status"] == "busy"
-    assert busy["holder"] == "Bob"
-
-    status = await status_tool(_deps(lock=lock))
-    assert status["ok"] is True
-    assert status["held"] is True
-    assert status["holder"] == "Bob"
-    assert status["mine"] is False
-
-    released = await unlock_tool(_deps(lock=lock))
-    assert released["ok"] is True
-    assert released["status"] == "not_held"
-    assert (await lock.status()).holder == "Bob"
+    query.return_value = DynamicCodeOutcome(
+        DynamicCodeStatus.UNKNOWN, reason="TIMEOUT", message="PRIVATE_ERROR",
+    )
+    failed = await status_tool(ctx, entry=entry)
+    assert failed["list_status"] == "unknown" and failed["reason"] == "TIMEOUT"
+    assert failed["source_changed"] is None and "PRIVATE_ERROR" not in str(failed)
+    query.reset_mock()
+    invalid = await status_tool(ctx, entry=str(tmp_path / "private.ts"))
+    assert invalid["reason"] == "INVALID_ENTRY" and invalid["source_changed"] is None
+    assert str(tmp_path) not in str(invalid)
+    query.assert_not_awaited()
 
 
 class _EchoToolset(AbstractToolset[AgentDeps]):
-    """最小透传工具集；``call_tool`` 只回显，测试写锁门禁。"""
+    """最小透传工具集；``call_tool`` 只回显，测试草稿边界。"""
 
     @property
     def id(self) -> str | None:
@@ -517,35 +501,11 @@ class _EchoToolset(AbstractToolset[AgentDeps]):
 
 
 @pytest.mark.asyncio
-async def test_guard_rejects_write_without_lock_and_allows_read() -> None:
-    lock = WorkspaceLock(300)
-    guard = WorkspaceToolsetGuard(wrapped=_EchoToolset(), lock=lock)
-    ctx = _deps(lock=lock)
-
-    with pytest.raises(ToolFailed, match="workspace_lock"):
-        await guard.call_tool("write_file", {}, ctx, None)
-    with pytest.raises(ToolFailed, match="workspace_lock"):
-        await guard.call_tool("create_directory", {}, ctx, None)
-
-    assert await guard.call_tool("read_file", {"path": "x"}, ctx, None) == (
-        "read_file",
-        {"path": "x"},
-    )
-
-    acquired = await lock.acquire("Alice", request_id="a")
-    ctx.deps.workspace_lease_token = acquired.state.lease_token
-    with pytest.raises(ToolFailed, match="workspace_lock"):
-        await guard.call_tool("write_file", {}, ctx, None)
-    ctx.deps.request_id = "a"
-    assert await guard.call_tool("write_file", {}, ctx, None) == ("write_file", {})
-
-
-@pytest.mark.asyncio
 async def test_guard_rejects_workspace_tools_for_non_admin() -> None:
-    guard = WorkspaceToolsetGuard(wrapped=_EchoToolset(), lock=WorkspaceLock(300))
-    ctx = _deps(admin=False, lock=WorkspaceLock(300))
+    guard = WorkspaceToolsetGuard(wrapped=_EchoToolset())
+    ctx = _deps(admin=False)
 
-    for name in ("read_file", "workspace_lock"):
+    for name in ("read_file", "write_file", "workspace_status"):
         with pytest.raises(ToolFailed):
             await guard.call_tool(name, {}, ctx, None)
 
@@ -585,9 +545,7 @@ async def test_world_workspace_isolation_and_reconnect(tmp_path: Path) -> None:
     async def turn(connection: UUID, content: str | None = None) -> _ToolDriver:
         nonlocal driver
         driver = _ToolDriver([
-            ("workspace_lock", {}),
             ("write_file", {"path": "src/main.ts", "content": content}),
-            ("workspace_unlock", {}),
             ("workspace_status", {}),
         ] if content else [])
         collector = _Collector()
@@ -601,11 +559,11 @@ async def test_world_workspace_isolation_and_reconnect(tmp_path: Path) -> None:
         manager = app._workspaces
         assert manager
         chat = await turn(unknown)
-        assert not set(chat.offered[0]) & (FILE_TOOL_NAMES | LOCK_TOOL_NAMES | {"export_workspace"})
+        assert not set(chat.offered[0]) & (FILE_TOOL_NAMES | STATUS_TOOL_NAMES | {"export_workspace"})
         assert str(tmp_path / "ws") not in chat.instructions[0]
         for connection, world, source in [(first, a, "console.warn(1);"), (second, b, "console.warn(2);")]:
             written = await turn(connection, source)
-            assert written.results[1].outcome == "success"
+            assert written.results[0].outcome == "success"
             assert written.results[-1].content["world_id"] == world
             assert str(tmp_path / "ws" / world) in written.instructions[0]
             binding = manager.current(world)
@@ -623,11 +581,9 @@ async def test_world_workspace_isolation_and_reconnect(tmp_path: Path) -> None:
             assert next(artifact.glob("payload/*/scripts/src/main.ts")).read_text() == source
         left, right = manager.current(a), manager.current(b)
         assert left and right
-        assert (await left.runtime.lock.acquire("Alice")).acquired
-        assert (await right.runtime.lock.acquire("Alice")).acquired
         await app.cancel_connection(first)
         assert manager.current(a) is None
-        assert (await right.runtime.lock.status()).holder == "Alice"
+        assert manager.current(b) is right
         await turn(reconnect)
         await turn(reconnect)
         assert queries.count(reconnect) == 1
@@ -686,11 +642,11 @@ async def test_world_identity_failure_keeps_chat_and_retries_next_round(tmp_path
             assert not driver.results
             offered = set(driver.offered[0])
             if len(attempts) == 1:
-                assert not offered & (FILE_TOOL_NAMES | LOCK_TOOL_NAMES)
+                assert not offered & (FILE_TOOL_NAMES | STATUS_TOOL_NAMES)
                 assert not (tmp_path / "ws" / "default").exists()
                 assert any(log["event"] == "world_identity_unavailable" for log in logs)
             else:
-                assert offered >= LOCK_TOOL_NAMES
+                assert offered >= STATUS_TOOL_NAMES
                 bound = [log for log in logs if log["event"] == "workspace_bound"]
                 assert bound and bound[0]["world_id"] == world
                 assert (tmp_path / "ws" / world / "src").is_dir()
@@ -733,5 +689,20 @@ async def test_world_identity_is_resolved_again_after_disconnect(tmp_path: Path)
             if active == connection:
                 await app.cancel_connection(connection)
         assert queries == [connection, reconnect]
+    finally:
+        await app.shutdown()
+
+
+async def test_failed_harness_read_does_not_allow_overwrite(tmp_path: Path) -> None:
+    target = tmp_path / "ws" / WORLD_ID / "base.txt"
+    target.parent.mkdir(parents=True)
+    target.write_text("unseen")
+    app, driver = await _run(tmp_path, [
+        ("read_file", {"path": "base.txt", "offset": 999999}),
+        ("write_file", {"path": "base.txt", "content": "overwrite"}),
+    ], admin=True)
+    try:
+        assert driver.results[-1].content == {"ok": False, "reason": "FILE_CHANGED", "path": "base.txt"}
+        assert target.read_text() == "unseen"
     finally:
         await app.shutdown()

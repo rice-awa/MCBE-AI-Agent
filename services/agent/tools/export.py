@@ -1,7 +1,7 @@
 """管理员工作区导出工具。
 
 工具只通过 ``AgentDeps.export_service`` 调用宿主侧导出业务；玩家身份来自
-``AgentDeps``，模型不能指定其他玩家或其他目录。开关、管理员校验、写锁、编译、
+``AgentDeps``，模型不能指定其他玩家或其他目录。开关、管理员校验、发布快照、编译、
 产物落盘与审计都在 ``services/agent/export/service.py`` 完成。
 """
 
@@ -15,6 +15,7 @@ from services.agent.export.models import (
     ExportStatus,
 )
 from services.agent.tools.deps import AgentDeps
+from services.agent.tools.workspace import WorkspaceEntry
 
 _MODES = frozenset({"runtime", "dev"})
 
@@ -28,32 +29,26 @@ async def export_workspace(
     mode: str = "runtime",
     name: str = "",
     description: str = "",
+    entry: WorkspaceEntry = None,
 ) -> dict[str, object]:
-    """把当前世界工作区导出为独立 addon（仅管理员）。
+    """一次导出工作区选定入口接入的全部玩法（仅管理员）。
 
-    输入固定是当前工作区根目录，不能指定其他路径。调用前先阅读工作区的实际代码
-    （入口与相关 ``.ts``），再根据代码的真实功能生成 ``name`` 与 ``description``。
+    先读选定入口和相关源码，按实际功能命名。仅导出时不改入口、不运行玩法。
+    以当前源码为准，未接入的内联脚本不会自动入包。
 
     Args:
-        mode: ``runtime``（默认）生成可直接导入的 ``.mcaddon``，同时保留解包后的
-            ``behavior_packs`` 与 ``resource_packs``（互相依赖，一起生效）；工作区可用
-            ``@minecraft/server`` 与 ``@minecraft/server-ui`` 写 UI。``dev`` 产出
-            可继续本地开发的 ts-starter 工程（含 package.json / tsconfig.json /
-            双包骨架与源码）。``dev`` 在 host 未安装 esbuild 时仍会成功，但
-            ``warnings`` 会说明未做编译校验。
-        name: 导出包的显示名。应基于工作区代码的真实功能，简洁具体；不要用
-            “My Addon”“导出包”这类泛化名称。建议不超过 48 字符，留空则使用
-            默认包名。
-        description: 一句话描述，同样应基于代码的真实功能。建议不超过 200
-            字符，留空则使用默认描述。
+        entry: 省略时按配置主入口导出整包。独立导出传相对路径，如 players/A/snake.ts。
+        mode: ``runtime``（默认）生成一个可导入的 ``.mcaddon``，并保留互相依赖的
+            行为包和资源包。明确要源码时用 ``dev`` 导出一套 ts-starter 工程；
+            缺少 esbuild 时仍可导出源码，``warnings`` 会说明未做编译校验。
+        name: 简洁具体的显示名，最多 48 字符，留空用默认包名。
+        description: 一句话描述，最多 200 字符，留空用默认描述。
 
-    结果包含 ``ok``、``status``、``reason``、``export_dir``、``file_count``、
-    ``bytes``、``compile_hash`` 与 ``warnings``；编译失败时附带 ``diagnostics``。
-    ``runtime`` 成功时另返回 ``mcaddon_path``，优先将此文件路径提供给玩家。
-    ``status`` 不是 ``exported`` 时不要声称导出成功。
+    仅 ``status=exported`` 表示成功。优先交付 ``mcaddon_path``，源码工程交付
+    ``export_dir``。编译失败时查看 ``diagnostics``。
     """
 
-    service = getattr(ctx.deps, "export_service", None)
+    service = ctx.deps.export_service
     if service is None:
         return ExportOutcome(
             status=ExportStatus.DISABLED,
@@ -79,8 +74,8 @@ async def export_workspace(
         mode=normalized,
         name=name,
         description=description,
-        lease_token=ctx.deps.workspace_lease_token,
-        request_id=ctx.deps.request_id,
+        entry=entry,
+        draft=ctx.deps.workspace_draft,
     )
     return outcome.as_tool_result()
 

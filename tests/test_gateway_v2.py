@@ -149,6 +149,9 @@ class FakeAgentApp:
         self.started = False
         self.shutdown_called = False
 
+    def world_id_nowait(self, connection_id: UUID) -> str | None:
+        return None
+
     def submit(self, **kwargs: Any) -> SubmitResult:
         self.submits.append(kwargs)
         if not self.accepted:
@@ -438,7 +441,12 @@ async def test_text_delivery_orders_events_and_settles_usage_once():
 
 
 @pytest.mark.asyncio
-async def test_text_delivery_reports_tool_and_failure():
+@pytest.mark.parametrize(("code", "message"), [
+    ("REQUEST_TIMEOUT", "模型请求超时。"),
+    ("IDLE_TIMEOUT", "模型请求超时。"),
+    ("CANCELLED", "已停止。"),
+])
+async def test_text_delivery_reports_tool_and_failure(code, message):
     bus = ConnectionEventBus(maxsize=16)
     items: list[dict[str, object]] = []
 
@@ -467,19 +475,21 @@ async def test_text_delivery_reports_tool_and_failure():
             '{"command": "say hi"}',
         )
     )
-    await delivery(RunFailed("Alice", "c1", "r1", "TIMEOUT", "请求超时"))
+    await delivery(ToolStatus("Alice", "c1", "r1", "run_command", "failed", "无回执"))
+    await delivery(RunFailed("Alice", "c1", "r1", code, message))
     await asyncio.sleep(0)
     bus.close()
     await asyncio.wait_for(task, timeout=1)
 
-    assert [item["type"] for item in items] == ["tool.status", "text.failed"]
+    assert [item["type"] for item in items] == ["tool.status", "tool.status", "text.failed"]
     assert items[0]["state"] == "started"
     assert items[0]["detail"] == '{"command": "say hi"}'
-    assert items[1]["code"] == "TIMEOUT"
-    assert told == [
-        ('🔧 run_command {"command": "say hi"}', "§e", "agent_notice"),
-        ("请求超时（TIMEOUT）", "§c", "agent_error"),
-    ]
+    assert items[1]["state"] == "failed"
+    assert (items[2]["code"], items[2]["message"]) == (code, message)
+    expected = [('🔧 run_command {"command": "say hi"}', "§e", "agent_notice")]
+    if code != "CANCELLED":
+        expected.append((message, "§c", "agent_error"))
+    assert told == expected
 
 
 @pytest.mark.asyncio
@@ -620,7 +630,7 @@ async def test_text_delivery_flushes_thinking_before_failure():
         ("|thinking-start|", "§3"),
         ("没想完", "§7"),
         ("|thinking-end|", "§3"),
-        ("请求超时（TIMEOUT）", "§c"),
+        ("请求超时", "§c"),
     ]
 
 
@@ -673,7 +683,7 @@ async def test_text_delivery_uses_configured_answer_and_error_colors():
 
     assert sent == [
         ("你好。", "§a"),
-        ("请求超时（TIMEOUT）", "§e"),
+        ("请求超时", "§e"),
         ("最终回答", "§a"),
     ]
 
@@ -1437,7 +1447,7 @@ async def test_only_login_is_public() -> None:
     for message in (
         "AI hi", "@ai hi", "#help", "#session new", "#new", "#session list", "#list",
         "#session resume 1", "#resume 1", "#model list", "#models", "#model use main",
-        "#use main", "#stop", "#broadcast global status",
+        "#use main", "#stop", "#broadcast status",
     ):
         output = await chat.send(message)
         assert "请先登录" in output and "#login" in output, message
@@ -1589,7 +1599,7 @@ async def test_bad_arguments_only_show_usage() -> None:
         assert "用法" in output and "AI 对话" not in output, message
     assert "例如 #resume 2" in await chat.send("#resume #2")
     assert "例如 #help session" in await chat.send("#help #session")
-    assert "双引号" in await chat.send("#broadcast global player Alex Wu on")
+    assert "双引号" in await chat.send("#broadcast player Alex Wu on")
     assert not app.ensured and not app.submits and not app.session_calls
     assert alice.active_conversation_id is alice.current_provider is None
     bus.close()

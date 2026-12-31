@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import secrets
 import shutil
 import signal
 import subprocess
@@ -17,6 +16,7 @@ from typing import Any, Literal, cast
 import click
 
 from _version import __version__
+from config.initialization import SECRET_PLACEHOLDERS, initialize_environment
 from config.logging import get_logger, setup_logging
 from config.settings import CONFIG_FILE, DOTENV_FILE, Settings, get_settings, load_settings
 from services.agent.application import AgentApplication
@@ -42,20 +42,12 @@ from services.agent.tools import (
 from services.agent.wiki import HttpWikiGateway
 from services.agent.workspace import WorkspaceConfigurationError
 from services.auth.jwt_handler import JWTHandler
-from services.gateway.broadcast import BroadcastPolicy
+from services.gateway.broadcast import BroadcastPolicy, format_broadcast_state
 from services.gateway.dynamic_code import DynamicJsConfigurationError
 from services.gateway.server import HostGatewayServer
 from services.gateway.settings_map import TLSConfigurationError
 
 logger = get_logger(__name__)
-
-_KNOWN_WEAK_JWT_SECRETS = frozenset(
-    {
-        "change-me-in-production",
-        "change-me-to-a-random-32-byte-secret",
-        "your-secret-key",
-    }
-)
 
 
 class Application:
@@ -156,20 +148,6 @@ def cli() -> None:
     """MCBE AI Agent 命令行。"""
 
 
-def _write_generated_secret(path: Path) -> None:
-    """把 .env 中的 SECRET_KEY 占位符替换为随机密钥。"""
-
-    generated = f"SECRET_KEY={secrets.token_urlsafe(48)}\n"
-    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    for index, line in enumerate(lines):
-        if line.startswith("SECRET_KEY="):
-            lines[index] = generated
-            break
-    else:
-        lines.append(generated)
-    path.write_text("".join(lines), encoding="utf-8")
-
-
 @cli.command()
 def init() -> None:
     """从示例生成 config.json 与 .env（不会覆盖已存在的文件）。"""
@@ -192,9 +170,8 @@ def init() -> None:
     if DOTENV_FILE.exists():
         click.echo(f"⚠️  {DOTENV_FILE} 已存在，跳过。")
     else:
-        shutil.copyfile(env_example, DOTENV_FILE)
-        _write_generated_secret(DOTENV_FILE)
-        click.echo(f"✅ 已生成 {DOTENV_FILE}（SECRET_KEY 已随机生成）")
+        initialize_environment()
+        click.echo(f"✅ 已生成 {DOTENV_FILE}，请查看登录密码或使用环境变量中的密码。")
 
     click.echo(
         "下一步：在 .env 填入至少一个 API Key（不填也能启动，只是对应实例不可用），"
@@ -231,7 +208,7 @@ def _echo_weak_jwt_secret(settings: Settings) -> None:
 
     secret = settings.jwt_secret
     length = len(secret.encode())
-    if length >= 32 and secret not in _KNOWN_WEAK_JWT_SECRETS:
+    if length >= 32 and secret not in SECRET_PLACEHOLDERS:
         return
     click.echo(
         f"⚠️  JWT 签名密钥不安全（当前 {length} 字节，HS256 建议至少 32 字节，"
@@ -246,9 +223,11 @@ def _echo_weak_jwt_secret(settings: Settings) -> None:
     click.echo("   更换密钥后，已登录玩家需要重新 #login。", err=True)
 
 
-def _echo_legacy_run_timeout(settings: Settings) -> None:
+def _echo_retired_settings(settings: Settings) -> None:
     if settings.agent.run_timeout is not None:
         click.echo("提示：agent.run_timeout 已停用，可删除该字段。整轮不再按总时长中断。")
+    if settings.agent.workspace.lock_lease_seconds is not None:
+        click.echo("提示：agent.workspace.lock_lease_seconds 已弃用，可删除该字段。工作区按文件检查冲突。")
 
 
 def _echo_dynamic_js_warning(settings: Settings) -> None:
@@ -418,7 +397,7 @@ def serve(
 
     _echo_missing_provider_keys(settings)
     _echo_weak_jwt_secret(settings)
-    _echo_legacy_run_timeout(settings)
+    _echo_retired_settings(settings)
     _echo_dynamic_js_warning(settings)
 
     os.environ.setdefault("LOG_LEVEL", settings.logging.level)
@@ -488,12 +467,11 @@ def info() -> None:
     click.echo(f"WebSocket 传输: {'WSS (TLS)' if settings.server.tls.enabled else 'WS (明文)'}")
     click.echo(f"默认 provider: {settings.default_provider}")
     agent = settings.agent
-    _echo_legacy_run_timeout(settings)
+    _echo_retired_settings(settings)
     click.echo(
         f"单轮预算: 整轮不限时 / 模型流空闲={agent.idle_timeout:g}s / 单次工具默认={agent.tool_timeout:g}s"
         f" / 请求={agent.request_limit} / 工具={agent.tool_calls_limit}"
         f" / 重试={agent.agent_retries} / 编译={agent.workspace.export.compile_timeout_seconds:g}s"
-        f" / 租约={agent.workspace.lock_lease_seconds:g}s"
     )
     click.echo("可用 provider 实例:")
     missing_keys = settings.providers.missing_api_keys()
@@ -526,12 +504,10 @@ def info() -> None:
     if not admins:
         admins = "全部（开发模式）" if settings.dev_mode else "无"
     click.echo(f"管理员: {admins}")
-    state = BroadcastPolicy.load(settings.storage.broadcast_file).state
-    click.echo(f"广播状态文件: {settings.storage.broadcast_file}")
-    click.echo(
-        f"广播状态: 全服={'开启' if state.all else '关闭'}"
-        f" / 指定玩家={', '.join(state.players) or '无'}"
-    )
+    worlds = BroadcastPolicy.load(settings.storage.broadcast_file).worlds
+    click.echo(f"广播状态文件: {settings.storage.broadcast_file}（按世界保存，默认关闭）")
+    for world_id, state in worlds.items():
+        click.echo(f"  {world_id}  {format_broadcast_state(state)}")
     try:
         tools = ToolManager.from_settings(settings.agent)
     except ToolConfigurationError as exc:
@@ -597,17 +573,11 @@ def info() -> None:
         + ("、".join(dynamic_enabled) if dynamic_enabled else "未启用")
     )
     workspace = settings.agent.workspace
-    workspace_tool_names = {
-        "workspace_lock",
-        "workspace_unlock",
-        "workspace_status",
-    }
     workspace_enabled = [
-        spec.name for spec in tools.enabled if spec.name in workspace_tool_names
+        spec.name for spec in tools.enabled if spec.name in {"workspace_status", "run_workspace"}
     ]
     click.echo(f"工作区: {'已启用' if workspace.enabled else '未启用'}")
     click.echo(f"  根目录: {workspace.root_dir}/<world_id>")
-    click.echo(f"  写锁租约: {workspace.lock_lease_seconds:g} 秒")
     click.echo(
         "  文件工具: "
         + ("8 个（仅管理员）" if workspace.enabled else "未启用")

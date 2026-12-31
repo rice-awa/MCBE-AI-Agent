@@ -260,7 +260,7 @@ async def test_stop_without_running_turn_replies_info() -> None:
 
     lines = _command_lines(sent)
     assert any("当前没有正在运行的请求" in line for line in lines)
-    assert not any("已取消" in line for line in lines)
+    assert not any("已停止。" in line for line in lines)
     assert app.stop_calls == [(cid, "Alice")]
 
 
@@ -274,7 +274,7 @@ async def test_stop_cancels_running_turn_with_success_reply() -> None:
     )
 
     lines = _command_lines(sent)
-    assert any("已取消正在运行的请求" in line for line in lines)
+    assert any("已停止。" in line for line in lines)
     assert app.stop_calls == [(cid, "Alice")]
 
     # 重复调用幂等：第二次没有运行中的轮次，只给 info。
@@ -300,7 +300,7 @@ async def test_stop_only_touches_the_requesting_player() -> None:
     sent_alice, _ = await _dispatch(
         "#stop", app=app, settings=Settings(), sender="Alice", jwt=jwt, cid=cid
     )
-    assert any("已取消正在运行的请求" in line for line in _command_lines(sent_alice))
+    assert any("已停止。" in line for line in _command_lines(sent_alice))
     assert app.stop_calls[-1] == (cid, "Alice")
 
 
@@ -373,7 +373,7 @@ async def test_stop_cancels_running_turn_and_audits_cancelled(
     await collector.wait_terminal(1)
     terminal = collector.terminals()[0]
     assert isinstance(terminal, RunFailed)
-    assert terminal.code == "CANCELLED"
+    assert terminal.code == "CANCELLED" and terminal.message == "已停止。"
 
     assert finished, "取消必须留下审计终态"
     assert finished[-1]["success"] is False
@@ -469,6 +469,7 @@ async def test_stop_writes_cancelled_into_the_audit_store(
     assert row is not None
     assert row["status"] == "error"
     assert row["error_code"] == "CANCELLED"
+    assert row["error_message"] == "已停止。"
     assert "部分输出" in (row["output_text"] or "")
 
     audit.close()
@@ -646,6 +647,7 @@ async def test_stop_audits_queued_turn_that_never_started(
     assert row is not None
     assert row["status"] == "error"
     assert row["error_code"] == "CANCELLED"
+    assert row["error_message"] == "已停止。"
 
     audit.close()
     await app.shutdown()
@@ -765,6 +767,7 @@ async def test_forget_task_records_terminal_when_run_never_recorded_one(
 
     assert [entry["code"] for entry in finished] == ["CANCELLED"]
     assert finished[0]["request_id"] == "resp-double-cancel"
+    assert finished[0]["message"] == "已停止。"
     # 登记随任务一起清掉，不会给后续轮次留残留。
     assert "resp-double-cancel" not in app._finished_runs
     await app.shutdown()

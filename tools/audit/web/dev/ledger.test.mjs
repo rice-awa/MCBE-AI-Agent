@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { groupSteps, visibleRows, expandPath } from "../src/components/ledger/groups.ts";
+import { missingModelResult, scriptDelivery, stepStatus } from "../src/format.ts";
 import { toolSummary } from "../src/summary.ts";
 
 const model = {
@@ -24,6 +25,7 @@ test("定位到折叠的子调用时展开全部祖先，不影响无关组", ()
 });
 
 test("无匹配或关系歧义时保留原始顺序，不用工具名猜测", () => {
+  assert.equal(groupSteps([model, { ...tool, model_source: "ambiguous" }]).length, 2);
   const second = { ...model, id: "second", span_id: "chat2" };
   const other = { ...tool, id: "other", call_id: "unrelated" };
   assert.deepEqual(groupSteps([model, second, tool, other]).map(row => row.step.id),
@@ -40,10 +42,11 @@ test("世界摘要只读取指定玩家的回执，区分空结果、未返回�
     target: "Alex", data: { inventories: [{ player: "Alex", items: [], size: 36 }] },
   } }), "Alex · 已用 0 / 36 格");
   const args = { radius: 30, entity_type: "minecraft:cow" };
+  assert.equal(toolSummary({ ...tool, args, result: { message: "内部回执" } }), "minecraft:cow · 半径 30");
   assert.equal(toolSummary({ ...tool, args }), "minecraft:cow · 半径 30");
-  assert.equal(toolSummary({ ...tool, args, result: { data: { entities: [] } } }),
+  assert.equal(toolSummary({ ...tool, args, model_result: { data: { entities: [] } } }),
     "minecraft:cow · 半径 30 · 返回 0 个实体");
-  assert.equal(toolSummary({ ...tool, args, result: { ok: false, message: "未执行" } }), "未执行");
+  assert.equal(toolSummary({ ...tool, args, model_result: { ok: false, message: "未执行" } }), "未执行");
 });
 
 test("命令、脚本和 Wiki 工具优先展示核心信息，不泄露源码或推断成败", () => {
@@ -53,4 +56,25 @@ test("命令、脚本和 Wiki 工具优先展示核心信息，不泄露源码�
   assert.equal(toolSummary({ tool: "wiki_search", args: { query: "红石" },
     result: { results: [{}, {}] } }), "红石 · 2 条结果");
   assert.equal(toolSummary({ tool: "unknown" }), "");
+});
+
+test("提醒选择、生成回执和模型送达分别展示", () => {
+  assert.equal(scriptDelivery({ script: { status: "selected" } }), "已选中");
+  assert.equal(scriptDelivery({ script: { status: "received" } }), "未记录送达");
+  assert.equal(scriptDelivery({ script: { status: "delivered" } }), "已送达模型");
+  const generated = { ...tool, result: { ok: true }, model_source: "missing" };
+  assert.equal(missingModelResult(generated, "ledger"), "未记录送达");
+  assert.equal(missingModelResult(generated, "detail"), "已生成");
+  assert.equal(missingModelResult(tool, "detail"), "无回执");
+});
+
+test("业务执行失败需要明确的业务回执，拒绝和未知状态单独展示", () => {
+  const failed = { ...tool, status: "error", call_outcome: "success" };
+  assert.equal(stepStatus({ ...failed, business_status: "unknown" }), "无回执");
+  const rejected = { ...failed, business_status: "rejected", model_result: { message: "拒绝执行" } };
+  assert.equal(stepStatus(rejected), "失败");
+  assert.equal(toolSummary(rejected), "拒绝执行");
+  const result = { reason: "BUSINESS_FAILED", message: "原始回执" };
+  assert.equal(toolSummary({ ...failed, model_result: result }), "业务执行失败");
+  assert.equal(result.message, "原始回执");
 });

@@ -340,6 +340,40 @@ def test_intermediate_answer_precedes_tool_and_matches_live_snapshot() -> None:
     assert partial["text"] == before["text"]
 
 
+def test_empty_failed_last_chat_preserves_verified_answer_timing_only() -> None:
+    messages = _messages()[2:]
+    messages[1]["parts"].insert(0, {"type": "text", "content": "先查坐标。"})
+    reminder = {"role": "system", "parts": [{"type": "text", "content": "上一轮超时"}]}
+    first = _span("m1", name="chat", operation="chat", start=0.1, end=1, attributes={
+        "gen_ai.input.messages": [messages[0], reminder],
+        "gen_ai.output.messages": json.dumps([messages[1]]),
+    })
+    tool = _span("t", name="snapshot", operation="execute_tool", start=1.1, end=2,
+                 attributes={"gen_ai.tool.call.id": "call_1"})
+    second = _span("m2", name="chat", operation="chat", start=2.1, end=3,
+                   attributes={"gen_ai.output.messages": [messages[3]]})
+    failed = _span("timeout", name="chat", operation="chat", start=3.1, end=4, status="ERROR",
+                   attributes={"gen_ai.output.messages": '[{"role":"assistant","parts":[]}]'})
+    request = _request(status="error", error_code="REQUEST_TIMEOUT", output_text=None)
+    steps = build_trajectory(request, [first, tool, second, failed], messages)
+    assert [s["kind"] for s in steps if s["kind"] != "think"] == [
+        "user", "remind", "model", "answer", "tool", "model", "answer", "model", "error",
+    ]
+    before, after = _by_kind(steps, "answer")
+    assert (before["t0"], before["parent_span_id"], after["t0"]) == (STARTED + 1, "m1", STARTED + 3)
+    assert _by_kind(steps, "model")[-1]["status"] == "error"
+
+    for spans in (
+        [first, second, {**failed, "status": "OK"}],
+        [first, second, {**failed, "attributes": second["attributes"]}],
+        [first, {**second, "attributes": first["attributes"]}, failed],
+        [first, {**second, "attributes": {}}, failed],
+        [first, second, failed, {**failed, "span_id": "extra"}],
+    ):
+        answers = _by_kind(build_trajectory(request, spans, messages), "answer")
+        assert all(a["t0"] == STARTED and a["parent_span_id"] is None for a in answers)
+
+
 def test_answer_row_is_single_and_concatenates_text_parts() -> None:
     messages = [
         {"role": "user", "parts": [{"type": "text", "content": "问题"}]},
@@ -391,6 +425,92 @@ def test_system_reminder_gets_its_own_row_not_user_text() -> None:
     reminds = _by_kind(steps, "remind")
     assert [step["text"] for step in reminds] == [reminder]
     assert reminds[0]["id"] == "req-1:remind:0"
+
+
+def test_merged_legacy_abort_is_history_only_with_receipt_and_matching_input() -> None:
+    marker = (
+        "<turn_aborted>本轮中断（REQUEST_TIMEOUT）。未收到回执的操作结果未知，可能已部分生效。"
+        "以新消息为准，新问题不要续做旧任务；续做前先核对现场，不要盲目重放。</turn_aborted>"
+    )
+    receipt = {"type": "tool_call_response", "id": "old", "result": {"status": "interrupted"}}
+    abort = {"type": "text", "content": marker}
+    current = {"type": "text", "content": "我在哪"}
+    history = _messages()[:2] * 14
+    root = _root({"pydantic_ai.new_message_index": 28})
+    merged = {"role": "user", "parts": [receipt, abort, current]}
+    messages = [*history, merged]
+    chat = _span("a", name="chat", operation="chat", start=1, end=2,
+                 attributes={"gen_ai.input.messages": messages})
+    steps = build_trajectory(_request(), [root, chat], messages)
+    assert [s["kind"] for s in steps] == ["user", "model", "answer"]
+    assert steps[0]["text"] == "我在哪"
+    assert steps[1]["legacy_abort_parts"] == {"28": 1}
+    assert steps[1]["input_messages"][28]["parts"] == [receipt, abort, current]
+    assert merged["parts"] == [receipt, abort, current]
+
+    quoted = "<turn_aborted>玩家原文</turn_aborted>"
+    for parts, preview, expected in [
+        ([receipt, abort], marker, marker),
+        ([abort, current], "我在哪", marker + "\n我在哪"),
+        ([receipt, abort, current], "不匹配", marker + "\n我在哪"),
+        ([receipt, {"type": "text", "content": quoted}, current], "我在哪", quoted + "\n我在哪"),
+    ]:
+        inputs = [*history, {"role": "user", "parts": parts}]
+        steps = build_trajectory(_request(input_preview=preview), [root], inputs)
+        assert _by_kind(steps, "user")[0]["text"] == expected
+
+
+def test_request_reminders_follow_each_chat_without_replaying_history() -> None:
+    messages = _messages()
+    text = "<system-reminder>上一轮请求超时（REQUEST_TIMEOUT）。</system-reminder>"
+    reminder = {"role": "system", "parts": [{"type": "text", "content": text}]}
+    old = {"role": "system", "parts": [{"type": "text", "content": "历史提醒"}]}
+    hidden = {"role": "system", "parts": [{"type": "text", "content": "不可见", "visible": False}]}
+    first = [*messages[:2], old, messages[2], reminder, hidden]
+    second = [*first, *messages[3:5], hidden]
+    spans = [
+        _root({"pydantic_ai.new_message_index": 3}),
+        _span("b", name="chat", operation="chat", start=3, end=4,
+              attributes={"gen_ai.input.messages": second}),
+        _span("a", name="chat", operation="chat", start=1, end=2,
+              attributes={"gen_ai.input.messages": json.dumps(first)}),
+        _span("tool", name="execute_tool", operation="execute_tool", start=2, end=3,
+              attributes={"gen_ai.tool.call.id": "call_1"}),
+    ]
+    root = [*messages[:2], old, *messages[2:]]
+    steps = build_trajectory(_request(), spans, root)
+    assert [s["kind"] for s in steps if s["kind"] != "think"] == [
+        "user", "remind", "model", "tool", "model", "answer",
+    ]
+    assert steps[0]["text"] == "我在哪"
+    assert (steps[1]["text"], steps[1]["span_id"], steps[1]["t0"]) == (text, "a", STARTED + 1)
+    assert _by_kind(steps, "model")[0]["input_messages"] == first
+
+    # 同文在新请求再次注入，应保留；同一请求与根消息重复记录只画一次。
+    second.extend([reminder, reminder])
+    root.insert(4, reminder)
+    rows = _by_kind(build_trajectory(_request(), spans, root), "remind")
+    assert [(r["span_id"], r["text"]) for r in rows] == [("a", text), ("b", text)]
+    assert len({r["id"] for r in rows}) == 2
+
+
+def test_request_reminder_without_root_response_skips_compaction() -> None:
+    system = {"role": "system", "parts": [{"type": "text", "content": "提示"}]}
+    inputs = [*_messages()[:3], system]
+    spans = [
+        _span("summary", name="chat", operation="chat", start=1, end=2,
+              attributes={"gen_ai.input.messages": [system]}),
+        _span("main", name="chat", operation="chat", start=3,
+              attributes={"gen_ai.input.messages": inputs}),
+    ]
+    events = [
+        _event(1, "step.compaction_started", {"t0": STARTED + 1}),
+        _event(2, "step.compaction_finished", {"t1": STARTED + 2}),
+    ]
+    for root in (None, [system]):
+        steps = build_trajectory(_request(status="running", output_text=None), spans, root, events)
+        row, = _by_kind(steps, "remind")
+        assert (row["span_id"], row["status"], row["t1"]) == ("main", "running", None)
 
 
 def test_invisible_system_reminder_is_not_drawn() -> None:
@@ -1309,3 +1429,55 @@ def test_late_script_fault_is_an_independent_trajectory_step() -> None:
     assert script["script"]["occurrences"] == 3
     assert script["script"]["status"] == "delivered"
     assert script["script"]["consumer_request_id"] == "consumer"
+
+
+def test_parallel_receipts_use_only_later_chat_inputs() -> None:
+    name = "list_js_deployments"
+    calls = [{"type": "tool_call", "name": name, "id": key} for key in ("a", "b")]
+    assistant = {"role": "assistant", "parts": calls}
+    returns = [{"type": "tool_call_response", "name": name, "id": key,
+                "result": {"size": n}} for n, key in enumerate(("b", "a"))]
+    raw = {"message": "hits 是事件派发数", "size": 1}
+    tools = [_span(key, name=name, operation="execute_tool", start=2, end=3,
+                   attributes={"gen_ai.tool.name": name, "gen_ai.tool.call.id": key,
+                               "gen_ai.tool.call.result": raw}) for key in ("a", "b")]
+    first = _span("first", name="chat", operation="chat", start=0, end=1,
+                  attributes={"gen_ai.output.messages": [assistant]})
+    retry = _span("retry", name="chat", operation="chat", start=3, end=4, status="ERROR")
+    last = _span("last", name="chat", operation="chat", start=4, end=5, attributes={
+        "gen_ai.input.messages": [assistant, {"role": "user", "parts": returns}],
+    })
+    ready = {"version": "MCBEWS/2", "features": ["stream/1"]}
+    pending = build_trajectory(_request(status="running"), [first, *tools], [],
+                               [_event(1, "step.bridge_ready", ready)])
+    assert all(s["bridge_ready"] == ready for s in _by_kind(pending, "tool"))
+    assert _by_kind(pending, "tool")[0]["model_source"] == "pending"
+    cancelled = build_trajectory(_request(status="error"), [first, *tools], [])
+    assert _by_kind(cancelled, "tool")[0]["model_source"] == "missing"
+    spans = [last, retry, *tools, first]
+    a, b = _by_kind(build_trajectory(_request(), spans, []), "tool")
+    assert a["model_result"] == {"size": 1} and b["model_result"] == {"size": 0}
+    assert a["model_spans"] == ["last"] and a["result"] == raw
+    events = [_event(1, "step.compaction_started", {"t0": STARTED + 4}),
+              _event(2, "step.compaction_finished", {"t1": STARTED + 5})]
+    assert _by_kind(build_trajectory(_request(), spans, [], events), "tool")[0]["model_source"] == "missing"
+    calls.append(calls[0])
+    assert _by_kind(build_trajectory(_request(), spans, []), "tool")[0]["model_source"] == "ambiguous"
+
+
+def test_duplicate_call_ids_keep_each_execution_without_mixing_events() -> None:
+    spans = [_span(f"s{i}", name="execute_tool run_workspace", operation="execute_tool",
+                   start=i, end=i + 1, attributes={
+                       "gen_ai.tool.name": "run_workspace", "gen_ai.tool.call.id": "same",
+                       "gen_ai.tool.call.arguments": {"entry": str(i)},
+                       "gen_ai.tool.call.result": {"ok": True, "version": i},
+                   }) for i in (1, 2)]
+    events = [_event(1, "step.tool_finished", {"call_id": "same", "timings_ms": {"gateway": 5},
+                                              "outcome": "failed", "t0": 99, "t1": 100})]
+    rows = _by_kind(build_trajectory(_request(), spans, [], events), "tool")
+    assert [row["span_id"] for row in rows] == ["s1", "s2"]
+    assert len({row["id"] for row in rows}) == 2
+    for i, row in enumerate(rows, 1):
+        assert row["call_id"] == "same" and row["model_source"] == "ambiguous"
+        assert row["args"]["entry"] == str(i) and row["result"]["version"] == i
+        assert row["timings_ms"] is None and row["status"] == "ok" and row["t0"] == STARTED + i

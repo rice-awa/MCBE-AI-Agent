@@ -1,0 +1,30 @@
+{
+  "id": "harness-audit",
+  "name": "harness-audit",
+  "title": "按审计样本改进模型上下文、多人工作区与脚本执行",
+  "description": "以四个脚本拒绝样本和两人并发对话为基线，统筹三项改进与联合验收",
+  "status": "in_progress",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "rice-awa",
+  "assignee": "rice-awa",
+  "createdAt": "2026-12-27",
+  "completedAt": null,
+  "branch": "feature/harness-audit",
+  "base_branch": "dev",
+  "worktree_path": null,
+  "commit": "6c3e9d8",
+  "pr_url": "https://github.com/rice-awa/MCBE-AI-Agent/pull/80",
+  "subtasks": [],
+  "children": [
+    "12-27-audit-model-context",
+    "12-27-workspace-file-concurrency",
+    "12-27-script-execution-reliability"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

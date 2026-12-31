@@ -2,11 +2,11 @@
 
 [简体中文](dynamic-js.md) · [English](dynamic-js.en.md) · [Home](../README_EN.md)
 
-Tell the assistant what should trigger a rule, what should happen, and who it should affect. The assistant writes JavaScript and sends it to the Addon in your world. Refine the rule in chat without repackaging the Addon.
+For a one-off fireworks show, just tell the assistant where to launch it. For a sword that fires a shockwave with every swing, enable the workspace first. Later, when you say “Cut the range in half,” the assistant can edit the original source.
 
 ## Enable features in config.json
 
-**Dynamic JS execution, workspace access, and workspace export are all off by default and restricted to admins.** In the service's `config.json`, manually set the flags you need to `true`, save the file, and restart the service. The table tennis game only needs the first flag.
+**Dynamic JS execution, workspace access, and workspace export are all off by default and restricted to admins.** In the service's `config.json`, manually set the flags you need to `true`, save the file, and restart the service. The first flag is enough to try table tennis. Enable the second to keep the source, or all three to play and share the Addon.
 
 | Goal | Flag to enable | Requirements |
 | --- | --- | --- |
@@ -69,20 +69,34 @@ After building the [table tennis game](../README_EN.md#advanced-gameplay), stay 
 
 Stopping the game leaves the table in place. To restore the original terrain, go back to your pre-game world copy.
 
+## Keep several features in one Addon
+
+With Dynamic JS and the workspace enabled, try `@ai Keep table tennis and add a pixel art board.` Then ask `@ai Just slow down the ball.`
+
+The assistant keeps reusable features in one project. Its main entry point (by default `src/main.ts`) loads both features. Only the table tennis code needs editing, but **running the project again initializes both features** and may reset a match in progress. Say “Save the change without running it” to finish the match first.
+
+To try a single game without restarting the others, use `run_workspace(entry="players/Alex/pong.ts", lifecycle="schedule", deployment_id="pong")`. This leaves the main entry untouched. Stop the separate schedule before activating the same game in the combined project.
+
 ## Choose a lifetime
 
 | Goal | Tools | Lifetime |
 | --- | --- | --- |
 | Run for one turn | `execute_js` without `deployment_id` | Temporary tasks and listeners can run until the end of the turn, when they are cleaned up. World changes aren't rolled back. |
-| Personal schedule | Pass a stable `deployment_id` to `execute_js` | Neither `#stop` nor disconnecting the host stops a registered schedule. It won't resume on world reload. To stop it, use `disable_js_deployment` with `target="schedule"`. |
-| Temporary listener | `subscribe_js`, `list_js_subscriptions`, `unsubscribe_js` | Ends with the current turn. For actions after the reply, use a world rule even if it only affects you. |
-| World rule | `put_js_deployment`, `list_js_deployments`, `disable_js_deployment`, `delete_js_deployment` | Saves event code under a stable ID and attempts to restore it on world load. Disabling keeps the record; deleting removes it. |
-| Persistent workspace project | `run_workspace(lifecycle="persistent", deployment_id="…")`, `list_js_deployments`, `disable_js_deployment`, `delete_js_deployment` | Explicitly saves the checked compiled workspace artifact; on world load it restores top-level periodic tasks and event listeners without the host, workspace disk, or a player. Without `lifecycle`, the script runs for one turn or as a personal schedule. It can change the world without saving a deployment. |
+| Reusable game | `run_workspace(entry="players/Alex/pong.ts", lifecycle="persistent", deployment_id="alex-pong")` | Saves the compiled code and restores listeners and timers on world load. Omit `entry` for the whole project. |
+| Temporary trial | `run_workspace(entry="players/Alex/pong.ts", lifecycle="schedule", deployment_id="alex-pong")` | Continues after a reply, `#stop` or host disconnect. Ends on world reload. |
+| Temporary listener | `subscribe_js`, `unsubscribe_js` | Only for events that can be triggered and checked during this turn. |
+| Maintain an inline world event | `put_js_deployment` | Update the original ID. Disabling retains the record. Deleting removes it. |
 
-Use `list_js_subscriptions` to check `schedules` for task progress and the last successful tick. If the script only registered listeners, check `instances` for `waiting_event` and the listener count, then trigger the event to verify the effect.
+Keep the entry, scope and ID when updating a game. Calling `run_workspace` without `lifecycle` still selects a personal schedule with an ID or a single turn without one.
+
+`list_js_runtime()` checks both scopes. Use `target="world"` or `target="schedule"` to check just one. If only one query is enabled, use its original name, `list_js_deployments` or `list_js_subscriptions`. Check `schedules` for task progress or `instances` for listeners in `waiting_event`, then trigger the event to verify the effect.
+
+After updating the host and Addon, newly published projects report the entry and compiled version. Use `workspace_status(entry="players/Alex/pong.ts")` to compare the current draft with deployments for that entry. `source_changed` is `true` for a different compiled artifact, `false` for a match and `null` when unknown. A comment edit may leave the artifact unchanged.
+
+The world list reports `deployment_storage_bytes`, `storage_limit_bytes`, `storage_remaining_bytes` and per-record `storage_bytes`. Deployment checks also reserve room for disabling records.
 
 The deployment list distinguishes `kind: "event"` from `kind: "workspace"` and reports version, runtime instance, listener count, active tasks, and last success tick. Deployment counters reset when the listener is replaced or restored. Missing counts are unknown, not zero. A callback that filters out another player can still count as a success.
-Reopen the world, check the status, and test again. Saving a rule doesn't automatically persist scores. A persistent workspace project has no host-dependent command channel while offline (`ctx.cmd` returns unavailable), and script errors are not repaired automatically.
+Reopen the world, check the status, and test again. Saving a rule doesn't automatically persist scores. Workspace projects use the scheduler from `@minecraft/agent`, which does not expose `ctx.cmd`. Script errors are not repaired automatically.
 
 A personal schedule and a world deployment can both be called `ball`. To stop just your schedule, say “Stop my `ball` schedule.” The assistant must specify `target="schedule"` for your schedule or `target="world"` for a world rule or persistent workspace project when disabling or deleting it.
 
@@ -90,16 +104,22 @@ World deployment IDs use 1–128 ASCII letters, digits, underscores, or hyphens,
 
 Disable or delete active deployments and verify the result before switching off Dynamic JS on the service. The service setting doesn't erase code saved in the world or undo previous changes.
 
+## Share the whole Addon
+
+Enable workspace access and export, then say `@ai Export the whole Addon.` Open the single `.mcaddon` at `mcaddon_path` to import both the behavior and resource packs. For an editable TypeScript project, ask for a source export (`dev`) instead.
+
+`export_workspace` builds from the current main entry point by default. Pass `entry="players/Alex/pong.ts"` to export just that game and its dependencies. Neither mode runs the game. It includes changes made since the last run. Drafts outside the import graph and scripts running only as inline deployments do not become playable features in the export.
+
 ## Technical notes
 
 [Agent](../services/agent/tools/dynamic_js.py) → [Gateway](../services/gateway/dynamic_code.py) → [Addon](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/)
 
-- **Upgrade the host and Addon together** to use bounded loops such as `for(let i=0;i<8;i++){...}`. Use decimal safe integer literals, `<` or `<=` with `++` or `+= 1`, and `>` or `>=` with `--` or `-= 1`. The final update must stay safe. Enclose each body in braces. Do not change any loop counter in the body or place a counted loop inside a `for...of` loop or a callback passed to a function. Each script allows 256 counted body entries in total. Sequential loops add up; nested loops count every level: 16 × 13 costs 224, while 16 × 16 costs 272 and is rejected before execution. Use `ctx.batch` for larger jobs.
+- **Upgrade the host and Addon together** to use bounded loops such as `for(let i=0;i<8;i++){...}`. Use decimal safe integer literals, `<` or `<=` with `++` or `+= 1`, and `>` or `>=` with `--` or `-= 1`. The final update must stay safe. Enclose each body in braces. Do not change any loop counter in the body. Counted loops inside `for...of`, arbitrary callbacks or nested schedules are rejected. In inline JS only, top-level `ctx.every("key", 2, () => { ... })` and `ctx.after(2, () => { ... })` calls with literal positive tick counts get a separate budget per invocation. The entry point and each such callback allow 256 counted body entries each. Workspace bundles wrap registrations in an IIFE, so use `for...of` to traverse collections in their callbacks. Sequential loops add up; nested loops count every level: 16 × 13 costs 224, while 16 × 16 costs 272 and is rejected before execution. Use `ctx.batch` for larger jobs.
 - The host checks the feature flag, admin rights, and code rules before forwarding the request over MCBEWS/2. A one-off script can access the player and dimension. Event handlers receive `__ev` and support `world.beforeEvents.*`, `world.afterEvents.*`, and `system.afterEvents.*` (`system.beforeEvents.*` is rejected). A `beforeEvents` callback can cancel the event synchronously with `__ev.cancel = true`; world writes must be deferred through `system.run` to the writable phase. Personal rules filter by triggering player. World rules must define their own scope.
 - By default, the Addon gives the script entry point 3 seconds to finish. The gateway waits up to 15 seconds for the bridge response. A timeout cannot reliably interrupt blocking synchronous code.
 - The default limits are 16 KiB of code and 32 subscriptions. At capacity, a new key is rejected; you can still replace an existing key. Event handlers do not receive `@minecraft/server-ui`. In `world.beforeEvents.itemUse`, read the player from `__ev.source`.
 - [World deployments](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts) share one versioned event/workspace record in a single world dynamic property and a 24 KiB storage budget; legacy event records stay readable as-is, corrupt/unknown-version/over-budget data is never overwritten, and replacement verifies the write by reading it back before releasing the old instance.
-- `run_workspace` receipts separate `persistent` (save confirmed this time), `restore_on_reload`, version, runtime instance, listener count, active tasks, and last success tick. Unknown results report `"unknown"`; check `list_js_deployments` for the original ID and version instead of replaying blindly. Faults from restored instances keep the original publication ledger, version, and execution correlation for diagnosis.
+- `run_workspace` receipts separate `persistent` (save confirmed this time), `restore_on_reload`, version, runtime instance, listener count, active tasks, and last success tick. Unknown results report `"unknown"`; check `list_js_runtime(target="world")` for the original ID and version instead of replaying blindly. Faults from restored instances keep the original publication ledger, version, and execution correlation for diagnosis.
 - `python cli.py info` lists tools enabled by configuration. The assistant only sees Dynamic JS tools for admins and only sees `read_skill` when a guide is available. If tools are missing, verify the feature flags, versions, Beta APIs, and admin player name. A custom tool allowlist must include the tools you need, but it can't override a disabled feature.
 - A timeout may follow a successful write. Inspect the world and `data/dynamic_js_audit.jsonl` before retrying.
 - **Script errors find you.** Failures that arrive before the last model request are injected into that turn. If an active instance reports a failure after the last request was sent or the turn ended, the host makes one bounded diagnosis request for the publisher instead of waiting for a new message. The diagnosis explains where it failed and which task stopped, uses no tools, and never writes the conversation history. Turn it off with `agent.dynamic_js.fault_feedback.enabled`. Failures are delivered only to the publisher in the original conversation.

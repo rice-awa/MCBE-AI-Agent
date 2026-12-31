@@ -16,7 +16,8 @@ export function reminderBody(text: string): string {
 }
 
 /** 同一条 user 消息内也可能同时有玩家原文和框架注入的提醒。 */
-export function requestText(role: "user" | "system", text: string) {
+export function requestText(role: "user" | "system", text: string, legacyAbort = false) {
+  if (legacyAbort) return { label: "历史中断标记", content: text };
   const body = unwrap(text);
   if (body !== null) return { label: "系统提醒", content: `<system-reminder>\n${body}\n</system-reminder>` };
   return { label: role === "user" ? "玩家输入" : "系统", content: text };

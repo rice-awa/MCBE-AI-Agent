@@ -46,8 +46,8 @@ def _context(root: Path, compiler: str = "esbuild") -> Any:
     assert runtime is not None
     runtime.ensure_root()
     return SimpleNamespace(tool_call_id="test", deps=SimpleNamespace(
-        tool_timings={}, workspace_runtime=runtime, workspace_lock=runtime.lock, is_admin=True,
-        workspace_lease_token=None,
+        tool_timings={}, workspace_runtime=runtime, is_admin=True,
+        workspace_draft=None,
         connection_id=uuid4(), player_name="Alice", request_id="turn-a",
         dynamic_js=SimpleNamespace(execute=AsyncMock()), progress=None, notify_execution=None,
     ))
@@ -168,7 +168,34 @@ async def test_rejected_snapshot_never_sent(
     assert result["reason"] == reason
     if reason != "SIZE_EXCEEDED":
         assert "nested/src/lib.ts" in str(result["diagnostics"])
+    if reason == "GUARD_REJECTED":
+        diagnostic = cast(list[dict[str, object]], result["diagnostics"])[0]
+        assert (diagnostic["line"], diagnostic["column"]) == (1, 1)
+        assert result["compile_ms"] is not None
     assert result["run_status"] == "not_started"
+    ctx.deps.dynamic_js.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize("schedule", ['every("dance", 2', 'after(2'])
+async def test_workspace_bundle_does_not_get_inline_callback_budget(
+    tmp_path: Path, binary: Path, schedule: str,
+) -> None:
+    root = tmp_path / "ws"
+    ctx = _context(root, str(binary))
+    (root / "nested/src/main.ts").write_text(
+        'import { ctx } from "@minecraft/agent";\n'
+        f'ctx.{schedule}, () => {{\n'
+        '  for (let i = 24; i > 0; i--) { console.log(i); }\n'
+        '});', encoding="utf-8",
+    )
+    result = await run_workspace(ctx)
+    assert result["reason"] == "GUARD_REJECTED"
+    assert result["compile_ms"] is not None and result["run_status"] == "not_started"
+    diagnostic = cast(list[dict[str, object]], result["diagnostics"])[0]
+    assert (diagnostic["file"], diagnostic["line"], diagnostic["column"]) == (
+        "nested/src/main.ts", 3, 3,
+    )
+    assert "回调次数未知" in str(diagnostic["message"])
     ctx.deps.dynamic_js.execute.assert_not_awaited()
 
 
@@ -215,7 +242,7 @@ async def test_resume_runs_requested_artifact_and_binds_exact_snapshot(
 ) -> None:
     root = tmp_path / "ws"
     ctx = _context(root, str(binary))
-    source = root / "nested/src/main.ts"
+    source = root / "ball.ts"
     source.write_text("console.log('v1');", encoding="utf-8")
     store = ProgressStore(tmp_path / "progress.db")
 
@@ -238,7 +265,7 @@ async def test_resume_runs_requested_artifact_and_binds_exact_snapshot(
     )
     ctx.deps.progress = await bind("做乒乓球")
     tool = cast(Any, None)
-    args = {"deployment_id": "ball"}
+    args = {"deployment_id": "ball", "entry": "ball.ts"}
     old = await guard.call_tool("run_workspace", args, ctx, tool)
     assert old["ok"] and execute.await_count == 1
     assert ctx.deps.progress.workspace_code is None
@@ -330,7 +357,7 @@ async def test_persistent_workspace_deploys_checked_artifact_with_explicit_recei
     assert result["last_success_tick"] is None
     assert result["effect_verified"] is False
     assert result["compile_status"] == "succeeded" and result["preflight_status"] == "succeeded"
-    assert "list_js_deployments" in str(result["message"])
+    assert not result["message"] and result["execution_phase"] == "persisted"
 
 
 @pytest.mark.asyncio
@@ -433,8 +460,8 @@ async def test_persistent_unknown_and_failed_receipts_stay_distinct(
     assert unknown["ok"] is False and unknown["run_status"] == "unknown"
     assert unknown["persistent"] == "unknown" and unknown["restore_on_reload"] == "unknown"
     assert unknown["execution_phase"] == "unknown" and unknown["side_effects"] == "possible"
-    assert "list_js_deployments" in str(unknown["message"]) and "project" in str(unknown["message"])
-    assert "不要直接重放" in str(unknown["message"])
+    assert unknown["deployment_id"] == "project"
+    assert unknown["message"] == "TIMEOUT"
 
     failed_outcome = DynamicCodeOutcome(
         DynamicCodeStatus.REJECTED, reason="STORAGE_BUDGET_EXCEEDED", message="容量不足"
@@ -466,15 +493,14 @@ async def test_default_schedule_and_temporary_receipts_do_not_claim_persistence(
     assert schedule["ok"] is True and schedule["lifecycle"] == "schedule"
     assert schedule["target"] == "schedule" and schedule["deployment_id"] == "ball"
     assert schedule["persistent"] is False and schedule["restore_on_reload"] is False
-    assert "list_js_subscriptions" in str(schedule["message"])
-    assert "不是世界持久部署" in str(schedule["message"])
+    assert not schedule["message"] and schedule["execution_phase"] == "registered"
     assert fake.execute.await_args.kwargs["deployment_id"] == "ball"
     fake.put_workspace_deployment.assert_not_awaited()
 
     temporary = await run_workspace(ctx)
     assert temporary["lifecycle"] == "temporary" and temporary["target"] == "temporary"
     assert temporary["persistent"] is False and temporary["restore_on_reload"] is False
-    assert "轮次结束会清理" in str(temporary["message"])
+    assert not temporary["message"]
     assert "deployment_id" not in fake.execute.await_args.kwargs
     fake.put_workspace_deployment.assert_not_awaited()
 
@@ -504,7 +530,7 @@ async def test_guard_rejects_before_workspace_compilation(
     assert ctx.deps.progress.task.operations[-1]["state"] == "not_sent"
     compile_target.assert_not_called()
     dispatch.assert_not_called()
-    ctx.deps.notify_execution.assert_awaited_once_with("failed")
+    ctx.deps.notify_execution.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -577,7 +603,7 @@ async def test_schedule_id_compatibility(tmp_path, binary, lifecycle, key, valid
 ])
 async def test_guard_binding_and_wire_receipt(tmp_path, binary, lifecycle, receipt, status, state, saved):
     from services.agent.contracts import DynamicCodeBinding
-    from services.agent.tools.run_workspace import artifact_version
+    from services.agent.workspace_maps import artifact_version
     from services.gateway.dynamic_code import V2DynamicCodeGateway
 
     ctx = _context(tmp_path / "ws", str(binary))
@@ -625,7 +651,10 @@ async def test_guard_binding_and_wire_receipt(tmp_path, binary, lifecycle, recei
         record, = gateway.scripts.records_for(ctx.deps.connection_id, "Alice", "origin")
         assert (record.execution, record.version, record.instance) == (op["execution_id"], 3, "i3")
     if status == "unknown":
-        assert "重放" in result["message"] and "不会写入世界" not in result["message"]
+        assert "不会写入世界" not in result["message"]
+        assert "可能" not in result["message"] and "结果未知" not in result["message"]
+        if lifecycle == "temporary":
+            assert result["message"] == "脚本执行超时。"
 
     if receipt and receipt.get("reason") == "INVALID_PARAMS":
         direct = await guard.call_tool("execute_js", {"code": "return 42;"}, ctx, None)
@@ -670,3 +699,108 @@ async def test_checked_js_is_the_executed_module(tmp_path, binary):
     (src / "data.json").write_text('{"title":"not executable"}')
     (src / "main.ts").write_text('import data from "./data.json"; console.log(data);')
     assert (await runtime.compile_execution_target()).code is None
+
+
+async def test_invalid_entries_never_fall_back_to_config(
+    tmp_path: Path, binary: Path, make_exporter: Any,
+) -> None:
+    root = tmp_path / "ws"
+    ctx = _context(root, str(binary))
+    (root / "nested/src/main.ts").write_text('console.log("main");')
+    (tmp_path / "outside.ts").write_text('console.log("outside");')
+    (root / "link.ts").symlink_to(tmp_path / "outside.ts")
+    exporter = make_exporter(root=root, entry="nested/src/main.ts")
+    for entry in ("", "  ", str(root / "nested/src/main.ts"), "../outside.ts", "link.ts", "missing.ts"):
+        failed = await run_workspace(ctx, entry=entry)
+        assert failed["reason"] in {"INVALID_ENTRY", "ENTRY_MISSING"}
+        assert not failed["source_published"] and failed["compile_ms"] is None
+        outcome = await exporter.export(
+            connection_id=uuid4(), player_name="Alice", is_admin=True, entry=entry,
+        )
+        assert outcome.reason == "INVALID_PARAMS"
+    ctx.deps.dynamic_js.execute.assert_not_awaited()
+    assert not exporter.output_root.exists()
+
+
+async def test_entry_draft_preview_publication_and_conflict(
+    tmp_path: Path, binary: Path, make_exporter: Any,
+) -> None:
+    from services.agent.tools.export import export_workspace
+
+    root = tmp_path / "ws"
+    ctx = _context(root, str(binary))
+    runtime = ctx.deps.workspace_runtime
+    ctx.deps.export_service = make_exporter(root=root, snapshot=runtime.snapshot)
+    draft = ctx.deps.workspace_draft = runtime.new_draft()
+    entry = "players/A/snake.ts"
+    other = runtime.new_draft()
+    await other.write_bytes(entry, b'console.log("other");')
+    await draft.write_bytes(entry, b'import "../../shared";')
+    await draft.write_bytes("shared.ts", b'console.log("snake");')
+    check = await run_workspace(ctx, check_only=True, entry=entry)
+    assert check["status"] == "checked" and check["entry"] == entry, check
+    assert check["compile_ms"] >= 0 and not check["source_published"]
+    assert not (root / entry).exists()
+    await draft.write_bytes("shared.ts", b'const name: string = 3;')
+    failure = await run_workspace(ctx, entry=entry)
+    assert failure["source_published"] and failure["entry"] == entry
+    assert failure["diagnostics"][0]["file"] == "shared.ts"
+    assert (root / "shared.ts").read_bytes() == b'const name: string = 3;'
+    ctx.deps.workspace_draft = other
+    conflict = {"ok": False, "reason": "FILE_CHANGED", "path": entry}
+    assert await run_workspace(ctx, entry=entry) == conflict
+    assert await export_workspace(ctx, entry=entry) == conflict
+    ctx.deps.dynamic_js.execute.assert_not_awaited()
+
+
+async def test_independent_schedule_entries(tmp_path: Path, binary: Path) -> None:
+    from test_dynamic_js_gateway import FakeBridge, _gateway
+
+    from services.agent.tools.dynamic_js import disable_js_deployment, list_js_subscriptions
+
+    root = tmp_path / "ws"
+    ctx = _context(root, str(binary))
+    ctx.deps.player_name = "Admin"
+    ctx.deps.conversation_id = "chat"
+    bridge = FakeBridge()
+    gateway = ctx.deps.dynamic_js = _gateway(bridge, tmp_path)
+    await gateway.script_inbox(ctx.deps.connection_id, "world", "Admin", "turn-a", 1500,
+                               conversation_id="chat")
+    running: dict[str, str] = {}
+
+    async def handler(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "eval_registry":
+            return {"result": {"ok": True, "schedules": [
+                {"owner": "player:Admin", "deployment_id": key} for key in running
+            ]}}
+        key = params["deployment_id"]
+        if method == "eval_execute":
+            running[key] = params["execution_id"]
+            return {"result": {"ok": True, "runtime": {
+                "target": "schedule", "deployment_id": key, "execution_id": running[key],
+                "instance_id": running[key], "state": "running",
+            }}}
+        assert method == "eval_deployment_disable"
+        return {"result": {"ok": True, "removed": True, "target": params["target"],
+                           "deployment_id": key, "stopped_execution_id": running.pop(key)}}
+
+    bridge.handler = handler
+    main = root / "nested/src/main.ts"
+    main.write_text("const incomplete = ;")
+    for key, marker in (("snake", "green"), ("reflex", "red"), ("snake", "blue")):
+        entry = f"players/{key}.ts"
+        source = root / entry
+        source.parent.mkdir(exist_ok=True)
+        source.write_text('import {ctx} from "@minecraft/agent";\n'
+                          f'ctx.every("tick", 20, () => console.log("{marker}"));')
+        result = await run_workspace(ctx, entry=entry, lifecycle="schedule", deployment_id=key)
+        assert result["ok"] and result["entry"] == entry, result
+        code = bridge.calls[-1][2]["code"]
+        assert marker in code and ("snake" if key == "reflex" else "reflex") not in code
+    listed = await list_js_subscriptions(ctx)
+    assert {s["deployment_id"] for s in listed["data"]["schedules"]} == {"snake", "reflex"}
+    assert (await disable_js_deployment(ctx, "snake", target="schedule"))["ok"]
+    assert list(running) == ["reflex"]
+    assert [params["deployment_id"] for _, method, params in bridge.calls
+            if method == "eval_execute"] == ["snake", "reflex", "snake"]
+    assert main.read_text() == "const incomplete = ;"

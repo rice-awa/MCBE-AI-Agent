@@ -34,7 +34,7 @@ export function groupSteps(steps: TrajectoryStep[]): Row[] {
     let parent: Row | null | undefined;
     if ((kind === "sub" || kind === "answer") && parent_span_id) parent = spans.get(parent_span_id);
     if (kind === "think" && span_id) parent = spans.get(span_id);
-    if (kind === "tool") {
+    if (kind === "tool" && row.step.model_source !== "ambiguous") {
       parent = call_id && calls.has(call_id) ? calls.get(call_id) : spans.get(parent_span_id ?? "");
     }
     if (parent && (kind === "sub" || parent.step.kind === "model")) parent.children.push(row);

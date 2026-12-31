@@ -12,6 +12,7 @@ from services.agent.tools.dynamic_js import (
     disable_js_deployment,
     execute_js,
     list_js_deployments,
+    list_js_runtime,
     list_js_subscriptions,
     put_js_deployment,
     subscribe_js,
@@ -29,11 +30,7 @@ from services.agent.tools.run_workspace import run_workspace
 from services.agent.tools.skills import read_skill
 from services.agent.tools.todo import todo
 from services.agent.tools.wiki import wiki_get_page, wiki_search
-from services.agent.tools.workspace import (
-    workspace_lock,
-    workspace_status,
-    workspace_unlock,
-)
+from services.agent.tools.workspace import workspace_status
 from services.agent.tools.world import (
     find_entities,
     get_inventory_snapshot,
@@ -57,6 +54,7 @@ __all__ = [
     "get_look_block",
     "get_player_snapshot",
     "list_js_deployments",
+    "list_js_runtime",
     "list_js_subscriptions",
     "read_skill",
     "run_workspace",
@@ -67,7 +65,5 @@ __all__ = [
     "unsubscribe_js",
     "wiki_get_page",
     "wiki_search",
-    "workspace_lock",
     "workspace_status",
-    "workspace_unlock",
 ]

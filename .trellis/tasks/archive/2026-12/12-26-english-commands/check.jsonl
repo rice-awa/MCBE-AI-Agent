@@ -1,0 +1,5 @@
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"离线测试、配置示例与回归检查"}
+{"file":".trellis/spec/backend/logging-and-observability.md","reason":"登录口令、日志与审计脱敏"}
+{"file":".trellis/spec/backend/session-and-identity.md","reason":"多人隔离、重连与停止的回归边界"}
+{"file":".trellis/spec/addon/state-testing-and-build.md","reason":"验证 DDUI 切换事件和 Addon 构建"}
+{"file":".trellis/design/decisions/command-design.md","reason":"核对简写、帮助、权限和迁移；以 PRD 的本轮范围为准"}

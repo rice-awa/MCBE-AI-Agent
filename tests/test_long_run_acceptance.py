@@ -56,14 +56,14 @@ async def test_handoff_before_game_cleanup(tmp_path: Path, monkeypatch: pytest.M
     async def run(agent: Any, *, deps: Any, prompt: str, **kwargs: Any) -> RunOutcome:
         progress = deps.progress
         if prompt == "第一轮":
-            lease = await deps.workspace_lock.acquire("Alice", request_id=deps.request_id)
-            deps.workspace_lease_token = lease.state.lease_token
+            await deps.workspace_draft.write_bytes("src/a.ts", b"game")
             status = "in_progress" if case == "in_progress" else "done"
             assert (await progress.update(0, [{"id": "1", "title": "建场", "status": status}]))["ok"]
             if case == "unknown":
                 assert (await progress.record({"id": "op", "state": "unknown"}))["ok"]
         else:
-            assert not (await deps.workspace_lock.status()).held
+            assert not deps.workspace_draft.pending
+            assert await deps.workspace_draft.read_bytes("src/a.ts") == b"game"
             seen.append(await progress.read())
         return RunOutcome(success=True, text="ok")
 
@@ -188,12 +188,13 @@ async def test_steer_survives_compaction(
 
 
 @pytest.mark.parametrize(("case", "notice"), [
-    ("success", "已登记游戏回调"),
-    ("business", "业务返回失败"),
-    ("partial", "部分操作可能已生效"),
-    ("unknown", "尚未收到确切结果"),
+    ("success", "已登记游戏回调。"),
+    ("business", "脚本执行失败。"),
+    ("failed", None),
+    ("partial", None),
+    ("unknown", None),
 ])
-async def test_player_execution_notices(tmp_path: Path, case: str, notice: str) -> None:
+async def test_player_execution_notices(tmp_path: Path, case: str, notice: str | None) -> None:
     results: list[dict[str, Any]] = []
 
     async def respond(method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -203,7 +204,7 @@ async def test_player_execution_notices(tmp_path: Path, case: str, notice: str) 
         if case == "unknown":
             raise TimeoutError
         return {"result": {
-            "ok": case != "partial", "business_ok": case != "business",
+            "ok": case not in ("partial", "failed"), "business_ok": case != "business",
             "phase": "running" if case == "partial" else "completed",
             "side_effects": "partial" if case == "partial" else "possible",
             **({"runtime": {"target": "schedule", "deployment_id": "pong", "instance_id": "ball",
@@ -234,13 +235,16 @@ async def test_player_execution_notices(tmp_path: Path, case: str, notice: str) 
     try:
         app.submit(connection_id=uuid4(), player_name="Admin", conversation_id=None,
                    text="启动游戏", sink=sink)
-        await sink.wait_terminal(1)
+        await sink.wait_terminal(1, timeout=20)  # 首次动态脚本预检需启动 TypeScript。
         assert not isinstance(sink.terminals()[0], RunFailed)
         notices = [e.text for e in sink.events if isinstance(e, Notice)]
-        assert len(notices) == 1 and notice in notices[0], notices
+        assert notices == ([notice] if notice else [])
         audit = _audit(tmp_path / "dynamic_js_audit.jsonl")[-1]
         assert results[0]["ok"] == audit["ok"] == (case == "success")
         assert results[0]["status"] == audit["status"]
+        if case == "business":
+            assert results[0]["reason"] == "BUSINESS_FAILED"
+            assert results[0]["message"] == "业务执行失败。"
     finally:
         await app.shutdown()
 
@@ -296,7 +300,7 @@ async def test_failed_steer_checkpoint_still_delivers_and_dispatches_once(
         assert [p["code"] for _, m, p in bridge.calls if m == "eval_execute"] == ["return 1"]
         await _wait_until(lambda: not app._tasks.get((connection, "Admin")))
         notices = [e.text for e in sink.events if isinstance(e, Notice)]
-        assert any("补充指令未能保存" in text for text in notices)
+        assert notices.count("进度保存失败。") == 1
         assert not any("进度已保存" in text for text in notices)
     finally:
         await app.shutdown()

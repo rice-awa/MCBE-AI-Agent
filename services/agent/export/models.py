@@ -36,7 +36,7 @@ class ExportErrorCode(StrEnum):
     DISABLED = "DISABLED"
     NOT_ADMIN = "NOT_ADMIN"
     INVALID_PARAMS = "INVALID_PARAMS"
-    BUSY = "BUSY"
+    FILE_CHANGED = "FILE_CHANGED"
     ESBUILD_MISSING = "ESBUILD_MISSING"
     THIRD_PARTY_IMPORT = "THIRD_PARTY_IMPORT"
     COMPILE_FAILED = "COMPILE_FAILED"
@@ -135,12 +135,17 @@ class ExportOutcome:
     warnings: tuple[str, ...] = ()
     diagnostics: tuple[CompileDiagnostic, ...] = ()
     mcaddon_path: str | None = None
+    path: str = ""
+    entry: str = ""
+    source_published: bool = False
 
     @property
     def ok(self) -> bool:
         return self.status is ExportStatus.EXPORTED
 
     def as_tool_result(self) -> dict[str, object]:
+        if self.reason is ExportErrorCode.FILE_CHANGED:
+            return {"ok": False, "reason": self.reason.value, "path": self.path}
         result: dict[str, object] = {
             "ok": self.ok,
             "status": self.status.value,
@@ -153,6 +158,9 @@ class ExportOutcome:
             "compile_hash": self.compile_hash,
             "warnings": list(self.warnings),
         }
+        if self.entry:
+            result["entry"] = self.entry
+            result["source_published"] = self.source_published
         if self.mcaddon_path:
             result["mcaddon_path"] = self.mcaddon_path
         if self.diagnostics:

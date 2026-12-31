@@ -120,6 +120,8 @@ export function registerEvalCapabilities(register: RegisterFn): void {
         signal: typeof payload.signal === "string" ? payload.signal : "",
         code: typeof payload.code === "string" ? payload.code : "",
         kind: payload.kind === "workspace" ? "workspace" : "event",
+        entry: payload.entry,
+        compile_hash: payload.compile_hash,
         player: typeof payload.player === "string" ? payload.player : undefined,
         execution_id: typeof payload.execution_id === "string" ? payload.execution_id : undefined,
       }, context),

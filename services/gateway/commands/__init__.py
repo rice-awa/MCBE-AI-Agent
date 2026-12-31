@@ -44,7 +44,6 @@ class Arguments(Enum):
     GROUP = "[group]"
     ID = "<id>"
     MODEL = "<name>"
-    TOGGLE = "on|off"
     PLAYER = "<name> on|off"
 
     def parse(self, text: str) -> dict[str, str | bool] | None:
@@ -63,8 +62,6 @@ class Arguments(Enum):
             return {"name": text}
         if self is Arguments.ID:
             return {"conversation_id": text} if re.fullmatch(r"0*[1-9][0-9]*", text) else None
-        if self is Arguments.TOGGLE:
-            return {"enabled": text == "on"} if text in {"on", "off"} else None
         match = re.fullmatch(r'(?:"([^"\r\n]+)"|([^"\s]+))\s+(on|off)', text)
         if not match:
             return None
@@ -182,24 +179,25 @@ def build_commands(handlers: HostCommandHandlers) -> Commands:
             ),
             Command("#stop", "停止本人的运行和排队请求", player, handlers.handle_stop),
             Command(
-                "#broadcast global status", "查看广播开关与名单", admin, handlers.broadcast_status
+                "#broadcast status", "查看广播开关与名单", admin, handlers.broadcast_status
             ),
             Command(
-                "#broadcast global all",
-                "设置全服广播",
-                admin,
-                handlers.broadcast_all,
-                Arguments.TOGGLE,
+                "#broadcast on", "开启本世界全员广播", admin,
+                partial(handlers.broadcast_all, enabled=True),
             ),
             Command(
-                "#broadcast global player",
+                "#broadcast off", "关闭全员广播，保留名单", admin,
+                partial(handlers.broadcast_all, enabled=False),
+            ),
+            Command(
+                "#broadcast player",
                 "设置名单，含空格的名字用双引号",
                 admin,
                 handlers.broadcast_player,
                 Arguments.PLAYER,
             ),
             Command(
-                "#broadcast global reset", "关闭广播并清空名单", admin, handlers.broadcast_reset
+                "#broadcast reset", "关闭广播并清空名单", admin, handlers.broadcast_reset
             ),
         )
     )

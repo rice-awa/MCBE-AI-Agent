@@ -1,6 +1,6 @@
 # 个人订阅、查询与工具提示
 
-[父任务](../../../12-19-script-workspace-repair/prd.md) · [审查依据](../../../../../docs/dev/review/dynamic-js-workspace-review-20261219.md) · 前置：[脚本生命周期中的 T04 停用回执](../12-19-script-lifecycle/prd.md)
+[父任务](../../../12-19-script-workspace-repair/prd.md) · [审查依据](../../../../../.trellis/archive/reviews/dynamic-js-workspace-review-20261219.md) · 前置：[脚本生命周期中的 T04 停用回执](../12-19-script-lifecycle/prd.md)
 
 按玩家隔离事件，让模型区分列表截断与真实空结果，只提示当前可用的工具。
 

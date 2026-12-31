@@ -127,13 +127,15 @@ Starting or resuming a conversation cancels your running and queued requests. Sa
 
 Use uppercase `AI` followed by a space, or mention `@ai` anywhere (any case, including `＠AI`). A mention takes precedence over commands: `@ai #new` sends `#new` to the model. A password containing `@ai` stays part of the login. Invalid arguments such as `#new hello` show usage instead of starting a chat.
 
-Any signed-in player can switch models. Only admins can view or change broadcasts. Use `#broadcast global status` to check the switch and player list, `#broadcast global player "Alex Wu" on` to share that player’s successful exchanges with everyone, or `#broadcast global all on` for everyone’s exchanges. Replace `on` with `off` to undo that setting. Use `#broadcast global reset` to turn off both and clear the list.
+Any signed-in player can switch models. Only admins can manage broadcasts. Use `#broadcast on` to share questions from chat and the panel with the current world. AI replies stream once to everyone, including the asker. Tool notices, thinking and errors stay private.
+
+`#broadcast off` keeps broadcasts for listed players. Use `#broadcast player "Alex Wu" on` or `off` to edit the list, `#broadcast status` to check it, and `#broadcast reset` to disable all broadcasts in this world. Each world starts with broadcasts off and saves its own settings. Previous global settings are not inherited.
 
 ### Upgrading from custom commands
 
-1. Back up `config.json`. Check whether any commands you previously removed will become available again. Update welcome text and automation before upgrading. Custom aliases, `Assistant`, `#登录` and the text command `clear` no longer work. Use `#login` to sign in and `#new` for a fresh conversation.
+1. Back up `config.json` and the file at `storage.broadcast_file` if present. Check whether any commands you previously removed will become available again. Update welcome text and automation before upgrading. Custom aliases, `Assistant`, `#登录` and the text command `clear` no longer work. Use `#login` to sign in and `#new` for a fresh conversation.
 2. Remove `minecraft.command_tree`, `minecraft.chat_mentions` and any older `minecraft.commands`. The service rejects these fields at startup. Keep `auth.admins`, `agent.command_denylist`, tool settings, secrets and storage paths unchanged.
-3. Upgrade the Host and Addon together. Run `python cli.py info`, then restart and check `#help` as a player and as an admin. To roll back, restore the previous Host, Addon, config and scripts together and restart. Keep conversation history, login tokens and broadcast data in place.
+3. Upgrade the Host and Addon together. Run `python cli.py info`, then restart and check `#help` as a player and as an admin. To roll back, restore the previous Host, Addon, config and scripts together and restart. Restore the previous broadcast file when rolling back to global settings. Keep conversation history and login tokens in place.
 
 ## Switch models
 
@@ -187,13 +189,15 @@ A write may already have taken effect if the receipt times out. The host never r
 
 ### Workspaces and scheduling
 
-With `agent.workspace.enabled` on, the first admin chat in a world creates a project under `<root_dir>/<world_id>/`. Admins in that world share the source and write lock across connections. Exports are kept separately under `<output_dir>/<server_id>/<world_id>/`. If the Addon cannot provide a world UUID, chat remains available without workspace tools.
+To tune the ball speed later or add another game, enable the workspace first. Try “Test Snake without restarting table tennis.” You can add Snake to the shared entry point (by default `src/main.ts`) later. One-off actions can still run directly. [Export one `.mcaddon` with all connected features](docs/dynamic-js.en.md#share-the-whole-addon) when you’re ready to share.
+
+With `agent.workspace.enabled` on, the first admin chat in a world creates a project under `<root_dir>/<world_id>/`. Admins in the same world can edit different files concurrently. A conflicting edit requires rereading and merging the changes. Exports are kept separately under `<output_dir>/<server_id>/<world_id>/`. If the Addon cannot provide a world UUID, chat remains available without workspace tools.
 
 Startup prepares esbuild once: `agent.workspace.export.esbuild_path` first (by default a lookup on `PATH`), then the cache at `~/.cache/mcbe-ai-agent/esbuild/0.27.7/`, then an npm install of the pinned 0.27.7 with a version check. Installation happens in a cache outside the workspace, and install scripts inside the workspace are never run.
 
 Offline with no cache, startup still succeeds: `workspace_status` reports `compiler_available: false` with the reason, so the model sees it before writing code. Chat, source editing, and `dev` exports keep working; `run_workspace` and `runtime` exports return `ESBUILD_MISSING`. Restore the network, or point `agent.workspace.export.esbuild_path` at an existing esbuild, then restart.
 
-Dynamic JS can also let the game framework handle timing while the model writes only the per-step logic: `ctx.every(key, ticks, step)` repeats on ticks, `ctx.after(ticks, step)` delays once, `ctx.batch(key, items, step)` works through items in batches, and `ctx.stop(key)` stops a schedule from inside the script. Passing a stable `deployment_id` (such as `pong-main`) to `execute_js` registers a **deployment** that keeps running after the request ends; registering the same ID again for the same player replaces the old version as a whole. Without an ID the job is **temporary** and is cleaned up when the turn ends. In the `schedules` returned by `list_js_subscriptions`, `scheduled` only means queued; `last_success_tick`, `completed`, `total`, and `error` are the actual evidence.
+With the workspace and Dynamic JS enabled, ask for a replayable table tennis game. The assistant prefers to keep the TypeScript source in the workspace and deploy the game so it resumes on world load. Ask for a temporary trial to skip persistence. One-off setup runs separately with `execute_js` so a reload won't rebuild the court. Later you can ask whether the running version includes your changes. See [Choose a lifetime](docs/dynamic-js.en.md#choose-a-lifetime).
 
 ## More resources
 
@@ -201,7 +205,7 @@ Dynamic JS can also let the game framework handle timing while the model writes 
 
 In Chinese: [Commands](docs/commands.md) · [Configuration](docs/configuration.md) · [Troubleshooting](docs/troubleshooting.md) · [Android / Termux](docs/termux.md) · [Local audit](docs/audit-platform.md) · [Migration](docs/configuration.md#迁移游戏内命令)
 
-[Report an issue](https://github.com/rice-awa/MCBE-AI-Agent/issues) or see the [developer guide](docs/dev/development.md) and [contribution guidelines](AGENTS.md). Target `dev` for pull requests.
+[Report an issue](https://github.com/rice-awa/MCBE-AI-Agent/issues) or see the [developer guide](.trellis/README.md) and [contribution guidelines](AGENTS.md). Target `dev` for pull requests.
 
 ## Acknowledgements
 

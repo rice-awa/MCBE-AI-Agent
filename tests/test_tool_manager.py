@@ -38,8 +38,6 @@ EXPECTED_ORDER = [
     "list_js_deployments",
     "disable_js_deployment",
     "delete_js_deployment",
-    "workspace_lock",
-    "workspace_unlock",
     "workspace_status",
     "export_workspace",
     "run_workspace",
@@ -55,8 +53,6 @@ DYNAMIC_JS_TOOLS = {
     "delete_js_deployment",
 }
 WORKSPACE_TOOLS = {
-    "workspace_lock",
-    "workspace_unlock",
     "workspace_status",
     "run_workspace",
 }
@@ -110,7 +106,7 @@ def test_disabled_tools_removes_named_tools() -> None:
         "本次未启用以下工具：run_command、execute_js、subscribe_js、"
         "unsubscribe_js、list_js_subscriptions、put_js_deployment、"
         "list_js_deployments、disable_js_deployment、delete_js_deployment、"
-        "workspace_lock、workspace_unlock、workspace_status。"
+        "workspace_status。"
         "不要尝试调用，也不要声称已经调用；"
         "需要它们才能回答时，直接说明这些工具未启用。"
     )
@@ -202,8 +198,6 @@ def test_disabled_prompt_note_lists_every_disabled_tool() -> None:
         "list_js_deployments",
         "disable_js_deployment",
         "delete_js_deployment",
-        "workspace_lock",
-        "workspace_unlock",
         "workspace_status",
         "export_workspace",
         "run_workspace",
@@ -211,8 +205,8 @@ def test_disabled_prompt_note_lists_every_disabled_tool() -> None:
     assert (
         "本次未启用以下工具：run_command、wiki_get_page、execute_js、"
         "subscribe_js、unsubscribe_js、list_js_subscriptions、put_js_deployment、"
-        "list_js_deployments、disable_js_deployment、delete_js_deployment、workspace_lock、"
-        "workspace_unlock、workspace_status。"
+        "list_js_deployments、disable_js_deployment、delete_js_deployment、"
+        "workspace_status。"
     ) in manager.disabled_prompt_note()
     assert "export_workspace" in manager.disabled_names()
     assert "export_workspace" not in manager.disabled_prompt_note()
@@ -261,26 +255,31 @@ def test_dynamic_js_enabled_registers_tools(tmp_path: Path) -> None:
         },
     )
 
-    assert _names(manager) == [
-        name for name in EXPECTED_ORDER if name in DYNAMIC_JS_TOOLS
-    ]
+    assert {spec.name for spec in manager.enabled} == DYNAMIC_JS_TOOLS
+    assert set(_names(manager)) == DYNAMIC_JS_TOOLS - {
+        "list_js_deployments", "list_js_subscriptions",
+    } | {"list_js_runtime"}
+    assert manager.workspace_persist_allowed
+    assert not _manager(
+        dynamic_js={"enabled": True}, disabled_tools=["put_js_deployment"],
+    ).workspace_persist_allowed
 
 
-def test_workspace_disabled_forces_lock_tools_off() -> None:
+def test_workspace_disabled_forces_status_off() -> None:
     with capture_logs() as logs:
         manager = _manager(
-            enabled_tools=["wiki_search", "workspace_lock"],
+            enabled_tools=["wiki_search", "workspace_status"],
         )
 
     assert _names(manager) == ["wiki_search"]
-    assert "workspace_lock" in manager.disabled_names()
+    assert "workspace_status" in manager.disabled_names()
     assert any(
         entry.get("event") == "workspace_tools_forced_disabled"
         for entry in logs
     )
 
 
-def test_workspace_enabled_registers_lock_tools(tmp_path: Path) -> None:
+def test_workspace_enabled_registers_status(tmp_path: Path) -> None:
     manager = _manager(
         enabled_tools=sorted(WORKSPACE_TOOLS),
         workspace={"enabled": True, "root_dir": str(tmp_path / "ws")},
@@ -289,4 +288,4 @@ def test_workspace_enabled_registers_lock_tools(tmp_path: Path) -> None:
     assert _names(manager) == [
         name for name in EXPECTED_ORDER if name in WORKSPACE_TOOLS - {"run_workspace"}
     ]
-    assert "workspace_lock" not in manager.disabled_names()
+    assert "workspace_status" not in manager.disabled_names()

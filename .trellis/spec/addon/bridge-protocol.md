@@ -109,7 +109,7 @@ export { startAddon } from "../../../mcbe-ws-sdk/addon/scripts/bootstrap";
 |---|---|---|
 | `text.delta` | `text` | 流式增量；Addon 累加并刷新预览 |
 | `text.done` | `text`（完整文本）、`usage: {i,o}` | 终止事件；Host **先追加 JSONL 再发送**，Addon 收到后回拉 `history` |
-| `text.failed` | `code`、`message` | 终止事件；显示错误并写一条本地 system 行；失败轮次不在 Host history 中 |
+| `text.failed` | `code`、`message` | 终止事件；按 `message` 写一条本地 system 行；Host history 保留玩家原文 |
 | `tool.status` | `tool_name`、`state`（`started`/`completed`/`failed`） | 工具执行进度 |
 | `session.changed` | `player_name`、`conversation_id`、`numeric_id`、`title`、`data` | 会话切换；游戏内命令与 DDUI 请求都会发布 |
 | `notice` | `message`、`level` | 服务端提示，直接发给玩家 |

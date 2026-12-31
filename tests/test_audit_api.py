@@ -797,3 +797,52 @@ def test_late_script_fault_tracks_delivery_across_requests(audit_server) -> None
     assert [step["kind"] for step in consumer] == ["script"]
     assert consumer[0]["script"]["origin_request_id"] == "req-1"
     assert consumer[0]["script"]["status"] == "delivered"
+
+
+def test_context_order_diff_and_redaction(audit_server) -> None:
+    store, base = audit_server
+    root = f"{base}/api/requests/req-1"
+
+    def chat(span: str, start: int, messages: list | None) -> None:
+        attrs = {"gen_ai.tool.definitions": "[]"}
+        if messages is not None:
+            attrs["gen_ai.input.messages"] = json.dumps(messages, ensure_ascii=False)
+        store.upsert_span({
+            "trace_id": "trace-1", "span_id": span, "parent_id": "span-root",
+            "request_id": "req-1", "name": "chat", "kind": "CLIENT", "operation": "chat",
+            "scope": "pydantic-ai", "status": "OK", "start_ns": start, "end_ns": start + 1,
+            "attributes_json": json.dumps(attrs, ensure_ascii=False), "events_json": "[]",
+        })
+
+    repeat = {"type": "text", "content": "重复"}
+    current = {"role": "user", "parts": [repeat, repeat]}
+    call = {"type": "tool_call_response", "id": "one", "result": {"api_key": "secret-data"}}
+    chat("later", 2, [current, {"role": "user", "parts": [call]},
+                       {"role": "system", "parts": [{"type": "text", "content": "补充"}]}])
+    assert "previous" not in _get_json(f"{root}/context/later")[1]
+    chat("first", 1, [current, {"role": "user", "parts": [{**call, "result": 1}]},
+                      {"role": "assistant", "parts": [{"type": "text", "content": "#login 私密 口令"}]},
+                      {"role": "system", "parts": [{**repeat, "visible": False}]}])
+    first = _get_json(f"{root}/context/first")[1]
+    assert "changes" not in first and len(first["values"]["messages"]) == 4
+    later = _get_json(f"{root}/context/later")[1]
+    assert later["previous"] == "first"
+    assert [row["op"] for row in later["changes"]["messages"]] == ["replace", "delete", "add"]
+    assert later["values"]["messages"][2]["value"]["result"] == {"api_key": "[REDACTED]"}
+    for path in ("", "/trajectory", "/context/first", "/context/later", "/spans"):
+        body = str(_get_json(root + path)[1])
+        assert "secret-data" not in body and "私密" not in body
+    chat("missing", 3, None)
+    chat("cut", 4, [{"__truncated__": True}])
+    chat("nested", 5, [{"role": "user", "parts": [repeat, {"__truncated__": True}]}])
+    chat("after", 6, [current])
+    assert "messages" not in _get_json(f"{root}/context/after")[1]["changes"]
+    for span in ("missing", "cut", "nested"):
+        context = _get_json(f"{root}/context/{span}")[1]
+        assert "messages" in context["missing"] and "messages" not in context["changes"]
+    ledger = _get_json(f"{root}/trajectory?format=ledger")[1]
+    assert all("input_messages" not in step for step in ledger["steps"])
+    assert "input_messages" in _get_json(f"{root}/context/first?format=inspector")[1]
+    with pytest.raises(HTTPError) as exc:
+        _get_json(f"{root}/context/span-tool")
+    assert exc.value.code == 404

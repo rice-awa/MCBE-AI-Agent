@@ -112,7 +112,7 @@ class _Checker:
         if not isinstance(response, dict) or response.pop('id') != request_id:
             raise ValueError('mismatched response')
         if reason := response.get('reason'):
-            response = {**_failure(reason, '请按诊断修正脚本，未下发执行。', unavailable=False), **response}
+            response = {**_failure(reason, '预检失败。' if not response.get('diagnostics') else '', unavailable=False), **response}
         else:
             response['typecheck_status'] = 'passed'
         response['typecheck_ms'] = round((time.monotonic() - started) * 1000)

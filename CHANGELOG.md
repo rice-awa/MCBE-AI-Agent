@@ -1,8 +1,46 @@
 # Changelog
 
-本文件手工维护版本历史。GitHub 发布页读取对应版本的「版本亮点」和可选的「升级必读」；详细改动留在这里。
+本文件手工维护版本历史。GitHub 发布页会完整展示对应版本的内容，并附上安装包和版本对比链接。
 
 ## [Unreleased]
+
+## [2.11.0] - 2027-01-01
+
+### 升级必读
+
+- 请将 Host 和 Addon 一起升级到 2.11.0，以便核对部署版本、查看剩余容量，并使用新的脚本回调规则。
+- **广播改为按世界保存，默认关闭，不继承旧全局开关和名单。** 管理员请在需要公开问答的世界执行 `#broadcast on`，或用 `#broadcast player "Alex Wu" on` 逐人恢复名单。
+- 启动脚本不再读取 `HOST`、`PORT` 环境变量。请将监听地址和端口写入 `config.json` 的 `server.host` 和 `server.port`，或用 `--host`、`--port` 临时覆盖。
+- 自定义工具名单请移除 `workspace_lock` 和 `workspace_unlock`。`agent.workspace.lock_lease_seconds` 已失效，可删除。见[多人工作区与旧配置迁移](https://github.com/rice-awa/MCBE-AI-Agent/blob/v2.11.0/docs/configuration.md#多人工作区与旧配置迁移)。
+
+### 版本亮点
+
+- 开启广播后，同一世界的玩家能实时看到聊天栏和面板里的提问、AI 中间回复和最终回复。提问者只收一份，工具提示仍为私聊。
+- 启用动态 JS 和工作区后，AI 优先用 TypeScript 编写新玩法并保存到世界。重进世界后玩法自动恢复，还能核对运行中的版本是否与源码一致。
+- 同一世界的管理员可以同时编辑不同文件，单独试玩或导出自己的玩法，无需修改共享入口。
+- Windows 可用 `.\start.ps1` 启动。它和 `bash start.sh` 都会在首次运行时安装依赖、补齐配置并生成密钥。
+- 审计页可以逐次对比同一轮的模型输入，查看关联工具的执行详情，也能对照 Token 用量和缓存命中率趋势。
+
+### 广播与对话
+
+- `#broadcast status` 查看当前世界的设置。`#broadcast off` 只关闭全员广播，名单内玩家的问答仍会公开；`#broadcast reset` 关闭广播并清空名单。重连后设置保留。
+- 已受理的提问沿用提交时的可见范围。切换广播后，可见范围不同的补充消息会单独排队。世界身份尚未就绪时仅私聊。
+- 长回复只在开头显示一次 `AI → 玩家名`，续行保留原有缩进。工具调用后的新回复会重新标明玩家。
+- 上轮中断原因只在下一轮首次请求中提醒模型一次，不再混入玩家输入。游戏内减少了重复通知。
+
+### 工作区与动态 JS
+
+- 一次性操作仍使用内联脚本。新部署的玩法可在运行列表查看入口、版本和容量。需要临时试玩时，直接告诉 AI 重开世界后不用保留。
+- 已有文件被他人修改时，写入会返回 `FILE_CHANGED` 和文件路径。重新读取后再合并；中断时未提交的草稿可[手动恢复](https://github.com/rice-awa/MCBE-AI-Agent/blob/v2.11.0/docs/configuration.md#多人工作区与旧配置迁移)。
+- `run_workspace` 和 `export_workspace` 可用 `entry` 指定独立入口。省略时沿用配置的主入口，默认导出的 `.mcaddon` 包含已接入主入口的所有玩法。
+- 内联 JS 在顶层直接注册的 `ctx.every`、`ctx.after` 回调支持有界 `for` 循环。入口和每个符合规则的回调分别计算，循环体累计最多执行 256 次。见[循环示例与诊断](https://github.com/rice-awa/MCBE-AI-Agent/blob/v2.11.0/docs/dynamic-js.md#计数循环在哪里能用)。
+
+### 启动、模型请求与审计
+
+- 启动脚本自动生成缺失的 `SECRET_KEY`，新建 `.env` 时还会随机生成登录密码 `WEBSOCKET_PASSWORD`。
+- OpenAI 兼容网关返回 502、503、504 时，在首次输出时限内短暂退避，最多重试两次。已开始输出的请求不会重放。
+- 审计账本单独显示仅在模型请求中出现的「提醒」。模型收到的工具回执保留诊断和执行状态，省去重复的核验指令。
+- 用量页可按模型、玩家、会话和轮次查看明细。计算缓存命中率时，未报告的缓存用量按 0 计。
 
 ## [2.10.1] - 2026-12-27
 
@@ -407,7 +445,7 @@ Host 和游戏内 Add-On 需一起更新到对应版本。
   `docs/` 保留面向使用者的部署与使用指南。
 - README / `CLAUDE.md` / 开发指南改为描述当前工具集与 `services/agent/tools/` 包，新增工具
   的指引指向包内模块与 `TOOL_REGISTRY`；修正指向已移动文件的路径。
-- 新增 [`docs/dev/migration-from-pre-refactor.md`](docs/dev/migration-from-pre-refactor.md)：
+- 新增 [`.trellis/archive/migrations/migration-from-pre-refactor.md`](.trellis/archive/migrations/migration-from-pre-refactor.md)：
   对照重构前基线（`c8a4300`）逐项记录命令 / 会话 / 工具 / 认证 / 审计 / 配置六维的
   保留 / 行为变化 / 删除与升级须知。
 

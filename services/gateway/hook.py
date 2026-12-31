@@ -91,6 +91,7 @@ class HostConnectionHook(NoOpHook):
         self._buses.get_or_create(state.id)
 
         await self._snapshots.notify_addon_ready(state.id)
+        self._agent_app.world_id_nowait(state.id)
 
         sender = make_tellraw_sender(
             state, self._flow, target="@a", source="welcome", log_raw=self._log_raw

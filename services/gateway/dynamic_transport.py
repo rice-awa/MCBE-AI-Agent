@@ -30,6 +30,7 @@ class Receipt:
     response_bytes: int | None = None
     receipt: str | None = None
     cancel: Cancellation | None = None
+    round_trip_ms: float | None = None
 
     def timing(self) -> dict[str, object]:
         fields = {name: value for name in ("request_bytes", "response_bytes", "receipt")
@@ -68,6 +69,7 @@ class DynamicCodeTransport:
         observed = report or Receipt()
         if report is not None:
             observed.request_bytes = len(json.dumps(params).encode("utf-8"))
+        started = time.monotonic()
         task = asyncio.create_task(self._bridge.request(connection_id, method, params))
 
         async def cancel(wire_id: str = "") -> Cancellation:
@@ -102,6 +104,7 @@ class DynamicCodeTransport:
                 task.exception()
             raise
 
+        observed.round_trip_ms = round((time.monotonic() - started) * 1000, 2)
         if not done:
             observed.error = TimeoutError()
             if first := detach():

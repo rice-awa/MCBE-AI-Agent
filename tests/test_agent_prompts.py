@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -114,14 +115,30 @@ def test_system_prompt_prioritizes_player_outcomes_and_verified_effects() -> Non
         "只用本轮可用的能力",
         "当前上下文已有完整指南就直接用",
         "临时订阅在本轮结束时清理",
-        "持久部署就绪后才请玩家试，看到效果后再说成功",
-        "不能宣称重开世界也能运行",
-        "只有玩家明确要求离线/重开世界仍运行的多文件工程",
+        "看到效果后再说成功",
+        "世界重载后不恢复",
+        'target="schedule"',
         "先查原部署的触发和报错记录",
         "玩家主动要代码、排障或教学时",
         "不使用 Markdown 或 emoji",
     ):
         assert required in prompt
+
+    for terms in (
+        ("一次性", "不带 deployment_id", "execute_js"),
+        ("道具", "优先", "工作区", "TypeScript"),
+        ("run_workspace", "默认", 'lifecycle="persistent"', "稳定", "deployment_id"),
+        ("独立", "entry", "整包"),
+        ("明确", "临时试玩", 'lifecycle="schedule"'),
+        ("更新", "原作用域", "ID"),
+        ("切换", "查旧实例", "停旧", "核对已停止", "再发布"),
+        ("list_js_runtime", 'target="world"', 'target="schedule"'),
+        ("workspace_status(entry=", "编译版本"),
+        ("只检查", "run_workspace(check_only=true)"),
+        ("导出", "主入口", ".mcaddon", "源码"),
+        ("FILE_CHANGED", "重读"),
+    ):
+        assert any(all(term in line for term in terms) for line in prompt.splitlines()), terms
 
 
 # ---------------------------------------------------------------------------
@@ -214,24 +231,43 @@ async def test_thinking_is_emitted_only_when_enabled(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("dynamic_js", [True, False])
-async def test_chat_tools_follow_player_and_revocation(tmp_path: Path, dynamic_js: bool) -> None:
+@pytest.mark.parametrize(
+    ("dynamic_js", "disabled", "listing"),
+    [
+        (False, [], None),
+        (True, [], "list_js_runtime"),
+        (True, ["list_js_subscriptions"], "list_js_deployments"),
+        (True, ["list_js_deployments"], "list_js_subscriptions"),
+        (True, ["list_js_deployments", "list_js_subscriptions"], None),
+    ],
+)
+async def test_chat_tools_follow_player_and_revocation(
+    tmp_path: Path, dynamic_js: bool, disabled: list[str], listing: str | None,
+) -> None:
     settings = _settings(tmp_path)
     settings.auth.admins = ["Alice"]
     settings.agent.mcp.enabled = False
     settings.agent.workspace.enabled = False
     settings.agent.dynamic_js.enabled = dynamic_js
+    settings.agent.disabled_tools = disabled
     base = {
         "get_player_snapshot", "get_look_block", "get_inventory_snapshot", "find_entities",
         "run_command", "wiki_search", "wiki_get_page", "todo",
     }
     extra = {
-        "read_skill", "execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions",
-        "put_js_deployment", "list_js_deployments", "disable_js_deployment", "delete_js_deployment",
+        "read_skill", "execute_js", "put_js_deployment", "disable_js_deployment",
+        "delete_js_deployment",
     }
+    if listing:
+        extra.add(listing)
     seen: list[tuple[list[str], str]] = []
 
     async def stream(messages: Any, info: Any) -> Any:
+        for tool in info.function_tools:
+            if tool.name == "list_js_runtime":
+                target = tool.parameters_json_schema["properties"]["target"]
+                assert set(target["enum"]) == {"world", "schedule", "all"}
+                assert target["default"] == "all"
         seen.append(([tool.name for tool in info.function_tools], info.instructions or ""))
         yield "你好"
 
@@ -253,26 +289,48 @@ async def test_chat_tools_follow_player_and_revocation(tmp_path: Path, dynamic_j
             assert isinstance(collector.events[-1], RunCompleted)
             tools, prompt = seen.pop()
             has_js = admin and dynamic_js
-            assert len(tools) == (17 if has_js else 8)
-            assert set(tools) == (base | extra if has_js else base)
+            assert sorted(tools) == sorted(base | extra if has_js else base)
             assert ("- dynamic-js：" in prompt) == has_js
     finally:
         await app.shutdown()
 
 
+async def test_missing_dynamic_js_guide_keeps_allowlisted_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shutil.copytree(ROOT / "skills/script-workspace", tmp_path / "skills/script-workspace")
+    monkeypatch.setattr("services.agent.skills.REPO_ROOT", tmp_path)
+    await _check_skill_access(
+        tmp_path, ["read_skill", "workspace_status", "subscribe_js", "put_js_deployment"],
+        [], "script-workspace", bound=True,
+    )
+
+
 @pytest.mark.parametrize(
     ("enabled", "disabled", "skill", "bound"),
     [
+        (None, [], "script-workspace", True),
+        (None, [], "dynamic-js", False),
+        (None, [], "dynamic-js", True),
+        (None, ["unsubscribe_js", "put_js_deployment"], "dynamic-js", True),
         (["read_skill", "execute_js"], [], "dynamic-js", True),
         (["read_skill", "run_workspace"], [], "script-workspace", True),
         (["read_skill", "export_workspace"], [], "addon-export", True),
         (["read_skill", "workspace_status"], [], "script-workspace", True),
         (["workspace_status"], [], None, True),
+        (["subscribe_js", "unsubscribe_js", "put_js_deployment"], [], None, True),
         (None, ["read_skill"], None, True),
         (["read_skill", "run_workspace", "export_workspace"], [], None, False),
     ],
 )
 async def test_skill_access_tracks_offered_tools_and_revocation(
+    tmp_path: Path, enabled: list[str] | None, disabled: list[str],
+    skill: str | None, bound: bool,
+) -> None:
+    await _check_skill_access(tmp_path, enabled, disabled, skill, bound)
+
+
+async def _check_skill_access(
     tmp_path: Path, enabled: list[str] | None, disabled: list[str],
     skill: str | None, bound: bool,
 ) -> None:
@@ -291,11 +349,12 @@ async def test_skill_access_tracks_offered_tools_and_revocation(
     settings.agent.enabled_tools = enabled
     settings.agent.disabled_tools = disabled
     offered: set[str] = set()
+    after_read: set[str] = set()
     descriptions: dict[str, str] = {}
     instructions: list[str] = []
     prompt = ""
     history: list[dict[str, Any]] = []
-    result: dict[str, Any] = {}
+    result: object = None
 
     async def stream(messages: Any, info: Any) -> Any:
         nonlocal offered, prompt, history, result
@@ -318,7 +377,11 @@ async def test_skill_access_tracks_offered_tools_and_revocation(
                 )}
                 return
         else:
-            result = messages[-1].parts[-1].content
+            after_read.update(tool.name for tool in info.function_tools)
+            result = next(
+                part.content for message in reversed(messages) for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_name == "read_skill"
+            )
         yield "完成"
 
     app = AgentApplication(
@@ -327,11 +390,14 @@ async def test_skill_access_tracks_offered_tools_and_revocation(
     connection_id = uuid4()
     await app.start()
     try:
-        for admin in (True, False):
+        # 再跑一轮同权限请求，确保上轮读过的指南不会让工具常驻。
+        admins = (True, True, False) if skill == "dynamic-js" and bound else (True, False)
+        for admin in admins:
             settings.auth.admins = ["Alice"] if admin else []
             offered.clear()
+            after_read.clear()
             instructions.clear()
-            result = {}
+            result = None
             collector = _Collector()
             app.submit(
                 connection_id=connection_id, player_name="Alice", conversation_id=None,
@@ -342,19 +408,44 @@ async def test_skill_access_tracks_offered_tools_and_revocation(
             if admin and "read_skill" in disabled:
                 assert "read_skill" not in offered
                 assert "read_skill" not in descriptions["execute_js"]
+                assert {"subscribe_js", "unsubscribe_js", "put_js_deployment"} <= offered
             if admin and bound and enabled:
                 assert offered & {
                     "execute_js", "run_workspace", "export_workspace", "workspace_status",
-                    "read_skill", "put_js_deployment", "list_js_deployments", "list_js_subscriptions",
+                    "read_skill", "put_js_deployment", "list_js_runtime", "list_js_deployments",
+                    "list_js_subscriptions", "subscribe_js", "unsubscribe_js",
                 } == set(enabled)
             if not bound or not admin:
                 assert offered.isdisjoint({"run_workspace", "export_workspace", "workspace_status"})
+            hidden = {"subscribe_js", "unsubscribe_js"}
+            if bound:
+                hidden.add("put_js_deployment")
+            if not admin or "- dynamic-js：" in instructions[0]:
+                assert offered.isdisjoint(hidden)
             if skill and admin:
-                assert result.get("status") == "loaded", result
+                allowed = hidden & set(enabled) if enabled is not None else hidden - set(disabled)
+                unlocked = allowed if skill == "dynamic-js" else set()
+                assert after_read == offered | unlocked
+                assert isinstance(result, dict) and result.get("status") == "loaded", result
                 assert result["name"] == skill and result["instructions"]
                 assert len(instructions) == 2 and instructions[0] == instructions[1]
                 assert f"- {skill}：" in instructions[0]
                 assert prompt.count("可用 Skill（") == 1
+                if enabled is None:
+                    assert {"execute_js", "list_js_runtime"} <= offered
+                    assert offered.isdisjoint({"list_js_deployments", "list_js_subscriptions"})
+                    assert ("put_js_deployment" in offered) == (not bound)
+                    assert ("run_workspace" in offered) == bound
+                    assert ("- script-workspace：" in prompt) == bound
+                    assert ("- addon-export：" in prompt) == bound
+                summary = instructions[0].split(f"- {skill}：", 1)[1].splitlines()[0]
+                terms = {
+                    "dynamic-js": ("一次性", "诊断", "工作区", 'read_skill("dynamic-js")', "本轮"),
+                    "script-workspace": ("单文件", "主入口", "整包", "持久", "临时试玩"),
+                    "addon-export": ("主入口", ".mcaddon", "dev"),
+                }
+                for term in terms[skill]:
+                    assert term in summary
             else:
                 assert "可用 Skill（" not in prompt
                 assert "read_skill" not in offered

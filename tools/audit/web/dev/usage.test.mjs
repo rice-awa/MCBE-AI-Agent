@@ -1,7 +1,7 @@
 // node --experimental-strip-types --test dev/usage.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { windowFor, timeline, total } from "../src/usage.ts";
+import { windowFor, timeline, total, cacheStats, fmtRate } from "../src/usage.ts";
 import { sessionStats } from "../src/stats.ts";
 
 test("按浏览器偏移对齐午夜，空桶补零，全部时间只展示有记录的桶", () => {
@@ -40,4 +40,24 @@ test("只汇总模型回执中的缓存读写，缺失和零不同，缓存不�
   const stats = sessionStats([turn, turn]);
   assert.deepEqual(stats.cache, { cache_read_tokens: 64, cache_write_tokens: 0 });
   assert.equal(stats.inputTokens + stats.outputTokens, 240);
+});
+
+
+test("命中率按全部输入加权；缺失缓存按零计，无输入不画命中率", () => {
+  const turn = { input_tokens: 300, output_tokens: 100, steps: [] };
+  assert.deepEqual(cacheStats(turn), { read: 0, write: 0, miss: 300, rate: 0 });
+  assert.equal(fmtRate(cacheStats({ ...turn, cache_read_tokens: null }).rate), "0%");
+  assert.equal(fmtRate(cacheStats({ ...turn, input_tokens: 0 }).rate), "—");
+  assert.equal(cacheStats({ ...turn, cache_read_tokens: 301 }).rate, null);
+  const stats = sessionStats([turn, { ...turn, input_tokens: 100, steps: [
+    { kind: "model", tokens: { cache_read_tokens: 80, cache_write_tokens: 10 } },
+  ] }]);
+  const row = { input_tokens: stats.inputTokens, output_tokens: stats.outputTokens, ...stats.cache };
+  assert.deepEqual(cacheStats(row), { read: 80, write: 10, miss: 320, rate: 20 });
+});
+
+test("跨天按小时的刻度能区分日期，空桶不显示零命中", () => {
+  const points = timeline([], windowFor(7, "hour"));
+  assert.notEqual(points[1].label, points[25].label);
+  assert.equal(cacheStats(points[1]).rate, null);
 });
