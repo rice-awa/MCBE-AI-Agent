@@ -42,7 +42,7 @@ from services.agent.tools import (
 from services.agent.wiki import HttpWikiGateway
 from services.agent.workspace import WorkspaceConfigurationError
 from services.auth.jwt_handler import JWTHandler
-from services.gateway.broadcast import BroadcastPolicy
+from services.gateway.broadcast import BroadcastPolicy, format_broadcast_state
 from services.gateway.dynamic_code import DynamicJsConfigurationError
 from services.gateway.server import HostGatewayServer
 from services.gateway.settings_map import TLSConfigurationError
@@ -504,12 +504,10 @@ def info() -> None:
     if not admins:
         admins = "全部（开发模式）" if settings.dev_mode else "无"
     click.echo(f"管理员: {admins}")
-    state = BroadcastPolicy.load(settings.storage.broadcast_file).state
-    click.echo(f"广播状态文件: {settings.storage.broadcast_file}")
-    click.echo(
-        f"广播状态: 全服={'开启' if state.all else '关闭'}"
-        f" / 指定玩家={', '.join(state.players) or '无'}"
-    )
+    worlds = BroadcastPolicy.load(settings.storage.broadcast_file).worlds
+    click.echo(f"广播状态文件: {settings.storage.broadcast_file}（按世界保存，默认关闭）")
+    for world_id, state in worlds.items():
+        click.echo(f"  {world_id}  {format_broadcast_state(state)}")
     try:
         tools = ToolManager.from_settings(settings.agent)
     except ToolConfigurationError as exc:

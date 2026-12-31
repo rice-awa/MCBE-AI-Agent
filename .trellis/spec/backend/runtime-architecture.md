@@ -66,7 +66,7 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
 | `@ai #new 怎么用`、`#stop @ai` | 只聊天；移除首个提及，再剥离开头的独立 `AI` |
 | `#news`、`AI你好` | 普通消息，仍尝试恢复 JWT |
 | `#resume 0`、`#session clear`、`#new 多余` | 只提示用法，不变更会话 |
-| `#broadcast world reset`、省略范围或姓名引号不配对 | 拒绝；不得改写全局策略，普通玩家看不到管理用法 |
+| `#broadcast global reset`、`#broadcast world reset` 或姓名引号不配对 | 拒绝；不得改写当前世界策略，普通玩家看不到管理用法 |
 
 ### 成功、默认与失败示例
 
@@ -77,7 +77,7 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
 
 `test_gateway_commands.py` 验证完整写法与简写命中同一声明、参数和冲突；
 `test_gateway_v2.py` 经 SDK 匹配与钩子核对双玩家、登录、会话事件和帮助分片；
-`test_stop_command.py`、`test_broadcast.py` 分别核对取消终态和成功轮次的广播范围。
+`test_stop_command.py`、`test_broadcast.py` 分别核对取消终态和按世界实时广播与私聊边界。
 
 ### 避免二次分派
 

@@ -58,19 +58,11 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 
 ## 广播
 
-- `services/gateway/broadcast.py` 的 `BroadcastPolicy` 持有全局策略并负责落盘；启动时由
-  `HostGatewayServer` 加载一次，文件缺失或损坏回落默认关闭并记 warning，不阻止 `serve`。
-- 游戏内聊天与 DDUI 两条路径在构建 sink 时按 `policy.mode_for(player)` 决定是否包
-  `BroadcastSink`；判定只做一次，轮次中途改策略下一轮生效。
-- `BroadcastSink` 转发所有事件给内层 `TextDelivery`，只在 `RunCompleted` 时通过请求者连接的
-  SDK delivery 向 `@a` 发两条 tellraw（提问与回答）。异常吞掉并记 `broadcast_failed`；
-  成功记 `broadcast_sent`。
-- `reset()` 转发给内层 `reset`（存在时），并在复用 sink 重排下一轮时停止广播，避免旧提问
-  配新回答。
-- 管理命令 `#broadcast global …` 用 `is_admin(settings, player_name)` 鉴权；`#broadcast global player <名字> on` 对已存在
-  玩家保持幂等，存储保留管理员输入的原始大小写。
-- **未实机验证**：`tellraw @a` 在真实 MCBE 服务器上的覆盖范围、请求者副本行为与长回答分片
-  尚未实机验证。
+- `READY_V2` 后由 `AgentApplication.world_id_nowait` 后台预取 Addon 存档 UUID，与 Agent 共享连接缓存。未确认身份时只私聊，管理命令提示重试；断线清理查询及缓存。
+- `BroadcastPolicy` 按世界保存全员开关和指定提问者名单。`#broadcast on` 等命令仅管理员可用。更新时串行读改写，先原子落盘再切换内存；无配置、损坏或旧全局格式均默认关闭。
+- 聊天栏和面板经 `submit_chat` 在提交时固定可见范围。受理后立即公开提问，拒绝不发。只有同实例且可见范围相同的补充才可注入正在运行的轮次。
+- `TextDelivery` 将每段正文发给本人或当前连接的 `@a`，两者只选一个。工具调用前刷新未发正文，完成时只补发没有流式增量的答案。`reset()` 保留范围，不重发问题。工具、思考、提示和错误只发本人；面板事件仍归属原玩家。
+- 未实机验证：原生聊天回显、多人收件范围和长文本分片显示。
 
 ## 登录与认证
 

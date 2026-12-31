@@ -153,7 +153,7 @@ OpenAI Chat Completions 和 Responses 在收到 502、503、504 时使用 SDK �
 ## 终态与历史
 
 - 已运行的聊天在原会话追加 JSONL，`status` / `code` 单独记录终态。中断保留有效消息，
-  缺失工具回执按 `interrupted` 配对，不向玩家输入追加中断说明。只有成功才写最终回答并广播。
+  缺失工具回执按 `interrupted` 配对，不向玩家输入追加中断说明。只有成功才写最终回答。公开轮次实时发送正文，终态不重复广播。
   失败时保留 `partial_text` 并写入审计（状态 `error`）。
 - 成功只来自 `AgentRunResultEvent`；超时、取消、usage limit、异常都转成明确的终止状态。
 - 离线测试用 `FunctionModel`，不要请求真实付费 API。

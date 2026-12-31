@@ -150,6 +150,7 @@ class AgentApplication:
             Path(settings.storage.conversations_dir) / "progress.sqlite3"
         )
         self._world_ids: dict[UUID, str] = {}
+        self._world_lookups: dict[UUID, asyncio.Task[str | None]] = {}
         self._model_factory = model_factory
         self._registry = None if model_factory is not None else ModelRegistry(settings)
         # 启动时解析一次工具集合；未知工具名在这里（监听之前）失败。
@@ -270,7 +271,8 @@ class AgentApplication:
 
     async def shutdown(self) -> None:
         self._shutdown = True
-        tasks = [task for bucket in list(self._tasks.values()) for task in bucket]
+        tasks: list[asyncio.Task[Any]] = [task for bucket in self._tasks.values() for task in bucket]
+        tasks.extend(self._world_lookups.values())
         for task in tasks:
             task.cancel()
         if tasks:
@@ -304,6 +306,7 @@ class AgentApplication:
         text: str,
         sink: EventSink,
         provider_name: str | None = None,
+        is_public: bool = False,
     ) -> SubmitResult:
         """立即返回受理/繁忙/拒绝；LLM 在后台任务中运行。"""
 
@@ -339,6 +342,8 @@ class AgentApplication:
             and steer_inbox is not None
             and steer_inbox.accepting
             and steer_inbox.provider_name == resolved_provider
+            # 可见范围变化时独立排队，避免私聊补充被注入公开回答。
+            and steer_inbox.is_public == is_public
         ):
             if not steer_inbox.push(prompt):
                 return SubmitResult.busy()
@@ -357,13 +362,14 @@ class AgentApplication:
         self._active[player_key] = conversation
         return self._enqueue(
             player_key, conversation, prompt, sink, config, resolved_provider,
+            is_public=is_public,
             wait_for_handoff=steer_inbox.handoff if steer_inbox is not None and buffered else None,
         )
 
     def _enqueue(
         self, player_key: PlayerKey, conversation: str, prompt: str, sink: EventSink,
         config: ProviderConfig, resolved_provider: str,
-        *, wait_for_handoff: asyncio.Event | None = None, residual: bool = False,
+        *, is_public: bool, wait_for_handoff: asyncio.Event | None = None, residual: bool = False,
     ) -> SubmitResult:
         """已受理的玩家输入或未送达的补充，作为独立的可停止请求排队。"""
         connection_id, player = player_key
@@ -391,6 +397,7 @@ class AgentApplication:
                 config=config,
                 provider_name=resolved_provider,
                 residual=residual,
+                is_public=is_public,
                 wait_for_handoff=wait_for_handoff,
                 generation=generation,
                 response_id=response_id,
@@ -438,6 +445,7 @@ class AgentApplication:
         config: ProviderConfig,
         provider_name: str,
         residual: bool,
+        is_public: bool,
         wait_for_handoff: asyncio.Event | None,
         generation: int,
         response_id: str,
@@ -572,7 +580,7 @@ class AgentApplication:
                             reset()
                         self._enqueue(
                             player_key, conversation, "\n".join(steer_inbox.drain()),
-                            sink, config, provider_name, residual=True,
+                            sink, config, provider_name, is_public=is_public, residual=True,
                         )
                 finally:
                     # 续跑任务先排玩家锁；尚未启动的独立请求也必须等到它排好。
@@ -753,6 +761,7 @@ class AgentApplication:
                 steer_inbox = SteerInbox(
                     capacity=self._settings.agent.max_pending_per_player,
                     provider_name=provider_name,
+                    is_public=is_public,
                     checkpoint=progress.steer,
                 )
                 self._steer_inboxes[player_key] = steer_inbox
@@ -1513,7 +1522,9 @@ class AgentApplication:
         for key in player_keys:
             self._generations[key] += 1
 
-        tasks = list(self._connection_tasks.get(connection_id, ()))
+        tasks: list[asyncio.Task[Any]] = list(self._connection_tasks.get(connection_id, ()))
+        if lookup := self._world_lookups.get(connection_id):
+            tasks.append(lookup)
         for task in tasks:
             task.cancel()
         if tasks:
@@ -1611,11 +1622,7 @@ class AgentApplication:
         sink: Callable[[UUID, str, str], EventSink],
         provider: Callable[[UUID, str], str | None] | None = None,
     ) -> None:
-        """Gateway 注入故障诊断的归属复核与私聊交付（广播 sink 有广播策略时）。
-
-        ``access`` 复核连接、认证、管理员与原会话；``sink`` 只返回私聊交付，
-        不带广播包装。
-        """
+        """Gateway 复核连接、认证、管理员与原会话，故障诊断始终私聊交付。"""
 
         self._fault_access = access
         self._fault_sink = sink
@@ -1630,19 +1637,38 @@ class AgentApplication:
 
         self._schedule_fault_check(connection_id, player_name)
 
-    async def _resolve_world(self, connection_id: UUID) -> str | None:
+    def world_id_nowait(self, connection_id: UUID) -> str | None:
+        """连接就绪时预取；网关只读已确认的身份，不在消息钩子里等待桥回包。"""
         world_id = self._world_ids.get(connection_id)
+        if world_id or self._shutdown or connection_id in self._cancelled_connections:
+            return world_id
+        if connection_id not in self._world_lookups:
+            task = asyncio.create_task(self._fetch_world(connection_id))
+            self._world_lookups[connection_id] = task
+            task.add_done_callback(lambda _: self._world_lookups.pop(connection_id, None))
+        return None
+
+    async def _resolve_world(self, connection_id: UUID) -> str | None:
+        world_id = self.world_id_nowait(connection_id)
+        lookup = self._world_lookups.get(connection_id)
+        if not world_id and lookup is not None:
+            # 多名玩家共享查询，停止一人的轮次不取消其他人的查询。
+            return await asyncio.shield(lookup)
+        return world_id
+
+    async def _fetch_world(self, connection_id: UUID) -> str | None:
         resolve = getattr(self._snapshots, "world_identity", None)
-        if not world_id and resolve is not None:
-            try:
-                world_id = await resolve(connection_id)
-            except Exception as exc:
-                logger.warning("script_world_identity_unavailable", error_type=type(exc).__name__)
-                return None
-            if connection_id in self._cancelled_connections:
-                return None
-            if world_id:
-                self._world_ids[connection_id] = world_id
+        if resolve is None:
+            return None
+        try:
+            world_id: str | None = await resolve(connection_id)
+        except Exception as exc:
+            logger.warning("script_world_identity_unavailable", error_type=type(exc).__name__)
+            return None
+        if connection_id in self._cancelled_connections:
+            return None
+        if world_id:
+            self._world_ids[connection_id] = world_id
         return world_id
 
     def _fault_reserve(self, run_is_admin: bool) -> int:

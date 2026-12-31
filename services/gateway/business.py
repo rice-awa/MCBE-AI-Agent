@@ -34,11 +34,7 @@ from services.agent.contracts import CommandExecutor, CommandStatus, WorldGatewa
 from services.agent.events import EventSink
 from services.auth.jwt_handler import JWTHandler
 from services.gateway.auth import ensure_authenticated, is_admin
-from services.gateway.broadcast import (
-    BroadcastPolicy,
-    BroadcastSink,
-    make_broadcast_sender,
-)
+from services.gateway.broadcast import BroadcastPolicy, submit_chat
 from services.gateway.commands import LOGIN_USAGE, contains_login
 from services.gateway.delivery import TextDelivery, make_tellraw_sender
 from services.gateway.events import EventBusRegistry
@@ -256,17 +252,12 @@ class HostBusiness:
             )
             return _error("SESSION_ERROR", "无法创建对话，请稍后重试")
         player.active_conversation_id = conversation_id
-        sink = self._build_sink(
-            connection_id, player_name, conversation_id, message
-        )
-
-        result = self._agent_app.submit(
-            connection_id=connection_id,
-            player_name=player_name,
-            conversation_id=conversation_id,
-            text=message,
-            sink=sink,
-            provider_name=player.current_provider,
+        state = self._manager.get_connection(connection_id) if self._manager is not None else None
+        result = await submit_chat(
+            self._agent_app, connection_id=connection_id, state=state, player_name=player_name,
+            conversation_id=conversation_id, text=message, provider_name=player.current_provider,
+            policy=self._broadcast, bus=self._buses.get_or_create(connection_id),
+            flow=self._flow, minecraft=self._settings.minecraft, log_raw=self._log_raw,
         )
         return {
             "ok": True,
@@ -493,52 +484,6 @@ class HostBusiness:
                 await task
 
     # -- helpers --------------------------------------------------------------
-
-    def _build_sink(
-        self,
-        connection_id: UUID,
-        player_name: str,
-        conversation_id: str,
-        question: str,
-    ) -> EventSink:
-        state = (
-            self._manager.get_connection(connection_id)
-            if self._manager is not None
-            else None
-        )
-        tellraw = make_tellraw_sender(
-            state,
-            self._flow,
-            target=player_name or "@a",
-            log_raw=self._log_raw,
-        )
-        delivery = TextDelivery(
-            player_name=player_name,
-            conversation_id=conversation_id,
-            bus=self._buses.get_or_create(connection_id),
-            tellraw=tellraw,
-            agent_color=self._settings.minecraft.agent_color,
-            error_color=self._settings.minecraft.error_color,
-        )
-        # The DDUI path decides broadcast the same way as the in-game command
-        # path: once, at submit time, from the shared policy snapshot.
-        policy = self._broadcast
-        if policy is None:
-            return delivery
-        mode = policy.mode_for(player_name)
-        if mode is None:
-            return delivery
-        return BroadcastSink(
-            delivery,
-            player_name=player_name,
-            question=question,
-            sender=make_broadcast_sender(
-                state, self._flow, log_raw=self._log_raw
-            ),
-            info_color=self._settings.minecraft.info_color,
-            agent_color=self._settings.minecraft.agent_color,
-            mode=mode,
-        )
 
     def _publish(self, connection_id: UUID, item: dict[str, object]) -> None:
         bus = self._buses.get(connection_id)

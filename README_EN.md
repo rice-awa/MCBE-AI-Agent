@@ -127,13 +127,15 @@ Starting or resuming a conversation cancels your running and queued requests. Sa
 
 Use uppercase `AI` followed by a space, or mention `@ai` anywhere (any case, including `＠AI`). A mention takes precedence over commands: `@ai #new` sends `#new` to the model. A password containing `@ai` stays part of the login. Invalid arguments such as `#new hello` show usage instead of starting a chat.
 
-Any signed-in player can switch models. Only admins can view or change broadcasts. Use `#broadcast global status` to check the switch and player list, `#broadcast global player "Alex Wu" on` to share that player’s successful exchanges with everyone, or `#broadcast global all on` for everyone’s exchanges. Replace `on` with `off` to undo that setting. Use `#broadcast global reset` to turn off both and clear the list.
+Any signed-in player can switch models. Only admins can manage broadcasts. Use `#broadcast on` to share questions from chat and the panel with the current world. AI replies stream once to everyone, including the asker. Tool notices, thinking and errors stay private.
+
+`#broadcast off` keeps broadcasts for listed players. Use `#broadcast player "Alex Wu" on` or `off` to edit the list, `#broadcast status` to check it, and `#broadcast reset` to disable all broadcasts in this world. Each world starts with broadcasts off and saves its own settings. Previous global settings are not inherited.
 
 ### Upgrading from custom commands
 
-1. Back up `config.json`. Check whether any commands you previously removed will become available again. Update welcome text and automation before upgrading. Custom aliases, `Assistant`, `#登录` and the text command `clear` no longer work. Use `#login` to sign in and `#new` for a fresh conversation.
+1. Back up `config.json` and the file at `storage.broadcast_file` if present. Check whether any commands you previously removed will become available again. Update welcome text and automation before upgrading. Custom aliases, `Assistant`, `#登录` and the text command `clear` no longer work. Use `#login` to sign in and `#new` for a fresh conversation.
 2. Remove `minecraft.command_tree`, `minecraft.chat_mentions` and any older `minecraft.commands`. The service rejects these fields at startup. Keep `auth.admins`, `agent.command_denylist`, tool settings, secrets and storage paths unchanged.
-3. Upgrade the Host and Addon together. Run `python cli.py info`, then restart and check `#help` as a player and as an admin. To roll back, restore the previous Host, Addon, config and scripts together and restart. Keep conversation history, login tokens and broadcast data in place.
+3. Upgrade the Host and Addon together. Run `python cli.py info`, then restart and check `#help` as a player and as an admin. To roll back, restore the previous Host, Addon, config and scripts together and restart. Restore the previous broadcast file when rolling back to global settings. Keep conversation history and login tokens in place.
 
 ## Switch models
 

@@ -149,6 +149,9 @@ class FakeAgentApp:
         self.started = False
         self.shutdown_called = False
 
+    def world_id_nowait(self, connection_id: UUID) -> str | None:
+        return None
+
     def submit(self, **kwargs: Any) -> SubmitResult:
         self.submits.append(kwargs)
         if not self.accepted:
@@ -1444,7 +1447,7 @@ async def test_only_login_is_public() -> None:
     for message in (
         "AI hi", "@ai hi", "#help", "#session new", "#new", "#session list", "#list",
         "#session resume 1", "#resume 1", "#model list", "#models", "#model use main",
-        "#use main", "#stop", "#broadcast global status",
+        "#use main", "#stop", "#broadcast status",
     ):
         output = await chat.send(message)
         assert "请先登录" in output and "#login" in output, message
@@ -1596,7 +1599,7 @@ async def test_bad_arguments_only_show_usage() -> None:
         assert "用法" in output and "AI 对话" not in output, message
     assert "例如 #resume 2" in await chat.send("#resume #2")
     assert "例如 #help session" in await chat.send("#help #session")
-    assert "双引号" in await chat.send("#broadcast global player Alex Wu on")
+    assert "双引号" in await chat.send("#broadcast player Alex Wu on")
     assert not app.ensured and not app.submits and not app.session_calls
     assert alice.active_conversation_id is alice.current_provider is None
     bus.close()
