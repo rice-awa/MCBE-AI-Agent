@@ -39,15 +39,15 @@
 
 ### 根因非常明确
 
-[prompts/system.md:22](../../../prompts/system.md#L22) 直接告诉模型：
+[prompts/system.md:22](../../../../../prompts/system.md#L22) 直接告诉模型：
 
 > 新建时默认用个人调度，事件监听也能跨轮；只有明确要求离线或重开世界仍运行才新建世界持久工程。
 
 另外还有三处强化了这条规则：
 
-- [script-workspace/SKILL.md:35](../../../skills/script-workspace/SKILL.md#L35) 默认推荐个人调度。
-- [run_workspace.py:211](../../../services/agent/tools/run_workspace.py#L211) 工具描述要求明确提出离线需求才能持久化。
-- [run_workspace.py:108](../../../services/agent/tools/run_workspace.py#L108) 底层省略生命周期时，带 ID 自动选择 `schedule`。
+- [script-workspace/SKILL.md:35](../../../../../skills/script-workspace/SKILL.md#L35) 默认推荐个人调度。
+- [run_workspace.py:211](../../../../../services/agent/tools/run_workspace.py#L211) 工具描述要求明确提出离线需求才能持久化。
+- [run_workspace.py:108](../../../../../services/agent/tools/run_workspace.py#L108) 底层省略生命周期时，带 ID 自动选择 `schedule`。
 
 最近四次工作区带 ID 的运行，模型全部省略了 `lifecycle`，回执也全部是 `restore_on_reload=false`。
 
@@ -97,7 +97,7 @@
 
 这里甚至存在真正的重复实现。
 
-[Addon eval/index.ts:142](../../../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/index.ts#L142) 中，当 `target="schedule"` 时，disable 和 delete 最终都调用 `stopSchedule()`。
+[Addon eval/index.ts:142](../../../../../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/index.ts#L142) 中，当 `target="schedule"` 时，disable 和 delete 最终都调用 `stopSchedule()`。
 
 个人调度只需要停止。世界持久部署才需要区分停用和删除。
 
@@ -161,7 +161,7 @@ run_workspace(
 
 目前工作区知道文件，Addon 知道部署，模型需要通过历史对话把两者联系起来。
 
-[workspace_status](../../../services/agent/tools/workspace.py) 主要返回入口与编译环境。世界部署列表则没有保留工作区入口路径。
+[workspace_status](../../../../../services/agent/tools/workspace.py) 主要返回入口与编译环境。世界部署列表则没有保留工作区入口路径。
 
 建议让工作区能查到类似这样的信息：
 
@@ -190,7 +190,7 @@ run_workspace(
 
 这里有一个容易踩的坑。
 
-[application.py:791](../../../services/agent/application.py#L791) 当前使用：
+[application.py:791](../../../../../services/agent/application.py#L791) 当前使用：
 
 ```python
 workspace_persist_allowed="put_js_deployment" in available_tools
@@ -202,7 +202,7 @@ workspace_persist_allowed="put_js_deployment" in available_tools
 
 ### P1：持久化容量管理
 
-当前 Addon 在 [deployments.ts:23](../../../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts#L23) 设置了：
+当前 Addon 在 [deployments.ts:23](../../../../../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts#L23) 设置了：
 
 ```ts
 WORLD_DEPLOYMENTS_MAX_BYTES = 24 * 1024;
