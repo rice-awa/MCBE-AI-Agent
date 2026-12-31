@@ -123,7 +123,13 @@ case "$*" in
   "api --paginate "*)
     if [[ "$SCENARIO" == public ]]; then printf '1\\tfalse\\n'
     elif [[ "$SCENARIO" != new || -f draft-created ]]; then printf '1\\ttrue\\n'; fi ;;
-  "release create "*) touch draft-created; echo create >> calls ;;
+  "api --method POST repos/example/project/releases "*)
+    [[ "$*" == *"tag_name=v2.8.0"* && "$*" == *"target_commitish=commit"* && "$*" == *"draft=true"* ]]
+    [[ "${@: -2}" == "--jq .id" ]]
+    [[ ! -f draft-created ]]
+    touch draft-created
+    echo create >> calls
+    echo 1 ;;
   "release upload "*) echo upload >> calls ;;
   "api --method PATCH "*) echo publish >> calls ;;
   "api repos/example/project/releases/1")
@@ -132,7 +138,7 @@ case "$*" in
     z=$(sha256sum *-src.zip)
     if [[ "$SCENARIO" == bad ]]; then z="mismatch"; fi
     jq -n --arg a "sha256:${a%% *}" --arg z "sha256:${z%% *}" '{
-      draft:true, tag_name:"v2.8.0", assets:[
+      id:1, draft:true, tag_name:"v2.8.0", assets:[
         {name:"MCBE-AI-Agent-v2.8.0.mcaddon", state:"uploaded", digest:$a},
         {name:"MCBE-AI-Agent-2.8.0-src.zip", state:"uploaded", digest:$z}
       ]
