@@ -175,6 +175,8 @@ WSS 加密传输，不认证连接方，也不实现游戏的 `enableencryption`
 
 ## 密钥
 
+`start.sh` 和 `start.ps1` 在 `SECRET_KEY` 缺失、留空或为示例值时自动补齐。已有有效密钥会保留。若使用系统环境变量提供密钥，脚本不会把它复制到 `.env`。新建 `.env` 时，未通过环境变量指定的 `WEBSOCKET_PASSWORD` 也会随机生成。
+
 `SECRET_KEY` 用于签发 JWT，不能留空或使用示例值：`python cli.py init` 会自动生成，
 手动创建时可用 `python -c "import secrets; print(secrets.token_urlsafe(48))"` 生成。
 更换密钥会让所有已签发的登录令牌失效，玩家需要重新使用 `#login` 登录。
