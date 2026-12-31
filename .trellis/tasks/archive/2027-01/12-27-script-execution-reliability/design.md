@@ -35,7 +35,7 @@
 
 没有执行审计脚本。对原始代码仅运行 Host guard、固定声明的静态预检和从构建物中单独取出的 `checkCode`。主树原 `dist/scripts/main.js` 也接受两例扫描，但拒绝洗牌；共享工作树按 SDK `v0.4.5` 源构建的 `dist/scripts/main.js` 与共享夹具 36 个正例、87 个负例全部一致。候选行为包 header UUID `60411f7f-774b-4269-b1cd-f58ebe702995`，版本 `2.10.1`，不可用作历史或当前世界的加载证据。
 
-`server.v2.ready(connection_id)` 暴露 `version` 与协商后的 `features`（候选 `metadata/1`、`notifications/1`、`reverse/1`、`stream/1`），可交内部事件记录。产品构建、guard 版本和脚本能力未知；`eval_ping` 是另一次业务探测。若需在握手中提供产品身份，依赖独立 SDK 发布。未提供受控世界的实际启用包与加载记录，历史具体构建无法确定。两次游戏遍历、部署触发与清理、四例玩法效果均未实机验证，按[构建说明](../../../docs/build-addon.md#排查脚本规则不一致)核对。
+`server.v2.ready(connection_id)` 暴露 `version` 与协商后的 `features`（候选 `metadata/1`、`notifications/1`、`reverse/1`、`stream/1`），可交内部事件记录。产品构建、guard 版本和脚本能力未知；`eval_ping` 是另一次业务探测。若需在握手中提供产品身份，依赖独立 SDK 发布。未提供受控世界的实际启用包与加载记录，历史具体构建无法确定。两次游戏遍历、部署触发与清理、四例玩法效果均未实机验证，按[构建说明](../../../../../docs/build-addon.md#排查脚本规则不一致)核对。
 
 内联 JS 的单次入口和每个可识别的顶层 `ctx.every` / `ctx.after` 回调独立计 256，回调内按顺序相加和嵌套乘积计数。`Scheduler` 至少间隔 1 tick，未完成不重入，`after` 一次；周期调度完成 N 拍的静态计数循环上界为 `256 × N`，没有终身累计上限。`TimerOwner` 每实例 16 个资源位（含根监听），原生跟踪资源和受管调度全局共 64 个。此规则不计所有 JS 操作，不是运行时指令限额。
 

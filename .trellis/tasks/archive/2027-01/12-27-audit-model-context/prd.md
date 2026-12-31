@@ -1,6 +1,6 @@
 # A · 逐次查看模型输入，保留独立执行证据
 
-[父任务](../12-27-harness-audit/prd.md) · [审计原文三、四](../../../.trellis/archive/reviews/harness-audit-20261227-original.md)
+[父任务](../12-27-harness-audit/prd.md) · [审计原文三、四](../../../../archive/reviews/harness-audit-20261227-original.md)
 
 ## 需要回答的问题
 

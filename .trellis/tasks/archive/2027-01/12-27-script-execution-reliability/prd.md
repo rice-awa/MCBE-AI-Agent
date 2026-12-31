@@ -1,6 +1,6 @@
 # C · 让脚本第一次被拒绝的原因可验证
 
-[父任务](../12-27-harness-audit/prd.md) · [审计原文一、五](../../../.trellis/archive/reviews/harness-audit-20261227-original.md)
+[父任务](../12-27-harness-audit/prd.md) · [审计原文一、五](../../../../archive/reviews/harness-audit-20261227-original.md)
 
 ## 目标
 

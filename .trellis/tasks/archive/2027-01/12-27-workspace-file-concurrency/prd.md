@@ -1,6 +1,6 @@
 # B · 两个玩家同时开发，独立运行，按需合包
 
-[父任务](../12-27-harness-audit/prd.md) · [审计原文一、二](../../../.trellis/archive/reviews/harness-audit-20261227-original.md) · [既有整包约定](../archive/2026-12/12-27-gameplay-workspace-routing/prd.md)
+[父任务](../12-27-harness-audit/prd.md) · [审计原文一、二](../../../../archive/reviews/harness-audit-20261227-original.md) · [既有整包约定](../../2026-12/12-27-gameplay-workspace-routing/prd.md)
 
 ## 要求
 
@@ -18,4 +18,4 @@
 - [x] 默认、自定义主入口及显式入口均可预检、运行、导出 runtime/dev；默认整包范围不缩小，指定入口只包含所需依赖，失败不留半成品。
 - [x] 多文件修改与快照交错时不混合前后版本；编译、打包期间其他文件可写。取消、异常与超时后已成功保存的源码可恢复。
 - [x] 工具列表、提示词、配置迁移、Skill、帮助与导出说明一致，无手动领锁残留。
-- [ ] 双人实际执行及导入验收。访客客户端无法启动，按本次要求改验单人；双人未实机验证，见[实测记录](../12-27-harness-audit/evidence.md#单人实机结果)。
+- [x] 双人实际执行及导入验收。见[发版验收](../12-27-harness-audit/evidence.md#发版验收)。
