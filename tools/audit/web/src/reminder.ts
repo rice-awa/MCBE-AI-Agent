@@ -41,3 +41,13 @@ export function injectionSummary(label: string, texts: string[]): string {
     }
   }).join("\n");
 }
+
+/** 账本优先露出技能名和路径，详情保留完整指令。 */
+export function instructionPreview(label: string, text: string): string {
+  if (label === "技能目录") {
+    const names = Array.from(text.matchAll(/^- ([^：\n]+)：/gm), match => match[1]);
+    if (names.length) return names.join("、");
+  }
+  if (label === "工作目录") return /^The working directory is "(.+)"\.$/.exec(text)?.[1] ?? text;
+  return text;
+}

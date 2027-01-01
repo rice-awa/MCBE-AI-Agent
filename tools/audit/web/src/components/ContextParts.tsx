@@ -6,24 +6,24 @@ import { truncated } from "../diagnostics";
 import { JsonBlock } from "./atoms";
 
 /** 折叠时不为工具、历史消息或原始记录构建 JSON 节点。 */
-export function Fold({ title, children, expanded = false }: {
-  title: ReactNode; children: ReactNode; expanded?: boolean;
+export function Fold({ title, children, expanded = false, target }: {
+  title: ReactNode; children: ReactNode; expanded?: boolean; target?: boolean;
 }) {
-  const [open, setOpen] = useState(expanded);
-  return <details className="audit-fold" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+  const [open, setOpen] = useState(expanded || !!target);
+  return <details className={target ? "audit-fold audit-part--target" : "audit-fold"} open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>{title}</summary>
     {open && children}
   </details>;
 }
 
-export function Definition({ row, index, tool = false }: { row: ContextPart; index?: number; tool?: boolean }) {
+export function Definition({ row, index, tool = false, target }: { row: ContextPart; index?: number; tool?: boolean; target?: boolean }) {
   const { value, instruction } = row;
   const { name, content } = partValue(value);
   const body = typeof value === "string" ? value : content;
   const title = tool ? (typeof name === "string" && name || "工具定义") : instructionTitle(instruction, index);
   const source = instruction?.source;
   const size = typeof body === "string" ? `${Array.from(body).length} 字符` : null;
-  return <Fold title={<>{title}{instruction?.dynamic && <span className="audit-dynamic">动态</span>}
+  return <Fold target={target} title={<>{title}{instruction?.dynamic && <span className="audit-dynamic">动态</span>}
     <small>{truncated(value) || truncated(body) ? "已截断" : size}</small></>}>
     {source && <div className="audit-origin">来源 · {[source.kind, source.id].filter(Boolean).join(" / ")}</div>}
     {typeof body === "string" && !tool ? <>

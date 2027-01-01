@@ -1,6 +1,6 @@
 import { memo, type KeyboardEvent, type ReactNode } from "react";
 import { compactJson, fmtClock, locatedInjection, missingModelResult, scriptDelivery, stepStatus } from "../../format";
-import { injectionSummary } from "../../reminder";
+import { injectionSummary, instructionPreview } from "../../reminder";
 import { toolSummary } from "../../summary";
 import type { TrajectoryStep } from "../../types";
 import { Duration, KindTag, LiveDuration } from "../atoms";
@@ -85,7 +85,8 @@ function rowContent(
     case "remind": {
       const meta = locatedInjection(step);
       if (!meta) return <span className="audit-row__dim">提醒未定位 · {step.text}</span>;
-      const summary = injectionSummary(meta.label, [step.text ?? ""]).replace(/^- +/, "");
+      const summary = "instruction_index" in meta ? instructionPreview(meta.label, step.text ?? "")
+        : injectionSummary(meta.label, [step.text ?? ""]).replace(/^- +/, "");
       return <><strong>{meta.label}</strong><span className="audit-row__dim"> · {summary}</span></>;
     }
 

@@ -98,7 +98,41 @@ def instruction_meta(attrs: Row) -> list[Row | None] | None:
             if isinstance(item.get("dynamic"), bool):
                 clean["dynamic"] = item["dynamic"]
         result.append(clean or None)
+    # run_agent 的唯一匿名运行级指令是 skill_catalog，框架将其记为非动态。
+    # 只认本 Agent 的完整身份记录，不根据内容或「第 2 段」猜测。保留原始 name。
+    if attrs.get("gen_ai.agent.name") == "mcbe-ai-agent":
+        anonymous = [item for item in result if item and item.get("source", {}) is None]
+        if len(anonymous) == 1 and anonymous[0] == {"source": None, "name": None, "dynamic": False}:
+            anonymous[0]["label"] = "技能目录"
     return result
+
+
+def instruction_injections(attrs: Row) -> list[tuple[Row, str]] | None:
+    """仅投影有来源的额外指令。缺少观测与明确的空列表不同。"""
+    meta = instruction_meta(attrs)
+    if meta is None:
+        return None
+    rows = parse_json(attrs["gen_ai.system_instructions"])
+    items = []
+    for index, (row, identity) in enumerate(zip(rows, meta, strict=True)):
+        text = row["content"]
+        if not identity or row.get("visible") is False or not text.strip():
+            continue
+        source = identity.get("source") or {}
+        kind = source.get("kind")
+        name = identity.get("name") or identity.get("label")
+        if kind == "capability" and source.get("id") == "announce_working_directory":
+            name = name or "工作目录"
+        elif not (identity.get("dynamic") or kind == "capability"
+                  or (identity.get("source", {}) is None and name)):
+            continue
+        items.append(({
+            "instruction_index": index,
+            "label": name or f"系统指令 {index + 1}",
+            "source": source.get("id") or kind or "运行时指令",
+            "nature": "指令",
+        }, text))
+    return items
 
 
 def _read_array(attrs: Row, key: str) -> tuple[list[Any], str | None]:

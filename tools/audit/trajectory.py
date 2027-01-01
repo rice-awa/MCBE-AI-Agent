@@ -30,7 +30,7 @@
 步骤 id 方案（前端按 id 合并 SSE 增量，必须稳定可预测）::
 
     ${request_id}:user:0 · ${request_id}:user:${enqueue_id} · ${request_id}:answer:${index} · ${request_id}:think:${index}
-    ${request_id}:remind:${index}
+    ${request_id}:remind:${index} · ${request_id}:remind:instruction:${span_id}:${index}
     ${request_id}:tool:${call_id} · ${request_id}:sub:${span_id}
     ${request_id}:sub:setup:${host}
     ${request_id}:model:${span_id} · ${request_id}:error:0
@@ -44,11 +44,17 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from typing import Any
 from urllib.parse import urlsplit
 
 from tools.audit.context_semantics import Projection, TurnEvidence, reminder_block
-from tools.audit.model_context import input_projection, instruction_meta, observed_returns
+from tools.audit.model_context import (
+    input_projection,
+    instruction_injections,
+    instruction_meta,
+    observed_returns,
+)
 from tools.audit.usage import CACHE_KEYS, COST_KEY, REASONING_KEY
 
 #: 排序用的 kind 优先级（``t0`` 相同时的次级键）。
@@ -965,17 +971,32 @@ def build_trajectory(
                 t1=started_at, status="ok", text=text,
             ))
     remind_index = 0
+    previous: Counter[tuple[str, str, str]] = Counter()
     for span, projection in zip(chat_spans, projections, strict=True):
         t0, _ = _span_time(span)
         status = _span_status(span)
+        # 同轮主请求通常重复携带相同指令。按来源、名称和正文核对，保留同文多份。
+        fresh: list[tuple[str, dict[str, Any], str]] = []
+        instructions = instruction_injections(_attributes(span))
+        if instructions is not None and span.get("span_id"):
+            current: Counter[tuple[str, str, str]] = Counter()
+            for injection, text in instructions:
+                identity = (injection["source"], injection["label"], text)
+                current[identity] += 1
+                if current[identity] > previous[identity]:
+                    key = f"instruction:{span['span_id']}:{injection['instruction_index']}"
+                    fresh.append((key, injection, text))
+            previous = current
         for injection, text in projection.fresh:
+            fresh.append((str(remind_index), injection, text))
+            remind_index += 1
+        for key, injection, text in fresh:
             steps.append(_step(
-                request_id=request_id, kind="remind", key=str(remind_index),
+                request_id=request_id, kind="remind", key=key,
                 t0=t0, t1=None if status == "running" else t0, status=status, text=text,
                 span_id=span.get("span_id"), parent_span_id=span.get("parent_id"),
                 injection=injection,
             ))
-            remind_index += 1
 
     # 每个 span 独立保留。一个 ID 不能唯一关联时，不拼接其他尝试的事件或消息。
     tool_spans_by_call: dict[str, list[dict[str, Any]]] = {}

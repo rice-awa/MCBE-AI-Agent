@@ -6,7 +6,7 @@ import type { AuditEventFrame, Injection, InstructionMeta, TrajectoryStep, Traje
 export interface ContextTarget {
   request?: string;
   span?: string;
-  injection?: Injection;
+  injection?: TrajectoryStep["injection"];
   call?: string;
 }
 
@@ -75,15 +75,27 @@ export function mainContext(turns: TrajectoryTurn[], calls = callPoints(turns)) 
 
 export function instructionTitle(meta?: InstructionMeta | null, index?: number) {
   if (meta?.name) return meta.name;
+  if (meta?.label) return meta.label;
   const source = meta?.source;
-  if (source?.kind === "agent") return "Agent 基础指令";
+  if (source?.kind === "agent" && !meta?.dynamic) return "Agent 基础指令";
   if (source?.kind === "capability" && source.id === "announce_working_directory") return "工作目录";
   return index == null ? "系统指令" : `系统指令 ${index + 1}`;
 }
 
-export function position({ message, part, end_part }: Pick<Injection, "message" | "part" | "end_part">) {
+export function position(location: Pick<Injection, "message" | "part" | "end_part"> | { instruction_index: number }) {
+  if ("instruction_index" in location) return `系统指令 ${location.instruction_index + 1}`;
+  const { message, part, end_part } = location;
   const range = end_part != null && end_part > part ? `–${end_part + 1}` : "";
   return `消息 ${message + 1} · 片段 ${part + 1}${range}`;
+}
+
+export function focusInstruction(rows: ContextPart[] | undefined, target: ContextTarget) {
+  const injection = target.injection;
+  if (!injection || !("instruction_index" in injection)) return;
+  const index = injection.instruction_index;
+  const row = rows?.[index];
+  if (row?.instruction && partValue(row.value).visible !== false &&
+      instructionTitle(row.instruction, index) === injection.label) return row;
 }
 
 export function containsPart(injection: Injection, message: number, part: number) {
@@ -171,7 +183,7 @@ export function completeRange({ parts, injection }: PartGroup) {
 export function focusGroup(groups: PartGroup[], target: ContextTarget) {
   const matches = groups.filter(group => {
     const { parts, injection } = group;
-    if (target.injection) return injection && sameRange(injection, target.injection) && completeRange(group);
+    if (target.injection) return "message" in target.injection && injection && sameRange(injection, target.injection) && completeRange(group);
     const value = partValue(parts[0].value);
     return target.call && value.type === "tool_call_response" && value.id === target.call;
   });

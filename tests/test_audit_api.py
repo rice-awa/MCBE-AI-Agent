@@ -949,3 +949,48 @@ def test_context_output_and_instruction_provenance_stay_on_selected_span(audit_s
     cut = _get_json(f"{url}/cut")[1]
     assert cut["missing"]["output"] == "已截断" and "output" not in cut
     assert cut["values"]["messages"][0]["value"]["content"] == "继续"
+
+
+def test_dynamic_instructions_in_ledger_and_context(audit_server) -> None:
+    store, base = audit_server
+    root = f"{base}/api/requests/req-1"
+    agent = {"source": {"kind": "agent"}, "dynamic": False}
+    skills = {"source": None, "name": None, "dynamic": False}
+    directory = {"source": {"kind": "capability", "id": "announce_working_directory"},
+                 "dynamic": True}
+    extra = {"name": "本轮时间", "dynamic": True}
+
+    def chat(index: int, values: list[str], meta: list[dict]) -> None:
+        items = [{"type": "text", "content": s, "visible": s != "隐藏"} for s in values]
+        store.upsert_span({
+            "trace_id": "trace-1", "span_id": f"c{index}", "request_id": "req-1",
+            "parent_id": "span-root", "name": "chat", "kind": "CLIENT", "operation": "chat",
+            "scope": "pydantic-ai", "status": "OK", "start_ns": index, "end_ns": index + 1,
+            "attributes_json": json.dumps({
+                "gen_ai.agent.name": "mcbe-ai-agent", "gen_ai.system_instructions": json.dumps(items),
+                "pydantic_ai.instructions": json.dumps(meta),
+            }), "events_json": "[]",
+        })
+
+    meta = [agent, skills, directory, extra]
+    chat(1, ["固定", "目录", "A", "隐藏"], meta)
+    chat(2, ["固定", "目录", "A", "隐藏"], meta)
+    chat(3, ["错位"], meta)
+    chat(4, ["固定", "目录", "B", "上午"], meta)
+    chat(5, ["固定"], [agent])
+    chat(6, ["固定", "目录"], [agent, skills])
+    url = f"{root}/trajectory"
+    full = _get_json(url)[1]["steps"]
+    ledger = _get_json(url + "?format=ledger")[1]
+    assert "ledger_version" not in ledger
+    rows = [s for s in ledger["steps"] if s["kind"] == "remind"]
+    assert rows == [s for s in full if s["kind"] == "remind"]
+    assert [(s["span_id"], s["injection"]["label"], s["text"]) for s in rows] == [
+        ("c1", "技能目录", "目录"), ("c1", "工作目录", "A"), ("c4", "工作目录", "B"),
+        ("c4", "本轮时间", "上午"), ("c6", "技能目录", "目录"),
+    ]
+    assert len({s["id"] for s in rows}) == len(rows)
+    assert "固定" not in str(ledger)
+    values = _get_json(f"{root}/context/c1")[1]["values"]["instructions"]
+    assert values[rows[0]["injection"]["instruction_index"]]["instruction"]["label"] == "技能目录"
+    assert values[rows[1]["injection"]["instruction_index"]]["value"]["content"] == "A"

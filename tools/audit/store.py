@@ -28,6 +28,7 @@ DEFAULT_DB_PATH = Path("data/audit.sqlite3")
 MAX_TEXT_CHARS = 200_000
 MAX_ATTRIBUTES_CHARS = 400_000
 MAX_EVENT_PAYLOAD_CHARS = 20_000
+LEDGER_VERSION = 2  # 投影契约改变时，旧快照在下次读取时重算。
 
 #: 会话聚合时空 / NULL conversation 的展示分组。
 DEFAULT_CONVERSATION_KEY = "(default)"
@@ -528,10 +529,14 @@ class AuditStore:
             ).fetchone()
         if row is None:
             return None, None
-        return row[0], json.loads(row[1]) if row[1] else None
+        payload = json.loads(row[1]) if row[1] else None
+        if payload and payload.pop("ledger_version", None) != LEDGER_VERSION:
+            payload = None
+        return row[0], payload
 
     def save_ledger(self, request_id: str, revision: int, payload: dict[str, Any]) -> None:
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        body = json.dumps({**payload, "ledger_version": LEDGER_VERSION},
+                          ensure_ascii=False, separators=(",", ":"))
         with self._write() as conn:
             conn.execute(
                 "UPDATE ledgers SET payload_json=? WHERE request_id=? AND revision=?",
@@ -1049,13 +1054,13 @@ def _span_row(
         attrs = item["attributes"]
         for field in (
             "pydantic_ai.all_messages", "model_request_parameters", "gen_ai.tool.definitions",
-            "gen_ai.system_instructions", "pydantic_ai.instructions",
         ):
             attrs.pop(field, None)
         # 注入归属、工具回执和中断标记共用解析后的输入，不重复解析整段历史。
-        messages = parse_json(attrs.get("gen_ai.input.messages"))
-        if isinstance(messages, list):
-            attrs["gen_ai.input.messages"] = messages
+        for field in ("gen_ai.input.messages", "gen_ai.system_instructions", "pydantic_ai.instructions"):
+            rows = parse_json(attrs.get(field))
+            if isinstance(rows, list):
+                attrs[field] = rows
     item["events"] = parse_json(item.pop("events_json", None), []) or []
     return item
 

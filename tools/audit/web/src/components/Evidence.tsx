@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, type ModelContext } from "../api";
 import type { TrajectoryStep, TrajectoryTurn } from "../types";
-import { mainContext, focusGroup, groupChanges, groupParts, outputState, selectModel, type ContextTarget } from "../context";
+import { mainContext, focusGroup, focusInstruction, groupChanges, groupParts, outputState, selectModel, type ContextTarget } from "../context";
 import { useModelRecord } from "../hooks/useModelRecord";
 import { Definition, Fold, Part } from "./ContextParts";
 import { fmtClock } from "../format";
@@ -76,6 +76,7 @@ function Input({ data, target, model }: { data: ModelContext; target: ContextTar
   const { values, turn_start: start, missing } = data;
   const groups = groupParts(values.messages ?? []);
   const focus = focusGroup(groups, target);
+  const instruction = focusInstruction(values.instructions, target);
   const known = start != null && start >= 0 && !model.auxiliary;
   const boundary = known ? groups.findIndex(g => g.parts[0].message! >= start) : 0;
   const split = boundary === -1 ? groups.length : boundary;
@@ -90,15 +91,15 @@ function Input({ data, target, model }: { data: ModelContext; target: ContextTar
     {(["instructions", "tools"] as const).map(field => {
       const items = values[field] ?? [];
       if (missing[field]) return <p key={field}>{sections[field]} · {missing[field]}</p>;
-      return <Fold key={field} title={`${sections[field]} · ${items.length}`}>
-        {items.map((item, i) => <Definition key={i} row={item} index={i} tool={field === "tools"} />)}
+      return <Fold key={field} title={`${sections[field]} · ${items.length}`} expanded={field === "instructions" && !!instruction}>
+        {items.map((item, i) => <Definition key={i} row={item} index={i} tool={field === "tools"} target={item === instruction} />)}
       </Fold>;
     })}
     {count > 0 && <Fold title={`历史消息 · ${count}`} expanded={!!focus && history.includes(focus)}>
       {rows(history)}
     </Fold>}
     <h3>{known ? "本轮输入" : "输入消息"}</h3>
-    {(target.injection || target.call) && !focus && <p>这次输入中未能定位目标片段。</p>}
+    {(target.injection || target.call) && !focus && !instruction && <p>这次输入中未能定位目标片段。</p>}
     {missing.messages ? <p>{missing.messages}</p> : split === groups.length ? <p>无可见消息</p> : rows(groups.slice(split))}
   </>;
 }
