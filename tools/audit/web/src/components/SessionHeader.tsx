@@ -67,7 +67,7 @@ export function SessionHeader({
           <span className="audit-sess-head__conv">{conversation}</span>
         </h2>
         <div className="audit-chips">
-          <span className="audit-chip mono">{stats.turnCount} 轮</span>
+          <span className="audit-chip mono">{turns.length ? stats.turnCount : session?.turn_count ?? 0} 轮</span>
           {shortcut("轮次失败", errors, stats.errorCount)}
           {shortcut("工具失败", tools)}
           {stats.runningCount > 0 ? (

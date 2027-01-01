@@ -166,6 +166,9 @@ def test_child_span_cannot_overwrite_root_messages_or_started_at(tmp_path: Path)
 
         exporter = AuditSpanExporter(store)
         exporter.export([root])
+        revision, initial = store.get_ledger("req-1")
+        assert revision is not None and initial is not None
+        assert not any(step["kind"] == "model" for step in initial["steps"])
         after_root = store.get_request("req-1")
         assert after_root is not None
         started_at = after_root["started_at"]
@@ -175,6 +178,10 @@ def test_child_span_cannot_overwrite_root_messages_or_started_at(tmp_path: Path)
         # 子 span 晚于根 span 导出（chat span 带 gen_ai.input.messages，
         # tool span 的 start_time 更晚）。
         exporter.export(children)
+        store.save_ledger("req-1", revision, initial)  # 较慢的查看器晚到，不能覆盖新轨迹。
+        _, saved = store.get_ledger("req-1")
+        assert saved and any(step["kind"] == "model" for step in saved["steps"])
+        assert "server_time" not in saved
         after_children = store.get_request("req-1")
         assert after_children is not None
         assert after_children["started_at"] == started_at

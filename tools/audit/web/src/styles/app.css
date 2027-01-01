@@ -77,6 +77,34 @@
   padding-bottom: 56px;
 }
 
+.audit-previews {
+  padding: 0 16px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.audit-previews section {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.audit-previews p {
+  display: grid;
+  grid-template-columns: 48px 1fr;
+  align-items: start;
+  gap: 10px;
+  margin: 6px 0 0;
+  color: var(--text);
+  white-space: pre-wrap;
+}
+
+.audit-previews [role="status"] {
+  display: block;
+  margin-top: 12px;
+}
+
 /* ── 顶栏 ─────────────────────────────────────────────────────────────── */
 .audit-top {
   height: var(--topbar-h);

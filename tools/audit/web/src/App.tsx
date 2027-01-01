@@ -1,5 +1,6 @@
 import { App as AntdApp, Drawer } from "antd";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { KindTag } from "./components/atoms";
 import { EmptyState } from "./components/EmptyState";
 import { FollowPill } from "./components/FollowPill";
 import { Evidence, type EvidenceView } from "./components/Evidence";
@@ -59,7 +60,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
   const searchRef = useRef<HTMLInputElement | null>(null);
   /** 「全部请求」点进来时要落在哪一轮（request id）；滚过去之后清空。 */
   const pendingTurnRef = useRef<string | null>(null);
-  const { follow, setFollow } = useTailFollow(scrollEl, state.turns);
+  const { follow, setFollow } = useTailFollow(scrollEl, state.turns.length ? state.turns : state.previews);
 
   const selected = useMemo(() => {
     const id = state.selectedStepId;
@@ -381,6 +382,17 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
                 <div className="audit-ledger-scroll" ref={setScrollEl}>
                   {state.turnsStatus === "error" ? (
                     <EmptyState title="轨迹载入失败" hint={state.turnsError ?? undefined} />
+                  ) : !state.turns.length && state.previews.length ? (
+                    <div className="audit-previews" aria-busy="true">
+                      {state.previews.map((turn, i) => (
+                        <section key={turn.id}>
+                          <strong>第 {i + 1} 轮</strong>
+                          {turn.input_preview && <p><KindTag kind="user" />{turn.input_preview}</p>}
+                          {turn.output_preview && <p><KindTag kind="answer" />{turn.output_preview}</p>}
+                        </section>
+                      ))}
+                      <span role="status">正在载入轨迹…</span>
+                    </div>
                   ) : state.turns.length === 0 ? (
                     <EmptyState
                       title={state.turnsStatus === "loading" ? "正在载入轨迹…" : "这个会话还没有轮次"}

@@ -93,6 +93,7 @@ transport_failed、received 等阶段，包含请求/trace ID、帧类型和字�
 ## 审计列表与模型用量
 
 - **读取与归属**：`/api/stats` 是全局计数；`/api/sessions` 和 `/api/requests` 分别跟随搜索词，后者只在请求表可见时读取。进入请求表立即补拉，换词、切出或重连时使旧请求的成功与失败一起失效。连续 SSE 事件按 300 ms 合并，同条件慢读取完成后补拉，不反复取消。`dev/store.test.mjs` 覆盖切回、分页、乱序及重连。
+- **审计存储**：请求、span 和事件统一在 `AuditStore` 写入时脱敏，旧库在首次打开时按 `user_version` 清理。`ledgers` 只存终态精简轨迹，不能保存 `server_time`；新增影响轨迹的写入必须同步使关联轮次失效，变更投影契约时要清理旧投影。
 - **轨迹契约**：`GET /api/requests/{id}/trajectory?format=ledger` 与完整投影共享 `kind=model` 步骤。`input_reported` 表示原始 `gen_ai.usage.input_tokens` 可解析。只报输出时 `tokens.in=0` 且 `input_reported=false`，显示未记录；显式 0 则显示 0。实时补拉和历史读取都走此接口，见 `test_audit_trajectory.py`、`test_audit_api.py`。
 - **核对用量**：步骤按 ID 去重，先编号再筛选。上下文排除 `auxiliary`，峰值只比较同一提供方与模型。累计输入输出取轮次，缓存、推理、费用取模型步骤，不能把缓存加到输入上。`trajectoryMissing` 表示该轮明细读取失败，不能据此报零次调用。`dev/usage.test.mjs` 与 `dev/context.test.mjs` 覆盖 64 笔对账、缺失、切模与压缩；点击调用按 `request_id` 跳转，在账本可见后再测量轮次位置。
 

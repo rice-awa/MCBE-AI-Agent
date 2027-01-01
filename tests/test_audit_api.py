@@ -757,9 +757,10 @@ def test_script_frames_only_invalidate_trajectory(audit_server) -> None:
         assert "private" not in json.dumps(frame)
 
 
-def test_late_script_fault_tracks_delivery_across_requests(audit_server) -> None:
+@pytest.mark.parametrize("suffix", ["", "?format=ledger"])
+def test_late_script_fault_tracks_delivery_across_requests(audit_server, suffix) -> None:
     store, base = audit_server
-    origin = f"{base}/api/requests/req-1/trajectory"
+    origin = f"{base}/api/requests/req-1/trajectory{suffix}"
     before = _get_json(origin)[1]["steps"]
     fault = {
         "origin_request_id": "req-1", "feedback_id": "f1", "target": "world",
@@ -816,6 +817,42 @@ def test_ledger_preserves_reported_input_on_live_and_finished_turns(audit_server
         steps = _get_json(url)[1]["steps"]
         models = [step for step in steps if step["kind"] == "model"]
         assert [(m["input_reported"], m["tokens"]["in"]) for m in models] == [(False, 0), (True, 0)]
+
+
+def test_ledger_reads_saved_results_without_rescanning_history(audit_server, monkeypatch) -> None:
+    store, base = audit_server
+    private = "仅在详情读取" * 1000
+    history = "两次调用共享的历史问题"
+    messages = [{"role": "user", "parts": [{"type": "text", "content": history}]}]
+    output = [{"role": "assistant", "parts": [{"type": "text", "content": "#login 私密"}]}]
+    for index, inputs in enumerate((messages, messages + output), start=1):
+        store.upsert_span({
+            "trace_id": "trace-1", "span_id": f"chat-{index}", "request_id": "req-1",
+            "parent_id": "span-root", "name": "chat", "kind": "CLIENT", "operation": "chat",
+            "scope": "pydantic-ai", "status": "OK", "start_ns": index, "end_ns": index + 1,
+            "attributes_json": json.dumps({
+                "gen_ai.input.messages": json.dumps(inputs),
+                "gen_ai.output.messages": json.dumps(output, ensure_ascii=False),
+                "gen_ai.tool.definitions": private, "gen_ai.system_instructions": private,
+                "model_request_parameters": private,
+            }), "events_json": "[]",
+        })
+    url = f"{base}/api/requests/req-1/trajectory"
+    full = _get_json(url)[1]["steps"]
+    models = [step for step in full if step["kind"] == "model"]
+    assert len(models) == 2
+    for model in models:
+        for key in ("input_messages", "tools", "system_instructions", "request_params"):
+            del model[key]
+        assert "私密" not in str(model["output_messages"])
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("读取已保存的账本不应重新脱敏或读取原始 span")
+
+    monkeypatch.setattr("tools.audit.store.scrub", unexpected)
+    assert _get_json(url + "?format=ledger")[1]["steps"] == full
+    monkeypatch.setattr(store, "get_spans", unexpected)
+    assert _get_json(url + "?format=ledger")[1]["steps"] == full
 
 
 def test_context_order_diff_and_redaction(audit_server) -> None:
