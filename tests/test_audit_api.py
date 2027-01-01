@@ -799,6 +799,25 @@ def test_late_script_fault_tracks_delivery_across_requests(audit_server) -> None
     assert consumer[0]["script"]["status"] == "delivered"
 
 
+def test_ledger_preserves_reported_input_on_live_and_finished_turns(audit_server) -> None:
+    store, base = audit_server
+    store.upsert_request("live", {"trace_id": "t-live", "status": "running", "started_at": 1})
+    for index, usage in enumerate([{}, {"gen_ai.usage.input_tokens": 0}]):
+        store.upsert_span({
+            "trace_id": "t-live", "span_id": f"chat-{index}", "parent_id": None,
+            "request_id": "live", "name": "chat", "kind": "CLIENT", "operation": "chat",
+            "scope": "pydantic-ai", "status": "OK", "start_ns": index + 1, "end_ns": index + 2,
+            "attributes_json": json.dumps({"gen_ai.usage.output_tokens": 5, **usage}),
+            "events_json": "[]",
+        })
+    url = f"{base}/api/requests/live/trajectory?format=ledger"
+    for status in ("running", "ok"):
+        store.upsert_request("live", {"status": status})
+        steps = _get_json(url)[1]["steps"]
+        models = [step for step in steps if step["kind"] == "model"]
+        assert [(m["input_reported"], m["tokens"]["in"]) for m in models] == [(False, 0), (True, 0)]
+
+
 def test_context_order_diff_and_redaction(audit_server) -> None:
     store, base = audit_server
     root = f"{base}/api/requests/req-1"

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { groupParts, instructionTitle, invalidatesContext, outputState, partLabel, selectModel, stepTarget } from "../src/context.ts";
+import { mainContext, groupParts, instructionTitle, invalidatesContext, outputState, partLabel, selectModel, stepTarget } from "../src/context.ts";
 
 const model = (span_id, auxiliary = false) => ({ kind: "model", span_id, auxiliary, status: "ok" });
 const a = model("first");
@@ -66,4 +66,49 @@ test("同一 chat 结束、终态及脚本回执触发实录刷新，增量和�
     assert.equal(invalidatesContext({ event }), true);
   }
   assert.equal(invalidatesContext({ event: "step.text" }), false);
+});
+
+test("只用同一提供方和模型的主请求计算峰值，压缩、切模、选中旧请求不重写最新输入", () => {
+  const call = (id, provider, name, input, auxiliary = false) => ({
+    ...model(id, auxiliary), id, provider, model: name, tokens: { in: input, out: 1 }, t1: 100 + id,
+  });
+  const steps = [call(1, "old", "m", 800), call(2, "p", "old", 600), call(3, "p", "m", 300),
+    { kind: "compact", status: "ok" }, call(4, "p", "summary", 900, true), call(5, "p", "m", 100),
+    call(6, "p", "summary", 1200, true)];
+  const turns = [{ request_id: "a", steps }];
+  const { trend, peak, latest } = mainContext(turns);
+  assert.deepEqual(trend.map(p => p.call.label), ["#1.1", "#1.2", "#1.3", "#1.5"]);
+  assert.deepEqual(trend.map(p => p.switched), [false, true, true, false]);
+  assert.equal(trend.at(-1).call.compressed, true);
+  assert.equal(peak, 300);
+  assert.equal(latest.input_tokens, 100);
+  assert.equal(selectModel(turns, { request: "a", span: 1 }).model, steps[0]);
+  assert.equal(mainContext(turns).latest.step.t1, 105);
+});
+
+test("新回执尚未到达时保留原时间，结束缺输入和缺轨迹不回退，真实零值可恢复", () => {
+  const old = { ...a, id: "old", t1: 15, tokens: { in: 90, out: 5 } };
+  const running = { ...b, id: "next", status: "running", t1: null };
+  const rounds = [{ request_id: "old", steps: [old] }, { request_id: "new", status: "running", steps: [] }];
+  assert.equal(mainContext(rounds).pending, true);
+  rounds[1].steps.push(running);
+  assert.equal(mainContext(rounds).latest.step.t1, 15);
+  assert.equal(mainContext(rounds).trend.at(-1).call.input_tokens, null);
+  rounds[1].status = "ok";
+  const done = { ...running, status: "ok", t1: 25, input_reported: false, tokens: { in: 0, out: 3 } };
+  rounds[1].steps.push(done);
+  assert.equal(mainContext(rounds).pending, false);
+  assert.equal(mainContext(rounds).latest.input_tokens, null);
+  done.input_reported = true;
+  const live = mainContext(rounds);
+  assert.equal(live.latest.input_tokens, 0);
+  rounds[1].steps = [done];
+  assert.deepEqual(mainContext(rounds), live);
+  rounds.push({ request_id: "missing", steps: [], trajectoryMissing: true });
+  assert.equal(mainContext(rounds).latest, undefined);
+  assert.equal(mainContext(rounds).trend.at(-1).call, undefined);
+  rounds.at(-1).steps = [old]; // 重读失败时仍有缓存步骤。
+  assert.equal(mainContext(rounds).latest, undefined);
+  rounds.push({ request_id: "recovered", steps: [done] });
+  assert.equal(mainContext(rounds).latest.requestId, "recovered");
 });

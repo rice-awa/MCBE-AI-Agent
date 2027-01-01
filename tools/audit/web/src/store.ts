@@ -8,9 +8,9 @@
  *  - SSE 增量按 step id 合并（见 types.ts 的 StepId 方案）；只在「终态」「脚本事件」「span 无法映射
  *    到已有 step」「断线重连」「手动刷新」时重取**那一轮**的 trajectory，不重取整份 detail。
  */
-import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
-import { api } from "./api";
-import { invalidatesContext } from "./context";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef } from "react";
+import { api } from "./api.ts";
+import { invalidatesContext } from "./context.ts";
 import type {
   AuditEventFrame,
   AuditEventType,
@@ -26,7 +26,7 @@ import type {
   TrajectoryTurn,
   TurnStatus,
 } from "./types";
-import { readUrl, writeUrl, type View } from "./url";
+import { readUrl, writeUrl, type View } from "./url.ts";
 
 /** 与 components/strip/TimelineStrip.tsx 的 StripRange 结构一致（不 import，避免循环依赖）。 */
 export interface StripRange {
@@ -40,13 +40,14 @@ export type LoadStatus = "idle" | "loading" | "ready" | "error";
 
 const PAGE = 50;
 const REFETCH_DEBOUNCE_MS = 250;
-const LIST_DEBOUNCE_MS = 300;
+const LIST_REFRESH_MS = 300;
 
 export interface AuditState {
   view: View;
   sessions: SessionSummary[];
   sessionsTotal: number;
   sessionsStatus: LoadStatus;
+  sessionsError: string | null;
   /** 选中的会话（来自 URL 或点击）；session 载入后才有完整摘要。 */
   target: { player: string; conversation: string } | null;
   session: SessionSummary | null;
@@ -61,13 +62,13 @@ export interface AuditState {
   requests: RequestRecord[];
   requestsTotal: number;
   requestsStatus: LoadStatus;
+  requestsError: string | null;
   live: LiveStatus;
   /** 全库运行中的请求数（`/api/stats`）。不是当前页会话之和——搜索/分页会让它少算。 */
   runningTotal: number;
   usageRevision: number;
   /** 服务端当前时间（epoch 秒）。运行中步骤的右端由它算，不用浏览器时钟。 */
   serverTime: number | null;
-  error: string | null;
 }
 
 type Action =
@@ -80,18 +81,20 @@ type Action =
   | { type: "toggleTurn"; requestId: string }
   | { type: "setCollapsed"; requestIds: string[] }
   | { type: "sessions/loading" }
+  | { type: "sessions/error"; message: string }
   | { type: "sessions/loaded"; items: SessionSummary[]; total: number; append: boolean }
+  | { type: "requests/error"; message: string }
   | { type: "requests/loading" }
   | { type: "requests/loaded"; items: RequestRecord[]; total: number }
   | { type: "turns/loading" }
-  | { type: "turns/loaded"; baseline: TrajectoryTurn[]; session: SessionSummary; turns: TrajectoryTurn[]; serverTime: number }
+  | { type: "turns/loaded"; baseline: TrajectoryTurn[]; refreshed: ReadonlySet<string>; session: SessionSummary; turns: TrajectoryTurn[]; serverTime: number }
   | { type: "turns/error"; message: string }
+  | { type: "turn/missing"; requestId: string }
   | { type: "turn/steps"; requestId: string; steps: TrajectoryStep[]; serverTime: number }
   | { type: "serverTime"; serverTime: number }
   | { type: "stats"; running: number }
   | { type: "frame"; frame: AuditEventFrame }
-  | { type: "live"; status: LiveStatus }
-  | { type: "error"; message: string | null };
+  | { type: "live"; status: LiveStatus };
 
 /* ── 纯函数 ─────────────────────────────────────────────────────────── */
 
@@ -438,7 +441,8 @@ function createInitial(): AuditState {
     view: url.view,
     sessions: [],
     sessionsTotal: 0,
-    sessionsStatus: "idle",
+    sessionsStatus: "loading",
+    sessionsError: null,
     target: url.player ? { player: url.player, conversation: url.conversation ?? "(default)" } : null,
     session: null,
     turns: [],
@@ -451,12 +455,12 @@ function createInitial(): AuditState {
     mode: url.mode,
     requests: [],
     requestsTotal: 0,
-    requestsStatus: "idle",
+    requestsStatus: url.view === "requests" ? "loading" : "idle",
+    requestsError: null,
     live: "connecting",
     runningTotal: 0,
     usageRevision: 0,
     serverTime: null,
-    error: null,
   };
 }
 
@@ -467,12 +471,19 @@ const laterServerTime = (current: number | null, incoming: number) =>
 function reducer(state: AuditState, action: Action): AuditState {
   switch (action.type) {
     case "view":
-      // 「全部请求」里没有账本，选中行也没有意义：清掉它，Esc / 深链 / 抽屉状态才一致。
+      if (action.view === state.view) return state;
+      // 离开期间列表不跟随 SSE。切回来时不能把上一次快照当成实时状态。
       return action.view === "requests"
-        ? { ...state, view: action.view, selectedStepId: null }
+        ? { ...state, view: action.view, selectedStepId: null, requests: [], requestsTotal: 0, requestsStatus: "loading", requestsError: null }
         : { ...state, view: action.view };
     case "query":
-      return { ...state, query: action.query };
+      if (state.query === action.query) return state;
+      return {
+        ...state, query: action.query,
+        sessions: [], sessionsTotal: 0, sessionsStatus: "loading", sessionsError: null,
+        requests: [], requestsTotal: 0, requestsError: null,
+        requestsStatus: state.view === "requests" ? "loading" : "idle",
+      };
     case "mode":
       return { ...state, mode: action.mode, range: null };
     case "range":
@@ -501,19 +512,23 @@ function reducer(state: AuditState, action: Action): AuditState {
     case "setCollapsed":
       return { ...state, collapsed: new Set(action.requestIds) };
     case "sessions/loading":
-      return { ...state, sessionsStatus: "loading" };
+      return { ...state, sessionsStatus: "loading", sessionsError: null };
+    case "sessions/error":
+      return { ...state, sessionsStatus: "error", sessionsError: action.message };
     case "sessions/loaded":
       return {
         ...state,
         sessions: action.append ? [...state.sessions, ...action.items] : action.items,
         sessionsTotal: action.total,
         sessionsStatus: "ready",
-        error: null,
+        sessionsError: null,
       };
     case "requests/loading":
-      return { ...state, requestsStatus: "loading" };
+      return { ...state, requestsStatus: "loading", requestsError: null };
+    case "requests/error":
+      return { ...state, requestsStatus: "error", requestsError: action.message };
     case "requests/loaded":
-      return { ...state, requests: action.items, requestsTotal: action.total, requestsStatus: "ready", error: null };
+      return { ...state, requests: action.items, requestsTotal: action.total, requestsStatus: "ready", requestsError: null };
     case "turns/loading":
       return { ...state, turnsStatus: "loading", turnsError: null };
     case "turns/loaded": {
@@ -525,15 +540,18 @@ function reducer(state: AuditState, action: Action): AuditState {
         const previous = existing.get(turn.request_id);
         if (!previous) return turn;
         existing.delete(turn.request_id);
-        // 若并行的 chat 或终态帧已触发单轮刷新，整份快照不能回写旧片段。
+        // 并行的单轮补拉可能已成功返回空轨迹，也可能已失败。两者都不能用旧快照覆盖。
+        const refreshed = action.refreshed.has(turn.request_id);
         const changed = previous.contextRevision !== baseline.get(turn.request_id);
-        // 读取会话摘要和各轮轨迹之间可能已经收到了结束帧，不能退回运行中。
-        const current = turn.status === "running" && TERMINAL_TURN.has(previous.status) ? previous : turn;
+        const keepSteps = refreshed || turn.trajectoryMissing || (changed && previous.steps.some(s => s.kind === "model"));
+        // 读取会话摘要和各轮轨迹之间可能收到更新帧，不能回退终态或已报告用量。
+        const terminal = TERMINAL_TURN.has(previous.status);
+        const keepSummary = (changed && terminal) || (turn.status === "running" && (changed || terminal));
         return {
-          ...current,
+          ...(keepSummary ? previous : turn),
           contextRevision: (previous.contextRevision ?? 0) + 1,
-          steps: changed && previous.steps.some(s => s.kind === "model") ? previous.steps :
-            mergeAuthoritativeSteps(previous, turn.steps, TERMINAL_TURN.has(turn.status)).steps,
+          trajectoryMissing: refreshed ? previous.trajectoryMissing : turn.trajectoryMissing,
+          steps: keepSteps ? previous.steps : mergeAuthoritativeSteps(previous, turn.steps, TERMINAL_TURN.has(turn.status)).steps,
         };
       });
       // 请求列表读取后才开始的轮次不在这次快照里。
@@ -554,13 +572,18 @@ function reducer(state: AuditState, action: Action): AuditState {
       const serverTime = laterServerTime(state.serverTime, action.serverTime);
       return serverTime === state.serverTime ? state : { ...state, serverTime };
     }
+    case "turn/missing":
+      return {
+        ...state,
+        turns: state.turns.map(turn => turn.request_id === action.requestId ? { ...turn, trajectoryMissing: true } : turn),
+      };
     case "turn/steps": {
       const index = state.turns.findIndex((t) => t.request_id === action.requestId);
       if (index < 0) return state;
       const turns = state.turns.slice();
       const turn = turns[index];
       turns[index] = mergeAuthoritativeSteps(
-        turn,
+        { ...turn, trajectoryMissing: false },
         action.steps,
         TERMINAL_TURN.has(turn.status),
       );
@@ -574,8 +597,6 @@ function reducer(state: AuditState, action: Action): AuditState {
       return applyFrame(state, action.frame);
     case "live":
       return { ...state, live: action.status };
-    case "error":
-      return { ...state, error: action.message };
     default:
       return state;
   }
@@ -611,79 +632,126 @@ export interface AuditActions {
   setCollapsed: (requestIds: string[]) => void;
   loadMoreSessions: () => void;
   refresh: () => void;
-  dismissError: () => void;
+  retryRequests: () => void;
+  retrySessions: () => void;
+}
+
+// 每个资源独立串行读取。事件再密也不打断慢请求；同一轮内的刷新合并为一次补拉。
+function listReader(read: (signal: AbortSignal, append: boolean) => Promise<void>) {
+  let active: { controller: AbortController; append: boolean; pending: boolean } | null = null;
+  function cancel() {
+    active?.controller.abort();
+    active = null;
+  }
+  async function load(append = false) {
+    if (active) {
+      if (append) return;
+      if (!active.append) {
+        active.pending = true;
+        return;
+      }
+      // 列表顺序可能已变，旧 offset 不能再用于追加。
+      cancel();
+    }
+    const task = { controller: new AbortController(), append, pending: false };
+    active = task;
+    try {
+      await read(task.controller.signal, append);
+    } finally {
+      if (active === task) {
+        active = null;
+        if (task.pending) void load();
+      }
+    }
+  }
+  return { load, cancel };
 }
 
 export function useAuditStore(): { state: AuditState; actions: AuditActions } {
   const [state, dispatch] = useReducer(reducer, undefined, createInitial);
   const stateRef = useRef(state);
-  stateRef.current = state;
+  useLayoutEffect(() => { stateRef.current = state; });
 
   const pendingRefetch = useRef(new Set<string>());
   const refetchTimer = useRef<number | undefined>(undefined);
   const listTimer = useRef<number | undefined>(undefined);
   const firstOpen = useRef(true);
-  const sessionLoad = useRef<AbortController | null>(null);
+  const sessionLoad = useRef<{ controller: AbortController; refreshed: Set<string> } | null>(null);
   const turnLoads = useRef(new Map<string, AbortController>());
 
-  const loadStats = useCallback(async () => {
+  const stats = useMemo(() => listReader(async signal => {
     try {
-      const stats = await api.stats();
-      dispatch({ type: "stats", running: stats.running });
+      const result = await api.stats(signal);
+      if (!signal.aborted) dispatch({ type: "stats", running: result.running });
     } catch {
       /* 顶栏计数失败不影响主流程 */
     }
-  }, []);
+  }), []);
 
-  const loadSessions = useCallback(async (append = false) => {
-    const { query, sessions } = stateRef.current;
-    if (!append) dispatch({ type: "sessions/loading" });
+  const sessions = useMemo(() => listReader(async (signal, append) => {
+    const { query, sessions: rows } = stateRef.current;
+    const limit = append ? PAGE : Math.max(PAGE, rows.length);
+    const offset = append ? rows.length : 0;
+    const q = query || undefined;
+    dispatch({ type: "sessions/loading" });
     try {
-      const res = await api.sessions({
-        limit: append ? PAGE : Math.max(PAGE, sessions.length),
-        offset: append ? sessions.length : 0,
-        q: query || undefined,
-      });
-      dispatch({ type: "sessions/loaded", items: res.items, total: res.total, append });
+      const res = await api.sessions({ limit, offset, q }, signal);
+      const items = [...res.items];
+      // 服务端限制单页大小；刷新时一次替换整个已展开范围。
+      let total = res.total;
+      while (!signal.aborted && res.limit < limit && items.length && items.length < Math.min(limit, total - offset)) {
+        const next = await api.sessions({ limit: limit - items.length, offset: offset + items.length, q }, signal);
+        total = next.total;
+        if (!next.items.length) break;
+        items.push(...next.items);
+      }
+      if (!signal.aborted) dispatch({ type: "sessions/loaded", items, total, append });
     } catch (error) {
-      dispatch({ type: "error", message: `会话列表加载失败：${String(error)}` });
+      if (!signal.aborted) dispatch({ type: "sessions/error", message: String(error) });
     }
-  }, []);
+  }), []);
 
-  const loadRequests = useCallback(async () => {
-    const { query } = stateRef.current;
+  const requests = useMemo(() => listReader(async signal => {
+    const { query, view } = stateRef.current;
+    if (view !== "requests") return;
     dispatch({ type: "requests/loading" });
     try {
-      const res = await api.requests({ limit: PAGE, q: query || undefined });
-      dispatch({ type: "requests/loaded", items: res.items, total: res.total });
+      const res = await api.requests({ limit: PAGE, q: query || undefined }, signal);
+      if (!signal.aborted) dispatch({ type: "requests/loaded", items: res.items, total: res.total });
     } catch (error) {
-      dispatch({ type: "error", message: `请求列表加载失败：${String(error)}` });
+      if (!signal.aborted) dispatch({ type: "requests/error", message: String(error) });
     }
-  }, []);
+  }), []);
 
   const loadSession = useCallback(async (player: string, conversation: string) => {
-    sessionLoad.current?.abort();
+    sessionLoad.current?.controller.abort();
     const baseline = stateRef.current.turns;
     const controller = new AbortController();
-    sessionLoad.current = controller;
+    for (const load of turnLoads.current.values()) load.abort();
+    turnLoads.current.clear();
+    const refreshed = new Set<string>();
+    sessionLoad.current = { controller, refreshed };
     const { signal } = controller;
     dispatch({ type: "turns/loading" });
     try {
       const detail = await api.session(player, conversation, signal);
+      if (signal.aborted) return;
       const turns = await mapPool(detail.turns, 6, async (record) => {
         try {
           const traj = await api.trajectory(record.id, signal);
           return turnFromRecord(record, traj.steps);
         } catch {
           // 单轮 trajectory 失败不拖垮整个会话；这一轮先只显示摘要。
-          return turnFromRecord(record, []);
+          return { ...turnFromRecord(record, []), trajectoryMissing: true };
         }
       });
       if (signal.aborted) return;
-      dispatch({ type: "turns/loaded", baseline, session: detail.session, turns, serverTime: detail.server_time });
+      dispatch({ type: "turns/loaded", baseline, refreshed, session: detail.session, turns, serverTime: detail.server_time });
     } catch (error) {
       if (signal.aborted) return;
       dispatch({ type: "turns/error", message: String(error) });
+    } finally {
+      if (sessionLoad.current?.controller === controller) sessionLoad.current = null;
     }
   }, []);
 
@@ -695,9 +763,12 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
     try {
       const traj = await api.trajectory(requestId, controller.signal);
       if (controller.signal.aborted) return;
+      sessionLoad.current?.refreshed.add(requestId);
       dispatch({ type: "turn/steps", requestId, steps: traj.steps, serverTime: traj.server_time });
     } catch {
-      /* 静默：后续事件还会再触发 */
+      if (controller.signal.aborted) return;
+      sessionLoad.current?.refreshed.add(requestId);
+      dispatch({ type: "turn/missing", requestId });
     } finally {
       if (loads.get(requestId) === controller) loads.delete(requestId);
     }
@@ -722,13 +793,14 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
   );
 
   const scheduleListRefresh = useCallback(() => {
-    window.clearTimeout(listTimer.current);
+    if (listTimer.current !== undefined) return;
     listTimer.current = window.setTimeout(() => {
-      void loadStats();
-      void loadSessions();
-      if (stateRef.current.view === "requests") void loadRequests();
-    }, LIST_DEBOUNCE_MS);
-  }, [loadRequests, loadSessions, loadStats]);
+      listTimer.current = undefined;
+      void stats.load();
+      void sessions.load();
+      void requests.load();
+    }, LIST_REFRESH_MS);
+  }, [requests, sessions, stats]);
 
   const handleFrame = useCallback(
     (frame: AuditEventFrame) => {
@@ -769,21 +841,32 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
     [scheduleListRefresh, scheduleRefetch],
   );
 
-  // 首次加载
   useEffect(() => {
-    void loadSessions();
-    void loadRequests();
-    void loadStats();
-  }, [loadRequests, loadSessions, loadStats]);
+    void stats.load();
+    return stats.cancel;
+  }, [stats]);
 
-  // 搜索词变化：走后端搜索（会话与请求都重取）
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void loadSessions();
-      void loadRequests();
-    }, 200);
-    return () => window.clearTimeout(timer);
-  }, [state.query, loadRequests, loadSessions]);
+  // 顶栏已经对搜索输入做了防抖。提交新查询时同步作废旧读取和待补拉标记。
+  useLayoutEffect(() => {
+    void sessions.load();
+    return sessions.cancel;
+  }, [state.query, sessions]);
+
+  useLayoutEffect(() => {
+    if (state.view === "requests") void requests.load();
+    return requests.cancel;
+  }, [state.view, state.query, requests]);
+
+  const refresh = useCallback(() => {
+    window.clearTimeout(listTimer.current);
+    listTimer.current = undefined;
+    for (const reader of [stats, sessions, requests]) {
+      reader.cancel();
+      void reader.load();
+    }
+    const { target } = stateRef.current;
+    if (target) void loadSession(target.player, target.conversation);
+  }, [requests, sessions, stats, loadSession]);
 
   // 选中会话变化：载入轮次 + 每轮 trajectory。
   // target 只在 selectSession 时换新对象，直接依赖它——不拼复合键（玩家名 / 会话 id 里
@@ -797,7 +880,7 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
     return () => {
       window.clearTimeout(refetchTimer.current);
       queued.clear();
-      sessionLoad.current?.abort();
+      sessionLoad.current?.controller.abort();
       for (const controller of loads.values()) controller.abort();
       loads.clear();
     };
@@ -816,14 +899,13 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
       dispatch({ type: "live", status: "live" });
       if (!first) {
         // 断线重连：Last-Event-ID 只覆盖本浏览器收过的事件，整取一次对齐。
-        void loadStats();
-        void loadSessions();
-        void loadRequests();
-        const { target } = stateRef.current;
-        if (target) void loadSession(target.player, target.conversation);
+        refresh();
       }
     };
-    source.onerror = () => dispatch({ type: "live", status: "retry" });
+    source.onerror = () => {
+      firstOpen.current = false;
+      dispatch({ type: "live", status: "retry" });
+    };
     source.onmessage = (event) => {
       let frame: AuditEventFrame;
       try {
@@ -834,7 +916,7 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
       handleFrame(frame);
     };
     return () => source.close();
-  }, [handleFrame, loadRequests, loadSession, loadSessions, loadStats]);
+  }, [handleFrame, refresh]);
 
   // URL 深链
   useEffect(() => {
@@ -852,6 +934,7 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
     () => () => {
       window.clearTimeout(refetchTimer.current);
       window.clearTimeout(listTimer.current);
+      listTimer.current = undefined;
     },
     [],
   );
@@ -866,17 +949,12 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
       selectSession: (player, conversation) => dispatch({ type: "selectSession", player, conversation }),
       toggleTurn: (requestId) => dispatch({ type: "toggleTurn", requestId }),
       setCollapsed: (requestIds) => dispatch({ type: "setCollapsed", requestIds }),
-      loadMoreSessions: () => void loadSessions(true),
-      refresh: () => {
-        void loadStats();
-        void loadSessions();
-        void loadRequests();
-        const { target } = stateRef.current;
-        if (target) void loadSession(target.player, target.conversation);
-      },
-      dismissError: () => dispatch({ type: "error", message: null }),
+      loadMoreSessions: () => void sessions.load(true),
+      retryRequests: () => void requests.load(),
+      retrySessions: () => void sessions.load(),
+      refresh,
     }),
-    [loadRequests, loadSession, loadSessions, loadStats],
+    [requests, sessions, refresh],
   );
 
   return { state, actions };

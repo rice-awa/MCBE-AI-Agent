@@ -61,12 +61,6 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
   const pendingTurnRef = useRef<string | null>(null);
   const { follow, setFollow } = useTailFollow(scrollEl, state.turns);
 
-  useEffect(() => {
-    if (!state.error) return;
-    message.error(state.error);
-    actions.dismissError();
-  }, [state.error, message, actions]);
-
   const selected = useMemo(() => {
     const id = state.selectedStepId;
     if (!id) return null;
@@ -221,11 +215,11 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
     [actions, message],
   );
 
-  // 从「全部请求」点进来：滚到那一轮的轮次头，而不是从头（或跟随尾部）开始。
+  // 从请求表或用量图进入时，等账本可见后再测量轮次头。
   // 轮次头是 sticky 的，滚到 section 顶边正好让它贴在容器顶部。
-  useEffect(() => {
+  useLayoutEffect(() => {
     const id = pendingTurnRef.current;
-    if (!id || !scrollEl) return;
+    if (!id || !scrollEl || view !== "trajectory") return;
     if (!state.turns.some((turn) => turn.request_id === id)) return;
     const el = scrollEl.querySelector<HTMLElement>(`#turn-${CSS.escape(id)}`);
     pendingTurnRef.current = null;
@@ -236,16 +230,18 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
     scrollEl.scrollTop += rect.top - box.top;
     // 停在中间就不是「尾部」了：关掉跟随，否则新内容会把人拽回底部。
     setFollow(false);
-  }, [state.turns, scrollEl, setFollow]);
+  }, [state.turns, scrollEl, setFollow, view]);
 
   const sessionList = (onSelect: (player: string, conversation: string) => void) => (
     <SessionList
       sessions={state.sessions}
       total={state.sessionsTotal}
       status={state.sessionsStatus}
+      error={state.sessionsError}
       selected={state.target}
       onSelect={onSelect}
       onLoadMore={actions.loadMoreSessions}
+      onRetry={actions.retrySessions}
     />
   );
 
@@ -298,6 +294,7 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
             actions.setRange(null);
             if (id) {
               pendingTurnRef.current = id;
+              setEvidence({ view: "trajectory" });
               actions.selectStep(null);
               if (state.collapsed.has(id)) actions.toggleTurn(id);
               actions.setView("sessions");
@@ -343,6 +340,8 @@ export default function AuditApp({ themeMode, onToggleTheme }: AuditAppProps) {
                 requests={state.requests}
                 total={state.requestsTotal}
                 status={state.requestsStatus}
+                error={state.requestsError}
+                onRetry={actions.retryRequests}
                 onOpen={openRequest}
               />
             ) : (

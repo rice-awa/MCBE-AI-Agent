@@ -78,8 +78,10 @@
 .usage-empty { padding: 34px 0; text-align: center; color: var(--text-2); }
 
 /* 概览 */
+.usage-context { display: flex; flex-wrap: wrap; gap: 6px 24px; color: var(--text-2); }
+.usage-context b { color: var(--text); }
 .usage-overview { grid-template-columns: 2fr minmax(328px, 1fr); }
-.usage-summary { grid-template-columns: 1.2fr 1fr 1fr; align-items: center; gap: 0; }
+.usage-summary { grid-template-columns: 1.2fr 1.2fr 1fr; align-items: center; gap: 0; }
 .usage-summary > div + div { border-left: 1px solid var(--border-soft); padding-left: clamp(14px, 2vw, 32px); }
 .usage-summary h2 { font-size: 14px; font-weight: 500; color: var(--text-2); }
 .usage-summary h2 .anticon { font-size: 16px; }
@@ -88,11 +90,11 @@
 .usage-summary strong {
   display: block;
   margin: 7px 0 4px;
-  font: 600 28px/38px var(--mono);
+  font: 600 clamp(20px, 2.1vw, 28px)/38px var(--mono);
   letter-spacing: -0.05em;
   white-space: nowrap;
 }
-.usage-summary > :first-child strong { font-size: 34px; }
+.usage-summary > :first-child strong { font-size: clamp(22px, 2.5vw, 34px); }
 .usage-summary > div > span, .usage-cache span { color: var(--text-2); font-size: 12px; }
 .usage-cache { display: flex; align-items: center; gap: clamp(18px, 2.2vw, 32px); }
 .usage-ring {
@@ -189,7 +191,7 @@
 .usage-tip {
   position: absolute;
   top: 12%;
-  width: 202px;
+  width: 232px;
   padding: 12px 14px;
   box-shadow: var(--shadow-overlay);
 }
@@ -237,7 +239,7 @@ button.usage-row:hover { background: var(--brand-soft); }
   .usage-card { padding: 16px; }
   .usage-value { gap: 6px; }
   .usage-spark { width: 27%; height: 22px; }
-  .usage-summary strong, .usage-summary > :first-child strong { font-size: 24px; }
+  .usage-summary strong, .usage-summary > :first-child strong { font-size: 21px; }
   .usage-summary > :first-child { padding-right: 8px; }
   .usage-legend { gap: 12px; margin-right: 0; }
   .usage-rank, .usage-row { gap: 6px; }
@@ -264,25 +266,21 @@ button.usage-row:hover { background: var(--brand-soft); }
   .usage-page > header .usage-switch button { flex: 1; padding-inline: 4px; }
   .usage-card { padding: 14px 12px; }
   .usage-summary { grid-template-columns: 1fr 1fr; row-gap: 12px; }
-  .usage-summary > div:first-child { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr auto; align-items: baseline; }
-  .usage-summary > div:first-child h2 { grid-column: span 2; }
+  .usage-summary > div:first-child { grid-column: 1 / -1; display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
+  .usage-summary > div:first-child h2 { width: 100%; }
   .usage-summary > div:nth-child(2) { border: none; padding: 0; }
   .usage-summary strong { margin: 2px 0; line-height: 28px; }
   .usage-cache { gap: 20px; }
   .usage-cache > :last-child { max-width: 168px; }
-  .usage-trend h2 { font-size: 14px; }
+  .usage-trend h2 { width: 100%; font-size: 14px; }
   .usage-switch button { padding: 4px 7px; }
-  .usage-legend { font-size: 12px; gap: 10px; }
+  .usage-legend { font-size: 12px; gap: 6px; }
   .usage-legend i { margin-right: 4px; }
   .usage-grid:not(.usage-rate-grid) { height: 146px; }
   .usage-rank { grid-template-columns: 36% 1fr 54px 48px; }
   .usage-rank b { font-size: 12px; }
   .usage-row { gap: 2px; padding-inline: 0; }
   .usage-row > :not(:first-child) { text-align: center; }
-}
-
-@media (max-width: 365px) {
-  .usage-trend h2 { width: 100%; }
   .usage-trend header .usage-switch:last-child { margin-left: auto; }
   .usage-row { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
   div.usage-row { display: none; }
@@ -292,5 +290,12 @@ button.usage-row:hover { background: var(--brand-soft); }
     font: 12px/1.6 var(--sans);
     color: var(--text-2);
   }
-  .usage-legend { gap: 6px; }
 }
+
+.audit-model-input { color: var(--text-2); font-size: 13px; overflow-wrap: anywhere; }
+.audit-model-input b { color: var(--text); font-variant-numeric: tabular-nums; }
+.audit-sess-head__main .audit-model-input { flex-basis: 100%; }
+
+.usage-aux-key, .usage-aux { font-size: 12px; color: var(--usage-write); }
+.usage-aux-key { margin-top: 8px; }
+.usage-aux { position: absolute; top: -17px; transform: translateX(-50%); }
