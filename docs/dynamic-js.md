@@ -97,7 +97,9 @@
 
 同步更新 Host 和 Addon 后，新发布的持久工程会记录入口和编译版本。`workspace_status(entry="players/Alex/pong.ts")` 可用当前草稿核对同入口的部署，`source_changed` 为 `true` 表示编译产物不同，`false` 表示相同，`null` 表示未知。仅修改注释可能不改变产物。
 
-世界事件和持久工程共用 24 KiB。列表给出部署占用 `deployment_storage_bytes`、上限 `storage_limit_bytes`、剩余 `storage_remaining_bytes` 和每条记录的 `storage_bytes`。发布还要预留停用空间。容量不足时可查看各项占用，再决定要清理哪些旧记录。
+世界事件和持久工程共用空间。用 `list_js_runtime(target="world")` 查看部署占用 `deployment_storage_bytes`、上限 `storage_limit_bytes` 和剩余 `storage_remaining_bytes`。每条记录的 `storage_bytes` 是该项大小，顶层同名字段却是引擎统计的全部动态属性占用，不能拿它推算余量。
+
+`STORAGE_BUDGET_EXCEEDED` 表示世界部署空间不足。回执中的 `storage_required_bytes` 是替换后整份数据所需的字节数（发布时含停用预留），`storage_shortfall_bytes` 是缺口。源码已保存不代表玩法已启动：`not_started` 表示未执行；入口已执行后才保存失败，可能已改动世界，请先核查现场。`SIZE_EXCEEDED` 才表示单个产物过大。
 
 世界部署列表用 `kind` 区分 `event`（事件部署）与 `workspace`（工作区工程），记录版本、运行实例、监听数、活动任务和最近成功刻。替换或重载后计数重新开始，缺失不代表零。回调即使只过滤掉其他玩家也可能计为成功。
 重新进入世界后检查状态并重新测试。保存规则不等于保存分数，跨重启续玩需要另行设计进度存储。工作区工程使用 `@minecraft/agent` 调度，没有动态 JS 的命令通道。
@@ -165,7 +167,8 @@ ctx.every("dance", 2, () => {
 - 宿主检查开关、管理员和代码规则，经 MCBEWS/2 发送到 Addon。一次执行可以读取当前玩家和维度；订阅使用事件对象 `__ev`，接受 `world.beforeEvents.*`、`world.afterEvents.*` 或 `system.afterEvents.*`（不支持 `system.beforeEvents.*`）。`beforeEvents` 可同步设置 `__ev.cancel = true` 取消事件，改世界需经 `system.run` 延后到可写阶段。个人订阅按触发玩家过滤，世界部署需要自行限定影响范围。
 - `world.beforeEvents.itemUse` 从 `__ev.source` 取玩家；临时订阅和持久事件回调不注入 `@minecraft/server-ui`。订阅默认上限 32 个，满额时拒绝新键，同键仍可替换。
 - 默认单段代码上限 16 KiB。入口默认限时 3 秒，网关最多等 15 秒接收桥接回执。同步代码阻塞时无法保证强制停止。
-- 事件和工作区部署共用一个世界动态属性，按序列化后的 UTF-8 计算，上限 24 KiB（24,576 字节）。发布时为每条启用记录预留停用空间：时间戳等长时，从 `ready` 改为 `disabled` 并关闭启用标记共增加 4 字节；旧时间戳变长还要另计。替换时先写入并读回校验，再释放旧实例。
+- **升级前先备份世界，分片版仅在副本试验，未实机验证。** 单属性版预算为 24 KiB；分片版逻辑预算为 256 KiB（262,144 字节），每片最多 24 KiB。实际以上限回执为准。按序列化后的 UTF-8 计量，替换只算新版本，发布时为每条启用记录预留停用和时间戳增长空间。停用仍保留记录。
+- 读取旧世界不会迁移。首次成功写入时切换为分片索引；写入期间新旧快照可能共同占用约 512 KiB，另有索引和键名开销。`STORAGE_STATE_UNKNOWN` 时停止写入，重载后核对。旧版无法读取索引；回退前先停写并另存当前世界，再恢复迁移前备份及配套版本，备份后的进度不会自动合并。
 - **旧存档报空间不足时，停用失败的部署仍在运行。** 先确认哪些部署不再需要，删除它们释放空间，再重试停用。系统不会自动删除部署，也不会覆盖损坏或版本未知的记录。详见[配置参考](configuration.md)和[部署实现](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts)。
 - `run_workspace` 回执分开返回 `persistent`（本次保存已确认）、`restore_on_reload`（是否安排恢复）、版本、运行实例、监听数、活动任务和最近成功刻。未知状态返回 `"unknown"`，先用 `list_js_runtime(target="world")` 核对原部署 ID、版本与发布执行 ID，不要盲目重放。恢复出的实例发生异常时沿用原发布账本、版本与执行关联进入故障诊断。
 - `python cli.py info` 显示配置启用的工具。普通玩家的模型看不到动态 JS 工具；本轮没有可读指南时，模型也看不到 `read_skill`。工具不可用时，核对功能开关、版本、Beta API 和管理员玩家名。自定义工具白名单须包含所需工具，但不能替代功能开关。
