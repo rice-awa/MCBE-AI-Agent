@@ -24,7 +24,7 @@ def workspace(tmp_path: Path) -> WorkspaceRuntime:
 
 
 async def test_group_isolation_and_stale_publication(workspace: WorkspaceRuntime) -> None:
-    a, b = workspace.new_draft(), workspace.new_draft()
+    a, b = workspace.new_draft(allows=lambda *nodes: True), workspace.new_draft(allows=lambda *nodes: True)
     root = workspace.root
     target = root / "src/main.ts"
     target.write_bytes(b"old")
@@ -67,7 +67,7 @@ async def test_group_isolation_and_stale_publication(workspace: WorkspaceRuntime
 async def test_parallel_writes_and_create_race(
     workspace: WorkspaceRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    a, b = workspace.new_draft(), workspace.new_draft()
+    a, b = workspace.new_draft(allows=lambda *nodes: True), workspace.new_draft(allows=lambda *nodes: True)
     original = os.replace
     barrier = threading.Barrier(2, timeout=3)
 
@@ -89,7 +89,7 @@ async def test_parallel_writes_and_create_race(
 async def test_cancel_preserves_draft_across_restart(
     workspace: WorkspaceRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    draft = workspace.new_draft()
+    draft = workspace.new_draft(allows=lambda *nodes: True)
     started, release = threading.Event(), threading.Event()
     original = os.replace
 
@@ -116,13 +116,13 @@ async def test_cancel_preserves_draft_across_restart(
     with restarted.snapshot() as snapshot:
         assert not (snapshot / "src/a").exists()
     assert (draft.directory / "src/a").read_bytes() == b"saved"
-    await restarted.new_draft().write_bytes("src/a", b"fresh")
+    await restarted.new_draft(allows=lambda *nodes: True).write_bytes("src/a", b"fresh")
 
 
 async def test_interrupted_publication_rolls_back_and_keeps_draft(
     workspace: WorkspaceRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    draft = workspace.new_draft()
+    draft = workspace.new_draft(allows=lambda *nodes: True)
     target = workspace.root / "src/a"
     target.write_bytes(b"original")
     await draft.read_bytes("src/a")
@@ -148,7 +148,7 @@ async def test_interrupted_publication_rolls_back_and_keeps_draft(
 
 
 async def test_alias_stale_parent_and_symlink_conflicts(workspace: WorkspaceRuntime) -> None:
-    a, b = workspace.new_draft(), workspace.new_draft()
+    a, b = workspace.new_draft(allows=lambda *nodes: True), workspace.new_draft(allows=lambda *nodes: True)
     target = workspace.root / "src/a"
     target.write_bytes(b"old")
     assert await a.read_bytes("src/a") == b"old"
@@ -175,7 +175,7 @@ async def test_alias_stale_parent_and_symlink_conflicts(workspace: WorkspaceRunt
 async def test_cleanup_failure_keeps_commit_and_detaches_old_draft(
     workspace: WorkspaceRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    draft = workspace.new_draft()
+    draft = workspace.new_draft(allows=lambda *nodes: True)
     await draft.write_bytes("src/a", b"saved")
     old = draft.directory
 
@@ -196,7 +196,7 @@ async def test_cleanup_failure_keeps_commit_and_detaches_old_draft(
 async def test_backup_cleanup_failure_does_not_undo_publication(
     workspace: WorkspaceRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    draft = workspace.new_draft()
+    draft = workspace.new_draft(allows=lambda *nodes: True)
     target = workspace.root / "src/a"
     target.write_bytes(b"old")
     await draft.read_bytes("src/a")

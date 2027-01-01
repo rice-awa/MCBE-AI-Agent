@@ -38,6 +38,7 @@ def test_sdk_whole_word_roots(commands: Commands) -> None:
         "#model",
         "#stop",
         "#broadcast",
+        "#perms",
         "#new",
         "#list",
         "#resume",
@@ -52,7 +53,7 @@ def test_sdk_whole_word_roots(commands: Commands) -> None:
         "Assistant conv list",
         "#登录",
         "#广播",
-        "#perms",
+        "#permsfoo",
         "@ai hi",
         "stop",
         "#NEW",
@@ -143,7 +144,7 @@ def test_invalid_arguments(commands: Commands, message: str) -> None:
 
 
 def test_invalid_declarations_fail_at_startup(commands: Commands) -> None:
-    new, listing, resume = commands.visible("session", authenticated=True, admin=False)
+    new, listing, resume = commands.visible("session", authenticated=True, has_node=lambda _: False)
     assert new.access is Access.PLAYER
     for invalid, path in [
         (new, "#session new"),

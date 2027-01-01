@@ -26,6 +26,8 @@ async def test_commands_through_gateway_and_sdk(tmp_path: Path) -> None:
     settings.storage.tokens_file = tmp_path / "tokens.json"
     settings.auth.default_password = "fake@ai-password"
     settings.auth.jwt_secret = "test-only-key-" * 3
+    settings.permissions.file = str(tmp_path / "permissions.json")
+    settings.permissions.path.write_text('{"users":{"Alice":{"role":"builder"}}}')
     sessions = HostSessionStore(dev_mode=False)
     app = AgentApplication(settings, SnapshotBinding())
     handlers = HostCommandHandlers(

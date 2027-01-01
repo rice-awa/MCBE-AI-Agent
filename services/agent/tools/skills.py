@@ -10,6 +10,12 @@ from pydantic_ai import RunContext
 
 from services.agent.tools.deps import AgentDeps
 
+SKILL_NODES = {
+    "dynamic-js": {"mcai.script"},
+    "script-workspace": {"mcai.workspace"},
+    "addon-export": {"mcai.workspace", "mcai.workspace.export"},
+}
+
 
 async def read_skill(
     ctx: RunContext[AgentDeps],
@@ -25,7 +31,7 @@ async def read_skill(
     """
 
     skill_name = name.strip()
-    available = _available_skills(ctx)
+    available = readable_skills(ctx.deps)
     instructions = available.get(skill_name)
     if instructions is None:
         return {
@@ -45,20 +51,16 @@ async def read_skill(
     }
 
 
-def _available_skills(ctx: RunContext[AgentDeps]) -> dict[str, str]:
-    """Filter Skill bodies using this run's identity and constructed capabilities."""
-
-    available = dict(ctx.deps.skills)
-    if not ctx.deps.is_admin:
-        available.pop("dynamic-js", None)
+def readable_skills(deps: AgentDeps) -> dict[str, str]:
+    """读取时复核；轮中撤权同时影响目录、正文和历史。"""
+    if not deps.tool_enabled("read_skill"):
+        return {}
+    nodes = deps.capabilities()
+    available = {name: body for name, body in deps.skills.items()
+                 if nodes.issuperset(SKILL_NODES.get(name, ()))}
+    if deps.workspace_runtime is None:
         available.pop("script-workspace", None)
         available.pop("addon-export", None)
-    if ctx.deps.workspace_runtime is None:
-        available.pop("script-workspace", None)
-        available.pop("addon-export", None)
-    if ctx.deps.export_service is None:
+    if deps.export_service is None:
         available.pop("addon-export", None)
     return available
-
-
-__all__ = ["read_skill"]

@@ -34,7 +34,7 @@ class ExportErrorCode(StrEnum):
     """稳定的失败原因码，放在结果的 ``reason`` 字段里。"""
 
     DISABLED = "DISABLED"
-    NOT_ADMIN = "NOT_ADMIN"
+    FORBIDDEN = "FORBIDDEN"
     INVALID_PARAMS = "INVALID_PARAMS"
     FILE_CHANGED = "FILE_CHANGED"
     ESBUILD_MISSING = "ESBUILD_MISSING"

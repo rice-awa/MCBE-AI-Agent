@@ -10,6 +10,13 @@ if TYPE_CHECKING:
 
 RUNTIME_LISTS = {"world": "list_js_deployments", "schedule": "list_js_subscriptions"}
 LIST_TOOLS = (*RUNTIME_LISTS.values(), "list_js_runtime")
+WORLD_RUNTIME_FIELDS = (
+    "target", "state", "listeners", "active_tasks", "completed", "last_success_tick",
+    "task_failures", "event_failures", "errors_truncated",
+)
+OWNED_RUNTIME_FIELDS = (
+    *WORLD_RUNTIME_FIELDS, "execution_id", "instance_id", "key", "deployment_id", "version", "turn_id",
+)
 ENTRY_FIELDS = ("key", "signal", "owner", "owner_only", "hits", "filtered", "successes", "failures",
                 "async_tasks", "version", "last_trigger_tick")
 SCHEDULE_FIELDS = ("deployment_id", "owner", "key", "kind", "status", "last_success_tick",
@@ -155,12 +162,6 @@ def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
         else:
             result.pop("data", None)
     return result
-
-
-WORLD_RUNTIME_FIELDS = (
-    "target", "state", "listeners", "active_tasks", "completed", "last_success_tick",
-    "task_failures", "event_failures", "errors_truncated",
-)
 
 
 def deployment_capacity(result: dict[str, Any]) -> dict[str, int]:

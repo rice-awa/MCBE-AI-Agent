@@ -15,12 +15,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from config.logging import get_logger
 from config.settings import MinecraftConfig
+from core.session import PlayerRuntime
 from services.agent.events import SubmitResult
 from services.gateway.delivery import TextDelivery, make_tellraw_sender
 from services.gateway.events import ConnectionEventBus
 
 if TYPE_CHECKING:
     from services.agent.application import AgentApplication
+    from services.permissions import PermissionService
 
 logger = get_logger(__name__)
 
@@ -132,6 +134,15 @@ def format_broadcast_state(state: BroadcastState) -> str:
     return f"本世界 AI 广播：全员={scope} / 指定玩家={players}"
 
 
+def current_provider(
+    player: PlayerRuntime, permissions: PermissionService, world_id: str | None
+) -> str | None:
+    """新输入和诊断只沿用仍有权使用的选择，不修改已受理的请求。"""
+    if player.current_provider and not permissions.allows(player.player_name, world_id, "mcai.model"):
+        player.current_provider = None
+    return player.current_provider
+
+
 async def submit_chat(
     app: AgentApplication,
     *,
@@ -140,7 +151,8 @@ async def submit_chat(
     player_name: str,
     conversation_id: str,
     text: str,
-    provider_name: str | None,
+    player: PlayerRuntime,
+    permissions: PermissionService,
     policy: BroadcastPolicy | None,
     bus: ConnectionEventBus,
     flow: FlowControlSettings,
@@ -148,9 +160,8 @@ async def submit_chat(
     log_raw: bool,
 ) -> SubmitResult:
     """受理前固定本轮可见范围；只有受理成功才公开提问。"""
-    public = policy is not None and policy.is_broadcast(
-        app.world_id_nowait(connection_id), player_name
-    )
+    world_id = app.world_id_nowait(connection_id)
+    public = policy is not None and policy.is_broadcast(world_id, player_name)
     broadcast = None
     if public:
         broadcast = make_tellraw_sender(
@@ -172,7 +183,7 @@ async def submit_chat(
         conversation_id=conversation_id,
         text=text,
         sink=delivery,
-        provider_name=provider_name,
+        provider_name=current_provider(player, permissions, world_id),
         is_public=public,
     )
     if result.accepted and public:

@@ -34,6 +34,7 @@ from services.agent.tools.dynamic_js import (
 )
 from services.agent.wiki import UnavailableWikiGateway
 from services.agent.workspace import WorkspaceRuntime, build_workspace
+from services.permissions import NODES
 
 SKILL_FILE = REPO_ROOT / "skills/dynamic-js/SKILL.md"
 RULES_FILE = (
@@ -196,7 +197,7 @@ async def test_catalog_text_lists_names_and_descriptions_only() -> None:
         "read_skill",
         "execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions"
     }
-    text = skill_catalog_text(catalog, available_tools=tools, is_admin=True)
+    text = skill_catalog_text(catalog, available_tools=tools, capabilities=frozenset(NODES))
 
     assert "read_skill" in text
     assert "- dynamic-js：" in text
@@ -212,11 +213,11 @@ async def test_catalog_text_hides_all_skills_without_runtime_capabilities() -> N
     catalog = await load_skill_catalog(build_skills())
 
     assert skill_catalog_text(catalog) == ""
-    assert skill_catalog_text(catalog, available_tools=set(), is_admin=True) == ""
+    assert skill_catalog_text(catalog, available_tools=set(), capabilities=frozenset(NODES)) == ""
     assert skill_catalog_text(
         catalog,
         available_tools={"execute_js", "subscribe_js", "unsubscribe_js"},
-        is_admin=True,
+        capabilities=frozenset(NODES),
     ) == ""
 
 
@@ -271,7 +272,7 @@ async def test_workspace_examples_use_explicit_lifecycles_and_stable_ids() -> No
 
 
 @pytest.mark.asyncio
-async def test_skill_selection_follows_admin_and_current_tool_set() -> None:
+async def test_skill_selection_follows_capabilities_and_current_tool_set() -> None:
     catalog = await load_skill_catalog(build_skills())
     dynamic_tools = {
         "read_skill",
@@ -285,23 +286,23 @@ async def test_skill_selection_follows_admin_and_current_tool_set() -> None:
     }
 
     assert available_model_skills(
-        catalog, available_tools=dynamic_tools, is_admin=False
+        catalog, available_tools=dynamic_tools, capabilities=frozenset()
     ) == {}
     assert set(available_model_skills(
-        catalog, available_tools=dynamic_tools, is_admin=True
+        catalog, available_tools=dynamic_tools, capabilities=frozenset(NODES)
     )) == {"dynamic-js"}
     assert set(available_model_skills(
-        catalog, available_tools=workspace_tools, is_admin=True
+        catalog, available_tools=workspace_tools, capabilities=frozenset(NODES)
     )) == {"script-workspace"}
     assert set(available_model_skills(
         catalog,
         available_tools=workspace_tools | {"export_workspace"},
-        is_admin=True,
+        capabilities=frozenset(NODES),
     )) == {"script-workspace", "addon-export"}
 
 
 def _tool_ctx(
-    skills: dict[str, str], *, is_admin: bool = True, workspace: WorkspaceRuntime | None = None,
+    skills: dict[str, str], *, capabilities: frozenset[str] = frozenset(NODES), workspace: WorkspaceRuntime | None = None,
 ) -> RunContext[AgentDeps]:
     deps = AgentDeps(
         connection_id=uuid4(),
@@ -310,7 +311,7 @@ def _tool_ctx(
         world=WorldBinding(),
         wiki=UnavailableWikiGateway(),
         skills=skills,
-        is_admin=is_admin,
+        capabilities=lambda: capabilities,
         workspace_runtime=workspace,
     )
     model = FunctionModel(lambda messages, info: ModelResponse(parts=[]))
@@ -361,7 +362,7 @@ async def test_read_skill_enforces_player_permission_and_feature_availability(
         "addon-export": "导出",
     }
 
-    non_admin = await read_skill(_tool_ctx(skills, is_admin=False), "dynamic-js")
+    non_admin = await read_skill(_tool_ctx(skills, capabilities=frozenset()), "dynamic-js")
     assert non_admin["ok"] is False
     no_workspace = await read_skill(_tool_ctx(skills), "script-workspace")
     assert no_workspace["ok"] is False

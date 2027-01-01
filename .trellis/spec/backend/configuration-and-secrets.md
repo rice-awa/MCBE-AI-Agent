@@ -135,7 +135,15 @@
 - 存在被禁用工具时，管理器给出一行"本次未启用"说明并追加到系统提示词；该字符串仍同时用于
   Agent 构造与上下文预算。`prompts/system.md` 文件本身不改。
 
-## 管理员动态 JS 执行配置
+## 权限差异与热重载
+
+`permissions.file` 默认指向主配置同级的 `configs/permissions.json`，只存差异。`permissions.watch_files` 默认开启，只控制自动重载。`cli.Application` 持有一个 `PermissionService`，与 Gateway、Agent 共用。加载主配置时保留文件基准并排除指向主配置的路径。`init` 和只读查询不得创建差异文件。
+
+- `auth.admins` 是 `mcai.permissions` 的唯一来源。开发模式只放行业务节点。玩家名匹配用 `strip().casefold()`，不改变登录、会话或实例归属。
+- [规则优先级](../../design/proposals/permissions.md#一次只看一个角色)由 `services/permissions/rules.py` 实现。解析原始 JSON 时检查重复键，校验整份候选后才替换快照。启动时拒绝坏文件，运行时保留上版。
+- 自动监听、重载、修改使用同一把锁。写入时先核对磁盘和连接身份，在同目录准备临时文件，提交前再次核对。外部冲突要求重试。首次创建不能覆盖竞争文件。回执只在落盘和内存切换完成后发送。
+
+## 动态 JS 执行配置
 
 - `agent.dynamic_js.enabled` 默认 `false`。关闭时 `execute_js` / `subscribe_js` /
   `unsubscribe_js` / `list_js_subscriptions` 由 `ToolManager.from_settings` 强制并入
@@ -144,8 +152,8 @@
   `timeout_ms` 100–3000（默认 3000）、`max_subscriptions` 1–256（默认 32）。
 - `guards_file` 与 `audit_file` 是部署资产：网关构造时无条件读取规则文件并检查审计父目录，
   与 `enabled` 无关；缺失或格式错误会让 `serve` 在监听前退出。
-- `notify_risk` 控制执行器的风险提示；`allow_commands` 控制 `grants` 是否包含 `command`。
-- `grants` 只是审计标签，不是运行时隔离；非管理员在 Host 侧直接返回 `FORBIDDEN`，不产生
+- `notify_risk` 控制执行器的风险提示；只有 `allow_commands` 开启且操作者具备命令权限时，才可将 `command` 加入 `grants`。
+- `grants` 不提供脚本沙箱。缺少所需节点时 Host 返回 `FORBIDDEN`，不产生
   bridge 请求。
 
 ## Agent 工作区文件工具
@@ -154,11 +162,10 @@
   workspace、不创建工作区目录，`workspace_status` / `run_workspace`
   强制并入 disabled（优先于 `enabled_tools`）。
 - `root_dir` 默认 `data/workspaces`，相对当前工作目录。服务启动时创建父目录，失败则退出。
-  管理员首次使用时在其下按持久 UUID 创建世界目录和入口父目录。同世界共享，不自动迁移旧目录。
+  有 `mcai.workspace` 权限的玩家首次使用时在其下按持久 UUID 创建世界目录和入口父目录。同世界共享，不自动迁移旧目录。
 - 旧 `lock_lease_seconds` 可读但已弃用；`max_read_lines` / `max_read_chars` /
   `max_list_results` / `max_search_results` 透传给 `FileSystem`（默认沿用 Harness 值）。
-- 文件工具来自 capability，不在 `TOOL_REGISTRY`；只对管理员可见（`dev_mode` 或
-  `auth.admins`）。文件版本与草稿按请求隔离。
+- 文件工具来自 capability，不在 `TOOL_REGISTRY`；只对有 `mcai.workspace` 权限且已挂载工作区的玩家可见。文件版本与草稿按请求隔离。
 - 启动时 `WorkspaceManager.ensure_roots()` 只准备一次编译器，所有世界共用可执行文件。显式路径
   必须存在、可执行、位于工作区之外且 `--version` 可解析；只有默认值 `esbuild` 才回落到
   `PATH` → 缓存 `~/.cache/mcbe-ai-agent/esbuild/0.27.7/` → `npm install --ignore-scripts`

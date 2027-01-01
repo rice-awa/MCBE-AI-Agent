@@ -63,6 +63,7 @@ def make_ctx(world: FakeWorld, denylist: tuple[str, ...] = ()) -> SimpleNamespac
         world=world,
         wiki=UnavailableWikiGateway(),
         command_denylist=denylist,
+        capabilities=lambda: frozenset({"mcai.command"}),
     )
     return SimpleNamespace(deps=deps, tool_call_id="test")
 
@@ -144,3 +145,20 @@ async def test_gateway_exception_becomes_failed() -> None:
     assert result["ok"] is False
     assert result["status"] == "failed"
     assert "RuntimeError" in str(result["message"])
+
+
+@pytest.mark.parametrize("executor", ["server", "addon"])
+@pytest.mark.parametrize("cause", ["permission", "disabled", "nested"])
+async def test_replayed_command_is_checked_at_dispatch(executor, cause):
+    world = FakeWorld()
+    ctx = make_ctx(world, ("op",))
+    command = "say hi"
+    if cause == "permission":
+        ctx.deps.capabilities = frozenset
+    elif cause == "disabled":
+        ctx.deps.enabled_tools = frozenset()
+    else:
+        command = "say hi; execute as @a run execute at @s run /OP Alex"
+    result = await run_command(ctx, command, executor)
+    assert result["status"] == "denied" and result["executor"] == executor
+    assert not world.calls

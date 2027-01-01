@@ -501,8 +501,10 @@ async def test_command_receipt_and_stage_timings(tmp_path, monkeypatch, status):
     monkeypatch.setattr(observability, "_audit_store", store)
     settings = Settings.model_validate({
         "agent": {"mcp": {"enabled": False}, "command_denylist": ["list"] if status == "denied" else []},
+        "permissions": {"file": str(tmp_path / "permissions.json")},
         "storage": {"conversations_dir": str(tmp_path / "history")},
     })
+    settings.permissions.path.write_text('{"users":{"Alex":{"role":"builder"}}}')
     app = AgentApplication(settings, Snapshots(), world=World(),
                            model_factory=lambda config: FunctionModel(stream_function=stream))
     try:

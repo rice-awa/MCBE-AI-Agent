@@ -16,7 +16,7 @@ async def _export(exporter: WorkspaceExporter, **kwargs: object):
     return await exporter.export(
         connection_id=uuid4(),
         player_name="Admin",
-        is_admin=True,
+        allows=lambda *nodes: True,
         mode="dev",
         **kwargs,
     )
@@ -243,13 +243,13 @@ async def test_workspace_module_version_overrides_compat(
     runtime = await exporter.export(
         connection_id=uuid4(),
         player_name="Admin",
-        is_admin=True,
+        allows=lambda *nodes: True,
         mode="runtime",
     )
     dev = await exporter.export(
         connection_id=uuid4(),
         player_name="Admin",
-        is_admin=True,
+        allows=lambda *nodes: True,
         mode="dev",
     )
 

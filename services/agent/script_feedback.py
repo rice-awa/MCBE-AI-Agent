@@ -612,6 +612,11 @@ class ScriptInbox:
     selected: list[Fault] = field(default_factory=list)
     content: str = ""
 
+    def require(self, check: Callable[[], bool]) -> None:
+        """保留网关对发布账本、认证和连接的原始约束。"""
+        original = self.allowed
+        self.allowed = lambda: check() and (original is None or original())
+
     def more_diagnoses(self) -> bool:
         return self.registry.diagnosis_due(self.connection, self.player, self.conversation)
 
@@ -649,6 +654,9 @@ class ScriptInbox:
 
     def delivered(self, content: str) -> None:
         if not self.selected or content != self.content:
+            return
+        if not self.still_owned():
+            self.release("ownership_changed")
             return
         self.registry.deliver(self.selected, self.request)
         self.selected.clear()

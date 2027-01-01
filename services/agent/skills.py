@@ -16,7 +16,8 @@ from pathlib import Path
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.skills import SkillCatalog, SkillDefinition, Skills
 
-from services.agent.tools.manager import DYNAMIC_JS_TOOL_NAMES
+from services.agent.tools.manager import DYNAMIC_JS_TOOL_NAMES, tool_permitted
+from services.agent.tools.skills import SKILL_NODES
 
 #: ``services/agent/skills.py`` → 仓库根目录。
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -85,17 +86,19 @@ def available_model_skills(
     catalog: SkillCatalog,
     *,
     available_tools: set[str] | frozenset[str],
-    is_admin: bool,
+    capabilities: frozenset[str],
 ) -> dict[str, str]:
     """返回本轮可见且可读取的 Skill 正文。"""
 
-    if not is_admin or "read_skill" not in available_tools:
+    if "read_skill" not in available_tools:
         return {}
     return {
         skill.name: skill.render()
         for skill in catalog.skills
-        if skill.model_invocable
-        and not available_tools.isdisjoint(_SKILL_ENTRY_POINTS.get(skill.name, ()))
+        if skill.model_invocable and skill.name in SKILL_NODES
+        and capabilities.issuperset(SKILL_NODES[skill.name])
+        and any(tool_permitted(name, capabilities)
+                for name in available_tools & _SKILL_ENTRY_POINTS[skill.name])
     }
 
 
@@ -103,14 +106,54 @@ def skill_catalog_text(
     catalog: SkillCatalog,
     *,
     available_tools: set[str] | frozenset[str] | None = None,
-    is_admin: bool = False,
+    capabilities: frozenset[str] = frozenset(),
 ) -> str:
     """为具备权限且启用相应工具的本轮渲染 Skill 目录。"""
 
     if available_tools is None:
         return ""
-    skills = available_model_skills(catalog, available_tools=available_tools, is_admin=is_admin)
+    skills = available_model_skills(catalog, available_tools=available_tools, capabilities=capabilities)
     return render_skill_catalog(catalog, skills)
+
+
+def tool_guidance(tools: frozenset[str], nodes: frozenset[str], *, workspace: bool) -> str:
+    """只说明实际可用的操作，尤其区分预检、试玩和世界部署。"""
+    visible = {name for name in tools if tool_permitted(name, nodes)}
+    lines = []
+    if "run_command" in visible:
+        lines.append("- run_command：执行一条基岩版命令。默认 executor=server，在服务端执行，没有玩家上下文，@s 和 ~ 不会指向提问的玩家；需要玩家上下文时用 executor=addon，它会自动绑定当前玩家。命令被宿主策略拒绝时不要换个写法绕过，直接说明。")
+    if "execute_js" in visible:
+        lines.append("一次性搭场或特效用不带 deployment_id 的 execute_js。诊断不持久化，临时订阅在本轮结束时清理。")
+    if "mcai.script" in nodes and visible & DYNAMIC_JS_TOOL_NAMES:
+        lines.append('玩家说“没用”时，先查原部署的触发和报错记录，不另建常驻探针。'
+                     '#stop 和 Host 断线都不会自动停止已登记的个人调度，世界重载后不恢复。')
+        if {"list_js_deployments", "list_js_subscriptions"} <= visible:
+            lines.append('list_js_runtime 默认查全部，可用 target="world" 查世界部署或 target="schedule" 查本人调度。')
+        if "disable_js_deployment" in visible:
+            lines.append('停用本人调度用原 ID 并指定 target="schedule"。')
+            if "mcai.script.deploy" not in nodes:
+                lines.append('停用和删除只允许 target="schedule"，不能管理世界部署。')
+    if workspace and "mcai.workspace" in nodes:
+        lines.append('小游戏、反复触发的道具能力或以后要改的功能，优先在工作区写 TypeScript，单文件也一样。'
+                     '工作区由同世界玩家共享，个人文件放在 players/<玩家名>/。修改前先读；遇到 FILE_CHANGED 重读并合并。不要写入密钥、令牌或 .env。')
+        if "workspace_status" in visible and "list_js_deployments" in visible:
+            lines.append('核对本地编译版本用 workspace_status(entry=...)。')
+        if "run_workspace" in visible:
+            lines.append('只检查代码用 run_workspace(check_only=true)。独立入口传 entry，整包省略 entry。')
+            if "mcai.script" not in nodes:
+                lines.append('本轮只允许预检，必须传 check_only=true，不能运行。')
+            else:
+                if "put_js_deployment" in visible:
+                    lines.append('新玩法默认用 run_workspace 显式传 lifecycle="persistent" 和稳定的 deployment_id。')
+                else:
+                    lines.append('本轮不能持久部署，不要擅自改为临时运行。')
+                lines.append('只有明确要临时试玩才新建 lifecycle="schedule" 的个人调度。'
+                             '更新沿用原作用域和 ID。切换作用域先查旧实例，按授权停旧并核对已停止，再发布，避免重复触发。')
+        else:
+            lines.append('仅交付源码，说明未运行。')
+        if "export_workspace" in visible:
+            lines.append('导出默认交付主入口接入的全部玩法为一份 .mcaddon，明确要源码才交付开发工程。不要为导出改入口或运行脚本。')
+    return "\n".join(lines)
 
 
 def render_skill_catalog(catalog: SkillCatalog, skills: Mapping[str, str]) -> str:

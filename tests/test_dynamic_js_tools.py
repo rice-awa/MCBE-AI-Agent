@@ -54,7 +54,7 @@ class FakeDynamicCode:
 
     async def execute(
         self, connection_id: UUID, player_name: str, *, code: str, mode: str,
-        deployment_id: str | None = None, turn_id: str = "", execution_id: str = "",
+        deployment_id: str | None = None, turn_id: str = "", execution_id: str = "", command_allowed: bool = True,
     ) -> DynamicCodeOutcome:
         self.calls.append(
             (
@@ -172,6 +172,7 @@ def make_ctx(gateway: FakeDynamicCode) -> SimpleNamespace:
     deps = AgentDeps(
         connection_id=uuid4(),
         player_name="Alex",
+        capabilities=lambda: frozenset({"mcai.script", "mcai.script.deploy"}),
         snapshots=DynamicCodeBinding(),  # not reached by these tools
         world=_UnusedWorld(),
         wiki=UnavailableWikiGateway(),
@@ -422,6 +423,7 @@ async def test_unbound_binding_reports_unavailable() -> None:
     deps = AgentDeps(
         connection_id=uuid4(),
         player_name="Alex",
+        capabilities=lambda: frozenset({"mcai.script", "mcai.script.deploy"}),
         snapshots=DynamicCodeBinding(),
         world=_UnusedWorld(),
         wiki=UnavailableWikiGateway(),
@@ -498,3 +500,31 @@ def test_deployment_docs_distinguish_event_and_workspace_kinds() -> None:
     assert "world" in (disable_js_deployment.__doc__ or "")
     assert "工作区" in (disable_js_deployment.__doc__ or "")
     assert "工作区" in (delete_js_deployment.__doc__ or "")
+
+
+@pytest.mark.parametrize("action", [disable_js_deployment, delete_js_deployment])
+async def test_world_action_cannot_borrow_same_named_schedule_access(action):
+    gateway = FakeDynamicCode()
+    ctx = make_ctx(gateway)
+    ctx.deps.capabilities = lambda: frozenset({"mcai.script"})
+    for kwargs in ({}, {"target": "world"}):
+        denied = await action(ctx, "same", **kwargs)
+        assert denied["reason"] == "FORBIDDEN" and "mcai.script.deploy" in denied["message"]
+    assert not gateway.calls
+    assert (await action(ctx, "same", target="schedule"))["ok"]
+    assert gateway.calls[0][1]["target"] == "schedule"
+
+
+async def test_runtime_branches_check_switch_and_script_separately():
+    from services.agent.tools.dynamic_js import list_js_runtime
+
+    gateway = FakeDynamicCode()
+    ctx = make_ctx(gateway)
+    ctx.deps.enabled_tools = frozenset({"list_js_subscriptions"})
+    result = await list_js_runtime(ctx)
+    assert not result["ok"] and result["data"]["world"]["reason"] == "DISABLED"
+    assert result["data"]["schedule"]["ok"]
+    ctx.deps.capabilities = frozenset
+    revoked = await list_js_runtime(ctx)
+    assert all(row["reason"] == "FORBIDDEN" for row in revoked["data"].values())
+    assert [name for name, _ in gateway.calls] == ["list_subscriptions"]

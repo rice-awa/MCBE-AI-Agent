@@ -18,6 +18,8 @@ from config.redaction import LOGIN_MARKER
 logger = get_logger(__name__)
 _ERRORS = (sqlite3.Error, OSError, ValueError, TypeError)
 _UNAVAILABLE = "任务进度存储不可用。"
+_CHANGED = "权限已变化，不能读取或恢复旧任务。请新建会话。"
+_ACCESS_VERSION = 1
 _SENSITIVE = re.compile(
     rf"密码|密钥|凭据|口令|{LOGIN_MARKER.pattern}|token\b|password|secret|api[_-]?key|bearer\s|sk-[\w-]+|"
     r"eyJ[\w-]+\.[\w-]+\.|\x60{3}|<think>|=>|[{};]|\b(?:import|function|const|let|var|class|def)\s",
@@ -35,10 +37,32 @@ def error(message: str) -> dict[str, object]:
     return {"ok": False, "status": "blocked", "message": message}
 
 
+def _access(nodes: frozenset[str], tools: frozenset[str], allow_commands: bool) -> list[str]:
+    """身份、角色和策略版本不是能力。只计入该玩家能使用的业务开关。"""
+    effective = set(nodes - {"mcai.permissions"})
+    if "mcai.command" in nodes and "run_command" in tools:
+        effective.add("run_command")
+    if "mcai.workspace" in nodes:
+        effective.update(tools & {"workspace_files", "workspace_status", "run_workspace"})
+        if "mcai.workspace.export" in nodes and "export_workspace" in tools:
+            effective.add("export_workspace")
+    if "mcai.script" in nodes:
+        effective.update(tools & {
+            "execute_js", "subscribe_js", "unsubscribe_js", "list_js_subscriptions",
+            "list_js_deployments", "disable_js_deployment", "delete_js_deployment",
+        })
+        if "mcai.script.deploy" in nodes and "put_js_deployment" in tools:
+            effective.add("put_js_deployment")
+        if allow_commands and "mcai.command" in nodes:
+            effective.add("ctx.cmd")
+    return sorted(effective)
+
+
 @dataclass
 class Task:
     goal: str
-    admin: bool
+    capabilities: list[str]
+    access_version: int = _ACCESS_VERSION
     id: str = field(default_factory=lambda: uuid4().hex)
     revision: int = 0
     instructions: list[str] = field(default_factory=list)
@@ -77,11 +101,15 @@ class ProgressStore:
 
     async def bind(
         self, *, world_id: str | None, player_name: str, conversation_id: str,
-        is_admin: bool, prompt: str,
+        prompt: str, capabilities: Callable[[], frozenset[str]],
+        initial_capabilities: frozenset[str] | None = None,
+        enabled_tools: frozenset[str] = frozenset(), allow_commands: bool = False,
     ) -> ProgressRun:
+        initial = initial_capabilities if initial_capabilities is not None else capabilities()
         run = ProgressRun(
             self, (world_id or "", player_name, conversation_id),
-            Task(summary(prompt, 512), is_admin),
+            Task(summary(prompt, 512), _access(initial, enabled_tools, allow_commands)),
+            current_access=lambda: _access(capabilities(), enabled_tools, allow_commands),
         )
         if not all(run.scope):
             run.blocked = "当前世界或会话身份不明，无法读写任务进度。"
@@ -104,6 +132,7 @@ class ProgressRun:
     store: ProgressStore
     scope: tuple[str, str, str]
     task: Task
+    current_access: Callable[[], list[str]]
     owner: str = field(default_factory=lambda: uuid4().hex)
     blocked: str = ""
     restored: bool = False
@@ -121,6 +150,9 @@ class ProgressRun:
     def workspace_code(self) -> str | None:
         return self.dispatch.workspace_code if self.dispatch else None
 
+    def can_access(self) -> bool:
+        return not self.blocked and self.current_access() == self.task.capabilities
+
     def claim(self) -> None:
         with self.store.transaction() as db:
             row = db.execute(
@@ -129,10 +161,12 @@ class ProgressRun:
             ).fetchone()
             if not row:
                 return
-            task = Task(**json.loads(row[0]))
-            if task.admin != self.task.admin:
-                self.blocked = "权限已变化，不能读取或恢复旧任务。"
+            saved = json.loads(row[0])
+            if (saved.get("access_version") != _ACCESS_VERSION
+                    or saved.get("capabilities") != self.task.capabilities or not self.can_access()):
+                self.blocked = _CHANGED
                 return
+            task = Task(**saved)
             db.execute(
                 "UPDATE progress_v1 SET owner=? WHERE world=? AND player=? AND conversation=?",
                 (self.owner, *self.scope),
@@ -149,6 +183,7 @@ class ProgressRun:
 
     def _change(
         self, mutate: Callable[[Task], dict[str, object]], *, close: bool = False,
+        receipt_for: str | None = None,
     ) -> dict[str, object]:
         if self.blocked:
             return error(self.blocked)
@@ -165,7 +200,12 @@ class ProgressRun:
                 elif self.restored or self.touched:
                     return error("原任务已结束。")
                 else:
-                    task = Task(self.task.goal, self.task.admin, self.task.id)
+                    task = Task(self.task.goal, self.task.capabilities, id=self.task.id)
+                # 撤权后只能补全已登记的在途操作，不能追加新意图或删除任务。
+                if not self.can_access() and not any(
+                    op["id"] == receipt_for and op["state"] == "unknown" for op in task.operations
+                ):
+                    return error(_CHANGED)
                 result = mutate(task)
                 if not result.get("ok"):
                     return result
@@ -195,7 +235,7 @@ class ProgressRun:
         return bool(self._change(append)["ok"])
 
     async def read(self) -> dict[str, object]:
-        return error(self.blocked) if self.blocked else self.task.view()
+        return self.task.view() if self.can_access() else error(self.blocked or _CHANGED)
 
     async def update(
         self, expected: int, steps: list[dict[str, str]],
@@ -213,7 +253,7 @@ class ProgressRun:
 
         return await asyncio.to_thread(self._change, merge)
 
-    async def record(self, operation: dict[str, str]) -> dict[str, object]:
+    async def record(self, operation: dict[str, str], *, receipt: bool = False) -> dict[str, object]:
         def save(task: Task) -> dict[str, object]:
             for i, op in enumerate(task.operations):
                 if op["id"] == operation["id"]:
@@ -224,12 +264,14 @@ class ProgressRun:
             task.operations.append(operation)
             return {"ok": True}
 
-        return await asyncio.to_thread(self._change, save)
+        return await asyncio.to_thread(
+            self._change, save, receipt_for=operation["id"] if receipt else None,
+        )
 
     async def try_record(self, operation: dict[str, str], stage: str) -> None:
         """工具的检查点独立于执行结果；只对外报告本轮首个记录故障。"""
         try:
-            result = await self.record(operation)
+            result = await self.record(operation, receipt=stage == "receipt")
             if result["ok"]:
                 return
         except Exception as exc:
@@ -244,6 +286,8 @@ class ProgressRun:
     async def finish(self, *, success: bool) -> str | None:
         if self.record_failed:
             return "进度保存失败。"
+        if not self.blocked and not self.can_access():
+            return _CHANGED
         if not self.touched:
             return None
         if self.blocked:

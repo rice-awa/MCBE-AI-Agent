@@ -7,12 +7,12 @@ when_to_use: 需要临时订阅、退订或维护内联事件时，read_skill("d
 # dynamic-js
 
 把玩家的一句话需求变成可在当前世界执行的 `@minecraft/server` 脚本。动态 JS 与附加包同权限，
-没有沙箱，仅限管理员使用。
+没有沙箱，只在获得授权时使用。
 
 ## 按用途选工具
 
 - “造一栋小屋”“放一次特效”用 `execute_js`，不传 `deployment_id`，直接 `return` 可核对的结果。查世界优先用现有只读工具。
-- “每次用道具都放特效”“做个画板”按 `script-workspace` 写 TypeScript。新玩法默认用 `run_workspace` 显式传 `lifecycle="persistent"` 和稳定 ID，独立入口也适用。只有明确要临时试玩才新建 `lifecycle="schedule"`。文件冲突、权限拒绝或预检失败不改用内联脚本绕过。
+- “每次用道具都放特效”“做个画板”按 `script-workspace` 写 TypeScript。允许持久部署时，新玩法默认用 `run_workspace` 显式传 `lifecycle="persistent"` 和稳定 ID，独立入口也适用。只有明确要临时试玩才新建 `lifecycle="schedule"`。文件冲突、权限拒绝或预检失败不改用内联脚本绕过。
 - 只查状态用 `list_js_runtime()`，默认 `target="all"`，按 `data.world` 和 `data.schedule` 分别判断查询结果。只启用一个列表时用原名 `list_js_deployments`（世界）或 `list_js_subscriptions`（本人），不重新执行脚本。
 - 临时订阅和退订默认隐藏，挂载工作区时也隐藏 `put_js_deployment`。`read_skill("dynamic-js")` 只在本轮展开已配置的工具。仅在本轮能触发并核对时用 `subscribe_js`，可用 `unsubscribe_js` 提前解绑，本轮结束自动清理。
 

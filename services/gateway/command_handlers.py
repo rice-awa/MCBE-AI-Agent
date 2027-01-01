@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from mcbe_ws_sdk import FlowControlSettings
 from mcbe_ws_sdk.command.registry import ParsedCommand
 from mcbe_ws_sdk.gateway.connection import ConnectionState
 
+from config.logging import get_logger
+from config.observability import record_step_event
 from config.settings import Settings
 from core.session import PlayerRuntime
 from services.auth.jwt_handler import JWTHandler
 from services.gateway.auth import (
     ensure_authenticated,
-    is_admin,
     token_renewal_window,
 )
 from services.gateway.broadcast import (
@@ -27,9 +29,13 @@ from services.gateway.broadcast import (
     submit_chat,
 )
 from services.gateway.commands import LOGIN_USAGE, Access, build_commands
+from services.gateway.commands.permissions import PERMISSIONS_HELP, execute_permissions
 from services.gateway.delivery import make_tellraw_sender
 from services.gateway.events import EventBusRegistry
 from services.gateway.session_store import HostSessionStore
+from services.permissions import PermissionConfigError, PermissionService
+
+logger = get_logger(__name__)
 
 
 class HostCommandHandlers:
@@ -46,6 +52,7 @@ class HostCommandHandlers:
         flow: FlowControlSettings,
         broadcast_policy: BroadcastPolicy | None = None,
         log_raw: bool = False,
+        permissions: PermissionService | None = None,
     ) -> None:
         self._settings = settings
         self._jwt = jwt_handler
@@ -55,6 +62,7 @@ class HostCommandHandlers:
         self._flow = flow
         self._broadcast = broadcast_policy
         self._log_raw = log_raw
+        self._permissions = permissions if permissions is not None else PermissionService(settings)
         self.commands = build_commands(self)
 
     # -- dispatching -----------------------------------------------------------
@@ -69,20 +77,28 @@ class HostCommandHandlers:
         command, remainder = self.commands.match(parsed)
         public = command is not None and command.access is Access.PUBLIC
         authenticated = not public and self.check_auth(state, player_name)
-        admin = is_admin(self._settings, player_name)
+
+        def has_node(node: str) -> bool:
+            world = self._agent_app.world_id_nowait(state.id)
+            return self._permissions.allows(player_name, world, node)
+
         if command is None:
             if not authenticated:
                 await self.reply_not_logged_in(state, player_name=player_name)
                 return
             visible = self.commands.visible(
-                parsed.prefix.removeprefix("#"), authenticated=authenticated, admin=admin
+                parsed.prefix.removeprefix("#"), authenticated=authenticated, has_node=has_node
             )
             usage = "用法: " + "\n".join(item.usage for item in visible) if visible else "无权限"
             await self._reply(state, player_name, usage, level="error")
             return
-        if not command.access.allows(authenticated, admin):
+        if not command.access.allows(authenticated, has_node):
             if authenticated:
-                await self._reply(state, player_name, "无权限", level="error")
+                world = self._agent_app.world_id_nowait(state.id)
+                decision = self._permissions.check(player_name, world, command.access.value)
+                self._record_denial(state.id, player_name, world, command.access, decision.source)
+                reason = "世界身份尚未就绪，请稍后重试" if decision.pending else "无权限"
+                await self._reply(state, player_name, reason, level="error")
             else:
                 await self.reply_not_logged_in(state, player_name=player_name)
             return
@@ -94,6 +110,16 @@ class HostCommandHandlers:
             await self._reply(state, player_name, command.usage_error, level="error")
             return
         await command.callback(state, player_name=player_name, **arguments)
+
+    def _record_denial(
+        self, connection_id: UUID, actor: str, world: str | None, access: Access, reason: str
+    ) -> None:
+        fields = {
+            "connection_id": str(connection_id), "player_name": actor, "world_id": world,
+            "node": access.value, "version": self._permissions.version, "reason": reason,
+        }
+        logger.warning("gateway_command_denied", **fields)
+        record_step_event(f"permissions-{uuid4().hex}", "gateway_command_denied", fields)
 
     # -- auth -----------------------------------------------------------------
 
@@ -184,7 +210,8 @@ class HostCommandHandlers:
         runtime.active_conversation_id = conversation_id
         result = await submit_chat(
             self._agent_app, connection_id=state.id, state=state, player_name=player_name,
-            conversation_id=conversation_id, text=content, provider_name=runtime.current_provider,
+            conversation_id=conversation_id, text=content, player=runtime,
+            permissions=self._permissions,
             policy=self._broadcast, bus=self._buses.get_or_create(state.id),
             flow=self._flow, minecraft=self._settings.minecraft, log_raw=self._log_raw,
         )
@@ -200,6 +227,8 @@ class HostCommandHandlers:
     def _rejection_text(reason: str) -> str:
         if reason in {"BUSY", "QUEUE_FULL"}:
             return "上一条消息还在处理，请稍候"
+        if reason == "MODEL_PERMISSION_DENIED":
+            return "模型切换权限已失效，本次请求未受理，请重新提问。"
         if reason == "UNAUTHORIZED":
             return "请先登录"
         return f"消息未受理: {reason or 'UNKNOWN'}"
@@ -362,6 +391,37 @@ class HostCommandHandlers:
             return
         await self._reply(state, player_name, "当前没有正在运行的请求")
 
+    def _guard(
+        self, state: ConnectionState, player_name: str, world_id: str | None
+    ) -> Callable[[], bool]:
+        """等待写锁后只认原连接上的已登录玩家，不重建断开的会话。"""
+        runtime = self._player(state, player_name)
+
+        def valid() -> bool:
+            connection = self._sessions.get(state.id)
+            return (
+                connection is not None
+                and connection.players.get(player_name.strip()) is runtime
+                and runtime.authenticated
+                and (world_id is None or self._agent_app.world_id_nowait(state.id) == world_id)
+            )
+
+        return valid
+
+    async def handle_permissions(
+        self, state: ConnectionState, *, player_name: str, text: str
+    ) -> None:
+        world = self._agent_app.world_id_nowait(state.id)
+        try:
+            reply = await execute_permissions(
+                self._permissions, self._settings, player_name, world, text,
+                guard_for=partial(self._guard, state, player_name),
+            )
+        except PermissionConfigError as exc:
+            await self._reply(state, player_name, str(exc), level="error")
+            return
+        await self._reply(state, player_name, reply)
+
     async def broadcast_status(self, state: ConnectionState, *, player_name: str) -> None:
         world_id = self._agent_app.world_id_nowait(state.id)
         if self._broadcast is None or not world_id:
@@ -419,8 +479,20 @@ class HostCommandHandlers:
         if policy is None or not world_id:
             await self._reply(state, player_name, "世界身份尚未就绪，请稍后重试", level="error")
             return None
+        valid = self._guard(state, player_name, world_id)
+
+        def authorized_update(current: BroadcastState) -> BroadcastState:
+            if not valid() or not self._permissions.allows(player_name, world_id, "mcai.broadcast"):
+                raise PermissionError
+            return mutate(current)
+
         try:
-            before, after = await policy.update(world_id, mutate)
+            before, after = await policy.update(world_id, authorized_update)
+        except PermissionError:
+            reason = "无权限或世界已变更，广播未修改"
+            self._record_denial(state.id, player_name, world_id, Access.BROADCAST, reason)
+            await self._reply(state, player_name, reason, level="error")
+            return None
         except BroadcastStateWriteError:
             await self._reply(
                 state, player_name, "广播状态保存失败，策略未改变", level="error"
@@ -443,12 +515,16 @@ class HostCommandHandlers:
     async def handle_help(
         self, state: ConnectionState, *, player_name: str, group: str
     ) -> None:
+        world = self._agent_app.world_id_nowait(state.id)
         visible = self.commands.visible(
             group, authenticated=self._player(state, player_name).authenticated,
-            admin=is_admin(self._settings, player_name),
+            has_node=lambda node: self._permissions.allows(player_name, world, node),
         )
         if not visible:
             await self._reply(state, player_name, "没有可用的命令组，请用 #help 查看", level="error")
+            return
+        if group == "perms":
+            await self._reply(state, player_name, PERMISSIONS_HELP)
             return
         lines = ["可用命令:", *(f"• {item.usage} — {item.description}" for item in visible)]
         await self._reply(state, player_name, "\n".join(lines))

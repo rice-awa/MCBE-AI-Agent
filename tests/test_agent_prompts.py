@@ -19,6 +19,9 @@ from services.agent.contracts import PlayerSnapshotOutcome, SnapshotStatus
 from services.agent.events import RunCompleted, RunFailed, ThinkingDelta
 from services.agent.prompts import PromptConfigurationError, load_system_prompt
 from services.agent.providers import ModelRegistry
+from services.agent.skills import tool_guidance
+from services.agent.tools.manager import TOOL_REGISTRY
+from services.permissions import NODES
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -109,6 +112,7 @@ def test_load_system_prompt_rejects_blank_file(tmp_path: Path) -> None:
 def test_system_prompt_prioritizes_player_outcomes_and_verified_effects() -> None:
     prompt = load_system_prompt(ROOT / "prompts" / "system.md")
 
+    prompt += "\n" + tool_guidance(frozenset(spec.name for spec in TOOL_REGISTRY), frozenset(NODES), workspace=True)
     for required in (
         "先回答他现在最关心的事",
         "查世界用只读工具",
@@ -199,7 +203,7 @@ async def test_application_runs_with_markdown_instructions(tmp_path: Path) -> No
 
     assert len(seen) == 1
     assert seen[0].startswith("身份与风格")
-    assert "本次未启用以下工具" in seen[0]
+    assert "players/" not in seen[0]
     completed = collector.events[-1]
     assert isinstance(completed, RunCompleted)
     assert completed.text == "收到。"
@@ -245,7 +249,9 @@ async def test_chat_tools_follow_player_and_revocation(
     tmp_path: Path, dynamic_js: bool, disabled: list[str], listing: str | None,
 ) -> None:
     settings = _settings(tmp_path)
-    settings.auth.admins = ["Alice"]
+    settings.auth.admins = ["Owner"]
+    settings.permissions.file = str(tmp_path / "permissions.json")
+    settings.permissions.path.write_text('{"users":{"Alice":{"permissions":{"mcai.*":true}}}}')
     settings.agent.mcp.enabled = False
     settings.agent.workspace.enabled = False
     settings.agent.dynamic_js.enabled = dynamic_js
@@ -279,7 +285,7 @@ async def test_chat_tools_follow_player_and_revocation(
     try:
         for player, admin in [("Alice", True), ("Bob", False), ("Alice", False)]:
             if player == "Alice" and not admin:
-                settings.auth.admins = []
+                await app._permissions.update("Owner", "Alice", "reset", guard=lambda: True)
             collector = _Collector()
             app.submit(
                 connection_id=connection_id, player_name=player, conversation_id=None,
@@ -289,7 +295,8 @@ async def test_chat_tools_follow_player_and_revocation(
             assert isinstance(collector.events[-1], RunCompleted)
             tools, prompt = seen.pop()
             has_js = admin and dynamic_js
-            assert sorted(tools) == sorted(base | extra if has_js else base)
+            expected = base if admin else base - {"run_command"}
+            assert sorted(tools) == sorted(expected | extra if has_js else expected)
             assert ("- dynamic-js：" in prompt) == has_js
     finally:
         await app.shutdown()
@@ -340,7 +347,9 @@ async def _check_skill_access(
 
     world_id = str(uuid4()) if bound else None
     settings = _settings(tmp_path)
-    settings.auth.admins = ["Alice"]
+    settings.auth.admins = ["Owner"]
+    settings.permissions.file = str(tmp_path / "permissions.json")
+    settings.permissions.path.write_text('{"users":{"Alice":{"permissions":{"mcai.*":true}}}}')
     settings.agent.mcp.enabled = False
     settings.agent.dynamic_js.enabled = True
     settings.agent.workspace.enabled = True
@@ -393,7 +402,8 @@ async def _check_skill_access(
         # 再跑一轮同权限请求，确保上轮读过的指南不会让工具常驻。
         admins = (True, True, False) if skill == "dynamic-js" and bound else (True, False)
         for admin in admins:
-            settings.auth.admins = ["Alice"] if admin else []
+            if not admin:
+                await app._permissions.update("Owner", "Alice", "reset", guard=lambda: True)
             offered.clear()
             after_read.clear()
             instructions.clear()

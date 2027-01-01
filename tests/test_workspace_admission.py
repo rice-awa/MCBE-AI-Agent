@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
-from test_dynamic_js_gateway import FakeBridge, _gateway
+from test_dynamic_js_gateway import FakeBridge, _gateway, _settings, _world_gateway
 from test_workspace_execution import _context
 from test_workspace_execution import binary as binary
 
@@ -27,7 +27,7 @@ def host(tmp_path: Path, binary: Path) -> Any:
     ctx.deps.player_name = "Admin"
     (tmp_path / "ws/nested/src/main.ts").write_text("console.log(1);")
     bridge = FakeBridge()
-    gateway = _gateway(bridge, tmp_path)
+    gateway = _world_gateway(bridge, tmp_path)
     ctx.deps.dynamic_js = DynamicCodeBinding()
     ctx.deps.dynamic_js.bind(gateway)
     return ctx, gateway, bridge
@@ -60,8 +60,8 @@ async def test_workspace_scanned_once(
     bridge.handler = receipt
     if progress:
         ctx.deps.progress = await ProgressStore(tmp_path / "progress.db").bind(
-            world_id="world", player_name="Admin", conversation_id="origin", is_admin=True,
-            prompt="测试",
+            world_id="world", player_name="Admin", conversation_id="origin",
+            capabilities=lambda: frozenset({"mcai.workspace", "mcai.script"}), prompt="测试",
         )
 
     async def invoke(name: str, args: dict[str, Any], ctx: Any, tool: Any) -> Any:
@@ -103,11 +103,14 @@ async def test_workspace_recheck_and_local_denials(
         assert not bridge.calls
 
     await reject(gateway, "FORBIDDEN", player="Bob")
-    with monkeypatch.context() as patch:
-        patch.setattr(gateway._settings.auth, "admins", [])
-        await reject(gateway, "FORBIDDEN")
+    settings = _settings(tmp_path)
+    settings.auth.admins = []
+    await reject(dynamic_code.V2DynamicCodeGateway(bridge, settings), "FORBIDDEN")
+    await reject(_gateway(bridge, tmp_path), "WORLD_NOT_READY")
     await reject(_gateway(bridge, tmp_path, enabled=False), "DISABLED")
-    await reject(_gateway(bridge, tmp_path, max_code_bytes=1), "CODE_TOO_LARGE")
+    limited = _gateway(bridge, tmp_path, max_code_bytes=1)
+    limited.scripts.bind(connection, str(uuid4()))
+    await reject(limited, "CODE_TOO_LARGE")
     await reject(gateway, "INVALID_DEPLOYMENT_ID", deployment_id=" ")
     scans.assert_not_called()
     gateway._rules = replace(
@@ -116,7 +119,7 @@ async def test_workspace_recheck_and_local_denials(
     await reject(gateway, "GUARD_REJECTED")
     scans.assert_called_once_with(code)
 
-    original = _gateway(bridge, tmp_path)
+    original = _world_gateway(bridge, tmp_path)
     forged = WorkspaceCode("while(true){}", code.source_map, code.preflight)
     forged._admission = code._admission
     outcome = await original.execute(connection, "Admin", code=forged, mode="function")
@@ -135,7 +138,7 @@ async def test_workspace_recheck_and_local_denials(
 
 async def test_plain_js_and_untrusted_wrapper(tmp_path: Path) -> None:
     bridge = FakeBridge()
-    gateway = _gateway(bridge, tmp_path)
+    gateway = _world_gateway(bridge, tmp_path)
     report = {"typecheck_status": "passed"}
     for code in ("while(true){}", WorkspaceCode("while(true){}", SourceMap(()), report),
                  WorkspaceCode("return >= 3", SourceMap(()), report)):

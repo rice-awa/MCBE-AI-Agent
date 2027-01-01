@@ -274,6 +274,7 @@ def test_init_generates_loadable_config_without_command_fields(
     data = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
     assert not {"command_tree", "chat_mentions", "commands"}.intersection(data["minecraft"])
     assert load_settings().minecraft == Settings().minecraft
+    assert not (tmp_path / "configs/permissions.json").exists()
 
 
 @pytest.mark.parametrize("fields", [
@@ -736,3 +737,65 @@ def test_test_provider_reports_missing_key(tmp_path, monkeypatch) -> None:
 
     assert result.exit_code != 0
     assert "TEST_PROVIDER_KEY" in result.output
+
+
+def test_permission_file_relative_to_config(tmp_path, monkeypatch):
+    path = tmp_path / "custom.json"
+    path.write_text('{}')
+    legacy = load_settings(path)
+    assert legacy.permissions.watch_files is True
+    assert legacy.permissions.path == tmp_path / "configs/permissions.json"
+    assert not legacy.permissions.path.exists()
+    path.write_text('{"permissions":{"file":"roles.json","watch_files":false}}')
+    settings = load_settings(path)
+    monkeypatch.chdir(tmp_path.parent)
+    assert settings.permissions.path == tmp_path / "roles.json"
+    assert not settings.permissions.watch_files
+
+
+@pytest.mark.parametrize("options", [
+    {"watch_files": 0}, {"watch_files": "true"}, {"watch": True}, {"file": " "},
+    {"file": None}, {"file": "custom.json"}, {"file": "sub/../custom.json"},
+])
+def test_invalid_permissions_config(tmp_path, options):
+    path = tmp_path / "custom.json"
+    path.write_text(json.dumps({"permissions": options}))
+    with pytest.raises(ValueError, match="permissions"):
+        load_settings(path)
+
+
+@pytest.mark.parametrize("command", ["info", "serve"])
+def test_permission_file_checked_before_start(tmp_path, monkeypatch, command):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    monkeypatch.setattr("cli.setup_logging", lambda **kwargs: None)
+    monkeypatch.setattr("config.observability.setup_logfire", lambda settings: None)
+    get_settings.cache_clear()
+    _example(tmp_path)
+    path = tmp_path / "configs/permissions.json"
+    path.parent.mkdir()
+    path.write_text('{"roles":{"player":{"permissions":{"mcai.model":"sensitive"}}}}')
+    result = CliRunner().invoke(cli, [command])
+    assert result.exit_code != 0
+    assert "permissions.json" in result.output and "mcai.model" in result.output
+    assert "sensitive" not in result.output
+    get_settings.cache_clear()
+
+
+def test_info_only_reports_permission_summary(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    get_settings.cache_clear()
+    _example(tmp_path)
+    path = tmp_path / "configs/permissions.json"
+    result = CliRunner().invoke(cli, ["info"])
+    assert result.exit_code == 0 and "内置预设" in result.output
+    assert not path.exists()
+    path.parent.mkdir()
+    path.write_text('{"users":{"PrivateName":{"role":"builder"}}}')
+    result = CliRunner().invoke(cli, ["info"])
+    assert result.exit_code == 0 and "已加载差异" in result.output
+    assert "PrivateName" not in result.output
+    get_settings.cache_clear()

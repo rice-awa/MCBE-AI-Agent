@@ -33,12 +33,13 @@ from services.agent.command_policy import find_denied_command
 from services.agent.contracts import CommandExecutor, CommandStatus, WorldGateway
 from services.agent.events import EventSink
 from services.auth.jwt_handler import JWTHandler
-from services.gateway.auth import ensure_authenticated, is_admin
-from services.gateway.broadcast import BroadcastPolicy, submit_chat
+from services.gateway.auth import ensure_authenticated
+from services.gateway.broadcast import BroadcastPolicy, current_provider, submit_chat
 from services.gateway.commands import LOGIN_USAGE, contains_login
 from services.gateway.delivery import TextDelivery, make_tellraw_sender
 from services.gateway.events import EventBusRegistry
 from services.gateway.session_store import HostSessionStore
+from services.permissions import PermissionService
 
 logger = get_logger(__name__)
 
@@ -106,6 +107,7 @@ class HostBusiness:
         broadcast_policy: BroadcastPolicy | None = None,
         log_raw: bool = False,
         world: WorldGateway | None = None,
+        permissions: PermissionService | None = None,
     ) -> None:
         self._registry = registry
         self._streams = streams
@@ -114,6 +116,7 @@ class HostBusiness:
         self._buses = buses
         self._agent_app = agent_app
         self._settings = settings
+        self._permissions = permissions or PermissionService(settings)
         self._jwt = jwt_handler
         self._flow = flow
         self._broadcast = broadcast_policy
@@ -160,12 +163,14 @@ class HostBusiness:
 
         runtime = self._sessions.get(connection_id)
         player = runtime.players.get(player_name) if runtime is not None else None
-        return player.current_provider if player is not None else None
+        if player is None:
+            return None
+        return current_provider(player, self._permissions, self._agent_app.world_id_nowait(connection_id))
 
     def script_fault_access(
         self, connection_id: UUID, player_name: str, conversation_id: str
     ) -> bool:
-        """主动诊断的归属复核：连接在册、玩家已认证、仍是管理员、原会话未切换。"""
+        """主动诊断的归属复核：连接在册、玩家已认证、拥有本世界脚本权限、原会话未切换。"""
 
         runtime = self._sessions.get(connection_id)
         if runtime is None:
@@ -180,7 +185,8 @@ class HostBusiness:
             player_name=player_name,
         ):
             return False
-        if not is_admin(self._settings, player_name):
+        world_id = self._agent_app.world_id_nowait(connection_id)
+        if not world_id or not self._permissions.allows(player_name, world_id, "mcai.script"):
             return False
         active = self._agent_app.active_conversation(connection_id, player_name)
         return bool(conversation_id) and active == conversation_id
@@ -255,7 +261,7 @@ class HostBusiness:
         state = self._manager.get_connection(connection_id) if self._manager is not None else None
         result = await submit_chat(
             self._agent_app, connection_id=connection_id, state=state, player_name=player_name,
-            conversation_id=conversation_id, text=message, provider_name=player.current_provider,
+            conversation_id=conversation_id, text=message, player=player, permissions=self._permissions,
             policy=self._broadcast, bus=self._buses.get_or_create(connection_id),
             flow=self._flow, minecraft=self._settings.minecraft, log_raw=self._log_raw,
         )
@@ -364,7 +370,7 @@ class HostBusiness:
     ) -> dict[str, Any]:
         """Serve ``ctx.cmd`` from the dynamic-JS executor.
 
-        The request only runs for an already-authenticated administrator whose
+        The request only runs for an already-authenticated player whose
         runtime belongs to this connection.  The host applies the same command
         denylist as ``run_command``; denial returns a structured error and never
         reaches the addon.
@@ -401,8 +407,14 @@ class HostBusiness:
             return _command_failure(
                 "UNAUTHORIZED", "player is not authenticated on this connection"
             )
-        if not is_admin(self._settings, player_name):
-            return _command_failure("FORBIDDEN", "administrator role required")
+        world_id = self._agent_app.world_id_nowait(connection_id)
+        required = ("mcai.script", "mcai.command")
+        if not self._permissions.allows(player_name, world_id, *required):
+            logger.warning(
+                "script_command_denied", connection_id=str(connection_id), world_id=world_id,
+                player_name=player_name, version=self._permissions.version, required=required,
+            )
+            return _command_failure("FORBIDDEN", "ctx.cmd 需要 mcai.script 和 mcai.command，未执行。")
 
         dynamic_js = self._settings.agent.dynamic_js
         if not dynamic_js.enabled or not dynamic_js.allow_commands:

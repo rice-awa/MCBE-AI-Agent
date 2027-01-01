@@ -33,7 +33,8 @@ class Gateway:
         if event == "step.model_retry":
             self.retries.append(payload)
 
-    async def run(self, protocol: str = CHAT, timeout: float = 5) -> RunOutcome:
+    async def run(self, protocol: str = CHAT, timeout: float = 5, *,
+                  allowed: Callable[[], bool] | None = None) -> RunOutcome:
         settings = Settings.model_validate(
             {
                 "providers": {
@@ -63,6 +64,7 @@ class Gateway:
                 provider_name="main",
                 audit=self.audit,
                 request_limit=1,
+                model_allowed=allowed,
             )
 
 
@@ -152,4 +154,11 @@ async def test_broken_stream_is_not_replayed() -> None:
     )
     outcome = await gateway.run()
     assert not outcome.success and outcome.partial_text == "ok", outcome
+    assert len(gateway.requests) == 1 and not gateway.retries
+
+
+async def test_permission_revocation_during_retry_never_reaches_transport() -> None:
+    gateway = Gateway(lambda _: httpx2.Response(503))
+    outcome = await gateway.run(allowed=lambda: not gateway.requests)
+    assert outcome.error_code == "MODEL_PERMISSION_DENIED"
     assert len(gateway.requests) == 1 and not gateway.retries

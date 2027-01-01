@@ -120,6 +120,21 @@ _WORKSPACE_TOOL_NAMES = frozenset(
 _EXPORT_TOOL_NAMES = frozenset({"export_workspace"})
 
 
+def tool_permitted(name: str, nodes: frozenset[str]) -> bool:
+    """复合工具只需有一个可用分支；调用时再按具体参数复核。"""
+    if name == "run_command":
+        return "mcai.command" in nodes
+    if name == "put_js_deployment":
+        return nodes.issuperset({"mcai.script", "mcai.script.deploy"})
+    if name in DYNAMIC_JS_TOOL_NAMES or name == "list_js_runtime":
+        return "mcai.script" in nodes
+    if name in _WORKSPACE_TOOL_NAMES:
+        return "mcai.workspace" in nodes
+    if name in _EXPORT_TOOL_NAMES:
+        return nodes.issuperset({"mcai.workspace", "mcai.workspace.export"})
+    return True
+
+
 class ToolConfigurationError(ValueError):
     """``agent.enabled_tools`` / ``agent.disabled_tools`` 配置非法。"""
 
@@ -248,13 +263,13 @@ class ToolManager:
     def disabled_names(self) -> tuple[str, ...]:
         return tuple(spec.name for spec in self.disabled)
 
-    def disabled_prompt_note(self) -> str:
+    def disabled_prompt_note(self, nodes: frozenset[str] | None = None) -> str:
         """追加到系统提示词的未启用说明；没有需要说明的禁用工具时为空串。"""
 
         names = [
             name
             for name in self.disabled_names()
-            if name not in self.hidden_note_names
+            if name not in self.hidden_note_names and (nodes is None or tool_permitted(name, nodes))
         ]
         if not names:
             return ""

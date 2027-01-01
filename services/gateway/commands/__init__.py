@@ -31,10 +31,14 @@ def contains_login(message: str) -> bool:
 class Access(Enum):
     PUBLIC = "public"
     PLAYER = "player"
-    ADMIN = "admin"
+    MODEL = "mcai.model"
+    BROADCAST = "mcai.broadcast"
+    PERMISSIONS = "mcai.permissions"
 
-    def allows(self, authenticated: bool, admin: bool) -> bool:
-        return self is Access.PUBLIC or (authenticated and (self is Access.PLAYER or admin))
+    def allows(self, authenticated: bool, has_node: Callable[[str], bool]) -> bool:
+        return self is Access.PUBLIC or (
+            authenticated and (self is Access.PLAYER or has_node(self.value))
+        )
 
 
 class Arguments(Enum):
@@ -45,6 +49,7 @@ class Arguments(Enum):
     ID = "<id>"
     MODEL = "<name>"
     PLAYER = "<name> on|off"
+    PERMISSIONS = "<user|world|check|role|tree|reload>"
 
     def parse(self, text: str) -> dict[str, str | bool] | None:
         """返回回调的关键字参数；格式不符时不携带原文。"""
@@ -52,6 +57,8 @@ class Arguments(Enum):
             return {} if not text else None
         if self is Arguments.GROUP:
             return {"group": text} if not text or re.fullmatch("[a-z]+", text) else None
+        if self is Arguments.PERMISSIONS:
+            return {"text": text}
         if not text:
             return None
         if self is Arguments.PASSWORD:
@@ -132,18 +139,20 @@ class Commands:
                 return command, parts[-1] if len(parts) > len(suffix) else ""
         return None, ""
 
-    def visible(self, group: str, *, authenticated: bool, admin: bool) -> list[Command]:
+    def visible(
+        self, group: str, *, authenticated: bool, has_node: Callable[[str], bool]
+    ) -> list[Command]:
         return [
             command
             for command in self.definitions
             if (not group or command.path.split()[0] == f"#{group}")
-            and command.access.allows(authenticated, admin)
+            and command.access.allows(authenticated, has_node)
         ]
 
 
 def build_commands(handlers: HostCommandHandlers) -> Commands:
     session = handlers.handle_conversation
-    player, admin = Access.PLAYER, Access.ADMIN
+    player, broadcast = Access.PLAYER, Access.BROADCAST
     return Commands(
         (
             Command(LOGIN, "登录", Access.PUBLIC, handlers.handle_login, Arguments.PASSWORD),
@@ -172,32 +181,36 @@ def build_commands(handlers: HostCommandHandlers) -> Commands:
                 "#resume",
             ),
             Command(
-                "#model list", "查看模型实例", player, handlers.list_models, shortcut="#models"
+                "#model list", "查看模型实例", Access.MODEL, handlers.list_models, shortcut="#models"
             ),
             Command(
-                "#model use", "切换模型实例", player, handlers.use_model, Arguments.MODEL, "#use"
+                "#model use", "切换模型实例", Access.MODEL, handlers.use_model, Arguments.MODEL, "#use"
+            ),
+            Command(
+                "#perms", "管理权限，详见 #help perms", Access.PERMISSIONS,
+                handlers.handle_permissions, Arguments.PERMISSIONS,
             ),
             Command("#stop", "停止本人的运行和排队请求", player, handlers.handle_stop),
             Command(
-                "#broadcast status", "查看广播开关与名单", admin, handlers.broadcast_status
+                "#broadcast status", "查看广播开关与名单", broadcast, handlers.broadcast_status
             ),
             Command(
-                "#broadcast on", "开启本世界全员广播", admin,
+                "#broadcast on", "开启本世界全员广播", broadcast,
                 partial(handlers.broadcast_all, enabled=True),
             ),
             Command(
-                "#broadcast off", "关闭全员广播，保留名单", admin,
+                "#broadcast off", "关闭全员广播，保留名单", broadcast,
                 partial(handlers.broadcast_all, enabled=False),
             ),
             Command(
                 "#broadcast player",
                 "设置名单，含空格的名字用双引号",
-                admin,
+                broadcast,
                 handlers.broadcast_player,
                 Arguments.PLAYER,
             ),
             Command(
-                "#broadcast reset", "关闭广播并清空名单", admin, handlers.broadcast_reset
+                "#broadcast reset", "关闭广播并清空名单", broadcast, handlers.broadcast_reset
             ),
         )
     )

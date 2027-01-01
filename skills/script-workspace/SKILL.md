@@ -1,18 +1,18 @@
 ---
 name: script-workspace
 description: 可反复触发、以后要改的玩法，单文件也优先写工作区 TypeScript。
-when_to_use: 独立入口和整包都可直接持久部署，整包用主入口。明确临时试玩才新建个人调度。
+when_to_use: 按本轮授权预检、试玩或持久部署独立入口和整包，整包用主入口。明确临时试玩才新建个人调度。
 ---
 
 # script-workspace
 
 ## 按玩家目的选择入口和生命周期
 
-- “做个能反复玩的乒乓球”可以独立发布，不用改主入口。新玩法默认显式持久化，使用稳定 ID，例如 `run_workspace(entry="players/Alex/pong.ts", lifecycle="persistent", deployment_id="alex-pong")`。世界就绪后会恢复编译产物，无需 Host 或玩家在线。
+- “做个能反复玩的乒乓球”可以独立发布，不用改主入口。本轮允许持久部署时，新玩法默认显式持久化，使用稳定 ID，例如 `run_workspace(entry="players/Alex/pong.ts", lifecycle="persistent", deployment_id="alex-pong")`。世界就绪后会恢复编译产物，无需 Host 或玩家在线。
 - “只想临时试玩，别存到世界”才新建个人调度，例如 `run_workspace(entry="players/Alex/pong.ts", lifecycle="schedule", deployment_id="alex-pong")`。它能跨轮监听，`#stop` 和 Host 断线不会自动停止，世界重载后不恢复。
 - “只检查一下”用 `run_workspace(entry="players/Alex/pong.ts", check_only=true)`。`status="checked"` 只表示预检通过。正常运行自带预检，无需另查。只有文件工具时交付源码，说明未运行。
 
-更新已有玩法沿用原作用域、入口和 ID。世界 ID 用 1–128 个 ASCII 字母、数字、下划线或连字符，不能覆盖同名世界事件。个人调度只有同一玩家同 ID 成功登记受管资源才替换旧版。另一位管理员用相同 ID 会另开一份。
+更新已有玩法沿用原作用域、入口和 ID。世界 ID 用 1–128 个 ASCII 字母、数字、下划线或连字符，不能覆盖同名世界事件。个人调度只有同一玩家同 ID 成功登记受管资源才替换旧版。另一位玩家用相同 ID 会另开一份。
 
 ## 从独立玩法并入整包
 

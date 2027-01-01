@@ -3,6 +3,7 @@
 .env
 .env.local
 config.json
+/configs/permissions.json
 !MCBE-AI-Agent-addon/.env
 
 # ── 本地编辑 / Agent 工具 ───────────────────────────────────

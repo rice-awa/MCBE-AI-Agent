@@ -164,6 +164,11 @@ def _settings(tmp_path: Path, **agent_overrides: Any) -> Settings:
         },
         "storage": {"conversations_dir": str(tmp_path / "conversations")},
     }
+    if "dynamic_js" in agent_overrides:
+        agent_overrides["dynamic_js"] = {
+            "audit_file": tmp_path / "dynamic_js_audit.jsonl",
+            **agent_overrides["dynamic_js"],
+        }
     if agent_overrides:
         data["agent"] = agent_overrides
     return Settings.model_validate(data)
@@ -445,8 +450,10 @@ async def _run_once(
         instructions.append(info.instructions)
         yield "ok"
 
+    settings = _settings(tmp_path, **agent_overrides)
+    settings.auth.admins = ["Alice"]
     app = AgentApplication(
-        _settings(tmp_path, **agent_overrides),
+        settings,
         FakeSnapshotGateway(),
         model_factory=_model_factory(stream),
     )
@@ -2228,6 +2235,7 @@ async def test_queued_provider_order_after_steer_consumed(tmp_path: Path, stop: 
         yield "ok"
 
     settings = _settings(tmp_path)
+    settings.auth.admins = ["Alice"]
     settings.providers.instances["other"] = settings.provider().model_copy()
     app = AgentApplication(settings, FakeSnapshotGateway(), model_factory=_model_factory(stream))
     connection, sink = uuid4(), Collector()
@@ -2314,6 +2322,7 @@ async def test_residual_steer_precedes_later_submit(
 
     settings = _settings(tmp_path, max_pending_per_player=capacity)
     # 同模型的两个命名实例也必须隔离。
+    settings.auth.admins = ["Alice"]
     settings.providers.instances["other"] = settings.provider().model_copy()
     app = AgentApplication(
         settings, FakeSnapshotGateway(),
@@ -2375,6 +2384,7 @@ async def test_residual_steer_during_slow_cleanup(tmp_path: Path, stop: bool) ->
         return FunctionModel(stream_function=stream, model_name=config.model)
 
     settings = _settings(tmp_path)
+    settings.auth.admins = ["Alice"]
     settings.providers.instances["other"] = settings.provider().model_copy(update={"model": "other-model"})
     app = AgentApplication(settings, FakeSnapshotGateway(), dynamic_code=SlowCleanup(), model_factory=factory)
     try:
@@ -2440,6 +2450,7 @@ async def test_residual_steer_is_requeued_after_completion(
         return _model_factory(stream)(config)
 
     settings = _settings(tmp_path)
+    settings.auth.admins = ["Alice"]
     settings.providers.instances["other"] = settings.provider().model_copy(update={"model": "other-model"})
     app = AgentApplication(settings, FakeSnapshotGateway(), model_factory=factory)
     connection_id = uuid4()

@@ -63,6 +63,7 @@ from services.gateway.hook import HostConnectionHook
 from services.gateway.server import HostGatewayServer
 from services.gateway.session_store import HostSessionStore
 from services.gateway.settings_map import build_gateway_settings
+from services.permissions import PermissionService
 
 # ---------------------------------------------------------------------------
 # Test doubles
@@ -146,11 +147,12 @@ class FakeAgentApp:
         self.session_calls: list[dict[str, Any]] = []
         self.ensured: list[tuple[UUID, str]] = []
         self.cancelled: list[UUID] = []
+        self.worlds: dict[UUID, str] = {}
         self.started = False
         self.shutdown_called = False
 
     def world_id_nowait(self, connection_id: UUID) -> str | None:
-        return None
+        return self.worlds.get(connection_id)
 
     def submit(self, **kwargs: Any) -> SubmitResult:
         self.submits.append(kwargs)
@@ -259,8 +261,10 @@ def _handlers(
     agent_app: FakeAgentApp | AgentApplication,
     *,
     jwt: FakeJWT | JWTHandler | None = None,
+    permissions: PermissionService | None = None,
 ) -> HostCommandHandlers:
     return HostCommandHandlers(
+        permissions=permissions,
         settings=settings,
         jwt_handler=jwt or FakeJWT(),  # type: ignore[arg-type]
         sessions=sessions,
@@ -293,6 +297,7 @@ class ChatConnection:
 
     def __init__(
         self, settings: Settings, app: FakeAgentApp | AgentApplication, jwt: FakeJWT | None = None,
+        *, permissions: PermissionService | None = None,
     ) -> None:
         self.sessions = HostSessionStore(dev_mode=settings.dev_mode)
         self.buses = EventBusRegistry()
@@ -300,7 +305,7 @@ class ChatConnection:
         self.runtime = self.sessions.create(self.cid)
         self.sent: list[str] = []
         self.state = _state(self.cid, self.sent)
-        handlers = _handlers(settings, self.sessions, self.buses, app, jwt=jwt)
+        handlers = _handlers(settings, self.sessions, self.buses, app, jwt=jwt, permissions=permissions)
         self.registry = handlers.commands.registry
         self.hook = _hook(settings, self.sessions, self.buses, handlers, app)
 
@@ -1057,9 +1062,11 @@ def _business(
     agent_app: FakeAgentApp | AgentApplication,
     *,
     jwt: FakeJWT | JWTHandler | None = None,
+    permissions: PermissionService | None = None,
 ) -> tuple[V2Bridge, HostBusiness]:
     v2 = V2Bridge()
     business = HostBusiness(
+        permissions=permissions,
         registry=v2.registry,
         streams=v2.streams,
         manager=None,
@@ -1447,7 +1454,7 @@ async def test_only_login_is_public() -> None:
     for message in (
         "AI hi", "@ai hi", "#help", "#session new", "#new", "#session list", "#list",
         "#session resume 1", "#resume 1", "#model list", "#models", "#model use main",
-        "#use main", "#stop", "#broadcast status",
+        "#use main", "#stop", "#broadcast status", "#perms tree",
     ):
         output = await chat.send(message)
         assert "请先登录" in output and "#login" in output, message
@@ -1493,12 +1500,11 @@ async def test_help_groups_shortcuts_with_their_actions_and_filters_permissions(
     output = await chat.send("#help")
     for word in ("#login", "AI <text>", "@ai", "#help", "#stop"):
         assert word in output
-    for old in ("#登录", "AI 对话", "#广播", "#broadcast", "#perms", "• 切换模型"):
+    for old in ("#登录", "AI 对话", "#广播", "#broadcast", "#perms", "#model", "#use", "切换模型"):
         assert old not in output
     for action, shortcut in (
         ("#session new", "#new"), ("#session list", "#list"),
-        ("#session resume <id>", "#resume <id>"), ("#model list", "#models"),
-        ("#model use <name>", "#use <name>"),
+        ("#session resume <id>", "#resume <id>"),
     ):
         assert output.count(action) == output.count(shortcut) == 1
         assert f"{shortcut} / {action}" in output
@@ -1562,6 +1568,7 @@ async def test_model_switch_is_exact_per_player_and_only_changes_later_submissio
     use: str, models: str,
 ) -> None:
     settings = Settings(dev_mode=False)
+    settings.auth.admins = ["Alice"]
     for name in ("list", "Fast Model"):
         settings.providers.instances[name] = settings.providers.get("main")
     app = FakeAgentApp()
@@ -1650,7 +1657,7 @@ async def test_ordinary_chat_only_restores_login() -> None:
     chat = ChatConnection(Settings(dev_mode=False), app, jwt)
     for message in (
         "今天天气不错", "#news", "#stopwatch", "AI你好", "Assistant conv list",
-        "stop", "切换模型 main", "#广播 全服 on", "#perms tree", "帮助",
+        "stop", "切换模型 main", "#广播 全服 on", "#permsfoo tree", "帮助",
     ):
         assert await chat.send(message) == ""
     assert jwt.refreshed == ["Alice"]
@@ -1879,8 +1886,9 @@ async def test_connected_creates_state_and_notifies_addon(dev_mode: bool) -> Non
 
 
 @pytest.mark.asyncio
-async def test_host_gateway_server_binds_snapshot_gateway():
+async def test_host_gateway_server_binds_snapshot_gateway(tmp_path: Path):
     settings = Settings(dev_mode=True)
+    settings.agent.dynamic_js.audit_file = tmp_path / "dynamic.jsonl"
     binding = SnapshotBinding()
     world_binding = WorldBinding()
     gateway_server = HostGatewayServer(
@@ -1891,7 +1899,7 @@ async def test_host_gateway_server_binds_snapshot_gateway():
     assert isinstance(gateway_server.world_gateway, V2WorldGateway)
     assert gateway_server._server._diagnostic_settings is None
 
-    diagnostic_settings = Settings(dev_mode=True)
+    diagnostic_settings = settings.model_copy(deep=True)
     diagnostic_settings.logging.enable_ws_diagnostics = True
     diagnostic_server = HostGatewayServer(
         diagnostic_settings, FakeJWT(), FakeAgentApp(), SnapshotBinding(), WorldBinding()
@@ -1920,3 +1928,228 @@ def test_stream_error_type_is_available():
 
     assert StreamError("TIMEOUT").code == "TIMEOUT"
     assert isinstance(InvalidCapabilityResultError("x"), Exception)
+
+
+@pytest.fixture
+def permission_settings(tmp_path: Path) -> Settings:
+    settings = Settings(dev_mode=False)
+    settings.auth.admins = ["alice"]
+    settings.permissions.file = str(tmp_path / "permissions.json")
+    settings.agent.disabled_tools = ["run_command"]
+    settings.providers.instances["fast"] = settings.providers.get("main")
+    return settings
+
+
+async def test_permission_commands_are_private_and_explain_world_overrides(
+    permission_settings: Settings,
+) -> None:
+    app = FakeAgentApp()
+    chat = ChatConnection(permission_settings, app)
+    chat.runtime.player("Alice").authenticated = True
+    path = permission_settings.permissions.path
+    world = str(uuid4())
+    assert "尚未就绪" in await chat.send("#perms world user Steve role builder")
+    assert "尚未就绪" in await chat.send("#perms world")
+    for command, expected in (
+        ("#help perms", "#perms reload"),
+        ("#perms", "双引号"),
+        ("#perms tree", "mcai.permissions"),
+        ("#perms role list", "developer"),
+        ("#perms role builder info", "mcai.command"),
+        ("#perms check Steve mcai.permissions", "auth.admins"),
+        ("#perms user Steve reset", "无变化"),
+    ):
+        assert expected in await chat.send(command)
+        assert all(line.startswith("tellraw Alice ") for line in _command_lines(chat.sent))
+    assert not path.exists()
+    reply = await chat.send('#perms user "Alex Wu" role builder')
+    assert "全局" in reply and "尚未就绪" in reply and "核查" in reply
+    assert json.loads(path.read_text()) == {"users": {"Alex Wu": {"role": "builder"}}}
+    app.worlds[chat.cid] = world
+    assert world in await chat.send("#perms world")
+    check = '#perms check "Alex Wu" mcai.command'
+    reply = await chat.send(check)
+    assert "允许" in reply and "builder" in reply and "run_command 不可用" in reply
+    local = '#perms world user "Alex Wu" '
+    assert world in await chat.send(local + "set mcai.command false")
+    reply = await chat.send(check)
+    assert "拒绝" in reply and "本世界个人" in reply
+    assert "覆盖全局判定：允许" in reply and "builder" in reply
+    reply = await chat.send('#perms user "Alex Wu" set mcai.command true')
+    assert world in reply and "mcai.command=false" in reply
+    assert "本世界个人" in reply and "全局个人" in reply
+    assert "拒绝" in await chat.send(check)
+    await chat.send(local + "unset mcai.command")
+    reply = await chat.send(check)
+    assert "全局个人" in reply and "覆盖全局" not in reply
+    await chat.send(local + "role player")
+    reply = await chat.send('#perms check "Alex Wu" mcai.model')
+    assert "本世界指定" in reply and "builder" in reply and "覆盖全局判定：允许" in reply
+    await chat.send('#perms user "Alex Wu" reset')
+    assert "角色=player" in await chat.send('#perms user "Alex Wu" info')
+    await chat.send(local + "reset")
+    assert json.loads(path.read_text()) == {}
+    path.write_text('{"roles":{"player":{"permissions":{"mcai.model":true}}}}')
+    assert "重载成功" in await chat.send("#perms reload")
+    assert "允许" in await chat.send("#perms check Steve mcai.model")
+    assert set(chat.runtime.players) == {"Alice"}
+    assert not app.submits and not app.session_calls and not app.ensured
+
+
+async def test_permission_commands_reject_bad_requests_without_writes(
+    permission_settings: Settings,
+) -> None:
+    app = FakeAgentApp()
+    chat = ChatConnection(permission_settings, app)
+    chat.runtime.player("Alice").authenticated = True
+    app.worlds[chat.cid] = str(uuid4())
+    for args in (
+        'user "" reset',
+        'user "  " reset',
+        'user "Alex Wu reset',
+        'user Alex" reset',
+        'user "Alex"reset',
+        "user Alex Wu reset",
+        "user 'Alex' reset",
+        "user A role",
+        "user A role builder extra",
+        "user A role admin",
+        "user A role missing",
+        "user aLice role builder",
+        "user A set mcai.model True",
+        "user A set mcai.command 1",
+        "user A set mcai.model",
+        "user A set mcai.permissions true",
+        "user A unset mcai.permissions",
+        "user A unset bad",
+        "world user A role admin",
+        "world user A reset extra",
+        "world user A info",
+        "check A invalid",
+        "check A mcai.model extra",
+        "role missing info",
+        "tree extra",
+        "reload extra",
+        "world extra",
+        "user A info extra",
+        "user A set mcai.model false extra",
+    ):
+        output = await chat.send("#perms " + args)
+        assert permission_settings.minecraft.error_prefix in output, args
+        assert not permission_settings.permissions.path.exists(), args
+    assert "Secret" not in await chat.send("#perms user #login Secret")
+    assert not app.submits and not app.ensured
+
+
+@pytest.mark.parametrize("dev", [False, True])
+async def test_only_admins_can_discover_permissions(
+    permission_settings: Settings, dev: bool
+) -> None:
+    permission_settings.dev_mode = dev
+    app = FakeAgentApp()
+    chat = ChatConnection(permission_settings, app)
+    chat.runtime.player("Bob").authenticated = True
+    for command in (
+        "#help",
+        "#help perms",
+        "#perms",
+        "#perms tree",
+        "#perms check Alice mcai.model",
+        "#perms user Bob role builder",
+        "#perms reload",
+    ):
+        output = await chat.send(command, "Bob")
+        assert "#perms" not in output and "admin" not in output and "Alice" not in output
+    assert not permission_settings.permissions.path.exists()
+    if not dev:
+        for command in (
+            "#model",
+            "#model use",
+            "#model list",
+            "#use fast",
+            "#models",
+            "#models extra",
+        ):
+            output = await chat.send(command, "Bob")
+            assert "无权限" in output and "fast" not in output
+        assert "#model" not in await chat.send("#help model", "Bob")
+    assert not app.submits and not app.ensured
+
+
+async def test_revoked_selection_is_cleared_before_native_and_panel_submissions(
+    permission_settings: Settings,
+) -> None:
+    app = FakeAgentApp()
+    permissions = PermissionService(permission_settings)
+    chat = ChatConnection(permission_settings, app, permissions=permissions)
+    app.worlds[chat.cid] = str(uuid4())
+    v2, _ = _business(permission_settings, chat.sessions, chat.buses, app, permissions=permissions)
+    alice = chat.runtime.player("Alice")
+    bob = chat.runtime.player("Bob")
+    alice.authenticated = bob.authenticated = True
+    alice.current_provider = "fast"
+    await chat.send("#perms user Bob role builder")
+    assert "#models / #model list" in await chat.send("#help model", "Bob")
+    await chat.send("#use fast", "Bob")
+    await chat.send("AI first", "Bob")
+    await chat.send("#perms world user Bob set mcai.model false")
+    await chat.send("AI second", "Bob")
+    assert bob.current_provider is None
+    await chat.send("#perms world user Bob reset")
+    await chat.send("#model use fast", "Bob")
+    assert bob.current_provider == "fast"
+    await chat.send("#perms user Bob reset")
+    result = await v2.registry.dispatch(
+        "host.chat.submit",
+        {"player_name": "Bob", "message": "third", "provider_name": "fast"},
+        context=CapabilityContext(connection_id=str(chat.cid)),
+    )
+    assert result["accepted"] and bob.current_provider is None and alice.current_provider == "fast"
+    assert [call["provider_name"] for call in app.submits] == ["fast", None, None]
+    assert all(call["player_name"] == "Bob" for call in app.submits)
+
+
+async def test_same_player_across_worlds_and_reconnect(permission_settings: Settings) -> None:
+    app = FakeAgentApp()
+    permissions = PermissionService(permission_settings)
+    first = ChatConnection(permission_settings, app, permissions=permissions)
+    second = ChatConnection(permission_settings, app, permissions=permissions)
+    app.worlds[first.cid] = str(uuid4())
+    app.worlds[second.cid] = str(uuid4())
+    first.runtime.player("Alice").authenticated = True
+    for chat in (first, second):
+        chat.runtime.player("Bob").authenticated = True
+    await first.send("#perms user Bob role builder")
+    await first.send("#perms world user Bob set mcai.model false")
+    assert "无权限" in await first.send("#models", "Bob")
+    assert "已切换" in await second.send("#use fast", "Bob")
+    await first.send("AI A", "Bob")
+    await second.send("AI B", "Bob")
+    assert [call["provider_name"] for call in app.submits] == [None, "fast"]
+    await second.hook.on_disconnected(second.state)
+    assert second.sessions.get(second.cid) is None
+    reconnected = ChatConnection(permission_settings, app, permissions=permissions)
+    reconnected.runtime.player("Bob").authenticated = True
+    assert "尚未就绪" in await reconnected.send("#models", "Bob")
+    await reconnected.send("AI new", "Bob")
+    assert app.submits[-1]["provider_name"] is None
+    app.worlds[reconnected.cid] = app.worlds[second.cid]
+    assert "main (当前)" in await reconnected.send("#models", "Bob")
+
+
+async def test_check_distinguishes_switches_and_required_nodes(
+    permission_settings: Settings,
+) -> None:
+    settings = permission_settings
+    settings.agent.dynamic_js.enabled = True
+    settings.agent.dynamic_js.allow_commands = True
+    app = FakeAgentApp()
+    chat = ChatConnection(settings, app)
+    chat.runtime.player("Alice").authenticated = True
+    await chat.send("#perms user Bob role builder")
+    reply = await chat.send("#perms check Bob mcai.command")
+    assert "run_command 不可用" in reply and "ctx.cmd 还需 mcai.script：拒绝" in reply
+    assert "ctx.cmd 不可用" not in reply
+    reply = await chat.send("#perms check Bob mcai.workspace.export")
+    assert "还需 mcai.workspace：拒绝" in reply and "workspace.export.enabled 已关闭" in reply
+    assert "等待世界身份就绪" in reply

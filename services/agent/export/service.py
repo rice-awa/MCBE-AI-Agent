@@ -51,7 +51,12 @@ from services.agent.export.templates import (
     load_templates,
     workspace_module_versions,
 )
-from services.agent.workspace_files import WorkspaceDraft, WorkspaceFileConflict
+from services.agent.workspace_files import (
+    WorkspaceDraft,
+    WorkspaceFileConflict,
+    WorkspacePermissionDenied,
+    require_workspace,
+)
 from services.agent.workspace_io import async_snapshot, disk_io
 
 if TYPE_CHECKING:
@@ -182,7 +187,7 @@ class WorkspaceExporter:
         *,
         connection_id: UUID,
         player_name: str,
-        is_admin: bool,
+        allows: Callable[..., bool],
         mode: str = ExportMode.RUNTIME.value,
         name: str = "",
         description: str = "",
@@ -193,22 +198,26 @@ class WorkspaceExporter:
 
         normalized = mode.strip().lower() if isinstance(mode, str) else ""
         if not self._config.enabled:
+            if draft:
+                draft.block_auto_publish("工作区导出未启用")
             return ExportOutcome(
                 status=ExportStatus.DISABLED,
                 reason=ExportErrorCode.DISABLED,
                 message="工作区导出未启用。",
                 mode=normalized,
             )
-        if not is_admin:
+
+        def check() -> None:
+            require_workspace(allows, "mcai.workspace.export")
+
+        try:
+            check()
+        except WorkspacePermissionDenied as exc:
+            if draft:
+                draft.block_auto_publish(str(exc))
             return await self._audit(
-                connection_id,
-                player_name,
-                normalized,
-                ExportOutcome.rejected(
-                    ExportErrorCode.NOT_ADMIN,
-                    "工作区导出仅管理员可用。",
-                    mode=normalized,
-                ),
+                connection_id, player_name, normalized,
+                ExportOutcome.rejected(ExportErrorCode.FORBIDDEN, str(exc), mode=normalized),
             )
         if normalized not in _SUPPORTED_MODES:
             return await self._audit(
@@ -261,7 +270,7 @@ class WorkspaceExporter:
         cleanup_warnings: list[str] = []
         snapshot_root: Path | None = None
         try:
-            snapshot = self._export_snapshot(draft, cleanup_warnings)
+            snapshot = self._export_snapshot(draft, cleanup_warnings, check)
             async with async_snapshot(snapshot) as snapshot_root:
                 if not (snapshot_root / selected).is_file():
                     outcome = ExportOutcome.rejected(
@@ -271,6 +280,7 @@ class WorkspaceExporter:
                     )
                 else:
                     outcome = await self._build_export(
+                        check=check,
                         source_root=snapshot_root,
                         entry_rel=selected.as_posix(),
                         explicit_entry=entry is not None,
@@ -279,6 +289,10 @@ class WorkspaceExporter:
                         display_name=display_name,
                         description=display_description,
                     )
+        except WorkspacePermissionDenied as exc:
+            if draft:
+                draft.block_auto_publish(str(exc))
+            outcome = ExportOutcome.rejected(ExportErrorCode.FORBIDDEN, str(exc), mode=normalized)
         except WorkspaceFileConflict as exc:
             outcome = ExportOutcome(
                 status=ExportStatus.REJECTED, reason=ExportErrorCode.FILE_CHANGED,
@@ -302,12 +316,12 @@ class WorkspaceExporter:
 
     @contextmanager
     def _export_snapshot(
-        self, draft: WorkspaceDraft | None, warnings: list[str],
+        self, draft: WorkspaceDraft | None, warnings: list[str], check: Callable[[], None],
     ) -> Iterator[Path]:
         """在线程内隔离退出错误，避免清理覆盖导出结果或取消。"""
         closing = False
         try:
-            with self._snapshot_factory(draft, publish=True) as root:
+            with self._snapshot_factory(draft, publish=True, check=check) as root:
                 yield root
                 closing = True
         except (RuntimeError, OSError) as exc:
@@ -331,6 +345,7 @@ class WorkspaceExporter:
     async def _build_export(
         self,
         *,
+        check: Callable[[], None],
         source_root: Path,
         entry_rel: str,
         mode: ExportMode,
@@ -475,6 +490,7 @@ class WorkspaceExporter:
                     warnings=warnings,
                 )
             try:
+                check()
                 staging.rename(final)
             except OSError as exc:
                 if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
@@ -486,7 +502,7 @@ class WorkspaceExporter:
                 raise
             staging = None
             self._prune(final)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, WorkspacePermissionDenied):
             self._remove_staging(staging)
             raise
         except _ExportFailure as exc:

@@ -1,7 +1,6 @@
-"""MCBEWS/2 adapter for the administrator dynamic-JS executor.
+"""MCBEWS/2 adapter for the dynamic-JS executor.
 
-Every call passes the host-side gate first: feature flag, administrator
-identity, UTF-8 code size and the shared admission guards.  Rejected calls
+Every call passes the host-side gate first: feature flag, player permissions, UTF-8 code size and the shared admission guards.  Rejected calls
 never reach ``V2Bridge.request``. The transport deadline (``DEADLINE_SECONDS``)
 is independent of the Addon's execution budget and sits below the SDK request
 timeout: when it expires the gateway sends one targeted ``eval_cancel`` and the
@@ -34,6 +33,7 @@ from services.agent.contracts import (
     DynamicCodeOutcome,
     DynamicCodeStatus,
 )
+from services.agent.dynamic_js.access import script_rejection
 from services.agent.dynamic_js.guards import (
     WORLD_DEPLOYMENT_ID,
     GuardRules,
@@ -44,6 +44,7 @@ from services.agent.dynamic_js.guards import (
 )
 from services.agent.dynamic_js.public import (
     ENTRY_FIELDS,
+    OWNED_RUNTIME_FIELDS,
     SCHEDULE_FIELDS,
     WORLD_RUNTIME_FIELDS,
     public,
@@ -52,8 +53,8 @@ from services.agent.dynamic_js.public import (
 from services.agent.export.compiler import workspace_entry
 from services.agent.script_feedback import Publication, ScriptInbox, ScriptRegistry
 from services.agent.script_preflight import check_js
+from services.agent.tools.manager import ToolManager
 from services.agent.workspace_maps import WorkspaceCode, artifact_version
-from services.gateway.auth import is_admin
 from services.gateway.dynamic_receipts import (
     _integer,
     _string,
@@ -61,6 +62,7 @@ from services.gateway.dynamic_receipts import (
     interpret,
 )
 from services.gateway.dynamic_transport import Cancellation, DynamicCodeTransport, Receipt
+from services.permissions import PermissionService
 
 logger = get_logger(__name__)
 
@@ -91,11 +93,16 @@ def _owner(player_name: str) -> str:
 class V2DynamicCodeGateway:
     """Gate, forward, classify and audit dynamic-JS capability calls."""
 
-    def __init__(self, bridge: V2Bridge, settings: Settings) -> None:
+    def __init__(
+        self, bridge: V2Bridge, settings: Settings, *, permissions: PermissionService | None = None,
+        world_id_nowait: Callable[[UUID], str | None] | None = None,
+    ) -> None:
         self._bridge = bridge
         self._transport = DynamicCodeTransport(bridge)
         self._config = settings.agent.dynamic_js
-        self._settings = settings
+        self._permissions = permissions or PermissionService(settings)
+        self._world_id_nowait = world_id_nowait
+        self._enabled = frozenset(spec.name for spec in ToolManager.from_settings(settings.agent).enabled)
         self.scripts = ScriptRegistry()
         self._private_access: Callable[[UUID, str, str], bool] | None = None
         self._reconcile_scopes: dict[UUID, object] = {}
@@ -174,7 +181,7 @@ class V2DynamicCodeGateway:
         self, connection_id: UUID, player_name: str, *, request: str, target: str,
         key: str, params: dict[str, object], code: str, mode: str, grants: list[str],
         method: str, kind: str, execution_id: str = "",
-        report: Receipt | None = None,
+        report: Receipt | None = None, tool: str,
     ) -> tuple[dict[str, Any] | None, DynamicCodeOutcome]:
         if mode == "function" and WorkspaceCode.checked(code):
             checked = code.preflight
@@ -196,6 +203,13 @@ class V2DynamicCodeGateway:
                         else DynamicCodeStatus.UNAVAILABLE),
                 reason=reason, message=_string(checked.get("message")), data=checked,
             )
+        # 预检可能跨过一次改权。登记和下发之间不再等待；已发请求只按真实回执结算。
+        if rejection := await self._access(
+            connection_id, player_name, tool, deploy=target == "world", code=code, mode=mode, grants=grants,
+        ):
+            return None, rejection
+        if "command" in grants and not self._commands_allowed(connection_id, player_name):
+            grants.remove("command")
         execution = execution_id or uuid4().hex
         params["execution_id"] = execution
         params["code"] = str(code)
@@ -245,6 +259,8 @@ class V2DynamicCodeGateway:
                        checking: list[dict[str, Any]] | None = None,
                        still_current: Callable[[], bool] | None = None) -> None:
         # 查询也只用本机发布账本中的玩家和执行 ID；不信任通知声称的触发者。
+        if still_current is not None and not still_current():
+            return
         observed = await self._transport.query(
             connection_id, _REGISTRY_METHOD, {"player": record.player, "execution_id": record.execution},
         )
@@ -269,10 +285,24 @@ class V2DynamicCodeGateway:
             ),
         )
 
+    def _diagnostics_allowed(
+        self, connection: UUID, world: str | None, player: str, conversation: str,
+    ) -> bool:
+        if not world or not self._config.enabled or not self._permissions.allows(player, world, "mcai.script"):
+            return False
+        if self._world_id_nowait is not None and self._world_id_nowait(connection) != world:
+            return False
+        try:
+            return self._private_access is None or bool(conversation and self._private_access(
+                connection, player, conversation,
+            ))
+        except Exception:
+            return False
+
     async def reconcile_faults(self, connection_id: UUID, world_id: str | None, player_name: str,
                                conversation_id: str) -> None:
         """恢复和自然轮次核对活跃实例，并为原会话补查退订后的解绑故障。"""
-        if not world_id or not self._config.enabled or not is_admin(self._settings, player_name):
+        if not self._diagnostics_allowed(connection_id, world_id, player_name, conversation_id):
             return
         self.scripts.bind(connection_id, world_id)
         await self._reconcile(connection_id, player_name, conversation_id, include_cleanup=True)
@@ -299,7 +329,8 @@ class V2DynamicCodeGateway:
 
         def valid() -> bool:
             return (self._reconcile_scopes.get(connection_id) is scope
-                    and self.scripts.world(connection_id) == world)
+                    and self.scripts.world(connection_id) == world
+                    and self._diagnostics_allowed(connection_id, world, player_name, conversation_id))
 
         # 不为每拍轮询；在相关轮次或显式查看时做有界只读核对。
         try:
@@ -311,10 +342,7 @@ class V2DynamicCodeGateway:
                         self._recover(connection_id, r, still_current=valid)
                         for r in records[i:i+4] if not r.superseded
                     ))
-                if include_cleanup and valid() and (
-                    self._private_access is None
-                    or self._can_read_private(connection_id, player_name, conversation_id)
-                ):
+                if include_cleanup and valid():
                     cleanup = self.scripts.take_cleanup_reads(
                         connection_id, player_name, conversation_id, limit=4,
                     )
@@ -330,10 +358,9 @@ class V2DynamicCodeGateway:
         self._private_access = access
 
     def _can_read_private(self, connection: UUID, player: str, conversation: str) -> bool:
-        try:
-            return bool(conversation and self._private_access and self._private_access(connection, player, conversation))
-        except Exception:
-            return False
+        world = self._world(connection)
+        return (self._private_access is not None and world == self.scripts.world(connection)
+                and self._diagnostics_allowed(connection, world, player, conversation))
 
     def receive_runtime_error(self, connection_id: UUID, payload: Mapping[str, Any]) -> bool:
         if self.scripts.receive(connection_id, payload):
@@ -405,7 +432,7 @@ class V2DynamicCodeGateway:
         self, connection_id: UUID, world_id: str | None, player_name: str, request_id: str,
         budget: int, *, conversation_id: str = '',
     ) -> ScriptInbox | None:
-        if not self._config.enabled or not is_admin(self._settings, player_name):
+        if not self._diagnostics_allowed(connection_id, world_id, player_name, conversation_id):
             return None
         # READY_V2 后只读取本连接已协商的传输特性，不额外发探测或推断产品版本。
         audit = step_event_recorder(request_id)
@@ -419,7 +446,7 @@ class V2DynamicCodeGateway:
         conversation = conversation_id or self._turn_conversations.get(
             (connection_id, player_name, request_id), ""
         )
-        if not world_id:
+        if not self._diagnostics_allowed(connection_id, world_id, player_name, conversation):
             return None
         if conversation_id:
             key = (connection_id, player_name, request_id)
@@ -431,11 +458,20 @@ class V2DynamicCodeGateway:
                     )
             self._turn_conversations[key] = conversation_id
         await self.reconcile_faults(connection_id, world_id, player_name, conversation)
+
+        def allowed() -> bool:
+            return (self.scripts.world(connection_id) == world_id
+                    and self._diagnostics_allowed(connection_id, world_id, player_name, conversation))
+
+        if not allowed():
+            return None
         return ScriptInbox(self.scripts, connection_id, player_name, request_id, budget,
-                           conversation=conversation)
+                           conversation=conversation, allowed=allowed)
 
     def fault_diagnosis_due(self, connection_id: UUID, player_name: str, conversation_id: str) -> bool:
-        return self.scripts.diagnosis_due(connection_id, player_name, conversation_id)
+        return (self._config.fault_feedback.enabled
+                and self._diagnostics_allowed(connection_id, self._world(connection_id), player_name, conversation_id)
+                and self.scripts.diagnosis_due(connection_id, player_name, conversation_id))
 
     async def start_fault_diagnosis(
         self, connection_id: UUID, world_id: str | None, player_name: str,
@@ -443,7 +479,7 @@ class V2DynamicCodeGateway:
     ) -> ScriptInbox | None:
         """主动诊断入口：占用一次诊断额度并认领该发布请求的故障。"""
 
-        if not self._config.enabled or not is_admin(self._settings, player_name):
+        if not self._diagnostics_allowed(connection_id, world_id, player_name, conversation_id):
             return None
         if not world_id or not self._config.fault_feedback.enabled:
             return None
@@ -452,7 +488,9 @@ class V2DynamicCodeGateway:
         if record is None:
             return None
         inbox = ScriptInbox(self.scripts, connection_id, player_name, request_id, budget,
-                            conversation=conversation_id, origin_request=record.request)
+                            conversation=conversation_id, origin_request=record.request,
+                            allowed=lambda: self.scripts.world(connection_id) == world_id
+                            and self._diagnostics_allowed(connection_id, world_id, player_name, conversation_id))
         return inbox
 
     # -- public capabilities --------------------------------------------------
@@ -467,13 +505,18 @@ class V2DynamicCodeGateway:
         deployment_id: str | None = None,
         turn_id: str = "",
         execution_id: str = "",
+        command_allowed: bool = True,
     ) -> DynamicCodeOutcome:
         if mode != "function" or type(code) is not WorkspaceCode:
             code = str.__str__(code)
-        grants = self._grants()
+        tool = "run_workspace" if type(code) is WorkspaceCode else "execute_js"
+        grants = ["world_write"]
+        if command_allowed and self._commands_allowed(connection_id, player_name):
+            grants.append("command")
         rejection = await self._authorize(
             connection_id,
             player_name,
+            tool=tool,
             code=code,
             mode=mode,
             grants=grants,
@@ -512,6 +555,7 @@ class V2DynamicCodeGateway:
             target="schedule" if deployment_id else "temporary", key=deployment_id or "",
             method="eval_execute",
             params=params,
+            tool=tool,
             kind="execute",
             code=code,
             mode=mode,
@@ -608,6 +652,7 @@ class V2DynamicCodeGateway:
         rejection = await self._authorize(
             connection_id,
             player_name,
+            tool="subscribe_js",
             code=code,
             mode="",
             grants=grants,
@@ -642,6 +687,7 @@ class V2DynamicCodeGateway:
             connection_id, player_name, request=request_id, target="subscription", key=key,
             method="eval_subscribe",
             params=params,
+            tool="subscribe_js",
             kind="subscribe",
             code=code,
             mode="",
@@ -724,8 +770,9 @@ class V2DynamicCodeGateway:
         if kind != "workspace" or type(code) is not WorkspaceCode:
             code = str.__str__(code)
         grants = ["world_write"]
+        tool = "run_workspace" if kind == "workspace" else "put_js_deployment"
         rejection = await self._authorize(
-            connection_id, player_name, code=code, mode="", grants=grants
+            connection_id, player_name, tool=tool, deploy=True, code=code, mode="", grants=grants
         )
         if rejection is not None:
             return rejection
@@ -757,7 +804,7 @@ class V2DynamicCodeGateway:
             connection_id, player_name, request=request_id, target="world", key=deployment_id,
             method="eval_deployment_put",
             execution_id=execution_id, params=params,
-            kind="deployment_put",
+            kind="deployment_put", tool=tool,
             code=code,
             mode=mode,
             grants=grants,
@@ -804,7 +851,8 @@ class V2DynamicCodeGateway:
     async def _read_list(
         self, connection_id: UUID, player_name: str, conversation_id: str, *, world: bool,
     ) -> tuple[dict[str, Any], tuple[Publication, ...]] | DynamicCodeOutcome:
-        if rejection := await self._authorize(connection_id, player_name, code="", mode="", grants=()):
+        tool = "list_js_deployments" if world else "list_js_subscriptions"
+        if rejection := await self._access(connection_id, player_name, tool):
             return rejection
         scope = self.scripts.world(connection_id)
         allowed = self._can_read_private(connection_id, player_name, conversation_id)
@@ -819,10 +867,14 @@ class V2DynamicCodeGateway:
             code="", mode="", grants=(), audit=world,
         )
         if result is None:
-            return outcome
+            # 失败信封也可能带原始实例、日志和错误正文。只保留失败类型和回执来源。
+            return replace(
+                outcome, message="脚本列表查询失败。", logs=(), frames=(),
+                data={"remote_receipt": True} if (outcome.data or {}).get("remote_receipt") else None,
+            )
         if same_scope():
             await self._reconcile(connection_id, player_name, conversation_id)
-        if rejection := await self._authorize(connection_id, player_name, code="", mode="", grants=()):
+        if rejection := await self._access(connection_id, player_name, tool):
             return rejection
         if not same_scope():
             return result, ()
@@ -867,16 +919,14 @@ class V2DynamicCodeGateway:
         self, connection_id: UUID, player_name: str, deployment_id: str, method: str,
         target: DeploymentTarget,
     ) -> DynamicCodeOutcome:
-        rejection = await self._authorize(
-            connection_id, player_name, code="", mode="", grants=()
-        )
-        if rejection is not None:
-            return rejection
         if target not in ("world", "schedule"):
             return DynamicCodeOutcome(
                 status=DynamicCodeStatus.REJECTED, reason="INVALID_TARGET",
                 message="target 必须指定 world 或 schedule。",
             )
+        tool = "disable_js_deployment" if method == "eval_deployment_disable" else "delete_js_deployment"
+        if rejection := await self._access(connection_id, player_name, tool, deploy=target == "world"):
+            return rejection
         if not deployment_id or len(deployment_id) > 128:
             return DynamicCodeOutcome(
                 status=DynamicCodeStatus.REJECTED,
@@ -942,6 +992,7 @@ class V2DynamicCodeGateway:
         rejection = await self._authorize(
             connection_id,
             player_name,
+            tool="unsubscribe_js",
             code="",
             mode="",
             grants=(),
@@ -993,7 +1044,7 @@ class V2DynamicCodeGateway:
                 continue
             row = public(entry, ENTRY_FIELDS)
             if scoped(entry.get("runtime")):
-                row["runtime"] = entry["runtime"]
+                row["runtime"] = public(entry["runtime"], OWNED_RUNTIME_FIELDS)
             entries.append(row)
         registry: dict[str, object] = {"size": len(entries), "entries": entries}
         rows = []
@@ -1019,7 +1070,7 @@ class V2DynamicCodeGateway:
                 if type(total) is int and total >= len(items):
                     registry[field] = total
         if isinstance(instances := result.get("instances"), list):
-            registry["instances"] = [row for row in instances if scoped(row)]
+            registry["instances"] = [public(row, OWNED_RUNTIME_FIELDS) for row in instances if scoped(row)]
         self._attach_faults(registry, owned)
         return DynamicCodeOutcome(
             status=DynamicCodeStatus.EXECUTED, value_type="subscriptions", data=registry
@@ -1027,41 +1078,48 @@ class V2DynamicCodeGateway:
 
     # -- admission ------------------------------------------------------------
 
-    def _grants(self) -> list[str]:
-        grants = ["world_write"]
-        if self._config.allow_commands:
-            grants.append("command")
-        return grants
+    def _world(self, connection_id: UUID) -> str | None:
+        if self._world_id_nowait is not None:
+            return self._world_id_nowait(connection_id)
+        world = self.scripts.world(connection_id)
+        return None if world.startswith("connection:") else world
 
-    async def _authorize(
-        self,
-        connection_id: UUID,
-        player_name: str,
-        *,
-        code: str,
-        mode: str,
-        grants: object,
+    def _commands_allowed(self, connection_id: UUID, player_name: str) -> bool:
+        return self._config.allow_commands and self._permissions.allows(
+            player_name, self._world(connection_id), "mcai.script", "mcai.command",
+        )
+
+    async def _access(
+        self, connection_id: UUID, player_name: str, tool: str, *, deploy: bool = False,
+        code: str = "", mode: str = "", grants: object = (),
     ) -> DynamicCodeOutcome | None:
         if not self._config.enabled:
             return DynamicCodeOutcome(
-                status=DynamicCodeStatus.DISABLED,
-                reason="DISABLED",
-                message="动态 JS 执行未启用。",
+                status=DynamicCodeStatus.DISABLED, reason="DISABLED", message="动态 JS 执行未启用。",
             )
-        if not is_admin(self._settings, player_name):
+        world = self._world(connection_id)
+        rejection = script_rejection(
+            tool, lambda *nodes: self._permissions.allows(player_name, world, *nodes),
+            self._enabled.__contains__, deploy=deploy,
+        )
+        if not rejection and not world and (deploy or tool == "run_workspace"):
+            rejection = DynamicCodeOutcome(
+                status=DynamicCodeStatus.REJECTED, reason="WORLD_NOT_READY", message="世界身份尚未就绪。",
+            )
+        if rejection:
             await self._audit_rejection(
-                connection_id,
-                player_name,
-                code=code,
-                mode=mode,
-                grants=grants,
-                reason="FORBIDDEN",
+                connection_id, player_name, code=code, mode=mode, grants=grants, reason=rejection.reason,
             )
-            return DynamicCodeOutcome(
-                status=DynamicCodeStatus.REJECTED,
-                reason="FORBIDDEN",
-                message="仅管理员可以使用动态 JS 工具。",
-            )
+        return rejection
+
+    async def _authorize(
+        self, connection_id: UUID, player_name: str, *, tool: str, deploy: bool = False,
+        code: str, mode: str, grants: object,
+    ) -> DynamicCodeOutcome | None:
+        if rejection := await self._access(
+            connection_id, player_name, tool, deploy=deploy, code=code, mode=mode, grants=grants,
+        ):
+            return rejection
 
         size = len(code.encode("utf-8"))
         if size > self._config.max_code_bytes:

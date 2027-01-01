@@ -10,7 +10,7 @@ from uuid import uuid4
 import pytest
 from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
-from test_dynamic_js_gateway import FakeBridge, _gateway
+from test_dynamic_js_gateway import FakeBridge, _world_gateway
 
 from config.settings import Settings
 from services.agent.agent_core import build_agent, run_agent
@@ -27,6 +27,7 @@ from services.agent.tools import AgentDeps, ToolManager
 from services.agent.wiki import UnavailableWikiGateway
 from services.agent.workspace import WorkspaceCompileResult
 from services.agent.workspace_maps import SourceMap, WorkspaceCode
+from services.permissions import NODES
 
 
 async def test_short_script_feedback_reaches_model(tmp_path: Path) -> None:
@@ -50,8 +51,8 @@ async def test_short_script_feedback_reaches_model(tmp_path: Path) -> None:
     settings = Settings.model_validate({"agent": {"dynamic_js": {"enabled": True}}})
     agent = build_agent(settings, instructions="测试", tools=ToolManager.from_settings(settings.agent))
     deps = AgentDeps(connection_id=uuid4(), player_name="Admin", snapshots=SnapshotBinding(),
-                     world=WorldBinding(), wiki=UnavailableWikiGateway(), is_admin=True,
-                     dynamic_js=_gateway(bridge, tmp_path), request_id="test")
+                     world=WorldBinding(), wiki=UnavailableWikiGateway(), capabilities=lambda: frozenset(NODES),
+                     dynamic_js=_world_gateway(bridge, tmp_path), request_id="test")
     seen: list[Any] = []
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[Any]:
@@ -98,7 +99,7 @@ async def test_script_view_across_requests(
     )
     run = await ProgressStore(tmp_path / "progress.sqlite").bind(
         world_id="world", player_name="Alice", conversation_id="abc",
-        is_admin=True, prompt="测试",
+        capabilities=lambda: frozenset({"mcai.script"}), prompt="测试",
     )
     workspace = AsyncMock()
     warning = {"code": "DYNAMIC_INDEX", "severity": "warning", "line": 2}
@@ -115,7 +116,7 @@ async def test_script_view_across_requests(
     )
     deps = AgentDeps(
         connection_id=uuid4(), player_name="Alice", snapshots=SnapshotBinding(),
-        world=WorldBinding(), wiki=UnavailableWikiGateway(), progress=run, is_admin=True,
+        world=WorldBinding(), wiki=UnavailableWikiGateway(), progress=run, capabilities=lambda: frozenset(NODES),
         request_id="turn", workspace_runtime=workspace,
         dynamic_js=gateway,
     )
@@ -293,7 +294,7 @@ async def test_runtime_list_preserves_partial_failure_and_scrubs_nested_history(
     )
     deps = AgentDeps(
         connection_id=uuid4(), player_name="A", snapshots=SnapshotBinding(),
-        world=WorldBinding(), wiki=UnavailableWikiGateway(), is_admin=True,
+        world=WorldBinding(), wiki=UnavailableWikiGateway(), capabilities=lambda: frozenset(NODES),
         dynamic_js=gateway, conversation_id="abc",
     )
     ctx = AsyncMock(deps=deps)

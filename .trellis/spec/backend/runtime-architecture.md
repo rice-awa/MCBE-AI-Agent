@@ -45,7 +45,7 @@ WebSocket 服务。
 说明、访问条件、回调、参数与可选简写。例如：
 
 ```python
-Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, Arguments.MODEL, "#use")
+Command("#model use", "切换模型实例", Access.MODEL, handlers.use_model, Arguments.MODEL, "#use")
 ```
 
 `Commands` 从同一组定义生成 SDK 首词索引与可见帮助。重复路径、叶子又做父路径、
@@ -53,7 +53,7 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
 
 ### 授权与结果
 
-仅 `#login` 公开；登录态由 `ensure_authenticated` 恢复，`is_admin` 判定管理员。
+仅 `#login` 公开；登录态由 `ensure_authenticated` 恢复，`PermissionService` 按发送者与当前存档判定节点。`#perms` 仅允许 `auth.admins` 成员使用。
 帮助和执行均调用 `Access.allows`，不把帮助可见性当作授权。命令回复经 SDK delivery
 分片给本人。原生 `new` / `resume` 与 DDUI `new` / `clear` / `resume` 成功时各发一次
 `session.changed`；查询和失败不发。停止调用 `request_stop`，不清会话。
@@ -71,7 +71,7 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
 ### 成功、默认与失败示例
 
 `#use list` 选择原名为 `list` 的实例；`#models` 仅列出实例与当前项。实例名大小写不符
-时保留原选择。已受理的请求继续使用提交时的实例和广播策略。
+时保留原选择。已受理的请求保留原实例与广播策略。若非默认实例失权，停止后续模型请求并私发错误，新输入清除失效选择。
 
 ### 验证
 
@@ -193,13 +193,13 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
 工作区关闭（默认）时 `AgentApplication` 不构造任何工作区对象。启用时：
 
 - `WorkspaceManager` 复用 `AgentApplication._world_ids` 的身份，按世界延迟构造并缓存
-  Agent、文件能力和导出器。非管理员或无有效世界身份时使用无工作区工具的 Agent。
+  Agent、文件能力和导出器。缺少 `mcai.workspace` 或无有效世界身份时使用无工作区工具的 Agent。
 - 每轮的草稿、读取版本都属于本次请求，不能挂在共享 Agent 或世界级工具对象上。旧文件必须先读，
   提交时按规范化路径校验全部基线。同一路径并发创建也须检查；冲突只返回 `ok=false`、
   `reason=FILE_CHANGED` 和相对 `path`。测试要交错两份草稿的读取与提交，不能只测顺序写入。
 - 预检读取本轮草稿与已发布依赖。实际运行、导出和正常轮末成组提交，快照不得包含其他请求的草稿。
   编译、打包和调用模型都在临界区外。调用失败不回滚已发布源码，取消不能提前释放仍在写盘的文件。
-- `AgentDeps.is_admin` 由 `services/gateway/auth.py:is_admin` 在每轮组装时计算。
+- `AgentDeps.allows` 对轮初与当前能力的交集做组合判定。
   最后一个连接断开时移除世界缓存，保留磁盘工程和未发布的草稿。
 
 ## 工作区导出链路
@@ -207,8 +207,7 @@ Command("#model use", "切换模型实例", Access.PLAYER, handlers.use_model, A
 `export_workspace` 只从 `AgentDeps.export_service` 取 `WorkspaceExporter`；开关关闭时服务为
 `None`，工具也已被强制禁用（fail closed）。启用时：
 
-- `services/agent/export/service.py` 依次执行开关、管理员、mode 和 entry 检查；非管理员
-  在触碰文件系统前返回 `NOT_ADMIN`。
+- `services/agent/export/service.py` 检查开关、`mcai.workspace`、`mcai.workspace.export`、mode 和 entry。权限不足返回 `FORBIDDEN`，在最终目录发布前再次复核。
 - 编译由 `compiler.py` 调用 esbuild（不经 shell），仅本次使用编译结果与入口依赖图。找不到
   esbuild 时 `runtime` 返回 `ESBUILD_MISSING` 且不产出目录，`dev` 照常导出源码并写
   `compile.status="unavailable"`。
@@ -251,11 +250,11 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 
 `execute_js` / `subscribe_js` / `unsubscribe_js` / `list_js_subscriptions` 从
 `AgentDeps.dynamic_js` 取 `DynamicCodeGateway`。生产实现
-`services/gateway/dynamic_code.py::V2DynamicCodeGateway` 先做开关、管理员、体积与 guards
+`services/gateway/dynamic_code.py::V2DynamicCodeGateway` 先做开关、脚本动作权限、体积与 guards
 门禁，再由 `server.v2.request` 调用 `eval_execute` / `eval_subscribe` /
 `eval_unsubscribe` / `eval_registry`。拒绝路径不产生请求；超时返回 `UNKNOWN`，连接/协商
 失败返回 `UNAVAILABLE`。Addon 的 `ctx.cmd` 走反向方法 `host.command.request`，在
-`HostBusiness` 内复用认证、管理员判定、denylist 与 `WorldGateway`。接收端也必须检查
+`HostBusiness` 内复用认证、`mcai.script` 和 `mcai.command` 联合判定、denylist 与 `WorldGateway`。接收端也必须检查
 `dynamic_js.enabled` 与 `allow_commands`；任一关闭都返回 `DISABLED`，不得调用世界。
 
 ### 工作区持久版本与容量
@@ -276,7 +275,7 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 
 ### 模型工具与执行权限
 
-`ToolManager` 决定配置上限。每轮按当前 `player_name` 的管理员权限过滤动态 JS 工具，按同一轮的可读正文生成 Skill 目录；无正文则隐藏 `read_skill`。不要修改共享 Agent 的工具列表，也不要用可见性代替 Gateway 鉴权和拒绝审计。用 `test_agent_prompts.py` 的 `FunctionModel` 核对初始请求、按需工具和撤权后的实际名单，详见[脚本决策与工具展示](agent-tools.md#脚本决策与工具展示)。
+`ToolManager` 决定配置上限。每次请求按当前 `player_name` 的有效能力过滤动态 JS 工具，按同一轮的可读正文生成 Skill 目录；无正文则隐藏 `read_skill`。不要修改共享 Agent 的工具列表，也不要用可见性代替 Gateway 鉴权和拒绝审计。用 `test_agent_prompts.py` 的 `FunctionModel` 核对初始请求、按需工具和撤权后的实际名单，详见[脚本决策与工具展示](agent-tools.md#脚本决策与工具展示)。
 
 模型调用 `disable_js_deployment(deployment_id, target)` 和 `delete_js_deployment(deployment_id, target)` 必须传 `schedule`（本人）或 `world`（世界事件或持久工程）。只有 Python 直调保留 `target="world"` 默认值。`test_dynamic_js_tools.py` 须同时验证模型漏参零下发和显式作用域只下发一次，不能只检查描述或 schema。
 

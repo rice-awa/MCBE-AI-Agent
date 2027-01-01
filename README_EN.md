@@ -127,7 +127,9 @@ Starting or resuming a conversation cancels your running and queued requests. Sa
 
 Use uppercase `AI` followed by a space, or mention `@ai` anywhere (any case, including `＠AI`). A mention takes precedence over commands: `@ai #new` sends `#new` to the model. A password containing `@ai` stays part of the login. Invalid arguments such as `#new hello` show usage instead of starting a chat.
 
-Any signed-in player can switch models. Only admins can manage broadcasts. Use `#broadcast on` to share questions from chat and the panel with the current world. AI replies stream once to everyone, including the asker. Tool notices, thinking and errors stay private.
+Players now start with read-only world access, including after an upgrade. Switching models and running game commands require permission. An admin listed in `auth.admins` can grant both with `#perms user Steve role builder`. To block commands in just this world, use `#perms world user Steve set mcai.command false`. Check the result with `#perms check Steve mcai.command`. Only listed admins can manage permissions, even in development mode.
+
+Broadcast management requires `mcai.broadcast`. Use `#broadcast on` to share questions from chat and the panel with the current world. AI replies stream once to everyone, including the asker. Tool notices, thinking and errors stay private.
 
 `#broadcast off` keeps broadcasts for listed players. Use `#broadcast player "Alex Wu" on` or `off` to edit the list, `#broadcast status` to check it, and `#broadcast reset` to disable all broadcasts in this world. Each world starts with broadcasts off and saves its own settings. Previous global settings are not inherited.
 
@@ -183,7 +185,7 @@ Restart the host after upgrading. You can remove `agent.run_timeout`: even an ex
 
 In the same conversation, say “continue” or give new directions, such as “Use fill to lay stone between the two corners instead.” The assistant can see the interrupted request, delivered follow-ups, and tool results. Your latest instructions take priority.
 
-After reconnecting or restarting the service, use `#list` to find your conversation and `#resume <number>` to reopen it. `#list` counts interrupted turns that started running. A missing tool result means the outcome is unknown. The assistant can use `todo` to look up plans, follow-up instructions, and tool receipts as needed. Progress defaults to `data/conversations_v2/progress.sqlite3` and is scoped to the world, player, and conversation. A change in admin privileges blocks access to the old progress record.
+After reconnecting or restarting the service, use `#list` to find your conversation and `#resume <number>` to reopen it. `#list` counts interrupted turns that started running. A missing tool result means the outcome is unknown. The assistant can use `todo` to look up plans, follow-up instructions, and tool receipts as needed. Progress defaults to `data/conversations_v2/progress.sqlite3` and is scoped to the world, player, and conversation. Start a new conversation if the saved permissions are missing or no longer match.
 
 A write may already have taken effect if the receipt times out. The host never resends it automatically. Check the world before retrying to avoid duplicate changes. A failure to save progress is reported separately and does not change the tool result.
 
@@ -191,7 +193,7 @@ A write may already have taken effect if the receipt times out. The host never r
 
 To tune the ball speed later or add another game, enable the workspace first. Try “Test Snake without restarting table tennis.” You can add Snake to the shared entry point (by default `src/main.ts`) later. One-off actions can still run directly. [Export one `.mcaddon` with all connected features](docs/dynamic-js.en.md#share-the-whole-addon) when you’re ready to share.
 
-With `agent.workspace.enabled` on, the first admin chat in a world creates a project under `<root_dir>/<world_id>/`. Admins in the same world can edit different files concurrently. A conflicting edit requires rereading and merging the changes. Exports are kept separately under `<output_dir>/<server_id>/<world_id>/`. If the Addon cannot provide a world UUID, chat remains available without workspace tools.
+With `agent.workspace.enabled` on, the first chat with workspace access in a world creates a project under `<root_dir>/<world_id>/`. Authorized players in the same world can edit different files concurrently. A conflicting edit requires rereading and merging the changes. Exports are kept separately under `<output_dir>/<server_id>/<world_id>/`. If the Addon cannot provide a world UUID, chat remains available without workspace tools.
 
 Startup prepares esbuild once: `agent.workspace.export.esbuild_path` first (by default a lookup on `PATH`), then the cache at `~/.cache/mcbe-ai-agent/esbuild/0.27.7/`, then an npm install of the pinned 0.27.7 with a version check. Installation happens in a cache outside the workspace, and install scripts inside the workspace are never run.
 

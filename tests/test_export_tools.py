@@ -1,4 +1,4 @@
-"""导出工具：注册/强制禁用、管理员门禁、审计与工具结果形状。"""
+"""导出工具：注册/强制禁用、导出权限、审计与工具结果形状。"""
 
 from __future__ import annotations
 
@@ -37,15 +37,16 @@ def _agent_config(*, export_enabled: bool, workspace_enabled: bool = True, **ext
 def _deps(
     exporter: WorkspaceExporter | None,
     *,
-    admin: bool,
+    authorized: bool,
 ) -> SimpleNamespace:
     deps = AgentDeps(
         connection_id=uuid4(),
-        player_name="Alice" if admin else "Bob",
+        player_name="Alice" if authorized else "Bob",
         snapshots=DynamicCodeBinding(),
         world=SimpleNamespace(),
         wiki=UnavailableWikiGateway(),
-        is_admin=admin,
+        capabilities=lambda: frozenset({"mcai.workspace", "mcai.workspace.export"})
+        if authorized else frozenset(),
         export_service=exporter,
     )
     return SimpleNamespace(deps=deps)
@@ -91,7 +92,7 @@ def test_enabled_export_registers_the_tool_in_registry_order() -> None:
 
 @pytest.mark.asyncio
 async def test_tool_reports_disabled_without_a_service() -> None:
-    result = await export_workspace(_deps(None, admin=True))
+    result = await export_workspace(_deps(None, authorized=True))
 
     assert result["ok"] is False
     assert result["status"] == "disabled"
@@ -99,7 +100,7 @@ async def test_tool_reports_disabled_without_a_service() -> None:
 
 
 @pytest.mark.asyncio
-async def test_non_admin_is_rejected_before_the_service(
+async def test_unauthorized_is_rejected_before_the_service(
     make_exporter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     exporter = make_exporter()
@@ -107,15 +108,15 @@ async def test_non_admin_is_rejected_before_the_service(
 
     async def _record(**kwargs: object):
         calls.append(kwargs)
-        raise AssertionError("非管理员不应调用导出 service")
+        raise AssertionError("非授权玩家不应调用导出 service")
 
     monkeypatch.setattr(exporter, "export", _record)
 
-    result = await export_workspace(_deps(exporter, admin=False))
+    result = await export_workspace(_deps(exporter, authorized=False))
 
     assert result["ok"] is False
     assert result["status"] == "rejected"
-    assert result["reason"] == "NOT_ADMIN"
+    assert result["reason"] == "FORBIDDEN"
     assert result["export_dir"] == ""
     assert calls == []
     assert not exporter.output_root.exists()
@@ -123,7 +124,7 @@ async def test_non_admin_is_rejected_before_the_service(
 
 
 @pytest.mark.asyncio
-async def test_service_audits_non_admin_direct_calls(
+async def test_service_audits_unauthorized_direct_calls(
     make_exporter, tmp_path: Path
 ) -> None:
     exporter = make_exporter()
@@ -131,11 +132,11 @@ async def test_service_audits_non_admin_direct_calls(
     outcome = await exporter.export(
         connection_id=uuid4(),
         player_name="Bob",
-        is_admin=False,
+        allows=lambda *nodes: False,
         mode="runtime",
     )
 
-    assert outcome.reason == "NOT_ADMIN"
+    assert outcome.reason == "FORBIDDEN"
     [line] = (
         (tmp_path / "export_audit.jsonl")
         .read_text(encoding="utf-8")
@@ -144,7 +145,7 @@ async def test_service_audits_non_admin_direct_calls(
     audit = json.loads(line)
     assert audit["kind"] == "export"
     assert audit["ok"] is False
-    assert audit["reason"] == "NOT_ADMIN"
+    assert audit["reason"] == "FORBIDDEN"
     assert audit["player"] == "Bob"
     assert "sendMessage" not in line
     assert "import" not in line
@@ -156,7 +157,7 @@ async def test_invalid_mode_is_rejected_before_the_service(
 ) -> None:
     exporter = make_exporter()
 
-    result = await export_workspace(_deps(exporter, admin=True), mode="ops")
+    result = await export_workspace(_deps(exporter, authorized=True), mode="ops")
 
     assert result["status"] == "rejected"
     assert result["reason"] == "INVALID_PARAMS"
@@ -164,13 +165,13 @@ async def test_invalid_mode_is_rejected_before_the_service(
 
 
 @pytest.mark.asyncio
-async def test_admin_export_returns_structured_tool_result(
+async def test_authorized_export_returns_structured_tool_result(
     make_exporter, tmp_path: Path
 ) -> None:
     exporter = make_exporter()
     exporter.ensure_output_root()
 
-    result = await export_workspace(_deps(exporter, admin=True))
+    result = await export_workspace(_deps(exporter, authorized=True))
 
     assert result["ok"] is True
     assert result["status"] == "exported"
@@ -199,7 +200,7 @@ async def test_tool_passes_name_and_description_to_manifest(
     exporter.ensure_output_root()
 
     result = await export_workspace(
-        _deps(exporter, admin=True),
+        _deps(exporter, authorized=True),
         name="Clock Tower Controller",
         description="Adds a command-driven clock tower.",
     )
@@ -228,7 +229,7 @@ async def test_tool_passes_name_and_description_to_manifest(
 @pytest.mark.asyncio
 async def test_tool_exports_requested_entry(make_exporter, workspace_root: Path) -> None:
     (workspace_root / "other.ts").write_text('console.log("solo");')
-    ctx = _deps(make_exporter(), admin=True)
+    ctx = _deps(make_exporter(), authorized=True)
     result = await export_workspace(ctx, entry="other.ts")
     assert result["ok"] and result["entry"] == "other.ts"
     directory = Path(result["export_dir"])

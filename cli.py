@@ -46,6 +46,7 @@ from services.gateway.broadcast import BroadcastPolicy, format_broadcast_state
 from services.gateway.dynamic_code import DynamicJsConfigurationError
 from services.gateway.server import HostGatewayServer
 from services.gateway.settings_map import TLSConfigurationError
+from services.permissions import PermissionConfigError, PermissionService
 
 logger = get_logger(__name__)
 
@@ -55,6 +56,7 @@ class Application:
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
+        self.permissions = PermissionService(self.settings)
         self.jwt_handler = JWTHandler(self.settings)
         self.snapshot_binding = SnapshotBinding()
         self.world_binding = WorldBinding()
@@ -66,6 +68,7 @@ class Application:
             world=self.world_binding,
             wiki=self.wiki,
             dynamic_code=self.dynamic_code_binding,
+            permissions=self.permissions,
         )
         self.ws_server = HostGatewayServer(
             self.settings,
@@ -74,6 +77,7 @@ class Application:
             self.snapshot_binding,
             self.world_binding,
             self.dynamic_code_binding,
+            permissions=self.permissions,
         )
         self._shutdown_event = asyncio.Event()
 
@@ -86,6 +90,7 @@ class Application:
             default_provider=self.settings.default_provider,
             dev_mode=self.settings.dev_mode,
         )
+        await self.permissions.start()
         await self.agent_app.start()
         for status in self.agent_app.mcp_status():
             logger.info(
@@ -105,8 +110,8 @@ class Application:
             logger.warning(
                 "dynamic_js_enabled",
                 message=(
-                    "管理员动态 JS 执行已启用 - 代码与附加包同权限，"
-                    "无法沙箱隔离；仅限可信管理员使用！"
+                    "动态 JS 执行已启用 - 代码与附加包同权限，"
+                    "无法沙箱隔离；仅向可信玩家授权！"
                 ),
             )
         logger.info("application_started")
@@ -114,8 +119,11 @@ class Application:
 
     async def stop(self) -> None:
         logger.info("application_stopping")
-        await self.ws_server.stop()
-        await self.agent_app.shutdown()
+        try:
+            await self.ws_server.stop()
+            await self.agent_app.shutdown()
+        finally:
+            await self.permissions.stop()
         logger.info("application_stopped")
 
     def request_shutdown(self) -> None:
@@ -231,13 +239,13 @@ def _echo_retired_settings(settings: Settings) -> None:
 
 
 def _echo_dynamic_js_warning(settings: Settings) -> None:
-    """Enabled dynamic-JS execution is an explicit administrator risk gate."""
+    """提示服主：授予脚本能力相当于信任玩家执行行为包代码。"""
 
     dynamic_js = settings.agent.dynamic_js
     if not dynamic_js.enabled:
         return
     click.echo(
-        "⚠️  动态 JS 执行已启用：管理员可让 Agent 在世界中执行任意 "
+        "⚠️  动态 JS 执行已启用：获授权玩家可让 Agent 在世界中执行任意 "
         "@minecraft/server 代码，权限与附加包相同，无法沙箱隔离。",
         err=True,
     )
@@ -421,6 +429,9 @@ def serve(
         if settings.agent.dynamic_js.enabled:
             _script_checker(ToolManager.from_settings(settings.agent), auto_install=True)
         asyncio.run(_run(settings))
+    except PermissionConfigError as exc:
+        click.echo(f"❌ 权限配置错误: {exc}", err=True)
+        raise SystemExit(1) from exc
     except TLSConfigurationError as exc:
         click.echo(f"❌ TLS 配置错误: {exc}", err=True)
         raise SystemExit(1) from exc
@@ -461,6 +472,11 @@ def info() -> None:
     except (FileNotFoundError, ValueError) as exc:
         click.echo(f"❌ 配置加载失败: {exc}", err=True)
         raise SystemExit(1) from exc
+    try:
+        permissions = PermissionService(settings)
+    except PermissionConfigError as exc:
+        click.echo(f"❌ 权限配置错误: {exc}", err=True)
+        raise SystemExit(1) from exc
     _echo_weak_jwt_secret(settings)
     click.echo(f"版本: {__version__}")
     click.echo(f"服务器地址: {settings.host}:{settings.port}")
@@ -500,10 +516,10 @@ def info() -> None:
             "  提示：在 .env 填好上述变量的任意一个即可使用对应实例；服务仍可启动。"
         )
     click.echo(f"对话目录: {settings.storage.conversations_dir}")
-    admins = ", ".join(settings.auth.admins)
-    if not admins:
-        admins = "全部（开发模式）" if settings.dev_mode else "无"
-    click.echo(f"管理员: {admins}")
+    click.echo(f"管理员: {len(settings.auth.admins)} 人（仅 auth.admins 可改权）")
+    click.echo(f"权限: {permissions.summary()}")
+    if settings.dev_mode:
+        click.echo("开发模式：所有玩家自动登录并获全部业务能力。")
     worlds = BroadcastPolicy.load(settings.storage.broadcast_file).worlds
     click.echo(f"广播状态文件: {settings.storage.broadcast_file}（按世界保存，默认关闭）")
     for world_id, state in worlds.items():
@@ -580,7 +596,7 @@ def info() -> None:
     click.echo(f"  根目录: {workspace.root_dir}/<world_id>")
     click.echo(
         "  文件工具: "
-        + ("8 个（仅管理员）" if workspace.enabled else "未启用")
+        + ("8 个（需 mcai.workspace）" if workspace.enabled else "未启用")
     )
     click.echo(
         "  工作区工具: "

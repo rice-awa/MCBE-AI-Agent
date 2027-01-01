@@ -53,13 +53,19 @@ async def run_command(
             message="executor 只接受 server 或 addon。",
         ).as_tool_result()
 
-    denied = find_denied_command(text, ctx.deps.command_denylist)
-    if denied is not None:
+    error = ""
+    if not ctx.deps.allows("mcai.command"):
+        error = "缺少 mcai.command 权限，未执行。"
+    elif not ctx.deps.tool_enabled("run_command"):
+        error = "工具 run_command 已禁用，未执行。"
+    elif denied := find_denied_command(text, ctx.deps.command_denylist):
+        error = f"命令 {denied} 被宿主策略拒绝，未执行。"
+    if error:
         return CommandOutcome(
             status=CommandStatus.DENIED,
             executor=channel,
             command=text,
-            message=f"命令 {denied} 被宿主策略拒绝，未执行。",
+            message=error,
         ).as_tool_result()
 
     timing = ctx.deps.tool_timings.get(ctx.tool_call_id or "")

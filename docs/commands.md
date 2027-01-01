@@ -29,7 +29,7 @@
 
 **新建或切换对话会取消自己正在运行和排队的请求。** 如果还需要当前回答，请等它完成后再切换。已保存的历史仍可恢复。
 
-所有已登录玩家都能切换实例。切换前已受理的请求和补充仍由原实例处理，切换后的新问题排队交给新实例。
+查看和切换实例都需要 `mcai.model`，默认由建造者、开发者和管理员使用。正常切换后，已经受理的请求仍由原实例处理。若权限被撤回，排队中的非默认请求会明确报错，不会转交其他模型；新问题使用默认实例。
 
 ## 管理员广播
 
@@ -53,7 +53,27 @@ AI → Alex：建好了，门朝着河边。
 
 每个世界默认关闭，重连和重启后保留设置。已受理的请求沿用提交时的可见范围；切换后可见范围不同的新消息会单独排队。世界身份尚未就绪时，AI 仅回复本人，管理员可稍后重试命令。
 
-只有 `auth.admins` 中的管理员能查看广播帮助、查询或修改设置。`dev_mode` 下所有玩家自动登录且都是管理员。
+广播管理需要 `mcai.broadcast`。即便全局授予此能力，命令也只修改本世界的广播策略。
+
+## 管理玩家权限
+
+只有 `auth.admins` 名单内的管理员能用 `#perms`，开发模式也一样。回执私发。玩家可以离线，名字含空格时加双引号。不写 `world` 就修改全局，查询则显示当前存档的实际结果。
+
+| 在聊天栏输入 | 效果 |
+| --- | --- |
+| `#perms user Steve role builder` | 让 Steve 可以切换模型和执行游戏命令，保留个人例外 |
+| `#perms user "Alex Wu" set mcai.model true` | 单独放行选模；改成 `false` 即明确拒绝 |
+| `#perms world` | 查看当前存档 UUID |
+| `#perms world user Steve set mcai.command false` | 仅在本存档禁止 Steve 执行命令 |
+| `#perms check Steve mcai.command` | 解释授权来源和已知限制 |
+| `#perms user Steve info` | 查看全局、本世界的设置和实际能力 |
+| `#perms world user Steve unset mcai.command` | 删除本世界这一条例外，恢复继承 |
+| `#perms world user Steve reset` | 清除 Steve 在本存档的角色与例外 |
+| `#perms user Steve reset` | 清除 Steve 的全局角色与例外，保留世界记录 |
+| `#perms role list`、`#perms role developer info` | 查看角色和继承关系 |
+| `#perms tree`、`#perms reload` | 查看节点说明，或重新加载差异文件 |
+
+`role`、`set`、`unset`、`reset` 都支持 `world user` 和 `user`。首次成功修改才创建差异文件，不需要重新登录。授予 `developer` 前请先了解[脚本和共享工程的风险](dynamic-js.md#授权与撤权)。需要自定义角色或恢复升级前的权限，见[配置示例](configuration.md#恢复原有能力)。
 
 ## 从旧命令切换
 

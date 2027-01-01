@@ -309,7 +309,10 @@ async def test_session_25_timeout_then_fill(
 
     run = await app._progress.bind(
         world_id=world_id, player_name="Admin", conversation_id=conversation,
-        is_admin=True, prompt="查进度",
+        capabilities=lambda: app._permissions.capabilities("Admin", world_id),
+        enabled_tools=frozenset(spec.name for spec in app._chat_tools.enabled),
+        allow_commands=settings.agent.dynamic_js.enabled and settings.agent.dynamic_js.allow_commands,
+        prompt="查进度",
     )
     assert [op["state"] for op in run.task.operations] == [
         "unknown", *(["acknowledged"] * (len(dispatched) - 1)),
@@ -326,6 +329,7 @@ async def test_resume_old_history_preserves_evidence_not_obsolete_instructions(
         yield "上次脚本效果未知，后面的命令未下发。"
 
     settings = _settings(tmp_path)
+    settings.auth.admins = ["Admin"]
     app = AgentApplication(settings, V2SnapshotGateway(FakeBridge()), model_factory=_model_factory(stream))
     connection = uuid4()
     conversation = await app.ensure_session(connection, "Admin")

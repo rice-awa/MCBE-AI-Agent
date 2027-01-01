@@ -1,0 +1,6 @@
+{"file":".trellis/design/proposals/permissions.md","reason":"独立核对权限矩阵、例外优先级、可选文件和升级差异"}
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"相邻离线测试、配置校验与真实运行边界"}
+{"file":".trellis/spec/backend/session-and-identity.md","reason":"核对登录凭据隔离、玩家与会话归属、轮中补充"}
+{"file":".trellis/spec/backend/agent-tools.md","reason":"核对复合操作、脚本执行、工具展示和进度恢复"}
+{"file":".trellis/spec/backend/logging-and-observability.md","reason":"检查拒绝、重载、写入冲突的记录和脱敏"}
+{"file":".trellis/docs/testing.md","reason":"区分离线和双人双世界实机验收证据"}

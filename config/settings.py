@@ -976,7 +976,7 @@ class AuthConfig(BaseModel):
     jwt_expiration: int = 1800
     jwt_algorithm: str = "HS256"
     default_password: str = Field(default="123456", repr=False)
-    # 管理员玩家名（大小写不敏感）。``dev_mode`` 下所有玩家都是管理员。
+    # 管理员玩家名（大小写不敏感）。开发模式不授予权限管理权。
     admins: list[str] = Field(default_factory=list)
 
     @field_validator("admins")
@@ -996,6 +996,30 @@ class AuthConfig(BaseModel):
             seen.add(folded)
             cleaned.append(name)
         return cleaned
+
+
+class PermissionsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    file: str = "configs/permissions.json"
+    watch_files: StrictBool = True
+    _config_path: Path = PrivateAttr(default_factory=lambda: Path(CONFIG_FILE).absolute())
+
+    @field_validator("file")
+    @classmethod
+    def _valid_file(cls, value: str) -> str:
+        if not value.strip() or "\x00" in value:
+            raise ValueError("permissions.file 必须是有效文件路径")
+        return value
+
+    @property
+    def path(self) -> Path:
+        path = self._config_path.parent / self.file
+        if path.resolve() == self._config_path.resolve() or (
+            path.exists() and self._config_path.exists() and path.samefile(self._config_path)
+        ):
+            raise ValueError("permissions.file 不能指向主配置")
+        return path
 
 
 class ServerTLSConfig(BaseModel):
@@ -1033,6 +1057,7 @@ class Settings(BaseModel):
 
     server: ServerConfig = Field(default_factory=ServerConfig)
     auth: AuthConfig = Field(default_factory=AuthConfig)
+    permissions: PermissionsConfig = Field(default_factory=PermissionsConfig)
     providers: ProvidersConfig = Field(default_factory=_default_providers)
     agent: AgentConfig = Field(default_factory=AgentConfig)
     flow_control: FlowControlConfig = Field(default_factory=FlowControlConfig)
@@ -1158,6 +1183,8 @@ def load_settings(path: Path = CONFIG_FILE) -> Settings:
             '"api_key": "${OPENAI_API_KEY}", "base_url": null, "timeout": 60, '
             '"context_window": 128000}'
         ) from exc
+    settings.permissions._config_path = path.absolute()
+    _ = settings.permissions.path  # 在加载时拒绝主配置别名
     settings.providers.record_missing_api_keys(missing_keys)
     return settings
 

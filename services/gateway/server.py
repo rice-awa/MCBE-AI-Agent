@@ -39,6 +39,7 @@ from services.gateway.settings_map import (
     build_message_surface,
 )
 from services.gateway.sink import HostResponseSink
+from services.permissions import PermissionService
 
 logger = get_logger(__name__)
 
@@ -54,8 +55,11 @@ class HostGatewayServer:
         snapshot_binding: SnapshotBinding,
         world_binding: WorldBinding,
         dynamic_code_binding: DynamicCodeBinding | None = None,
+        *,
+        permissions: PermissionService | None = None,
     ) -> None:
         self._settings = settings
+        permissions = permissions or PermissionService(settings)
         self._jwt = jwt_handler
         self._agent_app = agent_app
 
@@ -73,7 +77,9 @@ class HostGatewayServer:
             timeout_seconds=DEADLINE_SECONDS + CANCEL_MARGIN_SECONDS
         )
         self._snapshots = V2SnapshotGateway(self._v2)
-        self._dynamic_code = V2DynamicCodeGateway(self._v2, settings)
+        self._dynamic_code = V2DynamicCodeGateway(
+            self._v2, settings, permissions=permissions, world_id_nowait=agent_app.world_id_nowait,
+        )
         self._dynamic_code_binding = (
             dynamic_code_binding
             if dynamic_code_binding is not None
@@ -96,6 +102,7 @@ class HostGatewayServer:
             agent_app=agent_app,
             flow=self._flow,
             broadcast_policy=self._broadcast,
+            permissions=permissions,
             log_raw=self._log_raw,
         )
         self._hook = HostConnectionHook(
@@ -138,6 +145,7 @@ class HostGatewayServer:
             jwt_handler=jwt_handler,
             flow=self._flow,
             broadcast_policy=self._broadcast,
+            permissions=permissions,
             log_raw=self._log_raw,
         )
         self._business.bind_world(self._world)

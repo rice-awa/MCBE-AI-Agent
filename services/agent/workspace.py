@@ -7,7 +7,7 @@ import hashlib
 import os
 import shutil
 import tempfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,6 +35,7 @@ from services.agent.workspace_files import (
     WorkspaceDraft,
     WorkspaceFileConflict,
     WorkspaceFiles,
+    WorkspacePermissionDenied,
 )
 from services.agent.workspace_io import async_snapshot, compiler_output, disk_io
 from services.agent.workspace_maps import SourceMap, WorkspaceCode
@@ -47,11 +48,11 @@ WRITE_FILE_TOOL_NAMES: frozenset[str] = frozenset(
     {"write_file", "edit_file", "create_directory"}
 )
 
-#: 导出工具同样只对管理员可见；服务层还会再查一次 ``is_admin``。
+#: 导出在工作区能力之外还需独立授权。
 EXPORT_TOOL_NAMES: frozenset[str] = frozenset({"export_workspace"})
 RUN_WORKSPACE_TOOL_NAMES: frozenset[str] = frozenset({"run_workspace"})
 
-#: 非管理员看不到的全部工作区工具。
+#: 需要工作区权限的工具。
 WORKSPACE_TOOL_NAMES: frozenset[str] = (
     FILE_TOOL_NAMES
     | {"workspace_status"}
@@ -125,20 +126,15 @@ def resolve_workspace_root(root_dir: Path | str) -> Path:
     return root.resolve()
 
 
-def _is_admin(ctx: RunContext[Any]) -> bool:
-    deps = getattr(ctx, "deps", None)
-    return bool(getattr(deps, "is_admin", False))
-
-
 @dataclass
 class WorkspaceToolsetGuard(WrapperToolset[AgentDeps]):
-    """仅允许管理员使用本轮的文件后端。"""
+    """文件工具不经过普通注册表，展示和执行分别复核。"""
 
     async def get_tools(
         self, ctx: RunContext[AgentDeps]
     ) -> dict[str, ToolsetTool[AgentDeps]]:
         tools = await self.wrapped.get_tools(ctx)
-        if _is_admin(ctx):
+        if ctx.deps.allows("mcai.workspace"):
             return tools
         return {
             name: tool
@@ -153,8 +149,10 @@ class WorkspaceToolsetGuard(WrapperToolset[AgentDeps]):
         ctx: RunContext[AgentDeps],
         tool: ToolsetTool[AgentDeps],
     ) -> Any:
-        if name in WORKSPACE_TOOL_NAMES and not _is_admin(ctx):
-            raise ToolFailed("工作区工具仅管理员可用。")
+        if name in FILE_TOOL_NAMES and not ctx.deps.allows("mcai.workspace"):
+            if ctx.deps.workspace_draft:
+                ctx.deps.workspace_draft.block_auto_publish("工作区操作需要 mcai.workspace")
+            raise ToolFailed("工作区操作需要 mcai.workspace。")
         if name not in FILE_TOOL_NAMES:
             return await super().call_tool(name, tool_args, ctx, tool)
         if ctx.deps.workspace_draft is None:
@@ -162,6 +160,8 @@ class WorkspaceToolsetGuard(WrapperToolset[AgentDeps]):
         try:
             with ctx.deps.workspace_draft.file_tool(name):
                 result = await super().call_tool(name, tool_args, ctx, tool)
+        except WorkspacePermissionDenied as exc:
+            raise ToolFailed(str(exc)) from exc
         except WorkspaceFileConflict as exc:
             return exc.result()
         if name in WRITE_FILE_TOOL_NAMES:
@@ -181,18 +181,10 @@ class WorkspaceAccessCapability(AbstractCapability[AgentDeps]):
 
 @dataclass
 class WorkspaceFileSystem(FileSystem[AgentDeps]):
-    """只在管理员运行时附带工作目录说明。
+    """文件操作使用相对路径，不挂载整轮常驻的绝对工作目录公告。"""
 
-    ``FileSystem.for_run`` 会追加 ``AnnounceWorkingDirectory``，把服务器绝对路径写进
-    指令；非管理员看不到文件工具，也不应该看到这个路径。
-    """
-
-    async def for_run(
-        self, ctx: RunContext[AgentDeps]
-    ) -> AbstractCapability[AgentDeps]:
-        if not _is_admin(ctx):
-            return self
-        return await super().for_run(ctx)
+    async def for_run(self, ctx: RunContext[AgentDeps]) -> AbstractCapability[AgentDeps]:
+        return self
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,12 +203,13 @@ class WorkspaceRuntime:
     typecheck_timeout_seconds: float = 15.0
     max_execution_bytes: int = 16384
 
-    def new_draft(self) -> WorkspaceDraft:
-        return WorkspaceDraft(self.files)
+    def new_draft(self, *, allows: Callable[..., bool]) -> WorkspaceDraft:
+        return WorkspaceDraft(self.files, allows=allows)
 
     @contextmanager
     def snapshot(
         self, draft: WorkspaceDraft | None = None, *, publish: bool = False,
+        check: Callable[[], None] | None = None,
     ) -> Iterator[Path]:
         """只在发布和复制期间保留根路径，编译、打包使用独立副本。"""
         if draft and draft.files is not self.files:
@@ -224,10 +217,14 @@ class WorkspaceRuntime:
         with tempfile.TemporaryDirectory(prefix="mcbe-workspace-snapshot-") as tmp:
             snapshot = Path(tmp) / "workspace"
             with self.files.reserve(Path(".")):
+                if draft:
+                    draft.require_access()
+                if check:
+                    check()
                 if self.root.is_symlink():
                     raise WorkspaceSnapshotConflict("世界工作区不能是符号链接")
                 if draft and publish:
-                    draft.publish_reserved()
+                    draft.publish_reserved(check)
                 elif draft and draft.pending:
                     draft.validate_reserved()
                 before = _workspace_digest(self.root)
@@ -240,12 +237,14 @@ class WorkspaceRuntime:
 
     def async_snapshot(
         self, draft: WorkspaceDraft | None = None, *, publish: bool = False,
+        check: Callable[[], None] | None = None,
     ) -> AbstractAsyncContextManager[Path]:
-        return async_snapshot(self.snapshot(draft, publish=publish))
+        return async_snapshot(self.snapshot(draft, publish=publish, check=check))
 
     async def compile_execution_target(
         self, entry: str | None = None, *, draft: WorkspaceDraft | None = None,
         publish: bool = False,
+        check: Callable[[], None] | None = None,
     ) -> WorkspaceCompileResult:
         """从稳定快照编译选定入口，生成可交给 eval 的 IIFE。"""
 
@@ -274,7 +273,7 @@ class WorkspaceRuntime:
 
         publishing = publish and draft is not None and draft.pending
         try:
-            async with self.async_snapshot(draft, publish=publish) as snapshot_root:
+            async with self.async_snapshot(draft, publish=publish, check=check) as snapshot_root:
                 report["source_published"] = publishing
                 if not (snapshot_root / selected).is_file():
                     return failed("ENTRY_MISSING", "选定入口不存在。")
@@ -458,6 +457,7 @@ __all__ = [
     "FILE_TOOL_NAMES",
     "WorkspaceDraft",
     "WorkspaceFileConflict",
+    "WorkspacePermissionDenied",
     "RUN_WORKSPACE_TOOL_NAMES",
     "WORKSPACE_TOOL_NAMES",
     "WRITE_FILE_TOOL_NAMES",

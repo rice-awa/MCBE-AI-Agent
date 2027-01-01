@@ -292,7 +292,7 @@ async def test_failed_steer_checkpoint_still_delivers_and_dispatches_once(
                             text="改成先得 5 分", sink=sink)
         assert result.reason == "STEERED"
         release.set()
-        await sink.wait_terminal(1)
+        await sink.wait_terminal(1, timeout=20)  # 首次动态脚本预检需启动 TypeScript。
         terminal = sink.terminals()[0]
         assert isinstance(terminal, RunCompleted)
         assert len(seen) == 2 and seen[-1].count("改成先得 5 分") == 1

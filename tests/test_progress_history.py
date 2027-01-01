@@ -42,7 +42,7 @@ async def _run(
 ) -> Any:
     return await ProgressStore(path).bind(
         world_id="world", player_name="Alice", conversation_id=conversation,
-        is_admin=admin, prompt=prompt,
+        capabilities=lambda: frozenset({"mcai.script"}) if admin else frozenset(), prompt=prompt,
     )
 
 
@@ -78,9 +78,9 @@ def test_history_does_not_bypass_progress_scope() -> None:
 async def test_unauthorized_bind_does_not_take_ownership(tmp_path: Path) -> None:
     store = ProgressStore(tmp_path / "progress.sqlite")
     scope = {"world_id": "world", "player_name": "Alice", "conversation_id": "abc"}
-    owner = await store.bind(**scope, is_admin=True, prompt="建场")
+    owner = await store.bind(**scope, capabilities=lambda: frozenset({"mcai.script"}), prompt="建场")
     assert owner.steer("改成五分")
-    denied = await store.bind(**scope, is_admin=False, prompt="继续")
+    denied = await store.bind(**scope, capabilities=frozenset, prompt="继续")
     assert not (await denied.read())["ok"]
     assert owner.steer("换成蓝色")
 
@@ -107,7 +107,7 @@ async def test_scrubbed_history_is_accepted_by_the_next_run(tmp_path: Path) -> N
 
     run = await ProgressStore(tmp_path / "p.sqlite").bind(
         world_id="world", player_name="Alice", conversation_id="abc",
-        is_admin=True, prompt="建场 private-goal",
+        capabilities=lambda: frozenset({"mcai.script"}), prompt="建场 private-goal",
     )
     requests: list[list[ModelMessage]] = []
 
@@ -137,7 +137,7 @@ async def test_scrubbed_history_is_accepted_by_the_next_run(tmp_path: Path) -> N
     deps = AgentDeps(
         connection_id=uuid4(), player_name="Alice", snapshots=SnapshotBinding(),
         world=WorldBinding(), wiki=UnavailableWikiGateway(), progress=run,
-        is_admin=True, request_id="turn-1",
+        capabilities=lambda: frozenset({"mcai.script"}), request_id="turn-1",
     )
     outcome = await run_agent(
         agent, model=FunctionModel(stream_function=first), model_settings=None,
@@ -187,7 +187,7 @@ async def test_admin_change_cannot_take_over_or_mutate_task(tmp_path: Path) -> N
     assert updated["ok"] and updated["revision"] == 1
 
     intruder = await _run(path, admin=False)
-    assert intruder.blocked == "权限已变化，不能读取或恢复旧任务。"
+    assert intruder.blocked == "权限已变化，不能读取或恢复旧任务。请新建会话。"
     assert not intruder.restored
     # 未恢复：仍持有本次 bind 生成的空任务，而不是旧任务。
     assert intruder.task.instructions == [] and intruder.task.steps == []
@@ -213,6 +213,6 @@ async def test_admin_change_cannot_take_over_or_mutate_task(tmp_path: Path) -> N
     demoted = await _run(path, conversation="demoted", admin=False)
     assert demoted.steer("低权限任务")
     promoted = await _run(path, conversation="demoted", admin=True)
-    assert promoted.blocked == "权限已变化，不能读取或恢复旧任务。"
+    assert promoted.blocked == "权限已变化，不能读取或恢复旧任务。请新建会话。"
     assert not promoted.restored
     assert not (await promoted.read())["ok"]

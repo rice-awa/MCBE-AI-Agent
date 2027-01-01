@@ -52,7 +52,9 @@ class AgentDeps:
     script_inbox: ScriptInbox | None = None
     # 本轮活跃 run 的中途消息入口；为 None 时 SteeringCapability 不注入任何内容。
     steering: SteerInbox | None = None
-    is_admin: bool = False
+    # 由宿主绑定轮次开始能力和最新授权的交集。配置开关独立于模型当步展示。
+    capabilities: Callable[[], frozenset[str]] = frozenset
+    enabled_tools: frozenset[str] | None = None
     workspace_draft: WorkspaceDraft | None = None
     workspace_runtime: WorkspaceRuntime | None = None
     # 工作区导出服务；开关关闭时为 None（工具也已强制禁用，fail closed）。
@@ -67,6 +69,12 @@ class AgentDeps:
     notify_execution: Callable[[str], Awaitable[None]] | None = None
 
     tool_timings: dict[str, ToolTiming] = field(default_factory=dict)
+
+    def allows(self, *nodes: str) -> bool:
+        return self.capabilities().issuperset(nodes)
+
+    def tool_enabled(self, name: str) -> bool:
+        return self.enabled_tools is None or name in self.enabled_tools
 
     def take_reminder(self) -> str | None:
         """取走本轮的提醒文本：第一次调用返回内容，之后一律 ``None``。"""
