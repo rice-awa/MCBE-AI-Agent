@@ -286,3 +286,59 @@ test("轨迹失败保留账目，补拉成功清除缺失；旧会话快照不�
   assert.ok(!s.state.turns[0].trajectoryMissing);
   assert.deepEqual(s.state.turns[0].steps, []);
 });
+
+test("会话只列出新增或变化的系统指令，保留同文事件、原始定位和连续编号", async t => {
+  const s = await mount(t, "?p=甲&c=1");
+  const records = [1, 2, 3, 4].map(i => ({ ...alice, id: `r${i}`, started_at: i, status: "ok" }));
+  const chat = (span_id, t0, path, source = "cwd") => [
+    { kind: "remind", span_id, t0, n: 1, id: `${span_id}:skills`, text: "目录",
+      injection: { label: "技能目录", source: "运行时指令", instruction_index: t0 } },
+    { kind: "remind", span_id, t0, n: 2, id: `${span_id}:cwd`, text: path,
+      injection: { label: "工作目录", source, instruction_index: 0 } },
+    { kind: "remind", span_id, t0, n: 3, id: `${span_id}:warning`, text: "预算不足",
+      injection: { label: "预算提醒", source: "RunBudget", message: 1, part: 0 } },
+    { kind: "model", span_id, t0, id: span_id },
+  ];
+  const change = chat("c2b", 3, "B");
+  await act(async () => s.session[0].resolve(detail(records)));
+  await act(async () => {
+    s.trajectory[3].resolve(trajectory(...chat("c4", 5, "A", "other")));
+    s.trajectory[2].resolve(trajectory(...chat("c3", 4, "B")));
+    s.trajectory[1].resolve(trajectory(...chat("c2", 2, "A"), change[1], change[3]));
+    s.trajectory[0].resolve(trajectory(...chat("c1", 1, "A")));
+  });
+  const steps = s.state.turns.flatMap(turn => turn.steps);
+  assert.deepEqual(steps.map(step => step.id), [
+    "c1:skills", "c1:cwd", "c1:warning", "c1", "c2:warning", "c2", "c2b:cwd", "c2b",
+    "c3:warning", "c3", "c4:cwd", "c4:warning", "c4",
+  ]);
+  assert.deepEqual(steps.map(step => step.n), steps.map((_, i) => i + 1));
+  assert.equal(steps[6].injection.instruction_index, 0);
+
+  // 前一轮迟到的更正使原本重复的 A 变成一次变化，不能丢掉第二轮原始行。
+  await act(async () => s.emit("request.finished", { request: records[0] }));
+  await act(async () => s.trajectory[4].resolve(trajectory(...chat("c1", 1, "B"))));
+  assert.deepEqual(s.state.turns[1].steps.map(step => step.id), ["c2:cwd", "c2:warning", "c2", "c2b:cwd", "c2b"]);
+
+  await act(async () => s.actions.selectSession("乙", "1"));
+  await act(async () => s.session[1].resolve({ ...detail([bob]), session: bob }));
+  await act(async () => s.trajectory[5].resolve(trajectory(...chat("b", 1, "A", "other"))));
+  assert.deepEqual(s.state.turns[0].steps.map(step => step.id), ["b:skills", "b:cwd", "b:warning", "b"]);
+});
+
+test("相同指令只列出多出的份数，移除后再出现仍可见", async t => {
+  const s = await mount(t, "?p=甲&c=1");
+  const counts = [1, 2, 2, 0, 1];
+  const records = counts.map((_, i) => ({ ...alice, id: `r${i}`, started_at: i }));
+  await act(async () => s.session[0].resolve(detail(records)));
+  await act(async () => s.trajectory.forEach((read, i) => {
+    const span_id = `c${i}`;
+    const instructions = Array.from({ length: counts[i] }, (_, index) => ({
+      kind: "remind", id: `${span_id}:${index}`, span_id, t0: i, n: index + 1, text: "A",
+      injection: { label: "工作目录", source: "cwd", instruction_index: index },
+    }));
+    read.resolve(trajectory(...instructions, { kind: "model", id: span_id, span_id, t0: i }));
+  }));
+  const shown = s.state.turns.flatMap(turn => turn.steps.filter(step => step.kind === "remind"));
+  assert.deepEqual(shown.map(step => step.id), ["c0:0", "c1:1", "c4:0"]);
+});

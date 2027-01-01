@@ -11,6 +11,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef } from "react";
 import { api } from "./api.ts";
 import { invalidatesContext } from "./context.ts";
+import { locatedInjection } from "./format.ts";
 import type {
   AuditEventFrame,
   AuditEventType,
@@ -150,18 +151,48 @@ function upsertStep(turn: TrajectoryTurn, step: TrajectoryStep): TrajectoryTurn 
   return { ...turn, steps };
 }
 
-/** 轮次号（1..N）与步骤序号（会话内连续）重编；没变的对象保持引用。 */
+/** 首次主调用带本轮完整指令，后续调用只列变化。消息类提醒是独立事件。 */
+function repeatedInstructions(turns: TrajectoryTurn[]): Set<string> {
+  const repeated = new Set<string>();
+  type Group = { span: string; texts: Map<string, number> };
+  let previous = new Map<string, Group>();
+  for (const turn of turns) {
+    const first = turn.steps.find(s => s.kind === "model" && !s.auxiliary);
+    if (!first) continue;
+    const current = new Map<string, Group>();
+    for (const step of turn.steps) {
+      const meta = locatedInjection(step);
+      if (!meta || !("instruction_index" in meta) || !step.span_id || !step.text) continue;
+      const key = JSON.stringify([meta.source, meta.label]);
+      let group = current.get(key);
+      if (group?.span !== step.span_id) {
+        group = { span: step.span_id, texts: new Map() };
+        current.set(key, group);
+      }
+      const count = (group.texts.get(step.text) ?? 0) + 1;
+      group.texts.set(step.text, count);
+      if (step.span_id === first.span_id && count <= (previous.get(key)?.texts.get(step.text) ?? 0)) {
+        repeated.add(step.id);
+      }
+    }
+    previous = current;
+  }
+  return repeated;
+}
+
+/** 重复行保留在原始轮次中，便于迟到的轨迹更正后重新比较；只给展示行连续编号。 */
 function renumber(turns: TrajectoryTurn[]): TrajectoryTurn[] {
+  const repeated = repeatedInstructions(turns);
   let n = 0;
   let changed = false;
   const out = turns.map((turn, index) => {
     const turnNo = index + 1;
     let stepChanged = false;
     const steps = turn.steps.map((step) => {
-      n += 1;
-      if (step.n === n && step.turn === turnNo) return step;
+      const number = repeated.has(step.id) ? 0 : ++n;
+      if (step.n === number && step.turn === turnNo) return step;
       stepChanged = true;
-      return { ...step, n, turn: turnNo };
+      return { ...step, n: number, turn: turnNo };
     });
     if (!stepChanged) return turn;
     changed = true;
@@ -965,5 +996,10 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
     [requests, sessions, refresh],
   );
 
-  return { state, actions };
+  const turns = useMemo(() => state.turns.map(turn =>
+    turn.steps.some(step => step.n === 0)
+      ? { ...turn, steps: turn.steps.filter(step => step.n !== 0) }
+      : turn,
+  ), [state.turns]);
+  return { state: { ...state, turns }, actions };
 }

@@ -62,7 +62,7 @@ transport_failed、received 等阶段，包含请求/trace ID、帧类型和字�
 ### 返回契约
 
 - `values` 只含 `gen_ai.system_instructions`、`gen_ai.tool.definitions` 和 `gen_ai.input.messages` 对应的三组输入。`output` 单独读取 `gen_ai.output.messages`。同轮相邻主请求只比较输入，压缩请求单列。
-- 账本 `remind` 行的 `injection.instruction_index` 定位本次调用的系统指令，与消息位置互斥。每轮按来源、名称与正文比较主请求，额外指令首次出现、变化或重新出现时展示。`mcbe-ai-agent` 唯一的匿名运行级静态指令是 `run_agent` 的 `skill_catalog`，只补展示用 `label`；若增加其他匿名运行指令，须同步调整归属证据。精简快照变更时递增 `LEDGER_VERSION`。
+- 账本 `remind` 行的 `injection.instruction_index` 定位本次调用的系统指令，与消息位置互斥。后端按轮保存指令变化，前端合并会话时按来源、名称与正文去掉轮首沿用的指令，保留新增的份数。消息类提醒不按正文去重。`mcbe-ai-agent` 唯一的匿名运行级静态指令是 `run_agent` 的 `skill_catalog`，只补展示用 `label`；若增加其他匿名运行指令，须同步调整归属证据。精简快照变更时递增 `LEDGER_VERSION`。
 - `values.instructions[].instruction` 从 `pydantic_ai.instructions` 按原下标取得。`values.messages[].injection` 描述已确认的注入；`message`、`part` 从零开始，`end_part` 含尾。实录保留原始角色和片段，另附 `instruction_meta`、`injections` 和 `semantics`。`values.messages[].semantic` 将压缩摘要、重试提示和框架说明与玩家发言区分开。新来源记录不得复制诊断、正文或凭据到 SSE。
 - 轨迹的 `result` 保留原始证据；`model_source=chat` 才能将 `model_result` 标为观测输入。
   例如原始列表有 hits 说明，下一次请求已去掉，二者分别展示。调用 ID 仅在请求内匹配；
