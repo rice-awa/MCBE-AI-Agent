@@ -1118,6 +1118,8 @@ def build_trajectory(
                 provider=attributes.get("gen_ai.provider.name")
                 or attributes.get("gen_ai.system"),
                 ttft=_float(attributes.get("gen_ai.client.operation.time_to_first_chunk")),
+                # 只报告输出时 tokens.in 仍按数值契约为 0，不能视为一次零输入回执。
+                input_reported=_int(attributes.get("gen_ai.usage.input_tokens")) is not None,
                 tokens=chat_usage(attributes),
                 cost=_float(attributes.get(COST_KEY)),
                 finish=_finish_reason(attributes),

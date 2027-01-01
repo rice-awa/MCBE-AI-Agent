@@ -900,6 +900,23 @@ def test_truncated_messages_fall_back_to_spans_only() -> None:
     assert _by_kind(steps, "tool")[0]["call_id"] == "call_1"
 
 
+def test_model_input_reported_distinguishes_zero_from_missing_or_invalid() -> None:
+    spans = [
+        _span(
+            f"chat-{i}", name="chat", operation="chat", start=i, end=i + 0.5,
+            attributes={"gen_ai.usage.output_tokens": 2, **usage},
+        )
+        for i, usage in enumerate([
+            {}, {"gen_ai.usage.input_tokens": "invalid"}, {"gen_ai.usage.input_tokens": 0},
+            {"gen_ai.usage.input_tokens": "42725"},
+        ])
+    ]
+    models = _by_kind(build_trajectory(_request(), spans, None), "model")
+    assert [(step["input_reported"], step["tokens"]["in"]) for step in models] == [
+        (False, 0), (False, 0), (True, 0), (True, 42725),
+    ]
+
+
 def test_model_row_distinguishes_missing_reasoning_from_zero() -> None:
     spans = [
         _span(

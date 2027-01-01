@@ -1,3 +1,5 @@
+import { missingTrajectory, uniqueSteps } from "./stats.ts";
+import { callPoints, type CallPoint } from "./usage.ts";
 import type { Change, ContextPart } from "./api";
 import type { AuditEventFrame, Injection, InstructionMeta, TrajectoryStep, TrajectoryTurn } from "./types";
 
@@ -24,12 +26,51 @@ export function stepTarget(turn: TrajectoryTurn, step: TrajectoryStep, span?: st
 
 export function selectModel(turns: TrajectoryTurn[], target: ContextTarget) {
   const turn = target.request ? turns.find(t => t.request_id === target.request) : turns.at(-1);
-  const models = turn?.steps.filter(s => s.kind === "model" && s.span_id) ?? [];
+  const models = turn ? uniqueSteps(turn).filter(s => s.kind === "model" && s.span_id) : [];
   const main = models.filter(s => !s.auxiliary);
   const matches = models.filter(s => s.span_id === target.span);
   const model = target.span ? (matches.length === 1 ? matches[0] : undefined) : main.at(-1) ?? models.at(-1);
   const index = model ? main.indexOf(model) : -1;
   return { turn, models, main, model, previous: index > 0 ? main[index - 1].span_id : undefined };
+}
+
+function sameModel(a: CallPoint, b: CallPoint) {
+  return a.step.provider === b.step.provider && a.step.model === b.step.model;
+}
+
+/** 最新回执只由会话决定，独立于详情选择。缺轨迹的轮次在曲线上留一个断点。 */
+export function mainContext(turns: TrajectoryTurn[], calls = callPoints(turns)) {
+  const trend: { call?: CallPoint; switched?: boolean }[] = [];
+  let previous: CallPoint | undefined;
+  let latest: CallPoint | undefined;
+  let pending = false;
+  let index = 0;
+  turns.forEach((turn, turnIndex) => {
+    if (missingTrajectory(turn)) {
+      trend.push({});
+      previous = latest = undefined;
+      pending = false;
+      // 刷新失败时账本保留上次的步骤，但不能把旧快照当作本次回执。
+      while (calls[index]?.turnIndex === turnIndex) index++;
+      return;
+    }
+    if (turn.status === "running") pending = true;
+    while (calls[index]?.turnIndex === turnIndex) {
+      const call = calls[index++];
+      if (call.step.auxiliary) continue;
+      trend.push({ call, switched: !!previous && !sameModel(previous, call) });
+      previous = call;
+      pending = turn.status === "running" && call.step.status === "running" && call.input_tokens == null;
+      if (!pending) latest = call;
+    }
+  });
+  let peak: number | null = null;
+  for (const { call } of trend) {
+    if (latest && call && sameModel(latest, call) && call.input_tokens != null) {
+      peak = Math.max(peak ?? 0, call.input_tokens);
+    }
+  }
+  return { trend, latest, peak, pending };
 }
 
 export function instructionTitle(meta?: InstructionMeta | null, index?: number) {

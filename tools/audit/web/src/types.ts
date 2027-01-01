@@ -82,6 +82,8 @@ export interface TrajectoryStep extends ToolFeedback {
   provider?: string | null;
   /** 首 token 延迟，秒。拿不到时为 null，界面不画 TTFT 段。 */
   ttft?: number | null;
+  /** 只报输出时 tokens.in 也为 0；以原始输入字段区分未记录和真实零值。 */
+  input_reported?: boolean;
   tokens?: TokenUsage | null;
   cost?: number | null;
   finish?: string | null;
@@ -167,6 +169,8 @@ export interface TrajectoryStep extends ToolFeedback {
 export interface TrajectoryTurn {
   /** 手动刷新、重连或补到 chat 实录后，使当前打开的模型记录失效。 */
   contextRevision?: number;
+  /** 请求摘要仍可用，但单轮轨迹未能读取。 */
+  trajectoryMissing?: boolean;
   request_id: string;
   trace_id: string | null;
   status: TurnStatus;
