@@ -210,7 +210,7 @@ async def run_workspace(
     省略 entry 运行主入口。更新同一作用域的整包时沿用整包的稳定 deployment_id。
     临时试玩用 schedule，本人跨轮调度在世界重载后不恢复。省略 lifecycle 时，带 ID 为
     schedule，不带 ID 仅本轮有效（temporary）。切换作用域时用运行列表核对旧实例，避免重复触发。
-    check_only=true 仅预检草稿；运行会先发布源码，运行失败不回滚源码。运行回执不代表游戏效果已验证。
+    check_only=true 仅预检草稿；运行会先发布源码，运行失败不回滚源码。
     """
 
     validated = validate_workspace_run(ctx, lifecycle, deployment_id)

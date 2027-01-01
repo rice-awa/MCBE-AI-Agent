@@ -60,6 +60,7 @@ def test_ready_reused_and_failed_setup_does_not_stop_chat(monkeypatch):
     install.assert_called_once()
     assert started == [True, True]
     assert "静态检查不可用" in result.output and "prepare.py" in result.output
+    assert "将跳过类型检查" in result.output
     assert "raw npm" not in result.output
 
 

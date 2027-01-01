@@ -46,7 +46,8 @@ def test_defaults_are_disabled_and_bounded() -> None:
         "MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/guards.rules.json"
     )
     assert dynamic_js.audit_file == Path("data/dynamic_js_audit.jsonl")
-    assert dynamic_js.notify_risk is True
+    assert dynamic_js.notify_risk is False
+    assert DynamicJsConfig(notify_risk=True).notify_risk is True
     assert dynamic_js.allow_commands is True
 
 
@@ -216,7 +217,6 @@ def test_example_config_declares_dynamic_js() -> None:
             "guards.rules.json"
         ),
         "audit_file": "data/dynamic_js_audit.jsonl",
-        "notify_risk": True,
         "allow_commands": True,
         "fault_feedback": {
             "enabled": True,

@@ -77,9 +77,6 @@ function inspect(file, checker, imports, report, wrapped) {
       } else if (!(key.flags & ts.TypeFlags.Literal)) {
         issue(node, 'DYNAMIC_INDEX', '动态键无法静态确认，请核对运行时成员。', {}, 'warning');
       }
-    } else if (node.kind === ts.SyntaxKind.AnyKeyword || ts.isParameter(node) && !node.type &&
-        file.getLineAndCharacterOfPosition(node.getStart()).line >= offset && checker.getTypeAtLocation(node).flags & ts.TypeFlags.Any) {
-      issue(node, 'UNCHECKED_TYPE', '此处为 any，无法确认其成员。', {}, 'warning');
     }
     ts.forEachChild(node, visit);
   }

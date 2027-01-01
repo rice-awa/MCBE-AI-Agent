@@ -144,7 +144,7 @@
   `timeout_ms` 100–3000（默认 3000）、`max_subscriptions` 1–256（默认 32）。
 - `guards_file` 与 `audit_file` 是部署资产：网关构造时无条件读取规则文件并检查审计父目录，
   与 `enabled` 无关；缺失或格式错误会让 `serve` 在监听前退出。
-- `notify_risk` 控制执行器的风险提示；`allow_commands` 控制 `grants` 是否包含 `command`。
+- `notify_risk` 仅接受旧配置，不下发；`allow_commands` 控制 `grants` 是否包含 `command`。
 - `grants` 只是审计标签，不是运行时隔离；非管理员在 Host 侧直接返回 `FORBIDDEN`，不产生
   bridge 请求。
 

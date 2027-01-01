@@ -2,7 +2,7 @@ import { handleRunWorldCommand, registerCapability } from "./bridge/sdk";
 import { bind, clear, isReady, openEvents } from "./bridge/hostClient";
 import { handleHostEvent, handleHostEventsClosed } from "./bridge/hostSync";
 import { registerEvalCapabilities } from "./bridge/capabilities/eval";
-import { closeHostWork, resetRiskNotices } from "./bridge/capabilities/eval/execute";
+import { closeHostWork } from "./bridge/capabilities/eval/execute";
 import { markWorldReady } from "./bridge/capabilities/eval/lifecycle";
 import { registerPlayerLeaveCleanup } from "./bridge/capabilities/eval/subscriptions";
 import { handleFindEntities, type FindEntitiesRequest } from "./bridge/capabilities/findEntities";
@@ -43,7 +43,6 @@ export function configureProduct(): void {
       }
       if (isReady()) closeHostWork();
       bind(client);
-      resetRiskNotices();
       // A closed event stream means this endpoint can no longer issue reverse
       // requests; drop it so the UI reports "not connected" until the host
       // sends `host.ready` again on a fresh connection.

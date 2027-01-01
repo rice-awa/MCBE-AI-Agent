@@ -40,11 +40,15 @@ def host(tmp_path: Path, binary: Path) -> Any:
     (True, {"deployment_id": "match"}),
     (True, {"deployment_id": "project", "lifecycle": "persistent"}),
 ])
+@pytest.mark.parametrize("offline", [False, True])
 async def test_workspace_scanned_once(
-    host: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    host: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline: bool,
     progress: bool, args: dict[str, Any],
 ) -> None:
     ctx, _, bridge = host
+    if offline:
+        monkeypatch.setattr("services.agent.script_preflight._NODE", tmp_path / "missing")
+        monkeypatch.setattr(dynamic_code, "check_js", AsyncMock(side_effect=AssertionError))
 
     async def receipt(method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "eval_execute":
@@ -71,6 +75,9 @@ async def test_workspace_scanned_once(
     scans = Mock(wraps=guards.tokenize)
     monkeypatch.setattr(guards, "tokenize", scans)
     result = await guard.call_tool("run_workspace", args, ctx, cast(Any, None))
+    if offline:
+        assert result["typecheck_status"] == "unavailable" and result["ok"]
+        assert "reason" not in result
     if args.get("check_only"):
         assert result["status"] == "checked"
         assert not bridge.calls
@@ -79,6 +86,8 @@ async def test_workspace_scanned_once(
         (_, method, params), = bridge.calls
         expected = "eval_deployment_put" if args.get("lifecycle") else "eval_execute"
         assert method == expected
+        if expected == "eval_deployment_put":
+            assert params["entry"] == "nested/src/main.ts" and params["compile_hash"] == result["compile_hash"]
         assert type(params["code"]) is str
         assert scans.call_args.args[0] == params["code"]
     assert scans.call_count == 1

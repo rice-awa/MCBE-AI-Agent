@@ -314,6 +314,8 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 - 仅完整、类型匹配且无损的对象或数组预览可转 `value`，不递归清洗业务字段。登记不是完成；
   超时保留 `data.execution_id`，工作区预检和运行截断分开。见 `tests/test_model_receipts.py`。
 
+- 类型检查不可用、超时或繁忙时，回执和审计保留 `typecheck_status=unavailable`，不覆盖执行结果。
+  工作区用 esbuild 解析入口依赖并核对打包输入。明确诊断错误、编译失败和 Guards 拒绝均不得下发。
 - `WorkspaceCode.checked(code, rules)` 仅在编译器对同一字符串、同一份未变预检报告和等值
   不可变规则完成准入时成立。只检查字符串子类或 `typecheck_status` 会把伪造的结果当作证明。
   规则变化必须重跑 Guards；缺失预检证明重走普通检查。开关、当前玩家权限、目标、大小及

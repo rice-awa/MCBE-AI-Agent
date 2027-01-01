@@ -98,6 +98,8 @@ def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
         checked = public(receipt, (
             "status", "code_bytes", "execution_phase", "side_effects", "entry", "source_published",
         ))
+        if receipt.get("typecheck_status") == "unavailable":
+            checked["typecheck_status"] = "unavailable"
         if receipt.get("diagnostics"):
             checked["diagnostics"] = receipt["diagnostics"]
         if receipt.get("truncated") is True:
@@ -109,10 +111,12 @@ def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
         result.pop("message", None)
     if tool == "run_workspace" and result.get("preflight_status") == "succeeded":
         for key in (
-            "type_profile", "typecheck_status", "typecheck_cold",
+            "type_profile", "typecheck_cold",
             "compile_status", "preflight_status", "compile_hash", "run_status",
         ):
             result.pop(key, None)
+        if result.get("typecheck_status") == "passed":
+            result.pop("typecheck_status")
         if not result.get("diagnostics") and not result.get("truncated"):
             result.pop("diagnostics", None)
             result.pop("truncated", None)
@@ -124,6 +128,13 @@ def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
         result.pop(key, None)
         if isinstance(data, dict):
             data.pop(key, None)
+    if tool in ("execute_js", "run_workspace", "put_js_deployment", "subscribe_js"):
+        for row in (result, data):
+            if isinstance(row, dict):
+                row.pop("typecheck_reason", None)
+                if result.get("status") == "executed" and result.get("ok") is True:
+                    row.pop("effect_verified", None)
+                    row.pop("trigger_verified", None)
     if tool in ("execute_js", "run_workspace") and (data is None or isinstance(data, dict)):
         data = data if isinstance(data, dict) else {}
         if tool == "execute_js" and data.get("deployment_id"):

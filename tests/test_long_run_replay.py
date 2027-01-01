@@ -424,12 +424,13 @@ async def test_session_31_temporary_binding_recovers_before_reply(tmp_path: Path
             args = {"deployment_id": data["key"], "purpose": "gameplay", "signal": signal, "code": code}
         elif part.tool_name == "put_js_deployment":
             assert part.content["data"]["status"] == "ready"
-            assert part.content["data"]["effect_verified"] is False
+            assert "effect_verified" not in part.content["data"]
+            assert part.content["execution_phase"] == "persisted"
             name, args = "list_js_runtime", {"target": "world"}
         elif part.tool_name == "list_js_runtime":
             row = part.content["data"]["world"]["data"]["deployments"][0]
             if row["runtime_status"] == "ready" and row["hits"] == 0:
-                yield "已注册，尚未观测到事件，钻石触发效果未验证。"
+                yield "监听已注册，还没触发过。拿起钻石试一下。"
             else:
                 yield "状态未知。"
             return
@@ -457,7 +458,7 @@ async def test_session_31_temporary_binding_recovers_before_reply(tmp_path: Path
         await sink.wait_terminal(1, timeout=_PREFLIGHT_WAIT)
         terminal = sink.terminals()[0]
         assert isinstance(terminal, RunCompleted)
-        assert "未验证" in terminal.text and "绑定好了" not in terminal.text
+        assert "还没触发过" in terminal.text and "绑定好了" not in terminal.text
         await _wait_until(lambda: "eval_cleanup" in calls)
         assert calls == ["eval_subscribe", "eval_deployment_put", "eval_deployment_list",
                          "eval_registry", "eval_registry", "eval_cleanup"]

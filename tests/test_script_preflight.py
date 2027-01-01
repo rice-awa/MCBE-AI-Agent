@@ -74,6 +74,19 @@ def test_dynamic_entry_bindings_and_known_literal_members() -> None:
     assert results['26-event'].get('reason') is None
 
 
+def test_any_parameters_do_not_crowd_out_actionable_diagnostics() -> None:
+    functions = ''.join(f'function f{i}(x) {{ return x; }}\n' for i in range(25))
+    js, workspace = inspect([
+        {'id': 'js', 'kind': 'js', 'mode': 'function', 'grants': [],
+         'code': functions + 'try { ctx.log(1); } catch {}'},
+        {'id': 'ts', 'kind': 'workspace', 'entry': 'main.ts',
+         'files': {'main.ts': 'function f(x: any) { return x; }'}},
+    ])
+    assert [d['code'] for d in js['diagnostics']] == ['SWALLOWED_ERROR']
+    assert not js['truncated']
+    assert not workspace['diagnostics']
+
+
 def test_skill_event_examples() -> None:
     skill = (ROOT / "skills/dynamic-js/SKILL.md").read_text("utf-8")
     actor = skill.split("`beforeEvents.itemUse`", 1)[1].split("`", 2)[1]

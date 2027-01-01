@@ -115,7 +115,7 @@ def test_dynamic_js_tool_descriptions_match_skill_contract() -> None:
     assert "instances" in list_doc
     assert "缺失的计数表示未知" in (list_js_deployments.__doc__ or "")
     assert "hits`` 表示事件派发次数" in list_doc
-    assert "不代表回调成功或业务效果已发生" in list_doc
+    assert "回调成功次数看 ``successes``" in list_doc
 
 
 def test_loop_diagnostic_can_be_fixed_without_relaxing_guards() -> None:

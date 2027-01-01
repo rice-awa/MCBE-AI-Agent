@@ -122,7 +122,7 @@ class V2DynamicCodeGateway:
         self, connection_id: UUID, player_name: str, *, method: str, params: dict[str, object],
         kind: str, code: str, mode: str, grants: object, audit: bool = True,
         execution_id: str = "", report: Receipt | None = None,
-        publication: Publication | None = None,
+        publication: Publication | None = None, typecheck: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | None, DynamicCodeOutcome]:
         async def audit_cancel(cancel: Cancellation) -> None:
             timing: dict[str, object] = {"cancel_ms": cancel.elapsed_ms, "cancel_outcome": cancel.outcome}
@@ -160,6 +160,9 @@ class V2DynamicCodeGateway:
                 status=DynamicCodeStatus.REJECTED, reason="NOT_FOUND",
                 message=f"没有属于你的订阅：{params['key']}", data={"remote_receipt": True},
             )
+        if typecheck and typecheck.get("typecheck_status") == "unavailable":
+            skipped = public(typecheck, ("typecheck_status", "typecheck_reason"))
+            outcome = replace(outcome, data={**(outcome.data or {}), **skipped})
         if audit:
             receipt = result or outcome.data or {}
             await self._audit(
@@ -187,7 +190,7 @@ class V2DynamicCodeGateway:
             checked = await check_js(code, mode="function" if params.get("signal") else mode,
                                      signal=_string(params.get("signal")) or None, grants=grants)
             source_map = None
-        if checked.get("typecheck_status") != "passed":
+        if checked.get("typecheck_status") not in ("passed", "unavailable"):
             reason = _string(checked.get("reason")) or "TYPECHECK_UNAVAILABLE"
             await self._audit_rejection(connection_id, player_name, code=code, mode=mode,
                                         grants=grants, reason=reason)
@@ -214,6 +217,7 @@ class V2DynamicCodeGateway:
             connection_id, player_name, params=params, code=code, mode=mode, grants=grants,
             execution_id=execution if target in ("temporary", "schedule") else "",
             publication=record, method=method, kind=kind, audit=kind != "execute", report=report,
+            typecheck=checked,
         )
 
         if target == "world" and result is not None:
@@ -499,7 +503,6 @@ class V2DynamicCodeGateway:
             "grants": grants,
             "player": player_name,
             "timeout_ms": self._config.timeout_ms,
-            "notify_risk": self._config.notify_risk,
             "request_id": execution_id,
         }
         if deployment_id is not None:
@@ -1182,6 +1185,7 @@ class V2DynamicCodeGateway:
             payload["execution_id"] = execution_id
         if outcome is not None:
             payload["status"] = outcome.status.value
+            payload.update(public(outcome.data or {}, ("typecheck_status", "typecheck_reason")))
         try:
             await asyncio.to_thread(self._append_audit_line, payload)
         except Exception as exc:  # noqa: BLE001 - audit never changes the result

@@ -16,7 +16,7 @@ from services.agent.export.compiler import SCRIPT_SUFFIXES
 from services.agent.preflight.prepare import NODE, RECOVERY, ROOT
 
 _NODE = ROOT / "node_modules" / NODE
-_LIMIT = 8 * 1024 * 1024
+INPUT_LIMIT = 8 * 1024 * 1024
 _TIMEOUT = 15.0
 
 
@@ -25,10 +25,15 @@ def checker_status() -> dict[str, Any]:
     return {'typecheck_prepared': ready, 'typecheck_recovery': None if ready else RECOVERY}
 
 
-def _failure(reason: str, message: str, *, unavailable: bool = True) -> dict[str, Any]:
+def _unavailable(reason: str) -> dict[str, str]:
+    # 只描述检查器，不能覆盖后续编译或游戏回执的状态和错误码。
+    return {'typecheck_status': 'unavailable', 'typecheck_reason': reason}
+
+
+def _rejected(reason: str, message: str) -> dict[str, Any]:
     return {
-        'ok': False, 'status': 'unavailable' if unavailable else 'rejected',
-        'typecheck_status': 'unavailable' if unavailable else 'failed', 'reason': reason,
+        'ok': False, 'status': 'rejected',
+        'typecheck_status': 'failed', 'reason': reason,
         'execution_phase': 'not_started', 'side_effects': 'none', 'message': message,
         'diagnostics': [],
     }
@@ -66,7 +71,7 @@ class _Checker:
             self.loop = loop
             self.pending = 0
         if self.pending >= 8:
-            return _failure('TYPECHECK_BUSY', '预检队列已满，请稍后重试。')
+            return _unavailable('TYPECHECK_BUSY')
         started = time.monotonic()
         self.pending += 1
         try:
@@ -79,18 +84,18 @@ class _Checker:
                     raise
                 except TimeoutError:
                     await self.close_async()
-                    return _failure('TYPECHECK_TIMEOUT', '类型检查超时，请缩小入口依赖后重试。')
+                    return _unavailable('TYPECHECK_TIMEOUT')
                 except (OSError, ValueError, KeyError):
                     await self.close_async()
-                    return _failure('TYPECHECK_UNAVAILABLE', RECOVERY)
+                    return _unavailable('TYPECHECK_UNAVAILABLE')
         finally:
             self.pending -= 1
 
     async def _request(self, data: dict[str, Any], started: float) -> dict[str, Any]:
         request_id = uuid4().hex
         payload = json.dumps({**data, 'id': request_id}, ensure_ascii=False).encode() + b'\n'
-        if len(payload) > _LIMIT:
-            return _failure('TYPECHECK_INPUT_LIMIT', '检查输入超过 8 MiB。', unavailable=False)
+        if len(payload) > INPUT_LIMIT:
+            return _rejected('TYPECHECK_INPUT_LIMIT', '检查输入超过 8 MiB。')
         marker = _NODE.parent / '.verified'
         stamp = marker.stat().st_mtime_ns
         if self.process and (self.process.returncode is not None or self.stamp != stamp):
@@ -112,7 +117,7 @@ class _Checker:
         if not isinstance(response, dict) or response.pop('id') != request_id:
             raise ValueError('mismatched response')
         if reason := response.get('reason'):
-            response = {**_failure(reason, '预检失败。' if not response.get('diagnostics') else '', unavailable=False), **response}
+            response = {**_rejected(reason, '预检失败。' if not response.get('diagnostics') else ''), **response}
         else:
             response['typecheck_status'] = 'passed'
         response['typecheck_ms'] = round((time.monotonic() - started) * 1000)
@@ -141,5 +146,5 @@ async def check_workspace(snapshot: Path, entry: str) -> dict[str, Any]:
     """只让检查器按引用读取本次受限快照，保持 8 MiB 检查输入预算。"""
     return await _checker.request({
         'kind': 'workspace', 'entry': entry, 'snapshot': str(snapshot.absolute()),
-        'suffixes': sorted(SCRIPT_SUFFIXES), 'limit': _LIMIT,
+        'suffixes': sorted(SCRIPT_SUFFIXES), 'limit': INPUT_LIMIT,
     })

@@ -35,7 +35,6 @@ import {
 type PlayerLike = {
   name?: string;
   dimension?: unknown;
-  sendMessage?: (message: string) => void;
 };
 
 type WorldLike = {
@@ -55,7 +54,6 @@ export const activeExecutions = new Map<string, Execution>();
 onWorldReload(() => {
   for (const execution of activeExecutions.values()) cancelTimerOwner(execution.timerOwner);
 });
-const riskNotified = new Set<string>();
 let running = false;
 let idSeed = 0;
 
@@ -101,16 +99,6 @@ function resolveDimension(mc: Record<string, unknown>, player: PlayerLike | unde
     return (mc.world as WorldLike | undefined)?.getDimension?.("overworld");
   } catch {
     return undefined;
-  }
-}
-
-function notifyRisk(player: PlayerLike | undefined): void {
-  if (!player || typeof player.name !== "string" || riskNotified.has(player.name)) return;
-  riskNotified.add(player.name);
-  try {
-    player.sendMessage?.("§7AI 正在执行动态脚本，可能修改世界。仅管理员可用。");
-  } catch {
-    // A disappearing player must not fail the execution.
   }
 }
 
@@ -262,7 +250,6 @@ async function execute(
 
     const player = resolvePlayer(mc, playerName);
     const dimension = resolveDimension(mc, player);
-    if (payload.notify_risk === true) notifyRisk(player);
 
     mc = ownedModule(mc, system, timerOwner);
     const logs = createLogCollector();
@@ -403,15 +390,9 @@ export function closeHostWork(): void {
   clearHostSubscriptions();
 }
 
-/** @internal Clear per-connection risk notices when a fresh endpoint binds. */
-export function resetRiskNotices(): void {
-  riskNotified.clear();
-}
-
 /** @internal Reset execution bookkeeping between tests. */
 export function resetExecuteStateForTests(): void {
   activeExecutions.clear();
-  riskNotified.clear();
   running = false;
   idSeed = 0;
 }
