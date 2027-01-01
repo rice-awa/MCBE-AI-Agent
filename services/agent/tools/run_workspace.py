@@ -179,10 +179,17 @@ def _persistent_result(
         result["persistent"] = saved
         result["restore_on_reload"] = saved
         message = outcome.message or outcome.reason
+        if checked.get("source_published") is True:
+            message = "源码已保存。" + message
         if saved is True:
             message += " 新版本已保存。"
         elif saved is False:
-            message += " 本次发布未保存新版本。"
+            if outcome.execution_phase == "completed":
+                message += "入口已执行，可能已修改世界，新版本未保存。请先核查现场。"
+            elif outcome.reason == "STORAGE_BUDGET_EXCEEDED":
+                message += "新版本未启动、未保存。请先查看世界部署列表。"
+            else:
+                message += " 本次发布未保存新版本。"
             if data.get("previous_verified") is True:
                 message += " 旧存储值已回读确认。"
         result["message"] = message.strip()

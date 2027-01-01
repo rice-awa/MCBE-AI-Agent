@@ -1,3 +1,4 @@
+import { activeBody, activeParts, paddedRows, seedSnapshot } from "./deployment-store";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,6 +14,7 @@ import {
 import { encode } from "../../../mcbe-ws-sdk/addon/scripts/bridge/v2/codec";
 import { CapabilityRegistry } from "../../../mcbe-ws-sdk/addon/scripts/bridge/capabilityRegistry";
 import {
+  deploymentCapacity,
   deployWorldScript,
   deployWorkspaceDeployment,
   listWorldDeployments,
@@ -108,7 +110,7 @@ describe("workspace world deployments", () => {
     }, context);
     const metadata = { entry: "src/玩法🌍.ts", compile_hash: "a1".repeat(32) };
     expect(await put(metadata)).toMatchObject({ ok: true, version: 1 });
-    const raw = String(values.get(WORLD_DEPLOYMENTS_PROPERTY));
+    const raw = activeBody(values);
     const [stored] = JSON.parse(raw).deployments;
     expect(stored).toMatchObject(metadata);
     resetDeploymentStateForTests();
@@ -175,7 +177,7 @@ describe("workspace world deployments", () => {
 
     await expect(deployWorkspaceDeployment({ deployment_id: "project", code: LOOP_CODE }))
       .resolves.toMatchObject({ ok: true, kind: "workspace", version: 1, persistent: true, restore_on_reload: true });
-    const stored = JSON.parse(String(values.get(WORLD_DEPLOYMENTS_PROPERTY))) as {
+    const stored = JSON.parse(activeBody(values)) as {
       schema: number;
       deployments: Array<Record<string, unknown>>;
     };
@@ -221,91 +223,81 @@ describe("workspace world deployments", () => {
       .resolves.toMatchObject({ ok: false, reason: "KIND_CONFLICT" });
   });
 
-  it("enforces the shared 24 KiB UTF-8 budget at the exact boundary", async () => {
-    const baseCode = "/*" + "a".repeat(8000) + "*/";
-    const base = {
-      deployment_id: "base",
-      schema: 1,
-      version: 1,
-      signal: "world.afterEvents.itemUse",
-      code: baseCode,
-      enabled: true,
-      status: "ready",
-      updated_at: 1,
-    };
-    values.set(WORLD_DEPLOYMENTS_PROPERTY, JSON.stringify({ schema: 1, deployments: [base] }));
+  it.each([24_576, 24_577, 262_144])("reserves %i bytes including a 7,727-byte artifact", async target => {
+    const signal = "world.afterEvents.itemUse";
+    const base = { schema: 1, version: 1, signal, code: "", enabled: true, status: "ready",
+      deployment_id: "base", updated_at: 1 } as const;
+    const prefix = 'world.setDynamicProperty("started",true);' + LOOP_CODE + '/*游戏🌍\\"';
+    const code = prefix + "a".repeat(7727 - Buffer.byteLength(prefix) - 2) + "*/";
+    const input = { deployment_id: "fit", code, entry: "src/游戏.ts", compile_hash: "b".repeat(64) };
+    const probe = { ...input, schema: 1, kind: "workspace", version: 1, enabled: true,
+      status: "ready", updated_at: Date.now() } as const;
+    const filler = Array.from({ length: target > 24_577 ? 16 : 1 }, (_, i) => ({ ...base,
+      deployment_id: `other${i}`, enabled: false, status: "disabled" as const, code: "" }));
+    const rows = [base, ...filler];
+    const reserved = () => JSON.stringify({ schema: 2, deployments: [...rows, probe].map(row => row.enabled
+      ? { ...row, enabled: false, status: "disabled", updated_at: Date.now() } : row) });
+    let padding = target - Buffer.byteLength(reserved());
+    for (const row of filler) {
+      const n = Math.min(16_384, padding);
+      row.code = "界🌍".repeat(Math.floor(n / 7)) + "x".repeat(n % 7);
+      padding -= n;
+    }
+    expect(Buffer.byteLength(reserved())).toBe(target);
+    const previous = JSON.stringify({ schema: 2, deployments: rows });
+    if (target <= 24_577) {
+      values.set(WORLD_DEPLOYMENTS_PROPERTY, previous);
+      expect(deploymentCapacity(previous, [...rows, probe], 24_576)).toEqual({
+        deployment_storage_bytes: Buffer.byteLength(previous), storage_limit_bytes: 24_576,
+        storage_remaining_bytes: 24_576 - Buffer.byteLength(previous), storage_required_bytes: target,
+        storage_shortfall_bytes: target - 24_576,
+      });
+    } else seedSnapshot(values, rows);
     await restoreWorldDeployments();
-    expect(__listenerCount(base.signal)).toBe(1);
-
-    const prefix = "/*🌍";
-    const suffix = '*/world.setDynamicProperty("starts", Number(world.getDynamicProperty("starts") ?? 0) + 1);' + LOOP_CODE;
-    const metadata = { entry: "src/游戏.ts", compile_hash: "b".repeat(64) };
-    const probe = {
-      ...metadata,
-      deployment_id: "fit",
-      schema: 1,
-      kind: "workspace",
-      version: 1,
-      code: "",
-      enabled: true,
-      status: "ready",
-      updated_at: Date.now(),
-    };
-    const disabled = [base, probe].map(item => ({...item, enabled: false, status: "disabled", updated_at: Date.now()}));
-    const overhead = Buffer.byteLength(JSON.stringify({ schema: 2, deployments: disabled }), "utf8");
-    const remaining = WORLD_DEPLOYMENTS_MAX_BYTES - overhead;
-    const fixedBytes = Buffer.byteLength(JSON.stringify(prefix + suffix), "utf8") - 2;
-    const multibyte = Math.floor((remaining - fixedBytes) / 3);
-    const remainder = remaining - fixedBytes - multibyte * 3;
-    const exactCode = prefix + "界".repeat(multibyte) + "a".repeat(remainder) + suffix;
-    expect(Buffer.byteLength(exactCode, "utf8")).toBeLessThanOrEqual(16384);
-    const exactBytes = Buffer.byteLength(
-      JSON.stringify({ schema: 2, deployments: [base, { ...probe, code: exactCode }] }),
-      "utf8",
-    );
-    expect(exactBytes).toBe(WORLD_DEPLOYMENTS_MAX_BYTES - 20);
-
-    await expect(deployWorkspaceDeployment({ deployment_id: "fit", code: exactCode, ...metadata }))
-      .resolves.toMatchObject({ ok: true, kind: "workspace", version: 1 });
-    const stored = String(values.get(WORLD_DEPLOYMENTS_PROPERTY));
-    expect(Buffer.byteLength(stored, "utf8")).toBe(exactBytes);
-
-    const oversizedCode = prefix + "界".repeat(multibyte) + "a".repeat(remainder + 1) + suffix;
-    const over = await deployWorkspaceDeployment({ deployment_id: "fit", code: oversizedCode, ...metadata });
-    expect(over).toMatchObject({ ok: false, reason: "STORAGE_BUDGET_EXCEEDED" });
-    expect(String(values.get(WORLD_DEPLOYMENTS_PROPERTY))).toBe(stored);
-    expect(values.get("starts")).toBe(1);
+    expect(__listenerCount(signal)).toBe(1);
+    expect(await deployWorkspaceDeployment(input)).toMatchObject({ ok: true, version: 1 });
+    expect(Buffer.byteLength(activeBody(values))).toBe(target - 20);
+    if (target !== 262_144) return;
+    expect(activeParts(values)).toHaveLength(11);
+    for (const key of activeParts(values)) {
+      const part = String(values.get(key));
+      expect(Buffer.byteLength(part)).toBeLessThanOrEqual(24_576);
+      expect(Buffer.from(part).toString()).toBe(part);
+    }
+    expect(JSON.parse(activeBody(values)).deployments.slice(0,-1)).toEqual(rows);
+    values.delete("started");
+    const over = await deployWorkspaceDeployment({ ...input, code: code + " " });
+    expect(decodeResult(encodeResult(over))).toMatchObject({ ok: false, reason: "STORAGE_BUDGET_EXCEEDED",
+      phase: "not_started", persisted: false, side_effects: "none", deployment_storage_bytes: target - 20,
+      storage_limit_bytes: target, storage_remaining_bytes: 20, storage_required_bytes: target + 1, storage_shortfall_bytes: 1 });
+    expect(values.has("started")).toBe(false);
     expect(vi.getTimerCount()).toBe(1);
-    await expect(setWorldDeploymentEnabled("fit", false)).resolves.toMatchObject({ok: true});
-    expect(vi.getTimerCount()).toBe(0);
-    await expect(setWorldDeploymentEnabled("base", false)).resolves.toMatchObject({ok: true});
-    expect(Buffer.byteLength(String(values.get(WORLD_DEPLOYMENTS_PROPERTY)))).toBe(WORLD_DEPLOYMENTS_MAX_BYTES);
+    expect(await setWorldDeploymentEnabled("fit", false)).toMatchObject({ ok: true });
+    expect(await setWorldDeploymentEnabled("base", false)).toMatchObject({ ok: true });
+    expect(Buffer.byteLength(activeBody(values))).toBe(target);
     expect(await listWorldDeployments()).toMatchObject({ storage_remaining_bytes: 0 });
     resetDeploymentStateForTests();
     await restoreWorldDeployments();
-    expect(__listenerCount(base.signal)).toBe(0);
+    expect(__listenerCount(signal)).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
-    expect(values.get("starts")).toBe(1);
   });
 
-  it("keeps a full legacy store live until the user frees space", async () => {
+  it("keeps a full store live until the user frees space", async () => {
     const signal = "world.afterEvents.itemUse";
     const base = { schema: 1, version: 1, signal, code: "", enabled: true, status: "ready", updated_at: Date.now() };
-    const rows = ["keep", "remove"].map(deployment_id => ({...base, deployment_id}));
-    const raw = () => JSON.stringify({schema: 1, deployments: rows});
-    rows[0].code = "/*" + "界".repeat(4000) + "*/";
-    rows[1].code = "/*" + "a".repeat(WORLD_DEPLOYMENTS_MAX_BYTES - Buffer.byteLength(raw()) - 4) + "*/";
-    expect(Buffer.byteLength(raw())).toBe(24_576);
-    values.set(WORLD_DEPLOYMENTS_PROPERTY, raw());
+    const rows = paddedRows([{ ...base, deployment_id: "row0", code: "return;" }], 262_144);
+    seedSnapshot(values, rows);
     await restoreWorldDeployments();
-    expect(__listenerCount(signal)).toBe(2);
-    const result = await setWorldDeploymentEnabled("keep", false);
+    const before = activeBody(values);
+    const result = await setWorldDeploymentEnabled("row0", false);
     const receipts = JSON.parse(readFileSync(join(__dirname, "../../../tests/fixtures/deployment-stop.json"), "utf8"));
-    expect(decodeResult(encodeResult(result))).toEqual(receipts.disable_full);
-    expect(values.get(WORLD_DEPLOYMENTS_PROPERTY)).toBe(raw());
-    expect(__listenerCount(signal)).toBe(2);
-    await expect(removeWorldDeployment("remove")).resolves.toMatchObject({ok: true});
-    await expect(setWorldDeploymentEnabled("keep", false)).resolves.toMatchObject({ok: true});
+    expect(decodeResult(encodeResult(result))).toMatchObject({ ...receipts.disable_full,
+      deployment_storage_bytes: 262_144, storage_remaining_bytes: 0, storage_limit_bytes: 262_144,
+      storage_required_bytes: 262_148, storage_shortfall_bytes: 4 });
+    expect(activeBody(values)).toBe(before);
+    expect(__listenerCount(signal)).toBe(1);
+    expect(await removeWorldDeployment("filler1")).toMatchObject({ok: true});
+    expect(await setWorldDeploymentEnabled("row0", false)).toMatchObject({ok: true});
     expect(__listenerCount(signal)).toBe(0);
   });
 
@@ -317,7 +309,7 @@ describe("workspace world deployments", () => {
     }]}));
     await restoreWorldDeployments();
     expect(values.get("ran")).toBeUndefined();
-    expect(values.get(WORLD_DEPLOYMENTS_PROPERTY)).toContain("GUARD_REJECTED");
+    expect(activeBody(values)).toContain("GUARD_REJECTED");
   });
 
   it("disarms failed watchdog unbinds for both publication and restore", async () => {
@@ -346,7 +338,7 @@ describe("workspace world deployments", () => {
       "not-json",
       JSON.stringify({ schema: 3, deployments: [] }),
       JSON.stringify({ schema: 1, deployments: [{ deployment_id: "x" }] }),
-      JSON.stringify({ schema: 1, deployments: [] }).padEnd(WORLD_DEPLOYMENTS_MAX_BYTES + 1, " "),
+      JSON.stringify({ schema: 1, deployments: [] }).padEnd(24_577, " "),
     ]) {
       values.set(WORLD_DEPLOYMENTS_PROPERTY, raw);
       await expect(listWorldDeployments()).resolves.toMatchObject({ ok: false, reason: "STORAGE_INVALID" });
@@ -415,6 +407,7 @@ describe("workspace world deployments", () => {
     // First write is corrupted by the engine; the rollback write restores the old record.
     let writes = 0;
     worldRecord.setDynamicProperty = (key: string, value: unknown) => {
+      if (key !== WORLD_DEPLOYMENTS_PROPERTY) return originalSet(key, value);
       writes += 1;
       if (writes === 1) originalSet(key, "corrupted-read-back");
       else originalSet(key, value);
@@ -428,6 +421,7 @@ describe("workspace world deployments", () => {
 
     let rollbackBroken = 0;
     worldRecord.setDynamicProperty = (key: string, value: unknown) => {
+      if (key !== WORLD_DEPLOYMENTS_PROPERTY) return originalSet(key, value);
       rollbackBroken += 1;
       originalSet(key, rollbackBroken === 1 ? "corrupted-read-back" : "rollback-also-broken");
     };
@@ -554,7 +548,7 @@ describe("workspace world deployments", () => {
     values.set("__barrier", new Promise<void>(() => {}));
     await deployWorkspaceDeployment({ deployment_id: "project", code: LOOP_CODE });
     // Replace stored code with a candidate that waits on the test barrier.
-    const stored = JSON.parse(String(values.get(WORLD_DEPLOYMENTS_PROPERTY))) as {
+    const stored = JSON.parse(activeBody(values)) as {
       schema: number;
       deployments: Array<Record<string, unknown>>;
     };
@@ -666,7 +660,7 @@ describe("workspace world deployments", () => {
       return;
     }
     expect(reply).toMatchObject({ok:false, reason:"REQUEST_CLOSED", persisted:false, side_effects:"possible"});
-    expect(JSON.parse(String(values.get(WORLD_DEPLOYMENTS_PROPERTY))).deployments[0]).toMatchObject(
+    expect(JSON.parse(activeBody(values)).deployments[0]).toMatchObject(
       newer ? {execution_id:"e3"} : {execution_id:"e1", version:1, enabled:false, status:"disabled"});
     vi.advanceTimersByTime(100);
     expect(values.get("ticks")).toBeUndefined();
@@ -732,7 +726,7 @@ describe("workspace world deployments", () => {
     let release!: () => void;
     values.set("gate", new Promise<void>((resolve) => { release = resolve; }));
     await deployWorkspaceDeployment({ deployment_id: "court", code: LOOP_CODE, execution_id: "old" });
-    const stored = JSON.parse(String(values.get(WORLD_DEPLOYMENTS_PROPERTY)));
+    const stored = JSON.parse(activeBody(values));
     stored.deployments[0].code = 'world.setDynamicProperty("waiting", true); await world.getDynamicProperty("gate");' + LOOP_CODE;
     values.set(WORLD_DEPLOYMENTS_PROPERTY, JSON.stringify(stored));
     resetSubscriptionsForTests();
@@ -935,5 +929,105 @@ describe("workspace world deployments", () => {
       execution_id: "exec-1",
     });
     expect(notifications[0].instance_id).toBe((restored.runtime as Record<string, unknown>).instance_id);
+  });
+
+  it.each(["replace", "enable"])("rechecks %s after another player uses the remaining capacity", async action => {
+    let release!: () => void;
+    values.set("gate", new Promise<void>(resolve => { release = resolve; }));
+    const code = 'world.setDynamicProperty("entered", true); await world.getDynamicProperty("gate");'
+      + 'world.afterEvents.itemUse.subscribe(() => {});' + LOOP_CODE;
+    const input = { deployment_id: "old", player: "Alice", execution_id: "new", code };
+    const old = { ...input, schema: 1, version: 1, kind: "workspace", enabled: false, status: "disabled",
+      code: action === "enable" ? code : "return;", updated_at: 1 };
+    const other = { deployment_id: "other", player: "Bob", execution_id: "private-id",
+      signal: "world.afterEvents.itemUse", code: "/* private-source */" + " ".repeat(1024) };
+    const otherDisabled = { ...other, schema: 1, version: 1, kind: "event", enabled: false,
+      status: "disabled", updated_at: Date.now() };
+    const growth = Buffer.byteLength(JSON.stringify({ ...old, code, updated_at: Date.now() }))
+      - Buffer.byteLength(JSON.stringify(old));
+    seedSnapshot(values, paddedRows([old], 262_144 - Buffer.byteLength(JSON.stringify(otherDisabled)) - growth));
+    const pending = action === "enable" ? setWorldDeploymentEnabled("old", true) : deployWorkspaceDeployment(input);
+    await until(() => values.get("entered") === true);
+    expect(await deployWorldScript(other)).toMatchObject({ ok: true });
+    const before = activeBody(values);
+    release();
+    const wire = encodeResult(await pending);
+    expect(wire).not.toMatch(/private-source|Bob|private-id|instance_id/);
+    expect(decodeResult(wire)).toMatchObject({ ok: false, reason: "STORAGE_BUDGET_EXCEEDED", phase: "completed",
+      side_effects: "possible", persisted: false, storage_required_bytes: 262_145, storage_shortfall_bytes: 1,
+      storage_limit_bytes: 262_144, deployment_storage_bytes: Buffer.byteLength(before),
+      storage_remaining_bytes: 262_144 - Buffer.byteLength(before) });
+    expect(activeBody(values)).toBe(before);
+    expect(__listenerCount(other.signal)).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps the single script limit distinct from shared capacity", async () => {
+    const result = await deployWorkspaceDeployment({ deployment_id: "huge", code: "a".repeat(16_385) });
+    expect(result).toMatchObject({ reason: "CODE_TOO_LARGE", phase: "not_started", persisted: false });
+    expect(result).not.toHaveProperty("storage_shortfall_bytes");
+    expect(values.size).toBe(0);
+  });
+
+  it("reports persistence when activation fails after the switch", async () => {
+    vi.spyOn(workspace, "activateWorkspaceInstance").mockReturnValueOnce(false);
+    const reply = await deployWorkspaceDeployment({ deployment_id: "saved", code: LOOP_CODE });
+    expect(decodeResult(encodeResult(reply))).toMatchObject({ ok: false, phase: "completed", persisted: true,
+      side_effects: "possible", deployment_id: "saved", version: 1 });
+    expect(vi.getTimerCount()).toBe(0);
+    markWorldReady();
+    await restoreWorldDeployments();
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it("migrates mixed schema 2 only on write and preserves metadata and missing fields across reload", async () => {
+    const old = { schema: 1, version: 7, enabled: true, status: "ready", updated_at: 1 };
+    const metadata = { entry: "src/世界.ts", compile_hash: "a".repeat(64) };
+    const rows = [
+      { ...old, deployment_id: "event", signal: "world.afterEvents.itemUse", code: "return;" },
+      { ...old, deployment_id: "game", kind: "workspace", code: LOOP_CODE, ...metadata },
+      { ...old, deployment_id: "older", kind: "workspace", code: "return;" },
+    ];
+    const original = JSON.stringify({ schema: 2, deployments: rows }, null, 2);
+    values.set(WORLD_DEPLOYMENTS_PROPERTY, original);
+    await restoreWorldDeployments();
+    expect(await listWorldDeployments()).toMatchObject({ schema: 2, deployment_storage_bytes: Buffer.byteLength(original) });
+    expect(values.get(WORLD_DEPLOYMENTS_PROPERTY)).toBe(original);
+    expect(await deployWorldScript({ ...rows[0], kind: "event" })).toMatchObject({ ok: true, version: 8 });
+    const stored = JSON.parse(activeBody(values));
+    expect(stored.deployments.slice(0, 2)).toEqual(rows.slice(1));
+    markWorldReady();
+    await restoreWorldDeployments();
+    expect(await listWorldDeployments()).toMatchObject({ schema: 2, deployments: [
+      { deployment_id: "game", version: 7, runtime_status: "ready", ...metadata },
+      { deployment_id: "older", version: 7, runtime_status: "ready" },
+      { deployment_id: "event", version: 8, runtime_status: "ready" },
+    ] });
+    expect(__listenerCount("world.afterEvents.itemUse")).toBe(1);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it.each(["workspace", "event"])("does not expose private %s failure details on enable", async kind => {
+    const record = { schema: 1, version: 1, kind, deployment_id: "saved", player: "OtherPlayer", execution_id: "private-id",
+      enabled: false, status: "disabled", updated_at: 1, signal: "world.afterEvents.itemUse",
+      code: kind === "workspace" ? 'throw new Error("private-message");' : "const privateSource = ;" };
+    values.set(WORLD_DEPLOYMENTS_PROPERTY, JSON.stringify({ schema: 2, deployments: [record] }));
+    const wire = encodeResult(await setWorldDeploymentEnabled("saved", true));
+    expect(decodeResult(wire)).toMatchObject({ ok: false, reason: kind === "workspace" ? "ENTRY_FAILED" : "SYNTAX_ERROR" });
+    expect(wire).not.toMatch(/private|OtherPlayer|instance_id|Unexpected token/);
+  });
+
+  it.each(["workspace", "event"])("rejects %s enable before running when timestamp growth needs one more byte", async kind => {
+    const record = { schema: 1, version: 1, kind, deployment_id: "saved", enabled: false, status: "disabled",
+      updated_at: 1, signal: "world.afterEvents.itemUse", code: 'world.setDynamicProperty("started",true);' };
+    seedSnapshot(values, paddedRows([record], 262_133));
+    const before = activeBody(values);
+    const result = decodeResult(encodeResult(await setWorldDeploymentEnabled("saved", true)));
+    expect(result).toMatchObject({ reason: "STORAGE_BUDGET_EXCEEDED", phase: "not_started", persisted: false,
+      deployment_storage_bytes: 262_133, storage_limit_bytes: 262_144, storage_remaining_bytes: 11,
+      storage_required_bytes: 262_145, storage_shortfall_bytes: 1 });
+    expect(activeBody(values)).toBe(before);
+    expect(values.has("started")).toBe(false);
+    expect(__listenerCount(record.signal)).toBe(0);
   });
 });

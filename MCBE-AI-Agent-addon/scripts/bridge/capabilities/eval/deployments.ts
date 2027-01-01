@@ -14,13 +14,14 @@ import {
   workspaceInstanceFor,
   workspaceStats,
 } from "./workspaceDeployments";
+import {
+  failureFrom, readSnapshot, StorageFailure, usage, WORLD_DEPLOYMENTS_MAX_BYTES, writeSnapshot,
+  type Snapshot, type WorldStorage,
+} from "./deploymentStorage";
 
-export const WORLD_DEPLOYMENTS_PROPERTY = "mcbeai:eval_deployments_v1";
+export { WORLD_DEPLOYMENTS_MAX_BYTES, WORLD_DEPLOYMENTS_PROPERTY } from "./deploymentStorage";
 export const WORLD_DEPLOYMENTS_SCHEMA = 2;
 export const WORLD_DEPLOYMENTS_LEGACY_SCHEMA = 1;
-// The API reference documents out-of-bounds errors but no portable string byte
-// ceiling. Keep a conservative pack-level budget and reject before writing.
-export const WORLD_DEPLOYMENTS_MAX_BYTES = 24 * 1024;
 
 export type EventDeployment = {
   deployment_id: string;
@@ -59,18 +60,7 @@ type WorkspaceInput = Pick<WorkspaceDeployment,
 export type WorldDeployment = EventDeployment | WorkspaceDeployment;
 
 type DeploymentStore = { schema: 2; deployments: WorldDeployment[] };
-type LoadedStore = {
-  schema: 1 | 2;
-  deployments: WorldDeployment[];
-  raw: string | undefined;
-  legacy: boolean;
-};
-type WorldStorage = {
-  getDynamicProperty?: (key: string) => unknown;
-  setDynamicProperty?: (key: string, value: string | undefined) => void;
-  getDynamicPropertyTotalByteCount?: () => number;
-  afterEvents?: { worldLoad?: { subscribe?: (callback: () => void) => unknown } };
-};
+type LoadedStore = Snapshot & { schema: 1 | 2; deployments: WorldDeployment[] };
 
 const DEPLOYMENT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const SAFE_ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -99,31 +89,6 @@ onWorldReload(() => {
   storageUncertain = false;
 });
 
-class StorageFailure extends Error {
-  constructor(
-    readonly reason:
-      | "STORAGE_BUDGET_EXCEEDED"
-      | "STORAGE_WRITE_FAILED"
-      | "STORAGE_STATE_UNKNOWN",
-    message: string,
-    readonly previousVerified = false,
-  ) {
-    super(message);
-  }
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function failureFrom(error: unknown): Record<string, unknown> {
-  if (error instanceof StorageFailure) {
-    return { ok: false, reason: error.reason, error: error.message,
-      ...(error.previousVerified ? { previous_verified: true } : {}) };
-  }
-  return { ok: false, reason: "STORAGE_WRITE_FAILED", error: errorMessage(error) };
-}
-
 /** Serialize every mutation of the shared world deployment record. */
 function withStorageLock<T>(task: () => Promise<T> | T): Promise<T> {
   const result = storageQueue.then(task, task);
@@ -147,7 +112,7 @@ function isCommonRecord(row: Record<string, unknown>): boolean {
     (row.error === undefined || typeof row.error === "string") &&
     typeof row.enabled === "boolean" &&
     (row.status === "ready" || row.status === "failed" || row.status === "disabled") &&
-    typeof row.updated_at === "number"
+    Number.isFinite(row.updated_at)
   );
 }
 
@@ -178,53 +143,31 @@ function isDeployment(value: unknown, legacy = false): value is WorldDeployment 
   return typeof row.signal === "string";
 }
 
+function validDeployments(rows: unknown, legacy = false): rows is WorldDeployment[] {
+  if (!Array.isArray(rows)) return false;
+  // Replacing an ambiguous ID would silently discard one of the saved records.
+  const ids = new Set<string>();
+  for (const row of rows) {
+    if (!isDeployment(row, legacy) || ids.has(row.deployment_id)) return false;
+    ids.add(row.deployment_id);
+  }
+  return true;
+}
+
+function invalidStorage() {
+  // Parsing and engine exceptions can include snippets of another player's code.
+  return { ok: false as const, reason: "STORAGE_INVALID", error: "deployment storage is invalid or unreadable" };
+}
+
 function storageOf(world: WorldStorage): LoadedStore {
-  if (typeof world.getDynamicProperty !== "function") {
-    throw new Error("world dynamic properties are unavailable");
-  }
-  const raw = world.getDynamicProperty(WORLD_DEPLOYMENTS_PROPERTY);
-  if (raw === undefined) {
-    return { schema: WORLD_DEPLOYMENTS_SCHEMA, deployments: [], raw: undefined, legacy: false };
-  }
-  if (typeof raw !== "string" || utf8ByteLength(raw) > WORLD_DEPLOYMENTS_MAX_BYTES) {
-    throw new Error("deployment record is corrupt or exceeds the storage budget");
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
+  const snapshot = readSnapshot(world);
+  if (snapshot.root === undefined) return { ...snapshot, schema: WORLD_DEPLOYMENTS_SCHEMA, deployments: [] };
+  const row = JSON.parse(snapshot.body);
+  const legacy = !snapshot.group && row?.schema === WORLD_DEPLOYMENTS_LEGACY_SCHEMA;
+  if ((!legacy && row?.schema !== WORLD_DEPLOYMENTS_SCHEMA) || !validDeployments(row.deployments, legacy)) {
     throw new Error("unsupported or corrupt deployment schema");
   }
-  if (typeof parsed !== "object" || parsed === null) {
-    throw new Error("unsupported or corrupt deployment schema");
-  }
-  const row = parsed as Record<string, unknown>;
-  if (!Array.isArray(row.deployments)) {
-    throw new Error("unsupported or corrupt deployment schema");
-  }
-  if (row.schema === WORLD_DEPLOYMENTS_LEGACY_SCHEMA) {
-    if (!row.deployments.every((item) => isDeployment(item, true))) {
-      throw new Error("unsupported or corrupt deployment schema");
-    }
-    return {
-      schema: WORLD_DEPLOYMENTS_LEGACY_SCHEMA,
-      deployments: row.deployments as WorldDeployment[],
-      raw,
-      legacy: true,
-    };
-  }
-  if (row.schema === WORLD_DEPLOYMENTS_SCHEMA) {
-    if (!row.deployments.every((item) => isDeployment(item))) {
-      throw new Error("unsupported or corrupt deployment schema");
-    }
-    return {
-      schema: WORLD_DEPLOYMENTS_SCHEMA,
-      deployments: row.deployments as WorldDeployment[],
-      raw,
-      legacy: false,
-    };
-  }
-  throw new Error("unsupported or corrupt deployment schema");
+  return { ...snapshot, schema: row.schema, deployments: row.deployments };
 }
 
 function serialize(deployments: WorldDeployment[]): string {
@@ -232,82 +175,67 @@ function serialize(deployments: WorldDeployment[]): string {
 }
 
 // Reserve each row independently: even a legacy timestamp can grow on disable.
-function admissionFailure(deployments: WorldDeployment[]) {
+export function deploymentCapacity(body: string, deployments: WorldDeployment[], limit: number) {
   const updated_at = Date.now();
   const largest = deployments.map((item): WorldDeployment => {
     if (!item.enabled) return item;
     const disabled = { ...item, enabled: false, status: "disabled" as const, updated_at };
-    return JSON.stringify(disabled).length > JSON.stringify(item).length ? disabled : item;
+    return utf8ByteLength(JSON.stringify(disabled)) > utf8ByteLength(JSON.stringify(item)) ? disabled : item;
   });
-  if (utf8ByteLength(serialize(largest)) > WORLD_DEPLOYMENTS_MAX_BYTES) {
-    return { ok: false as const, reason: "STORAGE_BUDGET_EXCEEDED",
+  const required = utf8ByteLength(serialize(largest));
+  return { ...usage(body, limit), storage_required_bytes: required, storage_shortfall_bytes: Math.max(0, required - limit) };
+}
+
+function admissionFailure(store: LoadedStore, deployments: WorldDeployment[]) {
+  const capacity = deploymentCapacity(store.body, deployments, WORLD_DEPLOYMENTS_MAX_BYTES);
+  if (capacity.storage_shortfall_bytes > 0) {
+    return { ok: false as const, reason: "STORAGE_BUDGET_EXCEEDED", ...capacity,
+      phase: "not_started", persisted: false, side_effects: "none",
       error: "deployment storage budget exceeded including space reserved for disabling deployments" };
   }
 }
 
 function disableFailure(error: unknown) {
   if (error instanceof StorageFailure && error.reason === "STORAGE_BUDGET_EXCEEDED") {
-    return { ok: false, reason: error.reason,
+    return { ...failureFrom(error),
       error: "Cannot save disabled state. Running tasks remain active; delete an unused deployment to free space and retry." };
   }
   return failureFrom(error);
 }
 
-/**
- * Write the new record, verify it by reading it back, and restore the previous
- * raw value when the write cannot be confirmed. An unconfirmed rollback marks
- * storage as unknown so later writes fail instead of retrying blindly.
- */
-function writeStore(world: WorldStorage, deployments: WorldDeployment[], previousRaw: string | undefined): void {
-  if (typeof world.setDynamicProperty !== "function" || typeof world.getDynamicProperty !== "function") {
-    throw new StorageFailure("STORAGE_WRITE_FAILED", "world dynamic properties are unavailable");
+function writeStore(world: WorldStorage, deployments: WorldDeployment[], previous: LoadedStore): void {
+  if (!validDeployments(deployments)) {
+    throw new StorageFailure("STORAGE_WRITE_FAILED", "invalid deployment candidate");
   }
-  const serialized = serialize(deployments);
-  if (utf8ByteLength(serialized) > WORLD_DEPLOYMENTS_MAX_BYTES) {
-    throw new StorageFailure("STORAGE_BUDGET_EXCEEDED", "deployment storage budget exceeded");
+  const body = serialize(deployments);
+  const required = utf8ByteLength(body);
+  if (required > WORLD_DEPLOYMENTS_MAX_BYTES) {
+    throw new StorageFailure("STORAGE_BUDGET_EXCEEDED", "deployment storage budget exceeded", {
+      ...usage(previous.body), storage_required_bytes: required, storage_shortfall_bytes: required - WORLD_DEPLOYMENTS_MAX_BYTES,
+    });
   }
-  let failure: unknown;
   try {
-    world.setDynamicProperty(WORLD_DEPLOYMENTS_PROPERTY, serialized);
+    writeSnapshot(world, previous, body, serialize([]));
   } catch (error) {
-    failure = error;
+    if (error instanceof StorageFailure && error.reason === "STORAGE_STATE_UNKNOWN") storageUncertain = true;
+    throw error;
   }
-  if (failure === undefined) {
-    let readBack: unknown;
-    try {
-      readBack = world.getDynamicProperty(WORLD_DEPLOYMENTS_PROPERTY);
-    } catch (error) {
-      failure = error;
-    }
-    if (failure === undefined) {
-      if (readBack === serialized) return;
-      failure = new Error("deployment record read-back verification failed");
-    }
+}
+
+function workspaceCommitFailure(result: Record<string, unknown>, id: string, version: number) {
+  const saved = result.persisted === true;
+  const payload: Record<string, unknown> = {
+    ok: false, reason: result.reason, phase: "completed", side_effects: "possible",
+    persisted: result.reason === "STORAGE_STATE_UNKNOWN" ? "unknown" : saved,
+    error: { code: result.reason, message: result.error },
+    ...(result.previous_verified === true ? { previous_verified: true } : {}),
+    ...(saved ? { deployment_id: id, version } : {}),
+  };
+  for (const key of ["deployment_storage_bytes", "storage_limit_bytes", "storage_remaining_bytes",
+    "storage_required_bytes", "storage_shortfall_bytes"]) {
+    if (typeof result[key] === "number") payload[key] = result[key];
   }
-  let current: unknown;
-  try {
-    current = world.getDynamicProperty(WORLD_DEPLOYMENTS_PROPERTY);
-  } catch {
-    current = Symbol("unreadable");
-  }
-  if (current === previousRaw) {
-    throw new StorageFailure("STORAGE_WRITE_FAILED", errorMessage(failure), true);
-  }
-  try {
-    world.setDynamicProperty(WORLD_DEPLOYMENTS_PROPERTY, previousRaw);
-    const restored = world.getDynamicProperty(WORLD_DEPLOYMENTS_PROPERTY);
-    if (restored === previousRaw) {
-      throw new StorageFailure("STORAGE_WRITE_FAILED", errorMessage(failure), true);
-    }
-  } catch (error) {
-    if (error instanceof StorageFailure) throw error;
-    // Rollback itself failed: fall through to the unknown state.
-  }
-  storageUncertain = true;
-  throw new StorageFailure(
-    "STORAGE_STATE_UNKNOWN",
-    "deployment storage state is unknown; reload the world before retrying",
-  );
+  return payload;
 }
 
 function storageUnavailable(): Record<string, unknown> | undefined {
@@ -315,6 +243,7 @@ function storageUnavailable(): Record<string, unknown> | undefined {
   return {
     ok: false,
     reason: "STORAGE_STATE_UNKNOWN",
+    persisted: "unknown",
     error: "deployment storage state is unknown; reload the world before retrying",
   };
 }
@@ -407,13 +336,14 @@ async function deployEventScript(input: {
   }
   const world = mc.world as unknown as WorldStorage;
   return withStorageLock(() => {
+    if (generation !== currentGeneration() || epoch !== currentHostEpoch()) return { ok: false, reason: "REQUEST_CLOSED" };
     const unavailable = storageUnavailable();
     if (unavailable) return unavailable;
     let previousStore: LoadedStore;
     try {
       previousStore = storageOf(world);
-    } catch (error) {
-      return { ok: false, reason: "STORAGE_INVALID", error: errorMessage(error) };
+    } catch {
+      return invalidStorage();
     }
     const old = previousStore.deployments.find((item) => item.deployment_id === input.deployment_id);
     if (old && old.kind === "workspace") {
@@ -428,9 +358,9 @@ async function deployEventScript(input: {
       ...previousStore.deployments.filter((item) => item.deployment_id !== next.deployment_id),
       next,
     ];
-    const rejected = admissionFailure(deployments);
+    const rejected = admissionFailure(previousStore, deployments);
     if (rejected) return rejected;
-    const result = install(mc, next, () => writeStore(world, deployments, previousStore.raw), context);
+    const result = install(mc, next, () => writeStore(world, deployments, previousStore), context);
     if (!result.ok) {
       const reason = typeof result.reason === "string" ? result.reason : "";
       if (
@@ -493,8 +423,8 @@ async function deployWorkspaceScript(
     let loaded: LoadedStore;
     try {
       loaded = storageOf(world);
-    } catch (error) {
-      return { ok: false as const, result: { ok: false, reason: "STORAGE_INVALID", error: errorMessage(error) } };
+    } catch {
+      return { ok: false as const, result: invalidStorage() };
     }
     const existing = loaded.deployments.find((item) => item.deployment_id === input.deployment_id);
     if (existing && existing.kind !== "workspace") {
@@ -512,7 +442,7 @@ async function deployWorkspaceScript(
       ...loaded.deployments.filter((item) => item.deployment_id !== input.deployment_id),
       record,
     ];
-    const rejected = admissionFailure(deployments);
+    const rejected = admissionFailure(loaded, deployments);
     if (rejected) return { ok: false as const, result: rejected };
     if (!valid() || generation !== currentGeneration() || epoch !== currentHostEpoch()) {
       return { ok: false as const, result: {ok: false, reason: "REQUEST_CLOSED",
@@ -536,7 +466,7 @@ async function deployWorkspaceScript(
   const candidate = started.instance;
 
   const committed = await withStorageLock(() => {
-    if (!candidate.timerOwner.live() || generation !== currentGeneration() || epoch !== currentHostEpoch()) {
+    if (!valid() || !candidate.timerOwner.live() || generation !== currentGeneration() || epoch !== currentHostEpoch()) {
       return { ok: false as const, reason: "REQUEST_CLOSED", error: "request closed" };
     }
     const unavailable = storageUnavailable();
@@ -544,8 +474,8 @@ async function deployWorkspaceScript(
     let loaded: LoadedStore;
     try {
       loaded = storageOf(world);
-    } catch (error) {
-      return { ok: false as const, reason: "STORAGE_INVALID", error: errorMessage(error) };
+    } catch {
+      return invalidStorage();
     }
     const existing = loaded.deployments.find((item) => item.deployment_id === input.deployment_id);
     if (existing && existing.kind !== "workspace") {
@@ -576,12 +506,12 @@ async function deployWorkspaceScript(
       ...loaded.deployments.filter((item) => item.deployment_id !== input.deployment_id),
       record,
     ];
-    const rejected = admissionFailure(deployments);
+    const rejected = admissionFailure(loaded, deployments);
     if (rejected) return rejected;
     try {
-      writeStore(world, deployments, loaded.raw);
+      writeStore(world, deployments, loaded);
     } catch (error) {
-      return { ok: false as const, ...failureFrom(error) };
+      return failureFrom(error);
     }
     // Keep the candidate identity aligned with the version that was saved.
     candidate.version = version;
@@ -597,16 +527,7 @@ async function deployWorkspaceScript(
   });
   if (!committed.ok) {
     releaseWorkspaceInstance(candidate, "stopped");
-    const payload: Record<string, unknown> = {
-      ok: false, reason: committed.reason, phase: "completed", side_effects: "possible",
-      persisted: committed.reason === "STORAGE_STATE_UNKNOWN" ? "unknown" : "persisted" in committed && committed.persisted === true,
-      error: { code: committed.reason, message: committed.error },
-      ...("previous_verified" in committed ? {previous_verified: true} : {}),
-      ...("persisted" in committed && committed.persisted ? {
-        deployment_id: input.deployment_id, version: candidate.version,
-      } : {}),
-    };
-    return payload;
+    return workspaceCommitFailure(committed, input.deployment_id, candidate.version);
   }
   return {
     ok: true,
@@ -642,8 +563,8 @@ async function changeEnabled(
     let store: LoadedStore;
     try {
       store = storageOf(world);
-    } catch (error) {
-      return { ok: false as const, result: { ok: false, reason: "STORAGE_INVALID", error: errorMessage(error) } };
+    } catch {
+      return { ok: false as const, result: invalidStorage() };
     }
     const item = store.deployments.find((row) => row.deployment_id === deploymentId);
     if (!item) return { ok: false as const, result: { ok: false, reason: "NOT_FOUND" } };
@@ -662,8 +583,8 @@ async function changeEnabled(
     let store: LoadedStore;
     try {
       store = storageOf(world);
-    } catch (error) {
-      return { ok: false, reason: "STORAGE_INVALID", error: errorMessage(error) };
+    } catch {
+      return invalidStorage();
     }
     const item = store.deployments.find((row) => row.deployment_id === deploymentId);
     if (!item) return { ok: false, reason: "NOT_FOUND" };
@@ -676,14 +597,19 @@ async function changeEnabled(
     };
     const deployments = store.deployments.map((row) => (row === item ? updated : row));
     if (enabled) {
-      const rejected = admissionFailure(deployments);
+      if (!valid()) return { ok: false, reason: "REQUEST_CLOSED" };
+      const rejected = admissionFailure(store, deployments);
       if (rejected) return rejected;
-      const result = install(mc, updated, () => writeStore(world, deployments, store.raw));
-      if (!result.ok) return result;
+      const result = install(mc, updated, () => writeStore(world, deployments, store));
+      if (!result.ok) {
+        if (typeof result.reason === "string" && result.reason.startsWith("STORAGE_")) return result;
+        // A different player may be enabling this saved script. Keep compiler details private.
+        return { ok: false, reason: result.reason };
+      }
       runtimeStatus.set(deploymentId, "ready");
     } else {
       try {
-        writeStore(world, deployments, store.raw);
+        writeStore(world, deployments, store);
       } catch (error) {
         return disableFailure(error);
       }
@@ -712,8 +638,8 @@ async function setWorkspaceDeploymentEnabled(
       let store: LoadedStore;
       try {
         store = storageOf(world);
-      } catch (error) {
-        return { ok: false, reason: "STORAGE_INVALID", error: errorMessage(error) };
+      } catch {
+        return invalidStorage();
       }
       const item = store.deployments.find((row) => row.deployment_id === deploymentId);
       if (!item) return { ok: false, reason: "NOT_FOUND" };
@@ -726,7 +652,7 @@ async function setWorkspaceDeploymentEnabled(
       };
       const deployments = store.deployments.map((row) => (row === item ? updated : row));
       try {
-        writeStore(world, deployments, store.raw);
+        writeStore(world, deployments, store);
       } catch (error) {
         return disableFailure(error);
       }
@@ -755,8 +681,8 @@ async function setWorkspaceDeploymentEnabled(
     let store: LoadedStore;
     try {
       store = storageOf(world);
-    } catch (error) {
-      return { ok: false as const, result: { ok: false, reason: "STORAGE_INVALID", error: errorMessage(error) } };
+    } catch {
+      return { ok: false as const, result: invalidStorage() };
     }
     const item = store.deployments.find((row) => row.deployment_id === deploymentId);
     if (!item) return { ok: false as const, result: { ok: false, reason: "NOT_FOUND" } };
@@ -769,7 +695,7 @@ async function setWorkspaceDeploymentEnabled(
     const identity = JSON.stringify([generation, epoch, item.version, item.execution_id, item.enabled, item.status]);
     const previous = enabling.get(deploymentId);
     if (previous?.identity === identity) return { result: previous.result };
-    const rejected = admissionFailure(store.deployments.map(row => row === item
+    const rejected = admissionFailure(store, store.deployments.map(row => row === item
       ? { ...item, enabled: true, status: "ready", updated_at: Date.now() } : row));
     if (rejected) return { result: rejected };
     const token = Symbol();
@@ -791,11 +717,12 @@ async function finishWorkspaceEnable(
 ): Promise<Record<string, unknown>> {
   const started = await start;
   if (!started.ok) {
-    return { ok: false, reason: started.reason, error: { code: started.reason, message: started.message } };
+    return { ok: false, reason: started.reason, error: { code: started.reason, message: "saved workspace entry failed" },
+      phase: started.entered ? "running" : "not_started", side_effects: started.entered ? "possible" : "none", persisted: false };
   }
   const candidate = started.instance;
   const committed = await withStorageLock(() => {
-    if (generation !== currentGeneration() || epoch !== currentHostEpoch()
+    if (!candidate.timerOwner.live() || generation !== currentGeneration() || epoch !== currentHostEpoch()
         || enabling.get(deploymentId)?.token !== token) {
       return { ok: false as const, reason: "REQUEST_CLOSED", error: "request closed" };
     }
@@ -804,8 +731,8 @@ async function finishWorkspaceEnable(
     let store: LoadedStore;
     try {
       store = storageOf(world);
-    } catch (error) {
-      return { ok: false as const, reason: "STORAGE_INVALID", error: errorMessage(error) };
+    } catch {
+      return invalidStorage();
     }
     const item = store.deployments.find((row) => row.deployment_id === deploymentId);
     if (!item) return { ok: false as const, reason: "NOT_FOUND", error: "deployment was removed" };
@@ -823,12 +750,12 @@ async function finishWorkspaceEnable(
       updated_at: Date.now(),
     };
     const deployments = store.deployments.map((row) => (row === item ? updated : row));
-    const rejected = admissionFailure(deployments);
+    const rejected = admissionFailure(store, deployments);
     if (rejected) return rejected;
     try {
-      writeStore(world, deployments, store.raw);
+      writeStore(world, deployments, store);
     } catch (error) {
-      return { ok: false as const, ...failureFrom(error) };
+      return failureFrom(error);
     }
     const previous = workspaceInstanceFor(deploymentId);
     if (previous) releaseWorkspaceInstance(previous, "replaced");
@@ -841,13 +768,7 @@ async function finishWorkspaceEnable(
   });
   if (!committed.ok) {
     releaseWorkspaceInstance(candidate, "stopped");
-    const payload: Record<string, unknown> = {
-      ok: false,
-      reason: committed.reason,
-      error: { code: committed.reason, message: committed.error },
-    };
-    if ("persisted" in committed && committed.persisted) payload.persisted = true;
-    return payload;
+    return workspaceCommitFailure(committed, deploymentId, candidate.version);
   }
   return {
     ok: true,
@@ -873,14 +794,14 @@ export async function removeWorldDeployment(deploymentId: string): Promise<Recor
     let store: LoadedStore;
     try {
       store = storageOf(world);
-    } catch (error) {
-      return { ok: false, reason: "STORAGE_INVALID", error: errorMessage(error) };
+    } catch {
+      return invalidStorage();
     }
     const found = store.deployments.find((item) => item.deployment_id === deploymentId);
     if (!found) return { ok: false, reason: "NOT_FOUND" };
     const deployments = store.deployments.filter((item) => item.deployment_id !== deploymentId);
     try {
-      writeStore(world, deployments, store.raw);
+      writeStore(world, deployments, store);
     } catch (error) {
       return failureFrom(error);
     }
@@ -906,18 +827,15 @@ export async function listWorldDeployments(): Promise<Record<string, unknown>> {
     if (unavailable) return unavailable;
     const store = storageOf(world);
     const storageBytes = world.getDynamicPropertyTotalByteCount?.();
-    const deploymentBytes = utf8ByteLength(store.raw ?? "");
     return {
       ok: true,
       schema: store.schema,
       ...(typeof storageBytes === "number" ? { storage_bytes: storageBytes } : {}),
-      deployment_storage_bytes: deploymentBytes,
-      storage_limit_bytes: WORLD_DEPLOYMENTS_MAX_BYTES,
-      storage_remaining_bytes: WORLD_DEPLOYMENTS_MAX_BYTES - deploymentBytes,
+      ...usage(store.body),
       deployments: store.deployments.map(listRow),
     };
-  } catch (error) {
-    return { ok: false, reason: "STORAGE_INVALID", error: errorMessage(error) };
+  } catch {
+    return invalidStorage();
   }
 }
 
@@ -1014,7 +932,7 @@ async function restoreEventRecord(
     const deployments = store.deployments.map((row) => (row === item ? failed : row));
     runtimeStatus.set(id, `failed:${error}`);
     try {
-      writeStore(world, deployments, store.raw);
+      writeStore(world, deployments, store);
     } catch {
       runtimeStatus.set(id, "failed:status persistence failed");
     }
@@ -1069,7 +987,7 @@ async function restoreWorkspaceRecord(
           ...item, status: "failed", error: started.reason, updated_at: Date.now(),
         };
         try {
-          writeStore(world, store.deployments.map((row) => row === item ? failed : row), store.raw);
+          writeStore(world, store.deployments.map((row) => row === item ? failed : row), store);
           runtimeStatus.set(id, recovery.instanceId
             ? { instanceId: recovery.instanceId, reason: started.reason } : `failed:${started.reason}`);
         } catch {
