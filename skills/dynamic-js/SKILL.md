@@ -16,7 +16,7 @@ when_to_use: 需要临时订阅、退订或维护内联事件时，read_skill("d
 - 只查状态用 `list_js_runtime()`，默认 `target="all"`，按 `data.world` 和 `data.schedule` 分别判断查询结果。只启用一个列表时用原名 `list_js_deployments`（世界）或 `list_js_subscriptions`（本人），不重新执行脚本。
 - 临时订阅和退订默认隐藏，挂载工作区时也隐藏 `put_js_deployment`。`read_skill("dynamic-js")` 只在本轮展开已配置的工具。仅在本轮能触发并核对时用 `subscribe_js`，可用 `unsubscribe_js` 提前解绑，本轮结束自动清理。
 
-每次下发前 Host 会用锁定的 TypeScript Compiler API 与匹配版本的 SAPI 声明做真实类型检查；`typecheck_status=failed` 时按诊断修源码，不会下发。`unavailable` / `timeout` 表示检查器不可用，不是通过：按 `typecheck_recovery` 准备检查器后重试。类型检查只证明源码符合声明，不证明事件触发或玩法有效。脚本超时或回执未知时，先查对应 ID 的状态和可区分的只读结果；不原样重放有副作用的脚本，也不另起 ID。
+`typecheck_status=failed` 时按诊断修源码；`unavailable` 表示跳过了类型检查，按执行回执判断结果，不要因此重试。脚本超时或回执未知时，先查对应 ID 的状态和可区分的只读结果；不原样重放有副作用的脚本，也不另起 ID。
 
 保存方块和类型的配对时用 `tiles.push({ block, type })`，再按对象解构。混合数组可能把方块推断为 `string | Block`。
 
@@ -29,8 +29,7 @@ when_to_use: 需要临时订阅、退订或维护内联事件时，read_skill("d
    当前玩家的事件交给回调。持久部署不会自动过滤玩家；可重复使用的玩法默认响应所有符合条件的触发者，
    按玩家或场次区分状态和循环 key。仅在需求限定对象时过滤身份，无法核实指定对象时不要写世界。
    只做一条满足请求的触发路径，不暗加备用入口。
-4. 工具回执不等于业务效果；`ready` / `scheduled` 不等于已触发。玩家要求确认持续玩法时，再查触发记录、
-   可区分的实际效果和部署版本；没有证据就说尚未验证。权限或策略拒绝后停止。
+4. `ready` 表示已注册，`scheduled` 表示已排程。需要玩家触发时，直接说怎么操作、会看到什么。权限或策略拒绝后停止。
 5. 只向玩家报告有证据的结果；源码、调用标识、版本和信号名留在审计。
 
 ## execute_js 注入与硬约束

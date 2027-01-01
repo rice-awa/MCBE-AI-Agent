@@ -28,7 +28,7 @@ from services.agent.export.compiler import (
     validate_execution_inputs,
     workspace_entry,
 )
-from services.agent.script_preflight import check_workspace
+from services.agent.script_preflight import INPUT_LIMIT, check_workspace
 from services.agent.tools.deps import AgentDeps
 from services.agent.workspace_compiler import WorkspaceCompiler
 from services.agent.workspace_files import (
@@ -36,6 +36,7 @@ from services.agent.workspace_files import (
     WorkspaceFileConflict,
     WorkspaceFiles,
 )
+from services.agent.workspace_inputs import discover_inputs
 from services.agent.workspace_io import async_snapshot, compiler_output, disk_io
 from services.agent.workspace_maps import SourceMap, WorkspaceCode
 
@@ -282,20 +283,35 @@ class WorkspaceRuntime:
                 api_exports = report.pop("imports", {})
                 sources = set(report.pop("sources", ()))
                 edges = report.pop("edges", ())
-                if report["typecheck_status"] != "passed":
+                if report["typecheck_status"] not in ("passed", "unavailable"):
                     return WorkspaceCompileResult(
                         None, tuple(report["diagnostics"]), report["reason"], report,
                     )
-                # 只给 esbuild 已检查的可达文件，避免本地 tsconfig、package.json
-                # 或重名 JS 改写类型检查器解析出的依赖图。
+                # 只给 esbuild 可达脚本，避免本地 tsconfig、package.json 或重名 JS 改写依赖图。
                 build = snapshot_root.parent / "bundle"
-                def copy_sources() -> None:
-                    for relative in sources:
-                        target = build / relative
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(snapshot_root / relative, target)
+                loop = asyncio.get_running_loop()
+                started = loop.time()
+                if report["typecheck_status"] == "unavailable":
+                    try:
+                        sources, api_exports, edges = await discover_inputs(
+                            snapshot_root, build, entry_path, esbuild, self.compile_timeout_seconds, INPUT_LIMIT,
+                        )
+                    except CompileError as exc:
+                        if not exc.diagnostics:
+                            return failed(exc.code.value, exc.message)
+                        return WorkspaceCompileResult(
+                            None, tuple(d.as_dict() for d in exc.diagnostics), exc.code.value, report,
+                        )
+                    except TimeoutError:
+                        return failed("COMPILE_TIMEOUT", "工作区编译超时。")
+                else:
+                    def copy_sources() -> None:
+                        for relative in sources:
+                            target = build / relative
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copyfile(snapshot_root / relative, target)
 
-                await disk_io(copy_sources)
+                    await disk_io(copy_sources)
                 snapshot_root = build
                 aliases: dict[str, Path] = {}
                 for module, exports in api_exports.items():
@@ -319,8 +335,6 @@ class WorkspaceRuntime:
                     f"--alias:{module}=./{shim.relative_to(snapshot_root).as_posix()}"
                     for module, shim in sorted(aliases.items())
                 ]
-                loop = asyncio.get_running_loop()
-                started = loop.time()
                 try:
                     process = await asyncio.create_subprocess_exec(
                         esbuild,
@@ -344,7 +358,9 @@ class WorkspaceRuntime:
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
                     )
-                    stdout, stderr = await compiler_output(process, self.compile_timeout_seconds)
+                    stdout, stderr = await compiler_output(
+                        process, self.compile_timeout_seconds - (loop.time() - started),
+                    )
                 except TimeoutError:
                     return failed("COMPILE_TIMEOUT", "工作区编译超时。")
                 finally:

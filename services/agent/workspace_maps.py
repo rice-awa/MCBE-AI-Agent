@@ -99,16 +99,16 @@ class WorkspaceCode(str):
         return result
 
     def _admit(self, rules: GuardRules) -> GuardViolation | None:
-        """只在编译器完成语义预检后调用，凭据与最终发送的文本、规则和报告绑定。"""
+        """只在编译器核对打包输入后调用，凭据与最终发送的文本、规则和报告绑定。"""
         code = str(self)
         violation = check_code(code, rules)
-        if violation is None and self.preflight.get("typecheck_status") == "passed":
+        if violation is None and self.preflight.get("typecheck_status") in ("passed", "unavailable"):
             self._admission = _Admission(code, rules, self.preflight, deepcopy(self.preflight))
         return violation
 
     @staticmethod
     def checked(code: str, rules: GuardRules | None = None) -> TypeGuard[WorkspaceCode]:
-        """语义预检绑定同一份报告；复用 Guards 时还须核对当前规则。"""
+        """编译产物绑定同一份报告；复用 Guards 时还须核对当前规则。"""
         if type(code) is not WorkspaceCode or not isinstance(code._admission, _Admission):
             return False
         proof = code._admission

@@ -455,7 +455,7 @@ class DynamicJsConfig(BaseModel):
         "MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/guards.rules.json"
     )
     audit_file: Path = Path("data/dynamic_js_audit.jsonl")
-    notify_risk: bool = True
+    notify_risk: bool = False  # 仅接受旧配置，执行时不发送聊天提示。
     allow_commands: bool = True
     fault_feedback: FaultFeedbackConfig = Field(default_factory=FaultFeedbackConfig)
 

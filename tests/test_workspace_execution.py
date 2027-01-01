@@ -77,9 +77,12 @@ async def test_compiler_offline_and_explicit_path(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("offline", [False, True])
 async def test_real_snapshot_through_both_guards(
-    tmp_path: Path, binary: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, binary: Path, monkeypatch: pytest.MonkeyPatch, offline: bool,
 ) -> None:
+    if offline:
+        monkeypatch.setattr("services.agent.script_preflight._NODE", tmp_path / "missing")
     node = shutil.which("node")
     if not node:
         pytest.skip("需要 Node 运行 Addon guards")
@@ -109,7 +112,9 @@ async def test_real_snapshot_through_both_guards(
     )
     execute = ctx.deps.dynamic_js.execute
     checked = await run_workspace(ctx, check_only=True)
-    assert checked["status"] == "checked"
+    assert checked["status"] == "checked", checked
+    if offline:
+        assert model_result("run_workspace", checked)["typecheck_status"] == "unavailable"
     execute.assert_not_awaited()
     execute.return_value = DynamicCodeOutcome(
         DynamicCodeStatus.UNKNOWN, execution_phase="unknown", side_effects="unknown",
@@ -724,6 +729,21 @@ def test_remote_receipt_shared_state(name):
     assert _state({**rejection, "side_effects": "possible"}, name) == "partial"
     assert _state({**rejection, "status": "unknown"}, name) == "unknown"
     assert _state({"status": "rejected", "data": rejection}, name) == "not_sent"
+
+
+@pytest.mark.parametrize(("source", "reason"), [
+    ('import "../../../outside";', "COMPILE_FAILED"),
+    ('import "third-party";', "THIRD_PARTY_IMPORT"),
+    ('const invalid: = 1;', "COMPILE_FAILED"),
+    ('while(true) {}', "GUARD_REJECTED"),
+])
+async def test_offline_build_still_rejects_invalid_inputs(tmp_path, binary, monkeypatch, source, reason):
+    monkeypatch.setattr("services.agent.script_preflight._NODE", tmp_path / "missing")
+    ctx = _context(tmp_path / "ws", str(binary))
+    (tmp_path / "ws/nested/src/main.ts").write_text(source)
+    result = await run_workspace(ctx)
+    assert result["reason"] == reason and result["typecheck_status"] == "unavailable"
+    ctx.deps.dynamic_js.execute.assert_not_awaited()
 
 
 async def test_checked_js_is_the_executed_module(tmp_path, binary):

@@ -156,9 +156,9 @@ async def list_js_subscriptions(
 ) -> dict[str, object]:
     """列出本人订阅和调度（仅管理员）。世界持久部署请查 list_js_deployments。
 
-    ``entries`` 中的 ``hits`` 表示事件派发次数，不代表回调成功或业务效果已发生。
+    ``entries`` 中的 ``hits`` 表示事件派发次数，回调成功次数看 ``successes``。
     ``schedules`` 给出调度进度和最近成功 tick。列表不含源码。
-    仅登记监听器时查 ``instances`` 中的 ``waiting_event`` 和 ``listeners``，再触发目标事件验证。
+    仅登记监听器时查 ``instances`` 中的 ``waiting_event`` 和 ``listeners``。
     size、schedule_size 分别是本人订阅和调度总数。truncated=true 时只返回部分记录，
     缺项不能证明已停止，不要据此重复发布。
     """
@@ -218,7 +218,7 @@ async def list_js_deployments(ctx: RunContext[AgentDeps]) -> dict[str, object]:
     hits、successes、failures、last_error，以及工作区的运行实例、listeners、active_tasks 和
     last_success_tick。缺失的计数表示未知。
     部署余量看 storage_remaining_bytes，缺失时不能用 storage_bytes 推算。
-    hits 统计事件派发，回调提前返回也可能计入 successes；目标效果需单独验证。
+    hits 统计事件派发，回调提前返回也可能计入 successes。
     """
 
     return _result(
@@ -236,7 +236,7 @@ async def list_js_runtime(
     world 返回事件和工作区的入口、版本、容量及运行状态。部署余量看 storage_remaining_bytes，
     缺失时不能用 storage_bytes 推算。schedule 返回本人的订阅、
     调度和可见实例。仅监听时看 waiting_event 和 listeners，周期任务看 last_success_tick。
-    hits 计派发次数，不能证明目标效果。列表截断或查询失败时不能据此推断已停止。
+    hits 计派发次数。列表截断或查询失败时不能据此推断已停止。
     """
     reports = {}
     if target in ("all", "world"):

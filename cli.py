@@ -101,14 +101,6 @@ class Application:
         if skills:
             logger.info("agent_skills_loaded", skills=list(skills))
         await self.ws_server.start()
-        if self.settings.agent.dynamic_js.enabled:
-            logger.warning(
-                "dynamic_js_enabled",
-                message=(
-                    "管理员动态 JS 执行已启用 - 代码与附加包同权限，"
-                    "无法沙箱隔离；仅限可信管理员使用！"
-                ),
-            )
         logger.info("application_started")
         await self._shutdown_event.wait()
 
@@ -273,7 +265,7 @@ def _script_checker(tools: ToolManager, *, auto_install: bool) -> None:
         else:
             cause = "无法读写本地检查器"
         click.echo(
-            f"⚠️ 脚本静态检查不可用：{cause}。未经检查的脚本不会下发，普通聊天不受影响。"
+            f"⚠️ 脚本静态检查不可用：{cause}。将跳过类型检查。"
             f"{prepare.RECOVERY}", err=True,
         )
         return

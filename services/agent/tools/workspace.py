@@ -55,6 +55,7 @@ async def workspace_status(
         entry, draft=ctx.deps.workspace_draft, publish=False,
     )
     result.update(source_changed=None, comparison="compile_hash")
+    result.update(public(compiled.preflight, ("typecheck_status", "typecheck_reason")))
     if compiled.code is None:
         result.update(ok=False, preflight_status="failed", reason=compiled.reason)
         result["entry"] = None if compiled.reason == "INVALID_ENTRY" else compiled.preflight["entry"]

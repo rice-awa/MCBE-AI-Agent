@@ -264,7 +264,7 @@ async def test_successful_execute_forwards_grants_and_audits(tmp_path: Path) -> 
     assert params["grants"] == ["world_write", "command"]
     assert params["player"] == "Admin"
     assert params["timeout_ms"] == 3000
-    assert params["notify_risk"] is True
+    assert "notify_risk" not in params
 
     [line] = _audit(audit_path)
     assert line["kind"] == "execute"
@@ -901,8 +901,42 @@ async def test_another_admin_cannot_unsubscribe_someone_elses_key(tmp_path: Path
     assert bridge.calls == [(cid, "eval_unsubscribe", {"key": "demo", "owner": "player:Bob"})]
 
 
+@pytest.mark.parametrize("reason", ["TYPECHECK_UNAVAILABLE", "TYPECHECK_BUSY", "TYPECHECK_TIMEOUT"])
+async def test_checker_outage_keeps_execution_receipts(tmp_path, monkeypatch, reason):
+    from services.agent import script_preflight
+
+    checker = script_preflight._Checker()
+    checker.loop = asyncio.get_running_loop()
+    monkeypatch.setattr(script_preflight, "_checker", checker)
+    if reason == "TYPECHECK_UNAVAILABLE":
+        monkeypatch.setattr(script_preflight, "_NODE", tmp_path / "missing")
+    elif reason == "TYPECHECK_BUSY":
+        checker.pending = 8
+    else:
+        monkeypatch.setattr(checker, "_request", AsyncMock(side_effect=TimeoutError))
+    bridge = FakeBridge()
+    gateway = _gateway(bridge, tmp_path, notify_risk=True)
+    cid = uuid4()
+    event = {"signal": "world.afterEvents.itemUse", "code": "return;"}
+    rejected = await gateway.execute(cid, "Admin", code="while(true){}", mode="function")
+    assert rejected.reason == "GUARD_REJECTED" and not bridge.calls
+    outcomes = [
+        await gateway.execute(cid, "Admin", code="return 1", mode="function"),
+        await gateway.subscribe(cid, "Admin", key="demo", **event),
+        await gateway.put_deployment(cid, "Admin", deployment_id="demo", **event),
+    ]
+    assert [call[1] for call in bridge.calls] == ["eval_execute", "eval_subscribe", "eval_deployment_put"]
+    assert "notify_risk" not in bridge.calls[0][2]
+    for outcome in outcomes:
+        assert outcome.status is DynamicCodeStatus.EXECUTED, outcome
+        assert outcome.as_tool_result()["typecheck_status"] == "unavailable"
+        assert not outcome.reason and not outcome.message
+    for row in _audit(tmp_path / "dynamic_js_audit.jsonl")[1:]:
+        assert row["typecheck_status"] == "unavailable" and row["typecheck_reason"] == reason
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason", ["SAPI_TYPE_ERROR", "TYPECHECK_UNAVAILABLE", "SCRIPT_REGISTRY_LIMIT"])
+@pytest.mark.parametrize("reason", ["SAPI_TYPE_ERROR", "TYPECHECK_INPUT_LIMIT", "SCRIPT_REGISTRY_LIMIT"])
 async def test_no_cleanup_before_dispatch(tmp_path, monkeypatch, reason):
     bridge = FakeBridge()
     gateway = _gateway(bridge, tmp_path)

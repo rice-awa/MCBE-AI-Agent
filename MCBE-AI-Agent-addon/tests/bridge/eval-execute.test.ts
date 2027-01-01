@@ -577,16 +577,13 @@ describe("eval_execute", () => {
     await first;
   });
 
-  it("sends one risk notice per player per connection", async () => {
+  it("runs scripts without unsolicited chat messages", async () => {
     const sendMessage = vi.fn();
     __setMockPlayers([{ name: "rice", dimension: { id: "minecraft:overworld" }, sendMessage }]);
 
-    await handleEvalExecute({ code: "return 1", player: "rice", notify_risk: true }, makeContext());
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(sendMessage.mock.calls[0][0]).toContain("§7");
-
-    await handleEvalExecute({ code: "return 1", player: "rice", notify_risk: true }, makeContext());
-    expect(sendMessage).toHaveBeenCalledTimes(1);
+    const result = await handleEvalExecute({ code: "return 1", player: "rice", notify_risk: true }, makeContext());
+    expect(result.ok).toBe(true);
+    expect(sendMessage).not.toHaveBeenCalled();
   });
 
   it("restores input line numbers and strips internal frames", () => {
