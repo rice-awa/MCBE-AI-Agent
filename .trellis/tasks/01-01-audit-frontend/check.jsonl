@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/session-and-identity.md", "reason": "按玩家和会话定位，区分全局、会话和当前请求"}
+{"file": ".trellis/spec/backend/logging-and-observability.md", "reason": "核对轨迹、模型调用、可观测范围和脱敏要求"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "离线回归与测试范围"}
+{"file": ".trellis/spec/backend/context.md", "reason": "主模型、摘要压缩、轮次与历史的边界"}
