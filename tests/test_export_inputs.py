@@ -34,7 +34,7 @@ def binary():
 
 async def export(service, mode="runtime"):
     return await service.export(
-        connection_id=uuid4(), player_name="Alex", is_admin=True, mode=mode,
+        connection_id=uuid4(), player_name="Alex", allows=lambda *nodes: True, mode=mode,
     )
 
 
@@ -107,7 +107,7 @@ async def test_explicit_ts_import_keeps_both_games_after_update(make_exporter, w
     assert runtime is not None
     runtime.ensure_root()
     ctx = SimpleNamespace(deps=SimpleNamespace(
-        is_admin=True, workspace_runtime=runtime, workspace_draft=None, progress=None,
+        allows=lambda *nodes: True, tool_enabled=lambda name: True, workspace_runtime=runtime, workspace_draft=None, progress=None,
     ))
     checked = await run_workspace(ctx, check_only=True)
     assert checked["status"] == "checked", checked
@@ -351,7 +351,7 @@ async def test_cancel_waits_for_snapshot(make_exporter, workspace_root):
     closed = threading.Event()
 
     @contextmanager
-    def snapshot(draft, *, publish):
+    def snapshot(draft, *, publish, check):
         loop.call_soon_threadsafe(copying.set)
         assert release.wait(5)
         try:
@@ -548,7 +548,7 @@ async def test_explicit_entry_exports_only_runtime_and_type_closure(
     main.write_text('import "../players/A/snake"; console.log("reflex");')
     (workspace_root / "broken.ts").write_text("const broken: = ;")
     service = make_exporter(esbuild_path=binary)
-    args = {"connection_id": uuid4(), "player_name": "Alex", "is_admin": True, "entry": entry}
+    args = {"connection_id": uuid4(), "player_name": "Alex", "allows": lambda *nodes: True, "entry": entry}
     runtime = await service.export(**args)
     assert execute_marker(read_mcaddon_script(runtime)) == "snake"
     assert execute_marker(read_mcaddon_script(await export(service))) == "snake\nreflex"

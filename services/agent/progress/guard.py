@@ -127,6 +127,8 @@ async def _notify_execution(
 
 
 async def _observe(run: ProgressRun, result: dict[str, Any]) -> None:
+    if not run.can_access():
+        return
     data = result.get("data")
     schedules = data.get("schedules") if isinstance(data, dict) else None
     if not isinstance(schedules, list):
@@ -202,6 +204,7 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
         elif name == "run_workspace":
             validated = validate_workspace_run(
                 ctx, tool_args.get("lifecycle"), tool_args.get("deployment_id"),
+                check_only=tool_args.get("check_only", False), entry=tool_args.get("entry"),
             )
             if isinstance(validated, dict):
                 receipt = _receipt(intent, validated)
@@ -210,7 +213,9 @@ class ProgressGuard(WrapperToolset[AgentDeps]):
             lifecycle, deployment_id = validated
             if lifecycle == "schedule":
                 schedule_id = deployment_id
-            prepared = await prepare_workspace(ctx, tool_args.get("entry"), publish=True)
+            prepared = await prepare_workspace(
+                ctx, tool_args.get("entry"), lifecycle=lifecycle, publish=True,
+            )
             if timing:
                 timing.mark("preflight")
             if isinstance(prepared, dict):

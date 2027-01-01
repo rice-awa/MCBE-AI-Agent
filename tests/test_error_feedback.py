@@ -570,7 +570,8 @@ async def test_feedback_does_not_suggest_progress_lookup(
         conversation = await app.ensure_session(cid, "Alice")
         old = await app._progress.bind(
             world_id=world, player_name="Alice", conversation_id=conversation,
-            is_admin=not same_permission, prompt="无关的旧目标",
+            capabilities=lambda: frozenset() if same_permission else frozenset({"mcai.command"}),
+            prompt="无关的旧目标",
         )
         assert (await old.record({"id": "旧操作", "state": "unknown"}))["ok"]
         for prompt in ("建新城", "继续"):

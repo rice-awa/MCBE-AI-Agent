@@ -523,6 +523,9 @@ async def test_list_history_private_once(tmp_path, monkeypatch, tool, summary, r
         "hits": 4, "filtered": 3, "successes": 1, "failures": 0,
     }
     settings = _admin_settings(tmp_path)
+    settings.auth.admins = ["Owner"]
+    settings.permissions.file = str(tmp_path / "permissions.json")
+    settings.permissions.path.write_text('{"users":{"Alex":{"role":"developer"}}}')
     # 单项配置保留原工具名和回执，验证这两种历史仍能跨世界安全回放。
     settings.agent.enabled_tools = [tool]
     binding, snapshot = DynamicCodeBinding(), SnapshotBinding()
@@ -538,7 +541,7 @@ async def test_list_history_private_once(tmp_path, monkeypatch, tool, summary, r
 
     app = AgentApplication(settings, snapshot, dynamic_code=binding,
                            model_factory=lambda cfg: FunctionModel(stream_function=stream))
-    server = HostGatewayServer(settings, None, app, snapshot, WorldBinding(), binding)
+    server = HostGatewayServer(settings, None, app, snapshot, WorldBinding(), binding, permissions=app._permissions)
     server.sessions.create(cid)
     server.sessions.player(cid, "Alex").authenticated = True
     app._world_ids[cid] = world
@@ -593,7 +596,7 @@ async def test_list_history_private_once(tmp_path, monkeypatch, tool, summary, r
                 assert "OLD_PRIVATE" in old
                 path.write_text(old)
                 if replay == "revoked":
-                    settings.auth.admins.clear()
+                    await app._permissions.update("Owner", "Alex", "reset", guard=lambda: True)
                 else:
                     app._world_ids[cid] = str(uuid4())
                     reg.bind(cid, app._world_ids[cid])
@@ -601,12 +604,16 @@ async def test_list_history_private_once(tmp_path, monkeypatch, tool, summary, r
         assert len(seen) == 3 and path.read_text().splitlines()[1] == old.splitlines()[1]
         for history in (compact[-1], seen[-1]):
             assert "PRIVATE" not in history and history.count("pair") >= 2
-            if summary is None:
+            if replay == "revoked":
+                assert "当前无权查看" in history and "hits" not in history
+            elif summary is None:
                 assert "hits" in history
         call, returned = pairs[-1]
         assert call.tool_name == returned.tool_name == tool
         assert (call.part_kind, returned.part_kind) == ("tool-call", "tool-return")
-        if summary is not None:
+        if replay == "revoked":
+            assert call.args == {} and "当前无权查看" in returned.content
+        elif summary is not None:
             assert returned.content["data"] == {"entries": [], "schedules": [], **summary}
         elif tool == "list_js_subscriptions":
             for request in (pairs[1], pairs[-1]):
@@ -1005,6 +1012,9 @@ async def test_business_fault_wakes_only_publisher_after_last_request(
     connection = uuid4()
     world = str(uuid4())
     settings = _admin_settings(tmp_path)
+    settings.auth.admins = ["Owner"]
+    settings.permissions.file = str(tmp_path / "permissions.json")
+    settings.permissions.path.write_text('{"users":{"Alex":{"role":"developer"}}}')
     model_entered, resume = asyncio.Event(), asyncio.Event()
     seen: list[str] = []
     async def stream(messages, info):
@@ -1016,12 +1026,12 @@ async def test_business_fault_wakes_only_publisher_after_last_request(
         else:
             assert not info.function_tools
             if send_mode == "revoked":
-                settings.auth.admins.clear()
+                await app._permissions.update("Owner", "Alex", "reset", guard=lambda: True)
             yield "球已停"
     binding, snapshot = DynamicCodeBinding(), SnapshotBinding()
     app = AgentApplication(settings, snapshot, dynamic_code=binding,
                            model_factory=lambda config: FunctionModel(stream_function=stream))
-    server = HostGatewayServer(settings, None, app, snapshot, WorldBinding(), binding)
+    server = HostGatewayServer(settings, None, app, snapshot, WorldBinding(), binding, permissions=app._permissions)
     server.sessions.create(connection)
     server.sessions.player(connection, "Alex").authenticated = True
     app._world_ids[connection] = world
@@ -1064,7 +1074,7 @@ async def test_business_fault_wakes_only_publisher_after_last_request(
         await _wait_until(lambda: any(step == "step.script_followup" and
             data["status"].startswith("notification_") for _, step, data in audit))
         assert len(seen) == 2 and "落点无效" in seen[-1]
-        assert not server._dynamic_code.scripts.pending(connection, "Alex")
+        assert bool(server._dynamic_code.scripts.pending(connection, "Alex")) == (send_mode == "revoked")
         if send_mode in {"ok","zero","failed"}:
             assert sent.await_count == 1 and sent.await_args.args == ("球已停",)
             assert sent.await_args.kwargs["target"] == "Alex"
@@ -1072,7 +1082,7 @@ async def test_business_fault_wakes_only_publisher_after_last_request(
             sent.assert_not_awaited()
         steps = [data for _, step, data in audit if step == "step.script_followup"]
         expected = {"ok":"notification_submitted","revoked":"notification_skipped"}.get(send_mode,"notification_failed")
-        assert [s["status"] for s in steps] == ["started","model_consumed",expected]
+        assert [s["status"] for s in steps] == ["started", "ownership_changed" if send_mode == "revoked" else "model_consumed", expected]
         assert steps[-1]["origin_request_id"] == turn.response_id and steps[-1]["feedback_ids"]
         assert "private text" not in str(steps) and "落点无效" not in str(steps)
         assert len(collector.terminals) == 1
@@ -1095,6 +1105,7 @@ async def test_natural_request_keeps_separate_budgets(tmp_path, active, reminder
         yield "好"
     app = AgentApplication(settings, _Snapshots(), dynamic_code=gateway,
                            model_factory=lambda config: FunctionModel(stream_function=stream))
+    app.bind_fault_support(access=lambda *_: True, sink=lambda *_: _Collector())
     collector = _Collector()
     try:
         c = await app.ensure_session(cid, "Alex")
@@ -1352,5 +1363,40 @@ async def test_diagnosis_timeout_releases_claim_without_retry(tmp_path, monkeypa
         assert reg.has_pending(cid, "Alex", conversation) and not reg.diagnosis_due(cid, "Alex", conversation)
         assert reg.receive(cid, fault(occurrences=2))
         await _wait_until(lambda: not app._fault_tasks and not app._fault_deferred)
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.parametrize("node", ["mcai.model", "mcai.script"])
+async def test_active_diagnosis_revocation_releases_original_fault(tmp_path, node):
+    settings = _admin_settings(tmp_path)
+    settings.auth.admins = ["Owner"]
+    settings.permissions.file = str(tmp_path / "permissions.json")
+    settings.permissions.path.write_text('{"users":{"Alex":{"role":"developer"}}}')
+    settings.providers.instances["extra"] = settings.provider().model_copy(update={"model": "extra"})
+    registry, private, cid = ScriptRegistry(), _Collector(), uuid4()
+    gateway = _GatewayStub(registry)
+    calls = []
+
+    def factory(config):
+        async def stream(messages, info):
+            calls.append(config.model)
+            await app._permissions.update("Owner", "Alex", "set", node=node, value=False, guard=lambda: True)
+            yield "诊断"
+        return FunctionModel(stream_function=stream)
+
+    app = AgentApplication(settings, _Snapshots(), dynamic_code=gateway, model_factory=factory)
+    app.bind_fault_support(access=lambda *_: True, sink=lambda *_: private, provider=lambda *_: "extra")
+    world = str(uuid4())
+    app._world_ids[cid] = world
+    registry.bind(cid, world)
+    try:
+        conversation = await app.ensure_session(cid, "Alex")
+        _confirmed(registry, cid, conversation)
+        assert registry.receive(cid, fault())
+        await app.check_script_faults(cid, "Alex")
+        assert calls == ["extra"] and not private.events
+        assert len(registry.claimable(cid, "Alex", conversation)) == 1
+        assert not registry.diagnosis_due(cid, "Alex", conversation)
     finally:
         await app.shutdown()

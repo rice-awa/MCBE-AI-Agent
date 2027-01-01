@@ -184,14 +184,14 @@ def test_enabled_requires_audit_parent_directory(tmp_path: Path) -> None:
         )
 
 
-def test_enabled_with_valid_paths_builds() -> None:
+def test_enabled_with_valid_paths_builds(tmp_path: Path) -> None:
     settings = Settings.model_validate(
         {
             "agent": {
                 "dynamic_js": {
                     "enabled": True,
                     "guards_file": str(GUARDS_FILE),
-                    "audit_file": str(ROOT / "data" / "dynamic_js_audit.jsonl"),
+                    "audit_file": str(tmp_path / "dynamic_js_audit.jsonl"),
                 }
             }
         }

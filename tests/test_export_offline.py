@@ -28,7 +28,7 @@ async def _export(exporter: WorkspaceExporter, mode: str):
     return await exporter.export(
         connection_id=uuid4(),
         player_name="Admin",
-        is_admin=True,
+        allows=lambda *nodes: True,
         mode=mode,
     )
 

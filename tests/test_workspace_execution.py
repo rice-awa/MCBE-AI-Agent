@@ -46,7 +46,8 @@ def _context(root: Path, compiler: str = "esbuild") -> Any:
     assert runtime is not None
     runtime.ensure_root()
     return SimpleNamespace(tool_call_id="test", deps=SimpleNamespace(
-        tool_timings={}, workspace_runtime=runtime, is_admin=True,
+        tool_timings={}, workspace_runtime=runtime, allows=lambda *nodes: True,
+        tool_enabled=lambda name: True, workspace_persist_allowed=True,
         workspace_draft=None,
         connection_id=uuid4(), player_name="Alice", request_id="turn-a",
         dynamic_js=SimpleNamespace(execute=AsyncMock()), progress=None, notify_execution=None,
@@ -118,6 +119,7 @@ async def test_real_snapshot_through_both_guards(
     assert not result["ok"] and not result["effect_verified"]
     args = execute.await_args.kwargs
     assert args["turn_id"] == "turn-a" and args["deployment_id"] == "match"
+    assert args["command_allowed"] is True
     code = args["code"]
     assert "for (let" in code
     assert checked["code_bytes"] == len(code.encode("utf-8"))
@@ -205,7 +207,8 @@ async def test_workspace_without_progress_preserves_preflight_and_execution(
     root = tmp_path / "ws"
     ctx = _context(root, str(binary))
     ctx.deps.progress = await ProgressStore(tmp_path / "progress.db").bind(
-        world_id=None, player_name="Alice", conversation_id="c", is_admin=True, prompt="运行",
+        world_id=None, player_name="Alice", conversation_id="c",
+        capabilities=lambda: frozenset({"mcai.workspace", "mcai.script"}), prompt="运行",
     )
     source = root / "nested/src/main.ts"
     execute = ctx.deps.dynamic_js.execute
@@ -219,10 +222,10 @@ async def test_workspace_without_progress_preserves_preflight_and_execution(
 
     guard = ProgressGuard(wrapped=cast(Any, SimpleNamespace(call_tool=invoke)))
     tool = cast(Any, None)
-    ctx.deps.is_admin = False
+    ctx.deps.allows = lambda *nodes: False
     denied = await guard.call_tool("run_workspace", {}, ctx, tool)
-    assert denied["reason"] == "NOT_ADMIN"
-    ctx.deps.is_admin = True
+    assert denied["reason"] == "FORBIDDEN"
+    ctx.deps.allows = lambda *nodes: True
     source.write_text("const broken: = ;", encoding="utf-8")
     error = await guard.call_tool("run_workspace", {}, ctx, tool)
     assert error["reason"] == "COMPILE_FAILED" and error["run_status"] == "not_started"
@@ -249,7 +252,7 @@ async def test_resume_runs_requested_artifact_and_binds_exact_snapshot(
     async def bind(prompt: str) -> Any:
         return await store.bind(
             world_id="one", player_name="Alice", conversation_id="c",
-            is_admin=True, prompt=prompt,
+            capabilities=lambda: frozenset({"mcai.workspace", "mcai.script"}), prompt=prompt,
         )
 
     async def invoke(name: str, args: Any, context: Any, tool: Any) -> Any:
@@ -501,7 +504,7 @@ async def test_default_schedule_and_temporary_receipts_do_not_claim_persistence(
     assert temporary["lifecycle"] == "temporary" and temporary["target"] == "temporary"
     assert temporary["persistent"] is False and temporary["restore_on_reload"] is False
     assert not temporary["message"]
-    assert "deployment_id" not in fake.execute.await_args.kwargs
+    assert fake.execute.await_args.kwargs["deployment_id"] is None
     fake.put_workspace_deployment.assert_not_awaited()
 
 
@@ -519,7 +522,8 @@ async def test_guard_rejects_before_workspace_compilation(
     ctx.deps.workspace_persist_allowed = allowed
     ctx.deps.notify_execution = AsyncMock()
     ctx.deps.progress = await ProgressStore(tmp_path / "progress.db").bind(
-        world_id="one", player_name="Alice", conversation_id="c", is_admin=True, prompt="部署",
+        world_id="one", player_name="Alice", conversation_id="c",
+        capabilities=lambda: frozenset({"mcai.workspace", "mcai.script"}), prompt="部署",
     )
     dispatch = AsyncMock()
     guard = ProgressGuard(wrapped=cast(Any, SimpleNamespace(call_tool=dispatch)))
@@ -548,7 +552,8 @@ async def test_persistent_workspace_runs_through_progress_guard(
     )
     ctx, fake = _persistent_ctx(root, str(binary), outcome)
     ctx.deps.progress = await ProgressStore(tmp_path / "progress.db").bind(
-        world_id="one", player_name="Alice", conversation_id="c", is_admin=True, prompt="部署到世界",
+        world_id="one", player_name="Alice", conversation_id="c",
+        capabilities=lambda: frozenset({"mcai.workspace", "mcai.script"}), prompt="部署到世界",
     )
 
     async def invoke(name: str, args: Any, context: Any, tool: Any) -> Any:
@@ -618,8 +623,13 @@ async def test_guard_binding_and_wire_receipt(tmp_path, binary, lifecycle, recei
                 "persistent":True, "restore_on_reload":True,
                 "runtime":{"target":"world", "version":3, "deployment_id":"project", "instance_id":"i3",
                            "execution_id":params["execution_id"], "state":"registered"}}}
-    settings = Settings.model_validate({"auth":{"admins":["Alice"]},"agent":{"dynamic_js":{
-        "enabled":True, "audit_file":str(tmp_path/"audit.jsonl")}}})
+    settings = Settings.model_validate({
+        "auth": {"admins": ["Alice"]},
+        "agent": {
+            "dynamic_js": {"enabled": True, "audit_file": str(tmp_path / "audit.jsonl")},
+            "workspace": {"enabled": True},
+        },
+    })
     gateway = V2DynamicCodeGateway(Bridge(), settings)
     binding = DynamicCodeBinding()
     binding.bind(gateway)
@@ -627,7 +637,8 @@ async def test_guard_binding_and_wire_receipt(tmp_path, binary, lifecycle, recei
     await binding.script_inbox(ctx.deps.connection_id, "world", "Alice", ctx.deps.request_id, 512,
                                conversation_id="origin")
     run = ctx.deps.progress = await ProgressStore(tmp_path/"progress.db").bind(
-        world_id="world", player_name="Alice", conversation_id="origin", is_admin=True, prompt="测试")
+        world_id="world", player_name="Alice", conversation_id="origin",
+        capabilities=lambda: frozenset({"mcai.workspace", "mcai.script"}), prompt="测试")
     async def invoke(name, args, ctx, tool):
         from services.agent.tools.dynamic_js import execute_js
         if name == "execute_js":
@@ -665,7 +676,8 @@ async def test_guard_binding_and_wire_receipt(tmp_path, binary, lifecycle, recei
         assert len(calls) == 2 and not denied.get("remote_receipt")
         await run.finish(success=False)
         restored = await ProgressStore(tmp_path/"progress.db").bind(
-            world_id="world", player_name="Alice", conversation_id="origin", is_admin=True, prompt="核实")
+            world_id="world", player_name="Alice", conversation_id="origin",
+            capabilities=lambda: frozenset({"mcai.workspace", "mcai.script"}), prompt="核实")
         assert [item["state"] for item in restored.task.operations] == ["failed", "failed", "not_sent"]
 
 
@@ -715,7 +727,7 @@ async def test_invalid_entries_never_fall_back_to_config(
         assert failed["reason"] in {"INVALID_ENTRY", "ENTRY_MISSING"}
         assert not failed["source_published"] and failed["compile_ms"] is None
         outcome = await exporter.export(
-            connection_id=uuid4(), player_name="Alice", is_admin=True, entry=entry,
+            connection_id=uuid4(), player_name="Alice", allows=lambda *nodes: True, entry=entry,
         )
         assert outcome.reason == "INVALID_PARAMS"
     ctx.deps.dynamic_js.execute.assert_not_awaited()
@@ -731,9 +743,9 @@ async def test_entry_draft_preview_publication_and_conflict(
     ctx = _context(root, str(binary))
     runtime = ctx.deps.workspace_runtime
     ctx.deps.export_service = make_exporter(root=root, snapshot=runtime.snapshot)
-    draft = ctx.deps.workspace_draft = runtime.new_draft()
+    draft = ctx.deps.workspace_draft = runtime.new_draft(allows=lambda *nodes: True)
     entry = "players/A/snake.ts"
-    other = runtime.new_draft()
+    other = runtime.new_draft(allows=lambda *nodes: True)
     await other.write_bytes(entry, b'console.log("other");')
     await draft.write_bytes(entry, b'import "../../shared";')
     await draft.write_bytes("shared.ts", b'console.log("snake");')

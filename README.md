@@ -103,11 +103,17 @@ DEEPSEEK_API_KEY=填入你的密钥
 | 切换自己的模型 | `#use main`（`#model use main`） |
 | 查看帮助 | `#help` 或 `#help session` |
 
-每位玩家单独登录。重连后会尝试恢复登录，直接提问会开始新对话。所有已登录玩家都能切换模型，管理员可用 `#broadcast on` 在当前世界实时公开提问和 AI 回复，`#broadcast status` 查看设置。[全部命令](docs/commands.md)
+每位玩家单独登录。重连后会尝试恢复登录，直接提问会开始新对话。普通玩家默认可聊天、查询和管理自己的对话。管理员可用 `#broadcast on` 在当前世界实时公开提问和 AI 回复，`#broadcast status` 查看设置。[全部命令](docs/commands.md)
+
+## 给玩家授权
+
+把管理员游戏名写入 `config.json` 的 `auth.admins`，重启后即可使用 `#perms`。例如，`#perms user Steve role builder` 让 Steve 能切换模型和执行游戏命令。要只在当前存档禁用命令，再输入 `#perms world user Steve set mcai.command false`。
+
+**升级后普通玩家默认失去这两项能力。** 无需新建权限文件，首次成功修改才会保存差异。[四个预设与升级示例](docs/configuration.md#玩家权限与升级) · [管理命令](docs/commands.md#管理玩家权限)
 
 ## 切换模型
 
-在 `.env` 中填写对应密钥，将 `config.json` 的 `providers.default` 改为实例名并重启。游戏里用 `#use anthropic` 只切换自己的模型，已受理的请求仍由原实例处理。
+在 `.env` 中填写对应密钥，将 `config.json` 的 `providers.default` 改为实例名并重启。有 `mcai.model` 权限时，用 `#use anthropic` 只切换自己的模型，已受理的请求仍由原实例处理。
 
 | 服务 | 示例实例名 | 密钥变量 |
 | --- | --- | --- |
@@ -154,7 +160,7 @@ Host 不再按整轮或单次流式回复的累计时长中断对话。模型服
 
 在原对话里直接说“继续”，也可以改要求，例如“改用 fill，把两个角点之间的地面铺成石头”。AI 能看到中断前的请求、已送达的补充和工具回执，优先按你的新要求处理。
 
-断线或服务重启后，用 `#list` 找到原对话，再用 `#resume <数字>` 切回去。`#list` 的轮数包含已开始运行的中断轮次。没有回执的操作结果未知，续做前应先核对现场。AI 可以按需用 `todo` 查看计划、补充要求和操作回执。进度默认保存在 `data/conversations_v2/progress.sqlite3`，按世界、玩家和对话隔离；管理员权限变化后不能读取旧进度。
+断线或服务重启后，用 `#list` 找到原对话，再用 `#resume <数字>` 切回去。`#list` 的轮数包含已开始运行的中断轮次。没有回执的操作结果未知，续做前应先核对现场。AI 可以按需用 `todo` 查看计划、补充要求和操作回执。进度默认保存在 `data/conversations_v2/progress.sqlite3`，按世界、玩家和对话隔离；有效能力不等价或旧记录缺少能力信息时不能恢复，请新建对话。
 
 已下发的写操作在回执超时后可能已经生效。宿主不会自动重发；重试前先核对现场，避免重复修改。进度保存失败会单独提示，不改变工具实际返回的结果。
 
@@ -162,13 +168,13 @@ Host 不再按整轮或单次流式回复的累计时长中断对话。模型服
 
 想以后继续改球速、加玩法，先开启工作区。可以先说“只试玩贪吃蛇，别重启乒乓球”，再说“把贪吃蛇接入整包”。独立试玩无需改主入口（默认 `src/main.ts`）。要分享时，[导出一个包含全部已接入玩法的 `.mcaddon`](docs/dynamic-js.md#把工作区交给别人)。
 
-开启 `agent.workspace.enabled` 后，管理员首次在某个世界对话时，服务会在 `<root_dir>/<world_id>/` 创建工程和入口目录。`root_dir` 默认是 `data/workspaces`。同一世界的管理员能同时修改不同文件。修改同一文件发生冲突时，需重读合并，不能直接覆盖。重连后仍使用原工程。导出按 `<output_dir>/<server_id>/<world_id>/` 分别保留。若 Addon 无法提供世界 UUID，聊天仍可用，工作区工具暂不可用。
+开启 `agent.workspace.enabled` 后，有工作区权限的玩家首次在某个世界对话时，服务会在 `<root_dir>/<world_id>/` 创建工程和入口目录。`root_dir` 默认是 `data/workspaces`。同一世界获授权的玩家能同时修改不同文件。修改同一文件发生冲突时，需重读合并，不能直接覆盖。重连后仍使用原工程。导出按 `<output_dir>/<server_id>/<world_id>/` 分别保留。若 Addon 无法提供世界 UUID，聊天仍可用，工作区工具暂不可用。
 
 服务启动时统一准备 esbuild：先找 `agent.workspace.export.esbuild_path`（默认在 `PATH` 上查找），再用缓存 `~/.cache/mcbe-ai-agent/esbuild/0.27.7/`，都没有时用 npm 安装固定版本 0.27.7 并校验。安装发生在工作区之外的缓存目录，不执行工作区内的安装脚本。
 
 断网且没有缓存时启动不会失败：`workspace_status` 返回 `compiler_available: false` 和原因，模型在写代码前就能看到；聊天、源码编辑和 `dev` 模式导出照常可用，`run_workspace` 与 `runtime` 导出返回 `ESBUILD_MISSING`。恢复网络，或把 `agent.workspace.export.esbuild_path` 指向本机已有的 esbuild，重启即可。
 
-开启工作区和动态 JS 后，说“做一个能反复玩的乒乓球”，AI 会优先把 TypeScript 源码留在工作区，持久部署到世界。只想临时试试就说“重开世界后不用保留”。一次性搭场用 `execute_js`，避免每次重载重复施工。以后可以问“乒乓球现在运行的是我改过的版本吗？”见[运行与部署](docs/dynamic-js.md#哪些规则会留下来)。
+有持久部署权限并开启工作区和动态 JS 后，说“做一个能反复玩的乒乓球”，AI 会优先把 TypeScript 源码留在工作区，持久部署到世界。只想临时试试就说“重开世界后不用保留”。一次性搭场用 `execute_js`，避免每次重载重复施工。以后可以问“乒乓球现在运行的是我改过的版本吗？”见[运行与部署](docs/dynamic-js.md#哪些规则会留下来)。
 
 ## 更多文档
 

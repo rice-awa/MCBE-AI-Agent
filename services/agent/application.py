@@ -66,6 +66,7 @@ from services.agent.events import (
     SubmitResult,
     TextDelta,
 )
+from services.agent.gateway_retry import ModelPermissionDenied, model_access
 from services.agent.history import ConversationStore
 from services.agent.mcp import McpRuntime, McpServerStatus, start_mcp
 from services.agent.progress import ProgressCapability, ProgressRun, ProgressStore
@@ -82,13 +83,19 @@ from services.agent.skills import (
     build_skills,
     load_skill_catalog,
     render_skill_catalog,
+    tool_guidance,
 )
 from services.agent.steering import SteerInbox
 from services.agent.tools import TOOL_REGISTRY, AgentDeps, ToolManager
 from services.agent.wiki import UnavailableWikiGateway
-from services.agent.workspace import WORKSPACE_TOOL_NAMES, WorkspaceFileConflict, WorkspaceRuntime
+from services.agent.workspace import (
+    WORKSPACE_TOOL_NAMES,
+    WorkspaceFileConflict,
+    WorkspacePermissionDenied,
+    WorkspaceRuntime,
+)
 from services.agent.workspace_manager import WorkspaceManager
-from services.gateway.auth import is_admin
+from services.permissions import PermissionService
 
 logger = get_logger(__name__)
 
@@ -137,8 +144,10 @@ class AgentApplication:
         world: WorldGateway | None = None,
         wiki: WikiGateway | None = None,
         dynamic_code: DynamicCodeGateway | None = None,
+        permissions: PermissionService | None = None,
     ) -> None:
         self._settings = settings
+        self._permissions = permissions if permissions is not None else PermissionService(settings)
         self._snapshots = snapshots
         self._world = world if world is not None else WorldBinding()
         self._wiki = wiki if wiki is not None else UnavailableWikiGateway()
@@ -166,12 +175,7 @@ class AgentApplication:
                 ) from exc
         # 启动时加载一次；Agent 构造与上下文裁剪必须使用同一份文本。
         instructions = load_system_prompt(settings.agent.system_prompt_file)
-        note = self._tools.disabled_prompt_note()
-        # Skill 目录在 start() 解析后追加到这里；两处读的是同一个字段。
-        self._base_instructions = (
-            f"{instructions}\n\n{note}" if note else instructions
-        )
-        self._instructions = self._base_instructions
+        self._instructions = instructions
         # 未绑定世界的轮次不注册任何工作区工具。
         self._chat_tools = replace(
             self._tools,
@@ -244,7 +248,6 @@ class AgentApplication:
         catalog = await load_skill_catalog(skills)
         self._skill_names = tuple(skill.name for skill in catalog.skills)
         self._skill_catalog = catalog
-        self._instructions = self._base_instructions
         self._mcp = await start_mcp(
             self._settings.agent.mcp,
             local_tool_names={spec.name for spec in TOOL_REGISTRY},
@@ -328,6 +331,12 @@ class AgentApplication:
         except KeyError:
             return SubmitResult.rejected("UNKNOWN_PROVIDER")
 
+        if resolved_provider != self._settings.default_provider and not self._permissions.allows(
+            player, self.world_id_nowait(connection_id), "mcai.model"
+        ):
+            self._refresh_selection(connection_id, player)
+            return SubmitResult.rejected(ModelPermissionDenied.code)
+
         player_key: PlayerKey = (connection_id, player)
         steer_inbox = self._steer_inboxes.get(player_key)
         buffered = len(steer_inbox) if steer_inbox is not None else 0
@@ -365,6 +374,11 @@ class AgentApplication:
             is_public=is_public,
             wait_for_handoff=steer_inbox.handoff if steer_inbox is not None and buffered else None,
         )
+
+    def _refresh_selection(self, connection_id: UUID, player: str) -> None:
+        # Gateway 持有个人选择；读取时清理已失效的选择，不修改排队请求的实例名。
+        if self._fault_provider_for is not None:
+            self._fault_provider_for(connection_id, player)
 
     def _enqueue(
         self, player_key: PlayerKey, conversation: str, prompt: str, sink: EventSink,
@@ -633,51 +647,61 @@ class AgentApplication:
                     self._store.load, player_name, conversation
                 )
                 world_id = await self._resolve_world(connection_id)
-                run_is_admin = is_admin(self._settings, player_name)
+
+                def current() -> frozenset[str]:
+                    return self._permissions.capabilities(player_name, world_id)
+
+                initial = current()
+
+                def capabilities() -> frozenset[str]:
+                    return initial & current()
+
+                def model_allowed() -> bool:
+                    return provider_name == self._settings.default_provider or "mcai.model" in capabilities()
+
+                if not model_allowed():
+                    self._refresh_selection(connection_id, player_name)
+                    code, message = ModelPermissionDenied.code, ModelPermissionDenied.message
+                    finish(request_id=response_id, success=False, code=code, message=message)
+                    audit_finished = recorded_outcome = terminal_sent = True
+                    await self._emit(sink, RunFailed(player_name, conversation, response_id, code, message))
+                    return
+
                 binding = None
-                if run_is_admin and self._workspaces is not None:
+                if world_id and "mcai.workspace" in initial and self._workspaces is not None:
                     binding = await self._workspaces.bind(world_id)
-                    if world_id is not None:
-                        if binding is not None:
-                            logger.info(
-                                "workspace_bound",
-                                connection_id=str(connection_id),
-                                world_id=world_id,
-                            )
-                        else:
-                            logger.warning(
-                                "workspace_bind_failed",
-                                connection_id=str(connection_id),
-                                world_id=world_id,
-                            )
+                    log = logger.info if binding else logger.warning
+                    log("workspace_bound" if binding else "workspace_bind_failed",
+                        connection_id=str(connection_id), world_id=world_id)
                 workspace = binding.runtime if binding else None
                 tools = self._tools if binding else self._chat_tools
-                available_tools = {spec.name for spec in tools.enabled}
-                run_skills = (
-                    available_model_skills(
-                        self._skill_catalog,
-                        available_tools=available_tools,
-                        is_admin=run_is_admin,
+                available_tools = frozenset(spec.name for spec in tools.enabled)
+                catalog = self._skill_catalog
+                run_skills = available_model_skills(
+                    catalog, available_tools=available_tools, capabilities=capabilities(),
+                ) if catalog else {}
+
+                def extra_instructions() -> str:
+                    nodes = capabilities()
+                    skills = available_model_skills(
+                        catalog, available_tools=available_tools, capabilities=nodes,
+                    ) if catalog else {}
+                    sections = (
+                        tools.disabled_prompt_note(nodes),
+                        tool_guidance(available_tools, nodes, workspace=bool(binding)),
+                        render_skill_catalog(catalog, skills) if catalog else "",
                     )
-                    if self._skill_catalog is not None
-                    else {}
-                )
-                # 目录随权限和工具集变化，但同一轮的每次模型请求都应看到相同的目录。
-                catalog_text = (
-                    render_skill_catalog(self._skill_catalog, run_skills)
-                    if self._skill_catalog is not None and run_skills
-                    else ""
-                )
-                run_instructions = (
-                    f"{self._instructions}\n\n{catalog_text}" if catalog_text else self._instructions
-                )
-                history = prepare_history(stored_history, skills=run_skills)
+                    return "\n\n".join(filter(None, sections))
+
+                extra = extra_instructions()
+                run_instructions = f"{self._instructions}\n\n{extra}" if extra else self._instructions
+                history = prepare_history(stored_history, skills=run_skills, nodes=capabilities())
                 model = self._model_for(config, provider_name)
                 model_settings = self._model_settings(provider_name)
 
                 compaction = self._settings.agent.compaction
                 # 脚本故障诊断有独立的结构化预留，先于任何历史裁剪占位。
-                fault_reserve = self._fault_reserve(run_is_admin)
+                fault_reserve = self._fault_reserve(bool(world_id) and "mcai.script" in capabilities())
                 needs_budget_check = False
                 if compaction.enabled:
                     # 摘要式压缩：超阈值时把最旧整轮折叠成摘要，并按 keep_tokens 保留
@@ -696,6 +720,8 @@ class AgentApplication:
                         player_name=player_name,
                         fault_reserve=fault_reserve,
                         instructions=run_instructions,
+                        model_allowed=model_allowed,
+                        capabilities=capabilities,
                     )
 
                 # 提醒在压缩之后组装：压缩阈值口径不含提醒文本；提醒只通过
@@ -709,7 +735,10 @@ class AgentApplication:
                 reminder_items: list[Reminder] = [*durable_reminders]
                 progress = await self._progress.bind(
                     world_id=world_id, player_name=player_name,
-                    conversation_id=conversation, is_admin=run_is_admin, prompt=text,
+                    conversation_id=conversation, prompt=text, capabilities=current,
+                    initial_capabilities=initial,
+                    enabled_tools=available_tools | ({"workspace_files"} if binding else set()),
+                    allow_commands=agent_cfg.dynamic_js.enabled and agent_cfg.dynamic_js.allow_commands,
                 )
                 # 上一轮失败/取消/超时：注入一次 volatile 提醒，取走即消费，不在下一轮重放。
                 error_feedback = feedback_reminder(
@@ -763,19 +792,20 @@ class AgentApplication:
                     provider_name=provider_name,
                     is_public=is_public,
                     checkpoint=progress.steer,
+                    allowed=model_allowed,
                 )
                 self._steer_inboxes[player_key] = steer_inbox
                 self._active_responses[player_key] = response_id
 
-                if run_is_admin and agent_cfg.dynamic_js.enabled:
+                if world_id and "mcai.script" in capabilities() and agent_cfg.dynamic_js.enabled:
                     inbox = await self._dynamic_code.script_inbox(
                         connection_id, world_id, player_name, response_id,
                         fault_reserve,
                         conversation_id=conversation,
                     )
-                if inbox is not None and self._fault_access is not None:
-                    inbox.allowed = lambda: (self._trusted(player_key, conversation)
-                                             and self._world_ids.get(connection_id) == world_id)
+                if inbox is not None:
+                    inbox.require(lambda: model_allowed() and self._trusted(player_key, conversation)
+                                  and self._world_ids.get(connection_id) == world_id)
                 run_deps = AgentDeps(
                     conversation_id=conversation,
                     connection_id=connection_id,
@@ -793,19 +823,21 @@ class AgentApplication:
                     steering=steer_inbox,
                     progress=progress,
                     notify_execution=notify_execution,
-                    is_admin=run_is_admin,
-                    workspace_draft=workspace.new_draft() if workspace else None,
+                    capabilities=capabilities,
+                    enabled_tools=available_tools,
                     workspace_runtime=workspace,
                     export_service=binding.exporter if binding else None,
                     workspace_persist_allowed=tools.workspace_persist_allowed,
                     workspace_list_allowed="list_js_deployments" in available_tools,
                     skills=run_skills,
                 )
+                if workspace:
+                    run_deps.workspace_draft = workspace.new_draft(allows=run_deps.allows)
                 captured = handoff.enter_context(capture_run_messages())
                 outcome: RunOutcome = await run_agent(
                     binding.agent if binding else self._agent,
-                    instructions=run_instructions,
-                    skill_catalog=catalog_text,
+                    instructions=self._instructions,
+                    extra_instructions=extra_instructions,
                     model=model,
                     model_settings=model_settings,
                     prompt=text,
@@ -824,6 +856,8 @@ class AgentApplication:
 
                 # 落盘和发送终态期间不再接收补充；未送达消息仍占容量，直到锁内交接。
                 steer_inbox.accepting = False
+                if not model_allowed():
+                    self._refresh_selection(connection_id, player_name)
 
                 draft = run_deps.workspace_draft
                 if outcome.success and draft and draft.pending and not self._is_stale(player_key, generation):
@@ -834,6 +868,8 @@ class AgentApplication:
                             exc.reason, f"文件已变更，整组未发布：{exc.path}。草稿 {draft.directory.name}",
                             outcome.text,
                         )
+                    except WorkspacePermissionDenied as exc:
+                        outcome = RunOutcome.failed(exc.reason, f"{exc}。草稿 {draft.directory.name}", outcome.text)
                     except OSError:
                         outcome = RunOutcome.failed(
                             "WORKSPACE_IO_ERROR", f"工作区发布失败。草稿 {draft.directory.name}", outcome.text,
@@ -1072,6 +1108,8 @@ class AgentApplication:
         skills: dict[str, str],
         fault_reserve: int = 0,
         instructions: str | None = None,
+        model_allowed: Callable[[], bool] | None = None,
+        capabilities: Callable[[], frozenset[str]] = frozenset,
     ) -> tuple[list[ModelMessage], bool]:
         """启用压缩时的历史准备：超阈值才摘要，失败/超时降级，取消原样传播。
 
@@ -1134,17 +1172,22 @@ class AgentApplication:
                 ),
             )
 
-        outcome = await maybe_compact(
-            history,
-            plan=plan,
-            model=model,
-            model_settings=model_settings,
-            config=compaction,
-            conversation_id=conversation,
-            summary_model=summary_model,
-            summary_settings=summary_settings,
-            previous_covered_turns=previous_covered,
-        )
+        # 固定的内部摘要实例不受玩家选模权限控制。
+        guard = model_allowed if summary_model is None and model_allowed else lambda: True
+        if not guard():
+            return history, True
+        async with model_access(guard):
+            outcome = await maybe_compact(
+                history,
+                plan=plan,
+                model=model,
+                model_settings=model_settings,
+                config=compaction,
+                conversation_id=conversation,
+                summary_model=summary_model,
+                summary_settings=summary_settings,
+                previous_covered_turns=previous_covered,
+            )
         t1 = time.time()
 
         current = None
@@ -1165,7 +1208,7 @@ class AgentApplication:
             )
             if current is not None:
                 # 另一连接已更新会话。丢弃旧摘要，新历史仍须按本轮可见范围处理。
-                history = prepare_history(current, skills=skills)
+                history = prepare_history(current, skills=skills, nodes=capabilities())
 
         if outcome.status == "summarized" and current is None:
             kept_turns = (
@@ -1517,6 +1560,7 @@ class AgentApplication:
     # -- 取消 -------------------------------------------------------------
     async def cancel_connection(self, connection_id: UUID) -> None:
         self._remember_cancelled_connection(connection_id)
+        world_id = self._world_ids.pop(connection_id, None)
         self._dynamic_code.disconnect(connection_id)
         player_keys = self._player_keys_for_connection(connection_id)
         for key in player_keys:
@@ -1530,7 +1574,6 @@ class AgentApplication:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-        world_id = self._world_ids.pop(connection_id, None)
         for key in player_keys:
             self._purge_player(key)
         if self._workspaces and world_id and world_id not in self._world_ids.values():
@@ -1640,7 +1683,9 @@ class AgentApplication:
     def world_id_nowait(self, connection_id: UUID) -> str | None:
         """连接就绪时预取；网关只读已确认的身份，不在消息钩子里等待桥回包。"""
         world_id = self._world_ids.get(connection_id)
-        if world_id or self._shutdown or connection_id in self._cancelled_connections:
+        if self._shutdown or connection_id in self._cancelled_connections:
+            return None
+        if world_id:
             return world_id
         if connection_id not in self._world_lookups:
             task = asyncio.create_task(self._fetch_world(connection_id))
@@ -1665,17 +1710,18 @@ class AgentApplication:
         except Exception as exc:
             logger.warning("script_world_identity_unavailable", error_type=type(exc).__name__)
             return None
-        if connection_id in self._cancelled_connections:
+        if (self._shutdown or connection_id in self._cancelled_connections
+                or self._world_lookups.get(connection_id) is not asyncio.current_task()):
             return None
         if world_id:
             self._world_ids[connection_id] = world_id
         return world_id
 
-    def _fault_reserve(self, run_is_admin: bool) -> int:
-        """故障诊断占用的结构性预留；与主动开关独立，未启用动态 JS 或非管理员时为 0。"""
+    def _fault_reserve(self, script_allowed: bool) -> int:
+        """故障诊断占用的结构性预留；与主动开关独立，未启用动态 JS 或无脚本权限时为 0。"""
 
         config = self._settings.agent.dynamic_js
-        if not run_is_admin or not config.enabled:
+        if not script_allowed or not config.enabled:
             return 0
         return config.fault_feedback.reserve_tokens
 
@@ -1747,13 +1793,15 @@ class AgentApplication:
             # 恢复到原对话后显式补查：只在该会话确实是当前活动会话时进行。
             return
         conversation = self._active.get(player_key)
-        if not conversation or not self._trusted(player_key, conversation):
+        if not conversation:
             return
         if recover:
             world_id = await self._resolve_world(connection_id)
             if not world_id or not self._trusted(player_key, conversation):
                 return
             await self._dynamic_code.reconcile_faults(connection_id, world_id, player_name, conversation)
+        if not self._trusted(player_key, conversation):
+            return
         if self._pending.get(player_key, 0) > 0:
             self._fault_deferred.setdefault(player_key, False)
             # 玩家还有排队/运行中的轮次：自然请求会消费故障，不另起诊断。
@@ -1780,6 +1828,9 @@ class AgentApplication:
         if self._shutdown or connection_id in self._cancelled_connections:
             return False
         if self._active.get(player_key) != conversation:
+            return False
+        world_id = self._world_ids.get(connection_id)
+        if not world_id or not self._permissions.allows(player_name, world_id, "mcai.script"):
             return False
         access = self._fault_access
         if access is None or self._fault_sink is None:
@@ -1814,8 +1865,9 @@ class AgentApplication:
                 or not self._trusted(player_key, conversation)
             ):
                 return
-            if not world_id:
+            if not world_id or world_id != self._world_ids.get(connection_id):
                 return
+            initial = self._permissions.capabilities(player_name, world_id)
             response_id = uuid4().hex
             inbox = await self._dynamic_code.start_fault_diagnosis(
                 connection_id, world_id, player_name, conversation, response_id, budget
@@ -1827,15 +1879,26 @@ class AgentApplication:
                 time.monotonic()
                 + self._settings.agent.dynamic_js.fault_feedback.cooldown_seconds
             )
-            inbox.allowed = lambda: (not self._is_stale(player_key, generation)
-                                     and self._trusted(player_key, conversation)
-                                     and self._world_ids.get(connection_id) == world_id)
+            inbox.require(lambda: not self._is_stale(player_key, generation)
+                          and self._trusted(player_key, conversation)
+                          and self._world_ids.get(connection_id) == world_id)
             selected = (
                 self._fault_provider_for(connection_id, player_name)
                 if self._fault_provider_for is not None
                 else None
             )
             provider_name = selected or self._fault_provider
+
+            def diagnosis_allowed() -> bool:
+                return inbox.still_owned() and (
+                    provider_name == self._settings.default_provider or (
+                        "mcai.model" in initial and self._permissions.allows(player_name, world_id, "mcai.model")
+                    )
+                )
+
+            if not diagnosis_allowed():
+                inbox.release("ownership_changed")
+                return
             provider_config = self._settings.provider(provider_name)
             if inbox.more_diagnoses():
                 self._fault_deferred.setdefault(player_key, False)
@@ -1887,7 +1950,8 @@ class AgentApplication:
                     wiki=self._wiki,
                     dynamic_js=self._dynamic_code,
                     command_denylist=tuple(self._settings.agent.command_denylist),
-                    is_admin=True,
+                    capabilities=lambda: initial & self._permissions.capabilities(player_name, world_id),
+                    enabled_tools=frozenset(),
                 )
                 outcome = await run_agent(
                     self._diagnosis_agent,
@@ -1904,6 +1968,7 @@ class AgentApplication:
                     response_id=response_id,
                     provider_name=provider_name,
                     request_limit=1,
+                    model_allowed=diagnosis_allowed,
                 )
             except asyncio.CancelledError:
                 inbox.release("cancelled")
@@ -1927,12 +1992,14 @@ class AgentApplication:
                 )
                 return
             if outcome.success:
-                # Model consumption is final even when the transport (or ownership) changed.
-                may_send = inbox.still_owned() and bool(outcome.text)
-                inbox.delivered(content)
+                may_send = diagnosis_allowed() and bool(outcome.text)
+                if may_send:
+                    inbox.delivered(content)
+                else:
+                    inbox.release("ownership_changed")
                 record_request_finished(request_id=response_id, success=True, usage=outcome.usage)
                 fields = {"feedback_ids": feedback_ids, "origin_request_id": inbox.origin_request}
-                record_step_event(response_id, "step.script_followup", {"status": "model_consumed", **fields})
+                record_step_event(response_id, "step.script_followup", {"status": "model_consumed" if may_send else "ownership_changed", **fields})
                 status = "notification_skipped"
                 try:
                     if may_send:

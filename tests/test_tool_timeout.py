@@ -100,8 +100,9 @@ async def test_write_queue_keeps_each_budget_and_unknown_receipts(tmp_path: Path
     deps = _deps()
     progress = await ProgressStore(tmp_path / "progress.sqlite").bind(
         world_id="world", player_name="Alice", conversation_id="abc",
-        is_admin=True, prompt="测试",
+        capabilities=lambda: frozenset({"mcai.command"}), prompt="测试",
     )
+    deps.capabilities = lambda: frozenset({"mcai.command"})
     deps.progress = progress
     world = AsyncMock()
     deps.world = world
@@ -225,10 +226,12 @@ async def test_local_writes_finish_before_returning(name: str, tmp_path: Path) -
             assert target.read_text() == "done"
             yield "完成"
 
+    deps = _deps()
+    deps.capabilities = lambda: frozenset({"mcai.workspace"})
     result = await run_agent(
         Agent(deps_type=AgentDeps, tools=[Tool(local_write, name=name)]),
         model=FunctionModel(stream_function=stream), model_settings=None,
-        prompt="测试", history=[], deps=_deps(), settings=settings, sink=None,
+        prompt="测试", history=[], deps=deps, settings=settings, sink=None,
     )
     assert result.success, result
 

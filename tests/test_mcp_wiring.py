@@ -34,6 +34,7 @@ from services.agent.skills import (
 )
 from services.agent.tools import AgentDeps, ToolManager
 from services.agent.wiki import UnavailableWikiGateway
+from services.permissions import NODES
 
 
 def _server(**overrides: Any) -> McpServerConfig:
@@ -385,9 +386,9 @@ async def test_build_agent_offers_read_skill_and_catalog_only(tmp_path: Path) ->
     settings.agent.dynamic_js.enabled = True
     tools = ToolManager.from_settings(settings.agent)
     deps = _deps()
-    deps.is_admin = True
+    deps.capabilities = lambda: frozenset(NODES)
     deps.skills = available_model_skills(
-        catalog, available_tools={tool.name for tool in tools.enabled}, is_admin=deps.is_admin,
+        catalog, available_tools={tool.name for tool in tools.enabled}, capabilities=deps.capabilities(),
     )
     instructions = f"base\n\n{render_skill_catalog(catalog, deps.skills)}"
     agent = build_agent(settings, instructions=instructions, tools=tools)

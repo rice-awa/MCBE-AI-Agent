@@ -200,7 +200,7 @@ def test_info_shows_enabled_status_and_tools(
 
     assert result.exit_code == 0
     assert "工作区: 已启用" in result.output
-    assert "文件工具: 8 个（仅管理员）" in result.output
+    assert "文件工具: 8 个（需 mcai.workspace）" in result.output
     assert "agent.workspace.lock_lease_seconds 已弃用" in result.output
     assert "workspace_lock" not in result.output and "workspace_unlock" not in result.output
     assert "workspace_status" in result.output

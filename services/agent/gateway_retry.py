@@ -18,6 +18,37 @@ _audit: ContextVar[_Audit | None] = ContextVar("retry_audit", default=None)
 _previous_status: ContextVar[int | None] = ContextVar("retry_status", default=None)
 
 
+class ModelPermissionDenied(Exception):
+    code = "MODEL_PERMISSION_DENIED"
+    message = "当前已无权使用所选模型，本次请求已停止。请用默认模型重新提问。"
+
+
+_guard: ContextVar[Callable[[], bool] | None] = ContextVar("model_guard", default=None)
+
+
+def check_model_access() -> None:
+    allowed = _guard.get()
+    if allowed is not None and not allowed():
+        raise ModelPermissionDenied
+
+
+@asynccontextmanager
+async def model_access(allowed: Callable[[], bool]) -> AsyncIterator[None]:
+    """同一实例的客户端跨玩家复用，授权只随当前请求传播。"""
+    token = _guard.set(allowed)
+    try:
+        yield
+    finally:
+        _guard.reset(token)
+
+
+def install_access_hook(client: httpx2.AsyncClient) -> None:
+    async def before_send(request: httpx2.Request) -> None:
+        check_model_access()
+
+    client.event_hooks["request"].append(before_send)
+
+
 @asynccontextmanager
 async def retry_audit(audit: _Audit | None) -> AsyncIterator[None]:
     """缓存客户端跨玩家共享，审计回调只绑定到当前轮。"""

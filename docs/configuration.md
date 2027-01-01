@@ -98,7 +98,7 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 | `agent.command_denylist` | 宿主命令 denylist（大小写不敏感，前导 `/` 会被忽略） | 见示例 |
 | `agent.enabled_tools` | 显式启用的工具名列表；存在时以它为准，`disabled_tools` 被忽略 | `null`（全部启用） |
 | `agent.disabled_tools` | 禁用的工具名列表；未知工具名会让启动失败并指出字段 | `[]` |
-| `agent.dynamic_js.enabled` | 管理员动态 JS 执行；关闭时动态 JS 工具强制禁用，优先于 `enabled_tools` | `false` |
+| `agent.dynamic_js.enabled` | 动态 JS 执行（需 `mcai.script`）；关闭时动态 JS 工具强制禁用，优先于 `enabled_tools` | `false` |
 | `agent.dynamic_js.max_code_bytes` / `timeout_ms` / `max_subscriptions` | 代码字节上限、Addon 入口时限（毫秒）与订阅上限 | `16384` / `3000` / `32` |
 | `agent.dynamic_js.guards_file` / `audit_file` | 双端共享准入规则与审计路径；网关构造时无条件校验 | 见示例 |
 | `agent.dynamic_js.notify_risk` / `allow_commands` | 首次执行风险提示 / 是否授予 `ctx.cmd` | `true` / `true` |
@@ -113,19 +113,65 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 | `storage.conversations_dir` | JSONL 对话历史根目录 | `data/conversations_v2` |
 | `storage.tokens_file` | 按玩家持久化的 JWT 文件 | `data/tokens.json` |
 | `storage.broadcast_file` | 按世界 UUID 保存的 AI 广播策略（原子写入，启动时加载一次） | `data/broadcast.json` |
-| `auth.admins` | 管理员玩家名列表（大小写不敏感，`dev_mode` 下无需配置） | `[]` |
+| `auth.admins` | 唯一有权管理权限的玩家名单，去首尾空白、不区分大小写，修改后重启 | `[]` |
+| `permissions.file` | 授权差异文件，相对主配置所在目录；可省略，不可指向主配置 | `configs/permissions.json` |
+| `permissions.watch_files` | 自动加载外部编辑；关闭后仍可用 `#perms reload` 和游戏内改权 | `true` |
 | `logging.*` | 级别、文件、原始日志开关 | `INFO`；raw log 默认 `false` |
 | `logfire.*` | Logfire 上传与本地审计（`audit_db`）开关 | 启用；本地审计写 `data/audit.sqlite3` |
 | `dev_mode` | 开发模式（跳过登录） | `false` |
 
-`dev_mode` 会跳过登录并将所有玩家视为管理员，仅限隔离的本地调试。
+## 玩家权限与升级
+
+**升级后，普通玩家默认不能切换模型，也不能让 AI 执行游戏命令。** 新旧配置采用同一套默认值。保留 `auth.admins` 即可启动，空名单表示无人能改权。`dev_mode` 跳过登录并放行全部业务能力，名单外玩家仍不能使用 `#perms`。仅在隔离的测试世界使用。
+
+| 预设 | 默认能力 |
+| --- | --- |
+| `player` | 用默认模型聊天、查询游戏信息和 Wiki、管理自己的对话和任务计划、停止请求 |
+| `builder` | 另可切换模型和执行游戏命令，建议只授予可信玩家 |
+| `developer` | 另可编辑共享工程、预检、导出、临时运行脚本和管理本人调度 |
+| `admin` | 可使用所有已启用功能，包括世界部署、广播和授权管理，仅来自 `auth.admins` |
+
+只给 Steve 建造能力，管理员输入 `#perms user Steve role builder`。要禁止他在生存存档中执行命令，进入该存档再输入 `#perms world user Steve set mcai.command false`。用 `#perms check Steve mcai.command` 核对来源。复制存档若保留相同 UUID，会共用规则；仅连接可信的桥接客户端，UUID 本身不能验证客户端身份。[全部权限命令](commands.md#管理玩家权限)
+
+### 恢复原有能力
+
+首次成功改权才会创建差异文件。也可手动创建，已有文件请合并对应字段。以下两份示例二选一，写入 `permissions.file` 指向的文件，**不要放进主配置**。
+
+只恢复普通玩家的模型切换：
+
+```json
+{"roles":{"player":{"permissions":{"mcai.model":true}}}}
+```
+
+同时恢复模型切换与游戏命令：
+
+```json
+{"roles":{"player":{"permissions":{"mcai.model":true,"mcai.command":true}}}}
+```
+
+三个业务预设彼此独立。自定义角色必须通过 `extends` 继承一个已有业务角色。例如，只让 Alex Wu 在指定世界管理广播：
+
+```json
+{
+  "roles": {"moderator": {"extends": "player", "permissions": {"mcai.broadcast": true}}},
+  "worlds": {"9d511343-731e-4934-9e81-3942702a3b68": {"users": {"Alex Wu": {"role": "moderator"}}}}
+}
+```
+
+用 `#perms world` 获取实际 UUID。世界角色替换全局角色，不清除个人例外。节点按**世界个人 → 世界角色及父角色 → 全局个人 → 全局角色及父角色 → 内置预设**查找。同一来源先查精确节点，再查 `mcai.*`。显式 `false` 即拒绝，删键才继承。通配符不包含 `mcai.permissions`；不能分配或继承 `admin`。管理员的普通规则暂不生效，移出名单前先检查旧规则。
+
+### 排错与回退
+
+- `python cli.py info` 检查权限文件；只输出摘要。启动时文件无效会报错。运行中若文件损坏或丢失，Host 保留上一版并拒绝覆盖。修复后等自动加载或用 `#perms reload`；清空差异请保存 `{}`，不要删除文件。遇到外部编辑冲突，先查权再重试。
+- 权限允许但操作不可用时，检查工具名单、功能开关和 `agent.command_denylist`。存档身份未就绪时，依赖存档的动作需稍后重试。新授权下一轮完整生效；旧任务不能证明能力相同时，请用 `#new` 开新对话。撤权后另行[核查运行中的脚本](dynamic-js.md#授权与撤权)。
+- 升级前备份主配置、差异文件、广播文件与进度数据库。旧版会重新放开选模与命令执行，且无法表达世界拒绝。回退前先限制访问、关闭有风险的工具，另存新进度、授权和审计，再恢复匹配版本与备份。不要用旧备份覆盖后来发生的世界改动。
 
 ## 多人工作区与旧配置迁移
 
 `agent.workspace.enabled` 和 `agent.workspace.export.enabled` 默认关闭，与动态 JS 分开启用。
 `agent.workspace.lock_lease_seconds` 已弃用，旧值可删除。若自定义了工具名单，移除已下线的 `workspace_lock` 和 `workspace_unlock`。
 
-同世界管理员可以并行修改不同文件。修改已有文件前先读；遇到 `FILE_CHANGED`，重新读取返回路径再合并。
+同世界有工作区权限的玩家可以并行修改不同文件。修改已有文件前先读；遇到 `FILE_CHANGED`，重新读取返回路径再合并。
 本轮草稿在运行、导出或正常结束时成组提交。中断后管理员可在 `<root_dir>/.drafts/<world_id>/` 中找到未提交的草稿（日志 `workspace_draft_retained` 按请求号记录恢复路径），
 与 `<root_dir>/<world_id>/` 的最新源码比对，手动合并需要的改动。恢复源码不会启动脚本。
 
@@ -144,10 +190,10 @@ Pydantic AI 负责转换为模型支持的参数；实际档位和能否关闭�
 
 [游戏内命令](commands.md)与提及标记由 Host 内置。**旧的 `AI 对话 list` 会变成聊天请求**，不会列出会话；自动化脚本若继续使用它，可能产生模型费用。
 
-1. 备份 `config.json` 和已有的 `storage.broadcast_file`，留好当前 Host、Addon 与脚本版本。核对自定义别名、提及和删掉的入口。如果曾通过删除命令限制功能，先确认能否重新开放：例如现在所有已登录玩家都可以切换模型，广播仍仅管理员可用。
+1. 备份 `config.json` 和已有的 `storage.broadcast_file`，留好当前 Host、Addon 与脚本版本。核对自定义别名、提及和删掉的入口。如果曾通过删除命令限制功能，先确认能否重新开放：选模和广播分别由 `mcai.model` 和 `mcai.broadcast` 控制。
 2. 删除 `minecraft` 下的 `command_tree`、`chat_mentions` 和更早版本的 `commands`（如有）。即使是默认值或空值也要删除整个字段。残留字段会让服务在监听前报错，程序不会自动改写配置。保留 `auth.admins`、`agent.command_denylist`、工具开关、密钥和 `storage` 路径。
 3. 已有的欢迎语不会自动更新。建议将 `minecraft.welcome_message_template` 的末行改为 `{login_hint}  ·  查看命令：{help_command}`。上线前通知玩家并[更新脚本中的旧命令](commands.md#从旧命令切换)，尤其是登录、会话和广播。无需创建额外的命令或权限文件。
-4. 使用配套的 Host 与 Addon，运行 `python cli.py info` 核对设置后重启。分别用普通玩家和管理员登录，检查 `#help`、`#list`、`#models`，确认只有管理员能查询 `#broadcast status`。
+4. 使用配套的 Host 与 Addon，运行 `python cli.py info` 核对设置后重启。分别用普通玩家和管理员登录，检查 `#help`、`#list`、`#models`，确认只有获授权者能查询 `#broadcast status`。
 5. 旧广播文件的全局开关和名单不会自动分配给任何世界。请在需要公开问答的世界中分别设置[广播](commands.md#管理员广播)。首次修改会将文件改写为按世界保存的格式。
 
 **回退**：停服，恢复备份的 Host、Addon、`config.json` 和对应脚本。回到全局广播版本时一并还原旧广播文件，再启动。会话历史和 JWT 原地保留。

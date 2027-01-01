@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
@@ -23,6 +23,17 @@ logger = get_logger(__name__)
 _file_tool: ContextVar[tuple[str, dict[Path, bytes | None] | None]] = ContextVar(
     "file_tool", default=("read_file", None)
 )
+
+
+class WorkspacePermissionDenied(RuntimeError):
+    reason = "FORBIDDEN"
+
+
+def require_workspace(allows: Callable[..., bool], *extra: str) -> None:
+    nodes = ("mcai.workspace", *extra)
+    if not allows(*nodes):
+        missing = next((node for node in nodes if not allows(node)), "、".join(nodes))
+        raise WorkspacePermissionDenied(f"工作区操作需要 {missing}")
 
 
 class WorkspaceFileConflict(RuntimeError):
@@ -84,7 +95,9 @@ class WorkspaceDraft:
 
     ref = None
 
-    def __init__(self, files: WorkspaceFiles) -> None:
+    def __init__(self, files: WorkspaceFiles, *, allows: Callable[..., bool]) -> None:
+        self._allows = allows
+        self._blocked: str | None = None
         self.files = files
         self.root = files.root
         self.directory = self.root.parent / ".drafts" / self.root.name / uuid4().hex
@@ -96,10 +109,24 @@ class WorkspaceDraft:
     def pending(self) -> bool:
         return bool(self._changes or self._directories)
 
+    def block_auto_publish(self, message: str) -> None:
+        # 只有显式、重新授权的发布才能提交被拦下的这批改动。
+        if self.pending:
+            self._blocked = message
+
+    def require_access(self) -> None:
+        try:
+            require_workspace(self._allows)
+        except WorkspacePermissionDenied as exc:
+            self.block_auto_publish(str(exc))
+            raise
+
     async def working_dir(self) -> str:
+        self.require_access()
         return str(self.root)
 
     async def realpath(self, path: str) -> str:
+        self.require_access()
         return await disk_io(lambda: str(Path(path).resolve()))
 
     def _key(self, path: str) -> Path:
@@ -109,6 +136,7 @@ class WorkspaceDraft:
         return target.relative_to(self.root)
 
     def _validate(self, key: Path) -> None:
+        self.require_access()
         for base in (self.root, self.directory):
             target = base / key
             if target.resolve() != target:
@@ -163,6 +191,7 @@ class WorkspaceDraft:
             if data is None:
                 if (self.root / key).is_file() or target.is_file():
                     raise WorkspaceFileConflict(key)
+                self.require_access()
                 target.mkdir(parents=True, exist_ok=True)
                 self._directories.add(key)
                 return
@@ -170,6 +199,7 @@ class WorkspaceDraft:
             if target.is_dir() or self._reads.get(key) != current:
                 raise WorkspaceFileConflict(key)
             with _staged(target, data) as tmp:
+                self.require_access()
                 os.replace(tmp, target)
             self._changes[key] = current
             self._reads[key] = current
@@ -240,11 +270,18 @@ class WorkspaceDraft:
             if (self.root / key).is_file():
                 raise WorkspaceFileConflict(key)
 
-    def publish_reserved(self) -> None:
+    def publish_reserved(self, check: Callable[[], None] | None = None) -> None:
         """调用方已保留整组路径。先验证全部基线，磁盘错误时恢复已替换项。"""
         if not self.pending:
             return
         self.validate_reserved()
+
+        def authorize() -> None:
+            self.require_access()
+            if check:
+                check()
+
+        authorize()
         # 在首个替换前写完全部临时文件。磁盘写满时无需再分配空间回滚。
         sources: dict[Path, bytes] = {}
         created: list[Path] = []
@@ -253,9 +290,11 @@ class WorkspaceDraft:
             staged: dict[Path, Path] = {}
             backups: dict[Path, Path] = {}
             try:
-                for key in sorted(self._directories):
+                directories = self._directories | {key.parent for key in self._changes}
+                for key in sorted({p for d in directories for p in (d, *d.parents)}):
                     if not (self.root / key).exists():
-                        (self.root / key).mkdir(parents=True, exist_ok=True)
+                        authorize()
+                        (self.root / key).mkdir(exist_ok=True)
                         created.append(self.root / key)
                 for key in sorted(self._changes):
                     sources[key] = (self.directory / key).read_bytes()
@@ -263,10 +302,12 @@ class WorkspaceDraft:
                     old = self._changes[key]
                     if old is not None:
                         backups[key] = temps.enter_context(_staged(self.directory / key, old))
+                self.validate_reserved()
+                authorize()
                 for key, tmp in staged.items():
                     os.replace(tmp, self.root / key)
                     replaced.append(key)
-            except OSError:
+            except (OSError, WorkspacePermissionDenied, WorkspaceFileConflict):
                 for key in reversed(replaced):
                     if key in backups:
                         os.replace(backups[key], self.root / key)
@@ -278,6 +319,7 @@ class WorkspaceDraft:
                         path.rmdir()
                 raise
         self._reads.update(sources)
+        self._blocked = None
         self._changes.clear()
         self._directories.clear()
         try:
@@ -289,6 +331,8 @@ class WorkspaceDraft:
     async def publish(self) -> None:
         def commit() -> None:
             with self.files.reserve(*sorted(self._changes.keys() | self._directories)):
+                if self._blocked:
+                    raise WorkspacePermissionDenied(self._blocked)
                 self.publish_reserved()
 
         await disk_io(commit)

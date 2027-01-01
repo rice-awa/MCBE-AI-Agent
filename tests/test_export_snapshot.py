@@ -25,7 +25,7 @@ async def test_publish_during_compile(
     original = service.compile_workspace
     compiling, resume = asyncio.Event(), asyncio.Event()
     entry = "src/snake.ts"
-    alice, bob = runtime.new_draft(), runtime.new_draft()
+    alice, bob = runtime.new_draft(allows=lambda *nodes: True), runtime.new_draft(allows=lambda *nodes: True)
     await alice.write_bytes(entry, b'console.log("first");')
 
     async def blocked(*args: Any, **kwargs: Any) -> Any:
@@ -37,7 +37,7 @@ async def test_publish_during_compile(
 
     monkeypatch.setattr(service, "compile_workspace", blocked)
     task = asyncio.create_task(exporter.export(
-        connection_id=uuid4(), player_name="Alice", is_admin=True, entry=entry, draft=alice,
+        connection_id=uuid4(), player_name="Alice", allows=lambda *nodes: True, entry=entry, draft=alice,
     ))
     try:
         await asyncio.wait_for(compiling.wait(), timeout=5)

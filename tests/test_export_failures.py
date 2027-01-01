@@ -27,7 +27,7 @@ async def _export(exporter: WorkspaceExporter):
     return await exporter.export(
         connection_id=uuid4(),
         player_name="Admin",
-        is_admin=True,
+        allows=lambda *nodes: True,
         mode="runtime",
     )
 
@@ -99,7 +99,7 @@ async def test_export_compiles_and_copies_from_workspace_snapshot(
     snapshot_lifecycle: list[str] = []
 
     @contextmanager
-    def snapshot(draft, *, publish):
+    def snapshot(draft, *, publish, check):
         snapshot_lifecycle.append("enter")
         try:
             yield snapshot_root
@@ -158,7 +158,7 @@ async def test_missing_entry_is_rejected_without_touching_output(
     outcome = await exporter.export(
         connection_id=uuid4(),
         player_name="Admin",
-        is_admin=True,
+        allows=lambda *nodes: True,
         mode="runtime",
     )
 
@@ -230,7 +230,7 @@ async def test_invalid_manifest_removes_staging(
 @pytest.mark.asyncio
 async def test_snapshot_creation_failure(make_exporter) -> None:
     @contextmanager
-    def snapshot(draft, *, publish):
+    def snapshot(draft, *, publish, check):
         raise OSError("cannot create snapshot")
         yield
 
@@ -244,7 +244,7 @@ async def test_snapshot_creation_failure(make_exporter) -> None:
 @pytest.fixture
 def broken_cleanup(workspace_root):
     @contextmanager
-    def snapshot(draft, *, publish):
+    def snapshot(draft, *, publish, check):
         yield workspace_root
         raise OSError("cannot clean up snapshot")
 
@@ -258,7 +258,7 @@ async def test_snapshot_exit_preserves_export(make_exporter, broken_cleanup, mod
     if mode == "dev":
         exporter._compiler_path = lambda: None
     ctx = SimpleNamespace(deps=SimpleNamespace(
-        export_service=exporter, is_admin=True, connection_id=uuid4(), player_name="Admin",
+        export_service=exporter, allows=lambda *nodes: True, tool_enabled=lambda name: True, connection_id=uuid4(), player_name="Admin",
         workspace_draft=None, request_id="export",
     ))
     result = await export_workspace(ctx, mode=mode)

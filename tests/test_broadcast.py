@@ -24,7 +24,6 @@ from services.agent.events import (
     ToolStatus,
 )
 from services.auth.jwt_handler import JWTHandler
-from services.gateway.auth import is_admin
 from services.gateway.broadcast import (
     BroadcastFile,
     BroadcastPolicy,
@@ -154,17 +153,6 @@ async def test_concurrent_updates_do_not_lose_entries(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # 管理员
 # ---------------------------------------------------------------------------
-
-
-def test_admin_matching_is_case_insensitive_and_dev_mode_wins() -> None:
-    settings = _settings(dev_mode=False, admins=["Alice", " Bob "])
-
-    assert is_admin(settings, "alice") is True
-    assert is_admin(settings, "ALICE") is True
-    assert is_admin(settings, "bob") is True
-    assert is_admin(settings, "Carol") is False
-
-    assert is_admin(_settings(dev_mode=True, admins=[]), "Carol") is True
 
 
 def test_auth_admins_validator_trims_and_rejects_blanks() -> None:
@@ -525,3 +513,57 @@ async def test_ddui_shares_only_listed_chat_and_keeps_errors_private(tmp_path: P
     await second(RunFailed("Alice", "c-1", "r-3", "TIMEOUT", "超时详情"))
     assert "超时详情" in recorder.lines()[-1] and "@a" not in recorder.lines()[-1]
     buses.close(cid)
+
+
+async def test_broadcast_rechecks_grant_after_waiting_for_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _settings(admins=["Alice"])
+    settings.permissions.file = str(tmp_path / "permissions.json")
+    policy = _policy(tmp_path)
+    send = _prepared(settings, policy)
+    await send("Alice", "#perms world user Bob set mcai.broadcast true")
+    assert "#broadcast on" in await send("Bob", "#help broadcast")
+    waiting = asyncio.Event()
+    update = policy.update
+
+    async def mark_waiting(world_id: str, mutate: Callable[[BroadcastState], BroadcastState]):
+        waiting.set()
+        return await update(world_id, mutate)
+
+    monkeypatch.setattr(policy, "update", mark_waiting)
+    async with policy._lock:
+        task = asyncio.create_task(send("Bob", "#broadcast on"))
+        await asyncio.wait_for(waiting.wait(), 2)
+        await send("Alice", "#perms world user Bob reset")
+    assert "无权限" in await task
+    assert not policy.store.path.exists() and not policy.worlds
+
+
+async def test_permission_replies_and_model_failures_never_broadcast(tmp_path: Path) -> None:
+    settings = _settings(admins=["Alice"])
+    settings.permissions.file = str(tmp_path / "permissions.json")
+    policy = _policy(tmp_path)
+    await policy.update(WORLD, lambda _: BroadcastState(all=True))
+    recorder = _State()
+    app = FakeAgentApp()
+    send = _prepared(settings, policy, agent_app=app, recorder=recorder)
+    for sender, command in (
+        ("Alice", "#perms user Steve role builder"),
+        ("Alice", "#perms tree"),
+        ("Bob", "#perms user Bob role developer"),
+    ):
+        reply = await send(sender, command)
+        assert reply and all(line.startswith(f"tellraw {sender} ") for line in recorder.lines())
+    assert not app.submits
+    app.result = SubmitResult.rejected("MODEL_PERMISSION_DENIED")
+    reply = await send("Bob", "AI private")
+    assert "模型切换权限" in reply and "@a" not in reply and "private" not in reply
+    app.result = SubmitResult.ok("resp-1")
+    assert "@a" in await send("Bob", "AI question")
+    sink = app.submits[-1]["sink"]
+    assert callable(sink)
+    await sink(RunFailed("Bob", "c-1", "resp-1", "MODEL_PERMISSION_DENIED", "选模失权"))
+    assert recorder.lines()[-1].startswith("tellraw Bob ") and "选模失权" in recorder.lines()[-1]
+    assert all("选模失权" not in line for line in recorder.lines() if "@a" in line)

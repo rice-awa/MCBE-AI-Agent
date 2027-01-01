@@ -53,7 +53,7 @@ async def test_play_standalone_export(tmp_path: Path, esbuild: Path, make_export
     exporter = make_exporter(root=root, esbuild_path=str(esbuild))
     exporter.ensure_output_root()
     result = await exporter.export(
-        connection_id=uuid4(), player_name='Alice', is_admin=True, mode=mode,
+        connection_id=uuid4(), player_name='Alice', allows=lambda *nodes: True, mode=mode,
     )
     assert result.ok, result
     export = Path(result.export_dir)

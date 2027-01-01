@@ -63,11 +63,17 @@ from config.observability import local_audit_enabled
 from config.settings import Settings
 from services.agent.audit_context import AuditContext
 from services.agent.budgets import ModelIdleTimeout, RunBudget
+from services.agent.compaction import resolve_threshold
 from services.agent.context import estimate_tokens, token_budget
 from services.agent.dynamic_js.public import LIST_TOOLS, list_history
 from services.agent.error_feedback import interrupted_prompt, request_hint
 from services.agent.events import EventSink, TextDelta, ThinkingDelta, ToolStatus
-from services.agent.gateway_retry import retry_audit
+from services.agent.gateway_retry import (
+    ModelPermissionDenied,
+    check_model_access,
+    model_access,
+    retry_audit,
+)
 from services.agent.reminders import (
     ScriptFaultPart,
     script_fault_part,
@@ -77,7 +83,9 @@ from services.agent.steering import SteeringCapability
 from services.agent.tool_feedback import ToolTiming, result_failed
 from services.agent.tool_timeout import ToolTimeout
 from services.agent.tools import AgentDeps, ToolManager
-from services.agent.tools.manager import DYNAMIC_JS_TOOL_NAMES
+from services.agent.tools.manager import tool_permitted
+from services.agent.tools.skills import readable_skills
+from services.agent.workspace import FILE_TOOL_NAMES
 
 logger = get_logger(__name__)
 
@@ -219,18 +227,37 @@ def _historical_result(part: ToolReturnPart, skills: Mapping[str, str]) -> ToolR
     return part
 
 
+def _request_view(
+    message: ModelMessage, skills: Mapping[str, str], nodes: frozenset[str], *, show_plan: bool,
+) -> ModelMessage:
+    """压缩和每次模型请求都保留调用配对，权限变化只影响发送副本。"""
+    parts = []
+    for part in message.parts:
+        name = getattr(part, "tool_name", "")
+        if name == "todo" and not show_plan:
+            part = _scrub_history_part(part)
+        elif not tool_permitted(name, nodes) or (name in FILE_TOOL_NAMES and "mcai.workspace" not in nodes):
+            if isinstance(part, ToolCallPart):
+                part = replace(cast(Any, part), args={})
+            elif isinstance(part, (ToolReturnPart, RetryPromptPart)):
+                part = replace(cast(Any, part), content="当前无权查看此工具的内容。")
+        elif isinstance(part, ToolReturnPart):
+            part = _historical_result(part, skills)
+        parts.append(part)
+    if any(a is not b for a, b in zip(parts, message.parts, strict=True)):
+        return replace(message, parts=cast(Any, parts))
+    return message
+
+
 def prepare_history(
-    messages: Sequence[ModelMessage], *, skills: Mapping[str, str],
+    messages: Sequence[ModelMessage], *, skills: Mapping[str, str], nodes: frozenset[str] = frozenset(),
 ) -> list[ModelMessage]:
     """压缩前只保留当前可用的指南，系统指令由本轮 Agent 提供。"""
     history = _history_messages(messages)
     for index, message in enumerate(history):
         if isinstance(message, ModelRequest):
-            parts = [
-                _historical_result(part, skills) if isinstance(part, ToolReturnPart) else part
-                for part in message.parts
-            ]
-            history[index] = replace(message, parts=parts, instructions=None)
+            message = replace(message, instructions=None)
+        history[index] = _request_view(message, skills, nodes, show_plan=False)
     return history
 
 
@@ -302,18 +329,60 @@ async def _visible_tools(
     ctx: RunContext[AgentDeps], tools: list[ToolDefinition],
 ) -> list[ToolDefinition]:
     """按当轮身份和可读指南过滤，不改动玩家间共享的工具定义。"""
-    hidden: set[str] = set()
-    if not ctx.deps.is_admin:
-        hidden.update(DYNAMIC_JS_TOOL_NAMES, LIST_TOOLS)
-    elif "dynamic-js" in ctx.deps.skills and not ctx.deps.dynamic_js_guide_read:
+    deps = ctx.deps
+    nodes = deps.capabilities()
+    skills = readable_skills(deps)
+    hidden = set() if skills else {"read_skill"}
+    if "mcai.workspace" not in nodes:
+        hidden.update(FILE_TOOL_NAMES)
+    if "dynamic-js" in skills and not deps.dynamic_js_guide_read:
         hidden.update(("subscribe_js", "unsubscribe_js"))
-        if ctx.deps.workspace_runtime is not None:
+        if deps.workspace_runtime is not None and "mcai.workspace" in nodes:
             hidden.add("put_js_deployment")
-    return [
-        tool for tool in tools
-        if tool.name not in hidden
-        and (tool.name != "read_skill" or (ctx.deps.is_admin and ctx.deps.skills))
-    ]
+    visible = []
+    for tool in tools:
+        if tool.name in hidden or not tool_permitted(tool.name, nodes):
+            continue
+        if tool.name in {"disable_js_deployment", "delete_js_deployment"} and "mcai.script.deploy" not in nodes:
+            tool = _restrict(tool, "target", {"enum": ["schedule"]}, "仅可停止本人的个人调度。")
+        elif tool.name == "run_workspace":
+            if "mcai.script" not in nodes:
+                tool = _restrict(tool, "check_only", {"const": True, "default": True},
+                                 "仅预检工作区入口，必须显式传 check_only=true。", required=True)
+            elif "mcai.script.deploy" not in nodes or not deps.tool_enabled("put_js_deployment"):
+                tool = _restrict(tool, "lifecycle", {"enum": ["temporary", "schedule", None]},
+                                 "仅支持预检、临时运行和本人调度，不可持久部署。")
+        visible.append(tool)
+    return visible
+
+
+def _restrict(tool: ToolDefinition, key: str, constraint: dict[str, Any], description: str,
+              *, required: bool = False) -> ToolDefinition:
+    schema = dict(tool.parameters_json_schema)
+    props = dict(schema["properties"])
+    props[key] = {**props[key], **constraint}
+    schema["properties"] = props
+    if required:
+        schema["required"] = [*schema.get("required", []), key]
+    return replace(tool, parameters_json_schema=schema, description=description)
+
+
+class RequestAccess(AbstractCapability[AgentDeps]):
+    """旧工具结果只在请求副本中收起，保留调用配对和真实历史。"""
+
+    async def before_model_request(
+        self, ctx: RunContext[AgentDeps], request_context: ModelRequestContext,
+    ) -> ModelRequestContext:
+        check_model_access()
+        skills = readable_skills(ctx.deps)
+        nodes = ctx.deps.capabilities()
+        progress = ctx.deps.progress
+        show_plan = progress is not None and progress.can_access()
+        request_context.messages = [
+            _request_view(message, skills, nodes, show_plan=show_plan)
+            for message in request_context.messages
+        ]
+        return request_context
 
 
 def build_agent(
@@ -505,14 +574,15 @@ async def run_agent(
     response_id: str = "",
     provider_name: str = "",
     instructions: str = "",
-    skill_catalog: str = "",
+    extra_instructions: Callable[[], str] | None = None,
+    model_allowed: Callable[[], bool] | None = None,
     audit: AuditStepSink | None = None,
     workspace: WorkspaceBackend | None = None,
     request_limit: int | None = None,
 ) -> RunOutcome:
     """流式运行一次 Agent，返回唯一终态。
 
-    ``instructions`` 是含目录的完整预算文本；Agent 已绑定基础指令，只追加本轮的 ``skill_catalog``。
+    ``instructions`` 是基础预算文本；每次请求按当前授权同步追加说明和目录。
     每轮使用独立的 ``UsageLimits``，不把跨轮累计用量当作单轮预算。
 
     ``audit`` 是可选的步骤级审计回调（同步、不 await、不抛异常）；审计关闭时为
@@ -579,6 +649,35 @@ async def run_agent(
     provider = settings.provider(provider_name or None)
     budget = RunBudget(settings.agent, provider.context_window, instructions,
                        reserve_tokens=deps.script_inbox.budget if deps.script_inbox else 0)
+    feedback = ScriptFeedbackCapability(token_budget(
+        context_window=provider.context_window,
+        output_reserve=settings.agent.output_reserve_for(provider.context_window),
+        instructions=instructions,
+    ))
+
+    def request_instructions(ctx: RunContext[AgentDeps]) -> str:
+        extra = extra_instructions() if extra_instructions else ""
+        full = f"{instructions}\n\n{extra}" if extra else instructions
+        inbox = deps.script_inbox
+        reserve = inbox.budget if inbox and inbox.still_owned() else 0
+        if settings.agent.compaction.enabled:
+            budget.threshold = resolve_threshold(
+                config=settings.agent.compaction, context_window=provider.context_window,
+                output_reserve=settings.agent.output_reserve_for(provider.context_window),
+                instructions=full, reserve_tokens=reserve,
+            )
+        feedback.input_budget = token_budget(
+            context_window=provider.context_window,
+            output_reserve=settings.agent.output_reserve_for(provider.context_window),
+            instructions=full,
+        )
+        return extra
+
+    def allowed() -> bool:
+        if provider_name and provider_name != settings.default_provider and not deps.allows("mcai.model"):
+            return False
+        return model_allowed is None or model_allowed()
+
     timeout = settings.request_timeout_for(provider_name or None)
     request_settings: ModelSettings = {
         **(model_settings or {}),
@@ -588,22 +687,19 @@ async def run_agent(
     # request_timeout 会覆盖整条流（含消费耗时），只用于非流式请求。
     request_settings.pop("request_timeout", None)
     try:
-        async with retry_audit(audit), agent.run_stream_events(
+        async with model_access(allowed), retry_audit(audit), agent.run_stream_events(
             prompt,
             message_history=list(history),
-            instructions=skill_catalog or None,
+            instructions=request_instructions if extra_instructions else None,
             deps=deps,
             model=model,
             model_settings=request_settings,
             capabilities=[
+                RequestAccess(),
                 budget,
                 ToolTimeout(settings.agent.tool_timeout),
                 SystemReminders(dynamic_reminders=[budget.reminder]),
-                ScriptFeedbackCapability(token_budget(
-                    context_window=provider.context_window,
-                    output_reserve=settings.agent.output_reserve_for(provider.context_window),
-                    instructions=instructions,
-                )),
+                feedback,
                 *([AuditContext(budget)] if local_audit_enabled() else []),
             ],
             # 让 Logfire 的 trace 与宿主 response_id / 会话一一对应，便于审计。
@@ -847,6 +943,10 @@ async def run_agent(
         return RunOutcome.failed("USAGE_LIMIT", message, "".join(streamed))
     except Exception as exc:  # noqa: BLE001 - 统一转为脱敏终态
         text_buffer.flush()
+        if isinstance(exc, ModelPermissionDenied) or not allowed():
+            code, message = ModelPermissionDenied.code, ModelPermissionDenied.message
+            _audit_error(code, message)
+            return RunOutcome.failed(code, message, "".join(streamed))
         message = sanitize_error(exc)
         _audit_error("LLM_ERROR", message)
         return RunOutcome.failed("LLM_ERROR", message, "".join(streamed))

@@ -129,7 +129,7 @@ async def test_runtime_export_ships_compiled_bytes(
     outcome = await exporter.export(
         connection_id=uuid4(),
         player_name="Admin",
-        is_admin=True,
+        allows=lambda *nodes: True,
         mode="runtime",
     )
 
@@ -166,13 +166,13 @@ async def test_runtime_and_dev_share_one_compile_hash(
     runtime = await exporter.export(
         connection_id=uuid4(),
         player_name="Admin",
-        is_admin=True,
+        allows=lambda *nodes: True,
         mode="runtime",
     )
     dev = await exporter.export(
         connection_id=uuid4(),
         player_name="Admin",
-        is_admin=True,
+        allows=lambda *nodes: True,
         mode="dev",
     )
 

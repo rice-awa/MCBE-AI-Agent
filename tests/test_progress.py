@@ -21,7 +21,7 @@ async def _run(
 ) -> ProgressRun:
     return await ProgressStore(path).bind(
         world_id=world, player_name=player, conversation_id=conversation,
-        is_admin=admin, prompt=prompt,
+        capabilities=lambda: frozenset({"mcai.script"}) if admin else frozenset(), prompt=prompt,
     )
 
 
@@ -30,7 +30,8 @@ def _ctx(run: ProgressRun) -> Any:
         tool_call_id="test",
         deps=SimpleNamespace(
             tool_timings={}, progress=run, request_id="turn", notify_execution=None,
-            is_admin=True, workspace_draft=None, workspace_runtime=SimpleNamespace(
+            allows=lambda *nodes: True, tool_enabled=lambda name: True, workspace_persist_allowed=True,
+            workspace_draft=None, workspace_runtime=SimpleNamespace(
                 compile_execution_target=AsyncMock(return_value=SimpleNamespace(code=None, preflight={},
                     reason="COMPILE_FAILED", diagnostics=[]))
             ),
@@ -378,3 +379,70 @@ async def test_dispatch_does_not_wait_for_steer_persistence(tmp_path: Path) -> N
     ctx.deps.steering.flush.assert_not_awaited()
     writer.assert_awaited_once()
     assert run.task.operations[-1]["state"] == "acknowledged"
+
+
+async def test_progress_rechecks_effective_access_and_keeps_inflight_receipt(tmp_path: Path) -> None:
+    from config.settings import Settings
+    from services.permissions import PermissionService
+
+    store = ProgressStore(tmp_path / "progress.sqlite")
+    settings = Settings.model_validate({
+        "auth": {"admins": ["Owner"]}, "permissions": {"file": str(tmp_path / "permissions.json")},
+    })
+    service = PermissionService(settings)
+    world = "9d511343-731e-4934-9e81-3942702a3b68"
+
+    async def grant(target: str, action: str, **kwargs: Any) -> None:
+        await service.update("Owner", target, action, guard=lambda: True, **kwargs)
+
+    async def bind(*tools: str) -> ProgressRun:
+        return await store.bind(
+            world_id=world, player_name="Alice", conversation_id="original", prompt="建桥",
+            capabilities=lambda: service.capabilities("Alice", world), enabled_tools=frozenset(tools),
+        )
+
+    await grant("Alice", "role", role="builder")
+    run = await bind("run_command")
+    assert run.steer("木桥")
+    await grant("Bob", "role", role="developer")
+    assert (await run.read())["ok"]
+    await grant("Alice", "role", role="player")
+    for node in ("mcai.command", "mcai.model"):
+        await grant("Alice", "set", node=node, value=True)
+    equivalent = await bind("run_command", "execute_js")
+    assert equivalent.restored and equivalent.task.instructions == ["木桥"]
+    assert not (await bind()).restored  # run_command 配置关闭，能力不等价
+
+    sent, release = asyncio.Event(), asyncio.Event()
+
+    async def command(*args: Any) -> dict[str, object]:
+        sent.set()
+        await release.wait()
+        return {"ok": True, "status": "ok"}
+
+    task = asyncio.create_task(_call(equivalent, AsyncMock(side_effect=command), "run_command"))
+    await asyncio.wait_for(sent.wait(), 5)
+    await grant("Alice", "set", node="mcai.command", value=False, world_id=world)
+    assert not (await equivalent.read())["ok"]
+    assert not equivalent.steer("不能改")
+    assert not (await equivalent.record({"id": "new", "state": "unknown"}))["ok"]
+    release.set()
+    assert (await task)["ok"]
+    assert "新建会话" in str(await equivalent.finish(success=True))
+    await grant("Alice", "unset", node="mcai.command", world_id=world)
+    restored = await bind("run_command")
+    assert restored.task.instructions == ["木桥"]
+    assert [op["state"] for op in restored.task.operations] == ["acknowledged"]
+
+
+async def test_legacy_admin_flag_never_proves_access_or_transfers_owner(tmp_path: Path) -> None:
+    store = ProgressStore(tmp_path / "progress.sqlite")
+    old = '{"admin": false, "goal": "private"}'
+    with store.transaction() as db:
+        db.execute("INSERT INTO progress_v1 VALUES ('one','Alice','abc','old',?)", (old,))
+    run = await _run(store.path, admin=False)
+    assert not run.restored and "新建会话" in run.blocked
+    assert "private" not in str(await run.read())
+    assert not run.steer("新目标")
+    with store.transaction() as db:
+        assert db.execute("SELECT owner,task FROM progress_v1").fetchall() == [("old", old)]

@@ -1,8 +1,8 @@
-"""管理员动态 JS 工具。
+"""动态 JS 工具。
 
 工具只通过 ``AgentDeps.dynamic_js`` 调用宿主能力；玩家身份来自
-``AgentDeps``，模型参数里没有可自由选择的玩家名。执行与订阅的准入、开关、
-管理员校验、guards 和审计都在 ``services/gateway/dynamic_code.py`` 完成。
+``AgentDeps``，模型参数里没有可自由选择的玩家名。工具检查轮次权限与配置，
+下发前的复核、guards 和审计在 ``services/gateway/dynamic_code.py`` 完成。
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from typing import Literal
 from pydantic_ai import RunContext
 
 from services.agent.contracts import DeploymentTarget, DynamicCodeOutcome, DynamicCodeStatus
+from services.agent.dynamic_js.access import script_rejection
 from services.agent.tools.deps import AgentDeps
 
 _MODES = frozenset({"function", "expr"})
@@ -35,7 +36,7 @@ async def execute_js(
     mode: str = "function",
     deployment_id: str | None = None,
 ) -> dict[str, object]:
-    """执行一段简短的 @minecraft/server JavaScript（仅管理员）。
+    """执行一段简短的 @minecraft/server JavaScript。
 
     一次性特效、搭场或本轮诊断不传 deployment_id。反复使用的玩法（如道具能力）
     即使只需一个文件，也优先写入工作区，独立试玩可指定 entry。内联代码不会写入工作区。
@@ -73,6 +74,10 @@ async def execute_js(
         if not deployment_id or len(deployment_id) > 128:
             return _not_executed("deployment_id 必须是 1 到 128 个字符。", "INVALID_DEPLOYMENT_ID")
 
+    if rejection := script_rejection(
+        "execute_js", ctx.deps.allows, ctx.deps.tool_enabled,
+    ):
+        return _result(rejection)
     outcome = await ctx.deps.dynamic_js.execute(
         ctx.deps.connection_id,
         ctx.deps.player_name,
@@ -80,6 +85,7 @@ async def execute_js(
         mode=normalized_mode,
         deployment_id=deployment_id,
         turn_id=ctx.deps.request_id,
+        command_allowed=ctx.deps.allows("mcai.command"),
         execution_id=ctx.deps.progress.execution_id if ctx.deps.progress else "",
     )
     return _result(outcome)
@@ -91,7 +97,7 @@ async def subscribe_js(
     signal: str,
     code: str,
 ) -> dict[str, object]:
-    """临时监听本轮内能触发并核对的事件，本轮结束自动清理（仅管理员）。
+    """临时监听本轮内能触发并核对的事件，本轮结束自动清理。
 
     active=true 仅表示此刻已注册，不能等回复后再让玩家测试。
 
@@ -117,6 +123,10 @@ async def subscribe_js(
     if not code.strip():
         return _not_executed("code 不能为空。")
 
+    if rejection := script_rejection(
+        "subscribe_js", ctx.deps.allows, ctx.deps.tool_enabled,
+    ):
+        return _result(rejection)
     outcome = await ctx.deps.dynamic_js.subscribe(
         ctx.deps.connection_id,
         ctx.deps.player_name,
@@ -133,7 +143,7 @@ async def unsubscribe_js(
     ctx: RunContext[AgentDeps],
     key: str,
 ) -> dict[str, object]:
-    """按 key 解除当前玩家的一个事件订阅（仅管理员）。
+    """按 key 解除当前玩家的一个事件订阅。
 
     Args:
         key: 订阅时使用的幂等键；只能解除当前玩家自己的订阅。
@@ -143,6 +153,10 @@ async def unsubscribe_js(
     if not subscription_key:
         return _not_executed("key 不能为空。")
 
+    if rejection := script_rejection(
+        "unsubscribe_js", ctx.deps.allows, ctx.deps.tool_enabled,
+    ):
+        return _result(rejection)
     outcome = await ctx.deps.dynamic_js.unsubscribe(
         ctx.deps.connection_id,
         ctx.deps.player_name,
@@ -154,7 +168,7 @@ async def unsubscribe_js(
 async def list_js_subscriptions(
     ctx: RunContext[AgentDeps],
 ) -> dict[str, object]:
-    """列出本人订阅和调度（仅管理员）。世界持久部署请查 list_js_deployments。
+    """列出本人订阅和调度。世界持久部署请查 list_js_deployments。
 
     ``entries`` 中的 ``hits`` 表示事件派发次数，不代表回调成功或业务效果已发生。
     ``schedules`` 给出调度进度和最近成功 tick。列表不含源码。
@@ -163,6 +177,10 @@ async def list_js_subscriptions(
     缺项不能证明已停止，不要据此重复发布。
     """
 
+    if rejection := script_rejection(
+        "list_js_subscriptions", ctx.deps.allows, ctx.deps.tool_enabled,
+    ):
+        return _result(rejection)
     outcome = await ctx.deps.dynamic_js.list_subscriptions(
         ctx.deps.connection_id, ctx.deps.player_name, conversation_id=ctx.deps.conversation_id
     )
@@ -173,7 +191,7 @@ async def put_js_deployment(
     ctx: RunContext[AgentDeps], deployment_id: str, signal: str, code: str,
     purpose: Literal["gameplay", "diagnostic"],
 ) -> dict[str, object]:
-    """创建或更新世界级持久事件监听（仅管理员），不写入工作区。
+    """创建或更新世界级持久事件监听，不写入工作区。
 
     用于维护已有内联事件或未挂载工作区时发布世界事件。已有事件沿用原 ID。
     新玩法优先写入工作区，独立试玩可指定 entry。ready 仅表示已注册，还需核对触发和失败记录。
@@ -199,6 +217,10 @@ async def put_js_deployment(
             "诊断探针不能持久化，本次未下发。",
             "TEMPORARY_ONLY",
         )
+    if rejection := script_rejection(
+        "put_js_deployment", ctx.deps.allows, ctx.deps.tool_enabled, deploy=True,
+    ):
+        return _result(rejection)
     return _result(
         await ctx.deps.dynamic_js.put_deployment(
             ctx.deps.connection_id,
@@ -212,7 +234,7 @@ async def put_js_deployment(
 
 
 async def list_js_deployments(ctx: RunContext[AgentDeps]) -> dict[str, object]:
-    """核对世界持久部署的版本、恢复状态和当前监听的运行记录（仅管理员）。
+    """核对世界持久部署的版本、恢复状态和当前监听的运行记录。
 
     记录用 kind 区分事件部署（event）和工作区持久工程（workspace）。对比同一版本操作前后的
     hits、successes、failures、last_error，以及工作区的运行实例、listeners、active_tasks 和
@@ -220,6 +242,10 @@ async def list_js_deployments(ctx: RunContext[AgentDeps]) -> dict[str, object]:
     hits 统计事件派发，回调提前返回也可能计入 successes；目标效果需单独验证。
     """
 
+    if rejection := script_rejection(
+        "list_js_deployments", ctx.deps.allows, ctx.deps.tool_enabled,
+    ):
+        return _result(rejection)
     return _result(
         await ctx.deps.dynamic_js.list_deployments(
             ctx.deps.connection_id, ctx.deps.player_name, conversation_id=ctx.deps.conversation_id
@@ -236,6 +262,8 @@ async def list_js_runtime(
     调度和可见实例。仅监听时看 waiting_event 和 listeners，周期任务看 last_success_tick。
     hits 计派发次数，不能证明目标效果。列表截断或查询失败时不能据此推断已停止。
     """
+    if target not in ("all", "schedule", "world"):
+        return _not_executed("target 必须指定 all、world 或 schedule。", "INVALID_TARGET")
     reports = {}
     if target in ("all", "world"):
         reports["world"] = await list_js_deployments(ctx)
@@ -253,6 +281,12 @@ async def disable_js_deployment(
     normalized_id = deployment_id.strip()
     if not normalized_id:
         return _not_executed("deployment_id 不能为空。")
+    if target not in ("world", "schedule"):
+        return _not_executed("target 必须指定 world 或 schedule。", "INVALID_TARGET")
+    if rejection := script_rejection(
+        "disable_js_deployment", ctx.deps.allows, ctx.deps.tool_enabled, deploy=target == "world",
+    ):
+        return _result(rejection)
     return _result(
         await ctx.deps.dynamic_js.disable_deployment(
             ctx.deps.connection_id, ctx.deps.player_name, deployment_id=normalized_id,
@@ -269,6 +303,12 @@ async def delete_js_deployment(
     normalized_id = deployment_id.strip()
     if not normalized_id:
         return _not_executed("deployment_id 不能为空。")
+    if target not in ("world", "schedule"):
+        return _not_executed("target 必须指定 world 或 schedule。", "INVALID_TARGET")
+    if rejection := script_rejection(
+        "delete_js_deployment", ctx.deps.allows, ctx.deps.tool_enabled, deploy=target == "world",
+    ):
+        return _result(rejection)
     return _result(
         await ctx.deps.dynamic_js.delete_deployment(
             ctx.deps.connection_id, ctx.deps.player_name, deployment_id=normalized_id,

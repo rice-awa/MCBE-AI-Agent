@@ -50,7 +50,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 1. 先隔离登录凭据。只有 `#login` 免认证，密码原文可以含 `@ai`。旧登录词和误加提及的登录输入不执行、不交给模型；错误提示、日志与审计不得带入口令。
 2. 再识别任意位置的 `@ai` 或 `＠ai`（大小写不敏感）。去掉首个提及，再剥离开头独立的 `AI`，剩余正文只用于聊天，不再解释为命令。
 3. 无提及时按首词、固定子词和参数解析。独立的 `AI` 后都是正文；命令参数有误只提示用法。普通聊天只尝试恢复登录。
-4. 登录以外共用 `ensure_authenticated`，管理员判定复用 `is_admin`。帮助按访问条件过滤，执行时重新检查。通过 Gateway 或 SDK delivery 向本人分片回复。
+4. 登录以外共用 `ensure_authenticated`，业务授权复用 `PermissionService`。帮助按访问条件过滤，执行时重新检查。通过 Gateway 或 SDK delivery 向本人分片回复。
 
 新增动作时，在 `build_commands` 中登记一次路径、说明、访问条件、处理函数、参数和可选简写。
 参数解析与用法共用 `Arguments`，处理函数只接收校验后的值。不要在配置或处理函数中另设别名。
@@ -59,7 +59,7 @@ SnapshotGateway → server.v2.request("get_player_snapshot")
 ## 广播
 
 - `READY_V2` 后由 `AgentApplication.world_id_nowait` 后台预取 Addon 存档 UUID，与 Agent 共享连接缓存。未确认身份时只私聊，管理命令提示重试；断线清理查询及缓存。
-- `BroadcastPolicy` 按世界保存全员开关和指定提问者名单。`#broadcast on` 等命令仅管理员可用。更新时串行读改写，先原子落盘再切换内存；无配置、损坏或旧全局格式均默认关闭。
+- `BroadcastPolicy` 按世界保存全员开关和指定提问者名单。`#broadcast on` 等命令需要 `mcai.broadcast`。更新时串行读改写，先原子落盘再切换内存；无配置、损坏或旧全局格式均默认关闭。
 - 聊天栏和面板经 `submit_chat` 在提交时固定可见范围。受理后立即公开提问，拒绝不发。只有同实例且可见范围相同的补充才可注入正在运行的轮次。
 - `TextDelivery` 将每段正文发给本人或当前连接的 `@a`，两者只选一个。工具调用前刷新未发正文，完成时只补发没有流式增量的答案。`reset()` 保留范围，不重发问题。工具、思考、提示和错误只发本人；面板事件仍归属原玩家。
 - 未实机验证：原生聊天回显、多人收件范围和长文本分片显示。

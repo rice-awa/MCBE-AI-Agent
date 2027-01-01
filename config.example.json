@@ -15,6 +15,10 @@
     "default_password": "${WEBSOCKET_PASSWORD}",
     "admins": []
   },
+  "permissions": {
+    "file": "configs/permissions.json",
+    "watch_files": true
+  },
   "providers": {
     "default": "main",
     "main": {

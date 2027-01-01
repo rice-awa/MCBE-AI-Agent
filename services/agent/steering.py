@@ -30,13 +30,15 @@ class SteerInbox:
 
     def __init__(
         self, capacity: int, *, provider_name: str | None = None,
-        is_public: bool = False, checkpoint: Callable[[str], bool] | None = None,
+        is_public: bool = False, allowed: Callable[[], bool] | None = None,
+        checkpoint: Callable[[str], bool] | None = None,
     ) -> None:
         if capacity < 1:
             raise ValueError("capacity must be at least 1")
         self.provider_name = provider_name
         self.is_public = is_public
         self.accepting = True
+        self.allowed = allowed
         self.handoff = asyncio.Event()
         self._capacity = capacity
         self._items: deque[str] = deque()
@@ -107,7 +109,7 @@ class SteeringCapability(AbstractCapability[AgentDeps]):
     @staticmethod
     def _drain(ctx: RunContext[AgentDeps]) -> None:
         inbox = ctx.deps.steering
-        if inbox is None:
+        if inbox is None or (inbox.allowed and not inbox.allowed()):
             return
         for text in inbox.drain():
             # 模型会在下一次 model request（通常是下一次工具调用之后）看到；

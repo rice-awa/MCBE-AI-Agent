@@ -9,6 +9,7 @@ from services.agent.contracts import DynamicCodeStatus
 from services.agent.dynamic_js.public import public
 from services.agent.script_preflight import checker_status
 from services.agent.tools.deps import AgentDeps
+from services.agent.workspace_files import WorkspacePermissionDenied, require_workspace
 from services.agent.workspace_maps import artifact_version
 
 
@@ -29,13 +30,19 @@ WorkspaceEntry = Annotated[
 async def workspace_status(
     ctx: RunContext[AgentDeps], entry: WorkspaceEntry = None,
 ) -> dict[str, object]:
-    """查看工作区主入口和编译环境（仅管理员）。
+    """查看工作区主入口和编译环境。
 
     指定相对路径 entry 时预检当前草稿，不发布源码。有世界列表权限时核对同入口部署。
     source_changed 比较编译产物，源码文本变化可能不影响产物。null 表示无法判断。
     """
-    if not ctx.deps.is_admin:
-        return {"ok": False, "status": "rejected", "message": "工作区工具仅管理员可用。"}
+    def check() -> None:
+        require_workspace(ctx.deps.allows)
+
+    if not ctx.deps.tool_enabled("workspace_status"):
+        return {"ok": False, "status": "disabled", "message": "workspace_status 工具被禁用。"}
+    if not ctx.deps.allows("mcai.workspace"):
+        return {"ok": False, "status": "rejected", "reason": "FORBIDDEN",
+                "message": "需要 mcai.workspace。"}
     runtime = ctx.deps.workspace_runtime
     if runtime is None:
         return {"ok": False, "status": "unavailable", "message": "本轮没有可用的工作区。"}
@@ -51,9 +58,13 @@ async def workspace_status(
     if entry is None:
         return result
 
-    compiled = await runtime.compile_execution_target(
-        entry, draft=ctx.deps.workspace_draft, publish=False,
-    )
+    try:
+        compiled = await runtime.compile_execution_target(
+            entry, draft=ctx.deps.workspace_draft, publish=False, check=check,
+        )
+        check()
+    except WorkspacePermissionDenied as exc:
+        return {"ok": False, "status": "rejected", "reason": exc.reason, "message": str(exc)}
     result.update(source_changed=None, comparison="compile_hash")
     if compiled.code is None:
         result.update(ok=False, preflight_status="failed", reason=compiled.reason)
@@ -63,13 +74,19 @@ async def workspace_status(
     selected = compiled.preflight["entry"]
     local_hash = artifact_version(compiled.code)
     result.update(entry=selected, preflight_status="succeeded", compile_hash=local_hash)
-    if not ctx.deps.workspace_list_allowed:
+    if not (
+        ctx.deps.workspace_list_allowed and ctx.deps.tool_enabled("list_js_deployments")
+        and ctx.deps.allows("mcai.workspace", "mcai.script")
+    ):
         result["list_status"] = "disabled"
         return result
 
     listed = await ctx.deps.dynamic_js.list_deployments(
         ctx.deps.connection_id, ctx.deps.player_name, conversation_id=ctx.deps.conversation_id,
     )
+    if not ctx.deps.allows("mcai.workspace", "mcai.script"):
+        return {"ok": False, "status": "rejected", "reason": "FORBIDDEN",
+                "message": "部署比对需要 mcai.workspace 和 mcai.script。"}
     result["list_status"] = listed.status.value
     if listed.status is not DynamicCodeStatus.EXECUTED:
         result.update(ok=False, reason=listed.reason)

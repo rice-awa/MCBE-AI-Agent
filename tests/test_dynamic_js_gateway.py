@@ -77,7 +77,8 @@ def _settings(tmp_path: Path, **overrides: object) -> Settings:
     return Settings.model_validate(
         {
             "auth": {"admins": ["Admin"]},
-            "agent": {"dynamic_js": dynamic},
+            "permissions": {"file": str(tmp_path / "permissions.json")},
+            "agent": {"dynamic_js": dynamic, "workspace": {"enabled": True}},
         }
     )
 
@@ -86,6 +87,11 @@ def _gateway(
     bridge: FakeBridge, tmp_path: Path, **overrides: object
 ) -> V2DynamicCodeGateway:
     return V2DynamicCodeGateway(bridge, _settings(tmp_path, **overrides))
+
+
+def _world_gateway(bridge: FakeBridge, tmp_path: Path) -> V2DynamicCodeGateway:
+    world = str(uuid4())
+    return V2DynamicCodeGateway(bridge, _settings(tmp_path), world_id_nowait=lambda _: world)
 
 
 def _audit(path: Path) -> list[dict[str, Any]]:
@@ -134,7 +140,7 @@ async def test_stop_receipt_keeps_original_world_and_owner(tmp_path, target):
 @pytest.mark.parametrize("response", ["INVALID_PARAMS", "timeout", "closed", "legacy"])
 async def test_unattested_stop_does_not_retire(tmp_path, response):
     bridge = FakeBridge()
-    gateway = _gateway(bridge, tmp_path)
+    gateway = _world_gateway(bridge, tmp_path)
     cid = uuid4()
     old = gateway.scripts.begin(cid, "Admin", "a", "world", "key", "old")
 
@@ -600,7 +606,7 @@ async def test_before_events_deployment_reaches_the_addon(tmp_path: Path) -> Non
         }
 
     bridge.handler = handler
-    gateway = _gateway(bridge, tmp_path)
+    gateway = _world_gateway(bridge, tmp_path)
 
     outcome = await gateway.put_deployment(
         uuid4(),
@@ -620,7 +626,7 @@ async def test_unsupported_before_events_deployment_is_rejected_without_a_reques
     tmp_path: Path,
 ) -> None:
     bridge = FakeBridge()
-    gateway = _gateway(bridge, tmp_path)
+    gateway = _world_gateway(bridge, tmp_path)
 
     outcome = await gateway.put_deployment(
         uuid4(),
@@ -655,10 +661,11 @@ async def test_only_full_world_disable_explains_running_tasks(
 
     bridge = FakeBridge()
     bridge.handler = handler
-    gateway = _gateway(bridge, tmp_path)
+    gateway = _world_gateway(bridge, tmp_path)
     cid = uuid4()
     old = gateway.scripts.begin(cid, "Admin", "a", "world", "keep", "old")
     ctx: Any = SimpleNamespace(deps=SimpleNamespace(
+        allows=lambda *nodes: True, tool_enabled=lambda name: True,
         connection_id=cid, player_name="Admin", dynamic_js=gateway, request_id="req",
     ))
     if action == "put":
@@ -680,7 +687,7 @@ async def test_invalid_world_id_rejected_before_typecheck(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, mode: str,
 ) -> None:
     bridge = FakeBridge()
-    gateway = _gateway(bridge, tmp_path)
+    gateway = _world_gateway(bridge, tmp_path)
     check = AsyncMock(return_value={"typecheck_status": "passed"})
     monkeypatch.setattr(dynamic_code, "check_js", check)
     cid = uuid4()
@@ -704,6 +711,7 @@ async def test_schedule_id_matches_registration_list_and_stop(tmp_path: Path, ke
     gateway = _gateway(bridge, tmp_path)
     cid = uuid4()
     ctx: Any = SimpleNamespace(deps=SimpleNamespace(
+        allows=lambda *nodes: True, tool_enabled=lambda name: True,
         connection_id=cid, player_name="Admin", dynamic_js=gateway, progress=None,
         request_id="turn", conversation_id="chat",
     ))
@@ -749,6 +757,7 @@ async def test_schedule_invalid_omitted_and_mismatched_ids(tmp_path: Path) -> No
     bridge = FakeBridge()
     gateway = _gateway(bridge, tmp_path)
     ctx: Any = SimpleNamespace(deps=SimpleNamespace(
+        allows=lambda *nodes: True, tool_enabled=lambda name: True,
         connection_id=uuid4(), player_name="Admin", dynamic_js=gateway, progress=None,
         request_id="turn",
     ))
@@ -805,8 +814,10 @@ async def test_unsubscribe_exact_owner_and_late_receipt(tmp_path: Path) -> None:
 
     async def cancel(player: str, state: str) -> dict[str, Any]:
         run = await store.bind(world_id="world", player_name=player, conversation_id="a",
-                               is_admin=player == "Admin", prompt="取消订阅")
+                               capabilities=lambda: frozenset({"mcai.script"}) if player == "Admin" else frozenset(),
+                               prompt="取消订阅")
         ctx: Any = SimpleNamespace(tool_call_id="test", deps=SimpleNamespace(
+            allows=lambda *nodes: player == "Admin", tool_enabled=lambda name: True,
             dynamic_js=gateway, connection_id=cid, player_name=player, progress=run,
             request_id="req", tool_timings={}, notify_execution=None,
         ))
@@ -1330,7 +1341,7 @@ def _command_business(
         manager=None,
         sessions=sessions,
         buses=EventBusRegistry(),
-        agent_app=SimpleNamespace(),
+        agent_app=SimpleNamespace(world_id_nowait=lambda _: None),
         settings=settings,
         jwt_handler=FakeJWT(),  # type: ignore[arg-type]
         flow=build_gateway_settings(settings).flow,
@@ -1470,7 +1481,7 @@ async def test_host_command_request_reports_an_unbound_world() -> None:
         manager=None,
         sessions=sessions,
         buses=EventBusRegistry(),
-        agent_app=SimpleNamespace(),
+        agent_app=SimpleNamespace(world_id_nowait=lambda _: None),
         settings=settings,
         jwt_handler=FakeJWT(),  # type: ignore[arg-type]
         flow=build_gateway_settings(settings).flow,
@@ -1552,7 +1563,7 @@ def test_gateway_requires_the_audit_parent_even_when_disabled(
 @pytest.mark.asyncio
 async def test_deployment_capabilities_use_addon_contract_and_admin_gate(tmp_path: Path) -> None:
     bridge = FakeBridge()
-    gateway = _gateway(bridge, tmp_path)
+    gateway = _world_gateway(bridge, tmp_path)
     connection_id = uuid4()
 
     put = await gateway.put_deployment(
@@ -1667,7 +1678,7 @@ async def test_workspace_deployment_uses_world_kind_payload_and_reports_persiste
         }
 
     bridge.handler = handler
-    gateway = _gateway(bridge, tmp_path)
+    gateway = _world_gateway(bridge, tmp_path)
 
     code = "ctx.log('workspace');"
     metadata = {}
@@ -1735,7 +1746,7 @@ async def test_workspace_deployment_uses_world_kind_payload_and_reports_persiste
 async def test_workspace_failure_message_matches_receipt(tmp_path, reply, status, expected):
     bridge = FakeBridge()
     bridge.handler = lambda *_: asyncio.sleep(0, result={"result": {"ok": False, **reply}})
-    gateway = _gateway(bridge, tmp_path)
+    gateway = _world_gateway(bridge, tmp_path)
     result = await gateway.put_workspace_deployment(
         uuid4(), "Admin", deployment_id="project", code="ctx.log('workspace');",
     )
@@ -1763,7 +1774,7 @@ async def test_workspace_deployment_storage_unknown_is_reported_unknown(
         }
 
     bridge.handler = handler
-    gateway = _gateway(bridge, tmp_path)
+    gateway = _world_gateway(bridge, tmp_path)
     connection_id = uuid4()
 
     outcome = await gateway.put_workspace_deployment(
@@ -1934,7 +1945,7 @@ async def test_scoped_lists_keep_public_status_and_drop_foreign_faults(tmp_path,
         event = {**runtime,"seq":1,"occurrences":1,"tick":1,"phase":"interval","faulted_task_stopped":True,
                  "error":{"name":"TypeError","message":"Private diagnostic:"+key}}
         assert gateway.receive_runtime_error(cid,event)
-        faults.append(runtime)
+        faults.append({**runtime, "error": "Raw private stack"})
     async def handler(method, args):
         nonlocal access
         if args.get("execution_id"):
@@ -1955,7 +1966,8 @@ async def test_scoped_lists_keep_public_status_and_drop_foreign_faults(tmp_path,
         gateway.scripts.bind(cid, "WorldB")
     if mode == "missing":
         gateway.disconnect(cid)
-    deps = SimpleNamespace(dynamic_js=binding,connection_id=cid,player_name="Admin",conversation_id="B" if mode == "foreign" else "A")
+    deps = SimpleNamespace(allows=lambda *nodes: True, tool_enabled=lambda name: True,
+                           dynamic_js=binding,connection_id=cid,player_name="Admin",conversation_id="B" if mode == "foreign" else "A")
     ctx = SimpleNamespace(deps=deps)
     for read, key in [(list_js_deployments,"project"),(list_js_subscriptions,"pong")]:
         access = True
@@ -2292,3 +2304,109 @@ async def test_other_publication_waits_for_a_verification_slot(tmp_path):
     await asyncio.gather(*gw._instance_checks.values())
     assert len(wake) == 2 and len(bridge.calls) == 2
     assert not gw._instance_checks
+
+
+@pytest.mark.parametrize("node", ["mcai.script", "mcai.command", "mcai.script.deploy"])
+async def test_preflight_rechecks_live_policy_before_registration(tmp_path, monkeypatch, node):
+    from services.permissions import PermissionService
+
+    settings = _settings(tmp_path)
+    permissions = PermissionService(settings)
+    world, cid = str(uuid4()), uuid4()
+    await permissions.update("Admin", "Alex", "role", role="developer", guard=lambda: True)
+    await permissions.update("Admin", "Alex", "set", node="mcai.script.deploy", value=True, guard=lambda: True)
+    bridge = FakeBridge()
+    gateway = V2DynamicCodeGateway(bridge, settings, permissions=permissions, world_id_nowait=lambda _: world)
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def check(*args, **kwargs):
+        started.set()
+        await resume.wait()
+        return {"typecheck_status": "passed"}
+
+    monkeypatch.setattr(dynamic_code, "check_js", check)
+    if node == "mcai.script.deploy":
+        request = gateway.put_deployment(cid, "Alex", deployment_id="same", code="return;",
+                                         signal="world.afterEvents.itemUse")
+    else:
+        request = gateway.execute(cid, "Alex", code="return 1", mode="function", turn_id="turn")
+    task = asyncio.create_task(request)
+    await asyncio.wait_for(started.wait(), 2)
+    await permissions.update("Admin", "Alex", "set", world_id=world, node=node, value=False, guard=lambda: True)
+    resume.set()
+    result = await task
+    if node == "mcai.command":
+        assert result.status is DynamicCodeStatus.EXECUTED
+        assert bridge.calls[0][2]["grants"] == ["world_write"]
+    else:
+        assert result.reason == "FORBIDDEN" and not gateway.scripts.owned(cid, "Alex")
+        await gateway.cleanup("Alex", "turn")
+        assert not bridge.calls
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_revocation_after_dispatch_preserves_receipt_and_cleanup(tmp_path, timeout):
+    from services.agent.contracts import DynamicCodeBinding
+    from services.permissions import PermissionService
+
+    settings = _settings(tmp_path)
+    permissions = PermissionService(settings)
+    await permissions.update("Admin", "Alex", "role", role="developer", guard=lambda: True)
+    bridge = FakeBridge()
+    gateway = V2DynamicCodeGateway(bridge, settings, permissions=permissions)
+    binding = DynamicCodeBinding()
+    binding.bind(gateway)
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def handler(method, params):
+        if method == "eval_execute":
+            started.set()
+            await resume.wait()
+            if timeout:
+                raise RequestTimeoutError("wire")
+        return {"result": {"ok": True}}
+
+    bridge.handler = handler
+    cid = uuid4()
+    inbox = await gateway.script_inbox(cid, "world", "Alex", "turn", 512, conversation_id="chat")
+    assert inbox and inbox.still_owned()
+    code = WorkspaceCode("return 1", SourceMap(()), {"typecheck_status": "passed"})
+    assert code._admit(gateway._rules) is None
+    request = asyncio.create_task(binding.execute(
+        cid, "Alex", code=code, mode="function", turn_id="turn", command_allowed=False,
+    ))
+    await asyncio.wait_for(started.wait(), 2)
+    await permissions.update("Admin", "Alex", "reset", guard=lambda: True)
+    resume.set()
+    outcome = await request
+    assert outcome.status is (DynamicCodeStatus.UNKNOWN if timeout else DynamicCodeStatus.EXECUTED)
+    assert not inbox.still_owned()
+    assert await gateway.script_inbox(cid, "world", "Alex", "next", 512, conversation_id="chat") is None
+    assert (await gateway.list_deployments(cid, "Alex")).reason == "FORBIDDEN"
+    await gateway.cleanup("Alex", "turn")
+    assert bridge.calls[0][2]["grants"] == ["world_write"]
+    assert [m for _, m, _ in bridge.calls] == ["eval_execute", *(["eval_cancel"] if timeout else []), "eval_cleanup"]
+
+
+@pytest.mark.parametrize("disabled", ["run_workspace", "put_js_deployment", None])
+async def test_workspace_deployment_requires_both_switches_and_known_world(tmp_path, disabled):
+    bridge = FakeBridge()
+    settings = _settings(tmp_path)
+    settings.agent.disabled_tools = [disabled] if disabled else []
+    gateway = V2DynamicCodeGateway(bridge, settings, world_id_nowait=lambda _: "world" if disabled else None)
+    outcome = await gateway.put_workspace_deployment(uuid4(), "Admin", deployment_id="game", code="return;")
+    assert outcome.reason == ("DISABLED" if disabled else "WORLD_NOT_READY")
+    assert not bridge.calls
+
+
+@pytest.mark.parametrize("method", ["list_deployments", "list_subscriptions"])
+async def test_list_failure_does_not_expose_raw_runtime_diagnostics(tmp_path, method):
+    bridge = FakeBridge()
+    bridge.handler = AsyncMock(return_value={"result": {
+        "ok": False, "reason": "INVALID_PARAMS", "logs": ["private"], "frames": ["private"],
+        "message": "private", "instances": [{"execution_id": "private"}],
+    }})
+    gateway = _gateway(bridge, tmp_path)
+    result = await getattr(gateway, method)(uuid4(), "Admin")
+    assert result.reason == "INVALID_PARAMS" and result.data == {"remote_receipt": True}
+    assert "private" not in str(result.as_tool_result())

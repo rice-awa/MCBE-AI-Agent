@@ -2,7 +2,7 @@
 
 当前用法见[游戏内命令](../../../docs/commands.md)，升级见[配置迁移指南](../../../docs/configuration.md#迁移游戏内命令)。保留 `AI 你好` 和 `@ai 你好`，用 `#` 开头的英文命令管理会话和模型。**服主不再配置命令节点。**
 
-**现行命令。** 登录后可管理自己的会话、查看和切换模型；管理员用 `#broadcast on` 等命令管理当前世界广播。授权仍依赖 `auth.admins` 和 `dev_mode`。下文的 `#perms`、业务节点与权限文件属于第二阶段，尚未实现。
+**现行命令。** 登录后可管理自己的会话，查看和切换模型需要 `mcai.model`。`#broadcast on` 等命令需要 `mcai.broadcast`。名单内管理员用 `#perms` 管理授权。
 
 ```text
 #new
@@ -66,7 +66,7 @@ AI 帮我设计一个村庄
 | `#session resume <id>` | 恢复本人指定正整数编号的会话 | 已登录 |
 | `#stop` | 取消本人正在运行和排队的请求，保留当前会话 | 已登录 |
 | `#model list`、`#model use <name>` | 列出、切换实例；`#model use list` 也能选择名为 `list` 的实例 | 已登录，第二阶段查 `mcai.model` |
-| `#broadcast …` | 查看或修改当前世界的广播策略 | 当前仅管理员，第二阶段查 `mcai.broadcast` 和世界身份 |
+| `#broadcast …` | 查看或修改当前世界的广播策略 | 查 `mcai.broadcast` 和世界身份 |
 | `#perms …` | 第二阶段开放查权、改权和重载 | 仅 `auth.admins`，开发模式不额外授予管理权 |
 
 `new` 与旧 `clear` 都是开新会话，文字命令只保留 `new`，避免让人以为历史被删除。DDUI 的 `host.session.request` 仍支持 `clear`、`history` 等原有动作。`#stop` 不停用跨轮调度或持久部署。
@@ -100,9 +100,9 @@ AI 帮我设计一个村庄
 
 **每个动作最多声明一个可选简写。** 简写直接指向该动作，与完整命令共用参数校验、权限检查、处理函数和审计动作名。不为命令组或中间词设简写，不做模糊匹配。简写与其他简写或命令首词重名时，启动报错并指出冲突双方。
 
-1. **SDK 识别首词。** 从清单提取 `#login`、`#help`、`#session`、`#stop`、`#model`、`#broadcast`，连同 5 个简写和聊天前缀 `AI`，通过现有 [SDK 注册入口](../../../services/gateway/commands)登记。第二阶段再增加 `#perms`。`@ai` 仍由钩子识别。不再展开整条路径的所有组合。
+1. **SDK 识别首词。** 从清单提取 `#login`、`#help`、`#session`、`#stop`、`#model`、`#broadcast`、`#perms`，连同 5 个简写和聊天前缀 `AI`，通过现有 [SDK 注册入口](../../../services/gateway/commands)登记。`@ai` 仍由钩子识别。不再展开整条路径的所有组合。
 2. **Gateway 解析余下内容。** `#session`、`#model` 等简单组按固定词选动作；广播和权限命令就地处理带引号的玩家名，权限命令另解析世界范围，不为两组特殊语法造通用脚本语言。`#login` 直接取剩余密码，聊天正文不分词。缺参、多参、引号未闭合或未知子命令只返回该玩家可见的用法，绝不尝试执行父命令。
-3. **业务动作决定能否执行。** 登录以外统一走 [`ensure_authenticated`](../../../services/gateway/auth.py)。传入 `connection_id` 和事件 `sender`，第二阶段再由 Host 补充可信世界 UUID。帮助用同一访问条件筛选到具体作用域；执行前按最新权限和实际参数再查。当前版本由分发入口复用 `is_admin`，处理函数不再解析别名。
+3. **业务动作决定能否执行。** 登录以外统一走 [`ensure_authenticated`](../../../services/gateway/auth.py)。传入 `connection_id` 和事件 `sender`，第二阶段再由 Host 补充可信世界 UUID。帮助用同一访问条件筛选到具体作用域；执行前按最新权限和实际参数再查。分发入口复用 `PermissionService`，处理函数不再解析别名。
 4. **结果按原入口返回。** 聊天命令通过[现有交付路径](../../../services/gateway/delivery.py)回复本人。DDUI 继续传结构化动作，不拼命令字符串；两者复用业务判断和会话切换语义，切换成功只发一次 `session.changed`。欢迎语的 `{help_command}` 取自清单。
 
 例如要新增 `#model current` 来查看当前实例，只需在模型组登记路径、用途和处理函数，沿用该组条件并补测试。无需改 SDK 前缀、配置示例、类型白名单、总分发分支或帮助模板。

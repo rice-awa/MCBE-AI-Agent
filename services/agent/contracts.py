@@ -257,6 +257,7 @@ class DynamicCodeGateway(Protocol):
         deployment_id: str | None = None,
         turn_id: str = "",
         execution_id: str = "",
+        command_allowed: bool = True,
     ) -> DynamicCodeOutcome: ...
 
     async def subscribe(
@@ -384,6 +385,7 @@ class DynamicCodeBinding:
         deployment_id: str | None = None,
         turn_id: str = "",
         execution_id: str = "",
+        command_allowed: bool = True,
     ) -> DynamicCodeOutcome:
         gateway = self._gateway
         if gateway is None:
@@ -391,6 +393,7 @@ class DynamicCodeBinding:
         return await gateway.execute(
             connection_id, player_name, code=code, mode=mode,
             deployment_id=deployment_id, turn_id=turn_id, execution_id=execution_id,
+            command_allowed=command_allowed,
         )
 
     async def subscribe(

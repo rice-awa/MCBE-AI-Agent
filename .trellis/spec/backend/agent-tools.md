@@ -13,12 +13,12 @@
   工具 `get_player_snapshot`、`get_look_block`、`get_inventory_snapshot`、`find_entities`，
   命令工具 `run_command`（`server` / `addon` 两种执行通道），`wiki_search` /
   `wiki_get_page`，`read_skill`（按需读取 Agent Skill 正文），`todo`（读写当前对话的任务
-  计划，计划详情只在当前世界与对话作用域内可见），默认关闭的管理员动态 JS 工具 `execute_js` /
+  计划，计划详情只在当前世界与对话作用域内可见），默认关闭的动态 JS 工具 `execute_js` /
   `subscribe_js` / `unsubscribe_js` / `list_js_subscriptions` 与部署管理工具
   `put_js_deployment` / `list_js_deployments` / `disable_js_deployment` /
   `delete_js_deployment`，默认关闭的工作区工具
   `workspace_status` 与 `run_workspace`（工作区预检与
-  真实编译执行；执行需同时启用工作区与动态 JS），以及默认关闭的管理员工作区
+  真实编译执行；执行需同时启用工作区与动态 JS），以及默认关闭的工作区
   导出工具 `export_workspace`（`runtime` 产出可直接放入 `behavior_packs` + `resource_packs`
   的编译包，行为包与资源包互相声明依赖、导入后一起生效；`dev` 产出可继续开发的 ts-starter
   工程；工作区可用 `@minecraft/server` 与 `@minecraft/server-ui` 写 UI；可传
@@ -27,11 +27,13 @@
   `agent.workspace.export.enabled` 控制且要求工作区开启）。新增只读能力直接扩展；写入、
   Shell、SubAgent、Code Mode 等有副作用或高权限能力
   必须先设计审批、超时与失败语义，不能作为普通工具直接暴露。动态 JS 与工作区导出是例外：
-  默认关闭、仅管理员可用、不设逐次审批；动态 JS 靠管理员门禁 + 准入 guards +
+  默认关闭，按[动作所需节点](../../design/proposals/permissions.md#按实际动作授权)授权，不设逐次审批。动态 JS 依靠 `mcai.script`、准入 guards 与
   `host.command.request` 的 denylist 控制，导出读取工作区快照、写独立产物目录并复用同一
   审计文件。工作区文件工具来自
-  Harness `FileSystem` capability，不经 `TOOL_REGISTRY`；同样仅管理员可见。修改已有文件先读，
+  Harness `FileSystem` capability，不经 `TOOL_REGISTRY`；需要 `mcai.workspace`。修改已有文件先读，
   版本冲突返回 `FILE_CHANGED` 和相对路径，禁止自动覆盖。
+`AgentDeps.capabilities()` 返回轮初与当前策略的交集。模型请求前按交集过滤工具、说明、历史和 Skill。执行前按规范化参数重新检查，包括 `target` 缺省的世界管理分支。`check_only=true` 不发布源码。预编译、实际运行、导出目录发布和轮末草稿发布分别复核权限。失权不补发草稿，不清除已登记的调度或部署。
+
 ## 脚本决策与工具展示
 
 **Harness 负责边界和兜底，模型负责最终决策。** Harness 校验身份、配置、参数、文件版本与运行预算，返回实际回执。模型根据目标选择一次性执行、试玩或持久化，并决定如何处理旧实例。不要按玩家措辞强制改写生命周期、自动停用旧实例或在失败后切换路径。
@@ -45,7 +47,7 @@
 - 长程进度：`services/agent/progress/` 按 `(world, player, conversation)` 在
   `<storage.conversations_dir>/progress.sqlite3` 记录目标、步骤、补充、意图与真实回执。
   `todo` 按需使用，不把计划注入每一轮；历史中的参数与返回由 `agent_core._history_messages`
-  脱敏并保留调用配对。世界身份不明、权限变化时禁止访问旧进度。
+  脱敏并保留调用配对。世界身份不明、旧记录缺少版本化能力集合或能力不等价时禁止读写旧进度。撤权后仍允许为原 owner 已登记的在途操作补全回执。
   `ProgressGuard` 不根据玩家措辞或旧回执拦截工具。模型决定是否重试或换方案，宿主不自动重放；
   每次调用独立校验权限、命令策略、文件版本和预算。进度写入失败单独报告，不替换工具结果、
   中断补充指令交付或覆盖终态。新操作成功不能核销另一项未知回执。

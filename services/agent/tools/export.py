@@ -1,7 +1,7 @@
-"""管理员工作区导出工具。
+"""工作区导出工具。
 
 工具只通过 ``AgentDeps.export_service`` 调用宿主侧导出业务；玩家身份来自
-``AgentDeps``，模型不能指定其他玩家或其他目录。开关、管理员校验、发布快照、编译、
+``AgentDeps``，模型不能指定其他玩家或其他目录。开关、组合权限校验、发布快照、编译、
 产物落盘与审计都在 ``services/agent/export/service.py`` 完成。
 """
 
@@ -16,6 +16,7 @@ from services.agent.export.models import (
 )
 from services.agent.tools.deps import AgentDeps
 from services.agent.tools.workspace import WorkspaceEntry
+from services.agent.workspace_files import WorkspacePermissionDenied, require_workspace
 
 _MODES = frozenset({"runtime", "dev"})
 
@@ -31,7 +32,7 @@ async def export_workspace(
     description: str = "",
     entry: WorkspaceEntry = None,
 ) -> dict[str, object]:
-    """一次导出工作区选定入口接入的全部玩法（仅管理员）。
+    """一次导出工作区选定入口接入的全部玩法。
 
     先读选定入口和相关源码，按实际功能命名。仅导出时不改入口、不运行玩法。
     以当前源码为准，未接入的内联脚本不会自动入包。
@@ -49,17 +50,22 @@ async def export_workspace(
     """
 
     service = ctx.deps.export_service
-    if service is None:
+    draft = ctx.deps.workspace_draft
+    if service is None or not ctx.deps.tool_enabled("export_workspace"):
+        if draft:
+            draft.block_auto_publish("工作区导出未启用")
         return ExportOutcome(
             status=ExportStatus.DISABLED,
             reason=ExportErrorCode.DISABLED,
             message="工作区导出未启用。",
         ).as_tool_result()
 
-    if not ctx.deps.is_admin:
-        return _rejected(
-            ExportErrorCode.NOT_ADMIN, "工作区导出仅管理员可用。"
-        )
+    try:
+        require_workspace(ctx.deps.allows, "mcai.workspace.export")
+    except WorkspacePermissionDenied as exc:
+        if draft:
+            draft.block_auto_publish(str(exc))
+        return _rejected(ExportErrorCode.FORBIDDEN, str(exc))
 
     normalized = mode.strip().lower() if isinstance(mode, str) else ""
     if normalized not in _MODES:
@@ -70,12 +76,12 @@ async def export_workspace(
     outcome = await service.export(
         connection_id=ctx.deps.connection_id,
         player_name=ctx.deps.player_name,
-        is_admin=ctx.deps.is_admin,
+        allows=ctx.deps.allows,
         mode=normalized,
         name=name,
         description=description,
         entry=entry,
-        draft=ctx.deps.workspace_draft,
+        draft=draft,
     )
     return outcome.as_tool_result()
 

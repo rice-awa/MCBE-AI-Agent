@@ -4,7 +4,7 @@
 
 [游戏内命令](decisions/command-design.md)：第一阶段采用内置英文命令和五个简写。当前行为见[命令清单](../../docs/commands.md)。
 
-## 规划中
+## 实施中
 
 [权限预设与按世界授权](proposals/permissions.md)：沿用 `auth.admins`，默认管理员全权、普通玩家只读。按需用 `#perms` 分配角色，文件只保存差异。见[实施任务](../tasks/01-01-permission-presets/prd.md)。
 

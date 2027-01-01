@@ -160,7 +160,7 @@ def _settings(
                     "root_dir": str(tmp_path / "ws"),
                 }
             },
-            "dev_mode": admin,
+            "auth": {"admins": ["Alice"] if admin else []},
         }
     )
 
@@ -223,7 +223,7 @@ async def test_admin_sees_harness_file_tools_and_status(tmp_path: Path) -> None:
     assert offered == (
         set(BASE_TOOL_NAMES) | FILE_TOOL_NAMES | STATUS_TOOL_NAMES | {"read_skill"}
     )
-    assert str(tmp_path / "ws" / WORLD_ID) in driver.instructions[0]
+    assert str(tmp_path / "ws") not in driver.instructions[0]
     assert (tmp_path / "ws").is_dir()
     await app.shutdown()
 
@@ -232,7 +232,7 @@ async def test_admin_sees_harness_file_tools_and_status(tmp_path: Path) -> None:
 async def test_non_admin_sees_no_workspace_tools(tmp_path: Path) -> None:
     app, driver = await _run(tmp_path, [], admin=False)
 
-    assert set(driver.offered[0]) == set(BASE_TOOL_NAMES)
+    assert set(driver.offered[0]) == set(BASE_TOOL_NAMES) - {"run_command"}
     # 文件工具隐藏时也不泄露工作区绝对路径。
     assert str(tmp_path / "ws") not in driver.instructions[0]
     assert app._workspaces is not None
@@ -399,7 +399,7 @@ def _deps(
             snapshots=DynamicCodeBinding(),
             world=_UnusedWorld(),
             wiki=UnavailableWikiGateway(),
-            is_admin=admin,
+            capabilities=lambda: frozenset({"mcai.workspace", "mcai.workspace.export", "mcai.script"}) if admin else frozenset(),
         )
     )
 
@@ -423,7 +423,7 @@ async def test_status_compares_only_matching_world_artifacts_without_publishing(
     ctx = _deps()
     deps = ctx.deps
     deps.workspace_runtime = runtime
-    deps.workspace_draft = draft = runtime.new_draft()
+    deps.workspace_draft = draft = runtime.new_draft(allows=lambda *nodes: True)
     deps.conversation_id = "game-chat"
     deps.dynamic_js = AsyncMock()
     query = deps.dynamic_js.list_deployments
@@ -505,7 +505,7 @@ async def test_guard_rejects_workspace_tools_for_non_admin() -> None:
     guard = WorkspaceToolsetGuard(wrapped=_EchoToolset())
     ctx = _deps(admin=False)
 
-    for name in ("read_file", "write_file", "workspace_status"):
+    for name in FILE_TOOL_NAMES:
         with pytest.raises(ToolFailed):
             await guard.call_tool(name, {}, ctx, None)
 
@@ -565,7 +565,7 @@ async def test_world_workspace_isolation_and_reconnect(tmp_path: Path) -> None:
             written = await turn(connection, source)
             assert written.results[0].outcome == "success"
             assert written.results[-1].content["world_id"] == world
-            assert str(tmp_path / "ws" / world) in written.instructions[0]
+            assert all(str(tmp_path / "ws") not in text for text in written.instructions)
             binding = manager.current(world)
             assert binding and binding.exporter
             assert binding.exporter.output_root == tmp_path / "exports" / "default" / world
@@ -573,7 +573,7 @@ async def test_world_workspace_isolation_and_reconnect(tmp_path: Path) -> None:
             assert not binding.exporter.output_root.exists()
             assert binding.exporter.root == tmp_path / "ws" / world
             outcome = await binding.exporter.export(
-                connection_id=connection, player_name="Alice", is_admin=True, mode="dev",
+                connection_id=connection, player_name="Alice", allows=lambda *nodes: True, mode="dev",
             )
             assert outcome.ok and outcome.export_dir
             artifact = Path(outcome.export_dir)
@@ -704,5 +704,55 @@ async def test_failed_harness_read_does_not_allow_overwrite(tmp_path: Path) -> N
     try:
         assert driver.results[-1].content == {"ok": False, "reason": "FILE_CHANGED", "path": "base.txt"}
         assert target.read_text() == "unseen"
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.parametrize("node", ["mcai.workspace", "mcai.workspace.export"])
+async def test_revoke_before_old_export_call_retains_turn_draft(tmp_path: Path, node: str) -> None:
+    settings = _settings(tmp_path, admin=False)
+    settings.auth.admins = ["Owner"]
+    settings.permissions.file = str(tmp_path / "permissions.json")
+    settings.agent.workspace.export.enabled = True
+    settings.agent.workspace.export.output_dir = tmp_path / "exports"
+    settings.agent.dynamic_js.audit_file = tmp_path / "audit.jsonl"
+    policy = settings.permissions.path
+    policy.write_text('{"users":{"Alice":{"role":"developer"}}}')
+    driver = _ToolDriver([
+        ("write_file", {"path": "demo.ts", "content": "console.log(1)"}),
+        ("export_workspace", {"entry": "demo.ts"}),
+    ])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[Any]:
+        if driver.index == 1:
+            # 工具定义已经发给模型，调用返回前收回权限。
+            policy.write_text(json.dumps({"users": {"Alice": {
+                "role": "developer", "permissions": {node: False},
+            }}}))
+            await app._permissions.reload("Owner", guard=lambda: True)
+        async for part in driver.stream(messages, info):
+            yield part
+
+    app = AgentApplication(
+        settings, _Snapshots(),
+        model_factory=lambda config: FunctionModel(stream_function=stream, model_name=config.model),
+    )
+    await app.start()
+    collector = _Collector()
+    try:
+        app.submit(connection_id=uuid4(), player_name="Alice", conversation_id=None,
+                   text="开发", sink=collector)
+        await collector.wait_terminal(15)
+        root = tmp_path / "ws" / WORLD_ID
+        assert "export_workspace" in driver.offered[1]
+        assert "export_workspace" not in driver.offered[2]
+        if node == "mcai.workspace":
+            assert not FILE_TOOL_NAMES.intersection(driver.offered[2])
+        assert str(root) not in driver.instructions[2]
+        assert collector.terminals[0].code == "FORBIDDEN"
+        recovery, = (root.parent / ".drafts" / WORLD_ID).glob("*/demo.ts")
+        assert recovery.parent.name in collector.terminals[0].message
+        assert recovery.read_text() == "console.log(1)" and not (root / "demo.ts").exists()
+        assert not list((tmp_path / "exports").rglob("export_meta.json"))
     finally:
         await app.shutdown()
