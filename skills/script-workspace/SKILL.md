@@ -32,19 +32,22 @@ import "../players/Alex/pong";
 
 ## 事件与循环
 
-个人玩法按事件对象核对目标玩家和物品，发布者身份不会自动限制触发者。每个功能用独立的循环 key。
-例如在 `players/Alex/pong.ts` 中，开局事件匹配后调用 `start`，局末只停循环，保留监听以便重开：
+可重复使用的玩法默认对所有玩家开放。按事件取实际触发者、核对物品；轮询时逐个处理符合条件的玩家。只有需求限定对象时才核对身份，不从文件路径或部署者推断。
+
+用玩家 ID 区分表单、冷却和播放进度，退出或结束时只清理本人的临时状态和循环。共享场地按场次管理，避免一人重开或退出打断其他场次。
+
+例如 `players/Alex/pong.ts` 不限 Alex 开局。每场用独立的循环 key，局末只停本场循环，保留监听以便重开：
 
 ```ts
 import { ctx } from "@minecraft/agent";
 import { updateBall } from "./court";
 
-function start() {
-  ctx.every("pong-ball", 1, updateBall);
+function start(matchId: string) {
+  ctx.every(`pong-ball-${matchId}`, 1, () => updateBall(matchId));
 }
 
-function finish() {
-  ctx.stop("pong-ball");
+function finish(matchId: string) {
+  ctx.stop(`pong-ball-${matchId}`);
 }
 ```
 

@@ -26,7 +26,8 @@ when_to_use: 需要临时订阅、退订或维护内联事件时，read_skill("d
 2. 只查会改变实现的 API 疑点。优先复用本轮已核对且版本匹配的签名；不确定的成员才用 sapi-docs
    MCP 定向查符号/成员，需要时核对文档版本。信息足够就停，不猜高影响 API。
 3. 订阅回调从 `__ev` 取触发者，没有 `player`、`dimension` 快捷变量或 `ctx.cmd`。临时监听只把能识别为
-   当前玩家的事件交给回调。持久部署不会自动过滤玩家；个人玩法必须核对提问者身份，无法确认时不要写世界。
+   当前玩家的事件交给回调。持久部署不会自动过滤玩家；可重复使用的玩法默认响应所有符合条件的触发者，
+   按玩家或场次区分状态和循环 key。仅在需求限定对象时过滤身份，无法核实指定对象时不要写世界。
    只做一条满足请求的触发路径，不暗加备用入口。
 4. 工具回执不等于业务效果；`ready` / `scheduled` 不等于已触发。玩家要求确认持续玩法时，再查触发记录、
    可区分的实际效果和部署版本；没有证据就说尚未验证。权限或策略拒绝后停止。
@@ -195,7 +196,7 @@ joined.sendMessage("欢迎来到这个世界，" + joined.name + "！");
 只有玩家要求与方块交互时才选 `world.afterEvents.playerInteractWithBlock`，取 `__ev.player` 和
 交互前的 `__ev.beforeItemStack`。它要求成功交互，不能把右键任意方块当作等价替代。
 
-先通过只读玩家快照确认提问者名称，并将下面的 `OWNER_NAME` 替换为该确切名称。该过滤只
+这是仅诊断本人事件的示例，不要把姓名过滤复制到通用玩法。先通过只读玩家快照确认提问者名称，并将下面的 `OWNER_NAME` 替换为该确切名称。该过滤只
 证明哪个玩家触发了已提供的事件，不证明物品支持使用事件，也不检测按住时长。
 延时后执行不能证明玩家一直按住物品。需要验证长按时，先核实目标物品是否支持使用开始、
 停止事件；若无法检测，改成点击或更换触发物品前先征求玩家同意。
@@ -239,26 +240,28 @@ DDUI 的 `CustomForm` 是另一种形态：构造函数取 `(player, title)`，`
 
 ### 7. 已有球场事件：只响应目标事件，并用受管循环重开
 
-`system.afterEvents.scriptEventReceive` 回调：把 `OWNER_NAME` 与 `court:start` 换成实际值。
-局末只停循环，保留监听以便下一局。
+`system.afterEvents.scriptEventReceive` 回调：任何玩家都能用 `court:start` 开始个人练习。
+重开或结束只影响自己的循环，保留监听以便下一局。
 
 ```js
 if (__ev.id !== "court:start") {
   return;
 }
 const source = __ev.sourceEntity;
-if (!(source instanceof Player) || source.name !== "OWNER_NAME") {
+if (!(source instanceof Player)) {
   return;
 }
-// 同一 key 再次启动会替换旧循环，不会叠加第二套。
+const key = `court-${source.id}`;
 let ticks = 0;
-ctx.every("court-loop", 2, () => {
+ctx.every(key, 2, () => {
   ticks += 1;
+  if (!source.isValid || ticks >= 6000) {
+    ctx.stop(key);
+    return;
+  }
   const score = world.scoreboard.getObjective("court")?.getScore(source);
   if (typeof score === "number" && score >= 11) {
-    ctx.stop("court-loop");
-  } else if (ticks >= 6000) {
-    ctx.stop("court-loop");
+    ctx.stop(key);
   }
 });
 return { started: true };
@@ -267,12 +270,12 @@ return { started: true };
 ### 8. 已有保护事件：拦截玩家破坏指定方块
 
 `world.beforeEvents.playerBreakBlock` 回调：取消必须同步设置；改世界放进
-`system.run`，在可写阶段执行。`OWNER_NAME` 替换为实际玩家名。
+`system.run`，在可写阶段执行。这里的方块保护对所有玩家生效。
 
 ```js
 const breaker = __ev.player;
 const block = __ev.block;
-if (!breaker || breaker.name !== "OWNER_NAME") {
+if (!breaker) {
   return;
 }
 if (!block || block.typeId !== "minecraft:diamond_block") {

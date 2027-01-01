@@ -125,6 +125,9 @@ def test_system_prompt_prioritizes_player_outcomes_and_verified_effects() -> Non
         assert required in prompt
 
     for terms in (
+        ("工作区", "动态 JS", "可重复使用", "同世界所有玩家"),
+        ("谁触发", "不硬编码", "按玩家隔离", "按场次"),
+        ("只对本人", "说明冲突", "一次性操作只作用于请求的目标"),
         ("一次性", "不带 deployment_id", "execute_js"),
         ("道具", "优先", "工作区", "TypeScript"),
         ("run_workspace", "默认", 'lifecycle="persistent"', "稳定", "deployment_id"),

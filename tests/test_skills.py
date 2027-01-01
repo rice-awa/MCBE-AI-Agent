@@ -131,6 +131,19 @@ def test_skill_has_at_least_four_examples() -> None:
     assert len(_examples()) >= 4
 
 
+def test_reusable_game_examples_scope_loops_by_player_or_match() -> None:
+    workspace = (REPO_ROOT / "skills/script-workspace/SKILL.md").read_text(encoding="utf-8")
+    assert "默认对所有玩家开放" in workspace
+    assert 'ctx.every(`pong-ball-${matchId}`' in workspace
+    assert 'ctx.stop(`pong-ball-${matchId}`)' in workspace
+
+    court = next(code for code in _examples() if "court:start" in code)
+    assert "source.id" in court and "ctx.every(key," in court and "ctx.stop(key)" in court
+    for code in _examples():
+        if "court:start" in code or "__ev.block" in code:
+            assert "OWNER_NAME" not in code
+
+
 def test_item_use_example_does_not_claim_to_detect_holding() -> None:
     text = SKILL_FILE.read_text(encoding="utf-8")
     example = next(section for section in text.split("### ") if "world.afterEvents.itemUse" in section)
