@@ -1,0 +1,8 @@
+{"file":".trellis/design/proposals/permissions.md","reason":"四个预设、单角色优先级、管理语法、差异文件和升级示例的产品契约"}
+{"file":".trellis/design/decisions/command-design.md","reason":"复用英文命令清单、简写、登录隔离和按世界广播"}
+{"file":".trellis/spec/backend/index.md","reason":"Host 分层和开发前检查"}
+{"file":".trellis/spec/backend/configuration-and-secrets.md","reason":"可选配置的校验、路径与敏感信息边界"}
+{"file":".trellis/spec/backend/session-and-identity.md","reason":"当前事件身份、认证恢复、多玩家隔离和轮次交接"}
+{"file":".trellis/spec/backend/agent-tools.md","reason":"工具注册与展示、持久化开关、文件工具和回执"}
+{"file":".trellis/spec/backend/context.md","reason":"撤权时的模型上下文、历史、预算和诊断注入"}
+{"file":".trellis/spec/backend/error-handling.md","reason":"区分未发送、部分生效和回执未知，保留取消语义"}
