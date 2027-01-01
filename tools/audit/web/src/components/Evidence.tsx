@@ -1,10 +1,12 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, type ModelContext } from "../api";
 import type { TrajectoryStep, TrajectoryTurn } from "../types";
-import { focusGroup, groupChanges, groupParts, outputState, selectModel, type ContextTarget } from "../context";
+import { mainContext, focusGroup, groupChanges, groupParts, outputState, selectModel, type ContextTarget } from "../context";
 import { useModelRecord } from "../hooks/useModelRecord";
 import { Definition, Fold, Part } from "./ContextParts";
 import { fmtClock } from "../format";
+import { callPoints, exact } from "../usage";
+import { inputLabel, modelName } from "./ModelInput";
 import { JsonBlock } from "./atoms";
 import "../styles/evidence.css";
 
@@ -148,10 +150,50 @@ interface Props {
   onReveal: (id: string) => void;
 }
 
+function ContextTrend({ turns, model, onView }: Pick<Props, "turns" | "onView"> & { model?: TrajectoryStep }) {
+  const calls = useMemo(() => callPoints(turns), [turns]);
+  const { trend, latest, peak } = useMemo(() => mainContext(turns, calls), [turns, calls]);
+  const selected = calls.find(p => p.step === model);
+  const max = trend.reduce((n, p) => Math.max(n, p.call?.input_tokens ?? 0), 1);
+  const x = (i: number) => (i + .5) / trend.length * 100;
+  const y = (n: number) => 95 - n / max * 90;
+  const path = trend.map(({ call }, i) => {
+    if (call?.input_tokens == null) return "";
+    const move = trend[i - 1]?.call?.input_tokens == null;
+    return `${move ? "M" : "L"}${x(i)},${y(call.input_tokens)}`;
+  }).join(" ");
+  return <section className="audit-context-trend" aria-label="主模型输入趋势">
+    <div>
+      <strong>{selected?.step.auxiliary ? "辅助调用" : "选中调用"} {selected?.label} · 输入 {inputLabel(selected)}</strong>
+      <span>主模型输入趋势</span>
+      {latest && peak != null && <span>{modelName(latest)} · 会话单次峰值 {exact(peak)} Token</span>}
+    </div>
+    {trend.length > 0 && <div className="audit-context-chart">
+      <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+        <path d={path} fill="none" stroke="currentColor" strokeWidth="2" vectorEffect="non-scaling-stroke" />
+      </svg>
+      {trend.map(({ call, switched }, i) => {
+        if (!call) return <span key={i} title="明细不可用" />;
+        const events = [call.compressed && "压缩后", switched && "切换模型"].filter(Boolean).join(" · ");
+        const label = [call.label, events, modelName(call), inputLabel(call), fmtClock(call.step.t1)].filter(Boolean).join(" · ");
+        return <button key={call.step.id} title={label} aria-label={label} aria-pressed={selected === call}
+          disabled={!call.step.span_id} onClick={() => onView("context", { request: call.requestId, span: call.step.span_id! })}>
+          {call.input_tokens != null && <i style={{ top: `${y(call.input_tokens)}%` }} />}
+          {events && <small>{call.compressed && "◆"}{switched && "▲"}</small>}
+        </button>;
+      })}
+    </div>}
+    {trend.some(p => p.call?.compressed || p.switched) && <div className="audit-context-events">
+      {trend.some(p => p.call?.compressed) && <span>◆ 压缩后</span>}
+      {trend.some(p => p.switched) && <span>▲ 切换模型</span>}
+    </div>}
+  </section>;
+}
+
 export function Evidence({ turns, view, target, onView, onReveal }: Props) {
   const [diff, setDiff] = useState(false);
   const content = useRef<HTMLDivElement>(null);
-  const { turn, models, main, model, previous } = selectModel(turns, target);
+  const { turn, models, model, previous } = selectModel(turns, target);
   const comparing = !!previous && diff && !target.injection && !target.call;
   if (!turn) return null;
   const request = turn.request_id;
@@ -173,8 +215,8 @@ export function Evidence({ turns, view, target, onView, onReveal }: Props) {
         {view === "context" && models.length > 0 && <>
           <select aria-label="模型请求" value={model?.span_id ?? ""} onChange={e => onView(view, { request, span: e.target.value })}>
             {!model && <option disabled value="">请求未定位</option>}
-            {models.map(m => <option key={m.id} value={m.span_id ?? ""}>
-              {m.auxiliary ? "压缩请求" : `模型请求 ${main.indexOf(m) + 1} / ${main.length}`} · {fmtClock(m.t0)}
+            {models.map((m, i) => <option key={m.id} value={m.span_id ?? ""}>
+              {m.auxiliary ? "辅助请求" : "模型请求"} {i + 1} / {models.length} · {fmtClock(m.t0)}
             </option>)}
           </select>
           {model && <>
@@ -187,6 +229,7 @@ export function Evidence({ turns, view, target, onView, onReveal }: Props) {
           </>}
         </>}
       </div>
+      {view === "context" && <ContextTrend turns={turns} model={model} onView={onView} />}
       <div className="audit-evidence-content" ref={content} key={`${view}:${request}:${model?.id}`}>
         {view === "context" ? model?.span_id ?
           <ModelRecord turn={turn} model={model} target={target} previous={previous} diff={comparing} />

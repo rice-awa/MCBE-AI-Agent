@@ -5,7 +5,8 @@ import { fmtTokens } from "../format";
 import { sessionStats, turnStats } from "../stats";
 import type { LoadStatus } from "../store";
 import type { TrajectoryTurn } from "../types";
-import { breakdown, cacheStats, exact, fmtRate, timeline, total, windowFor, type Bucket, type Point } from "../usage";
+import { breakdown, cacheStats, callPoints, dollars, exact, metric, fmtRate, timeline, total, windowFor, type Bucket, type Point } from "../usage";
+import { ModelInput } from "./ModelInput";
 import { UsageTrend } from "./UsageTrend";
 import "../styles/usage.css";
 
@@ -37,22 +38,22 @@ function Overview({ data, points }: {
   return <div className="usage-overview">
     <section className="usage-card usage-summary">
       <div>
-        <h2><DatabaseOutlined />Token 总量</h2>
-        <strong title={exact(sum)}>{fmtTokens(sum)}</strong>
-        {data.cost != null ? <span title={"$" + data.cost}>已报告费用 ${data.cost.toFixed(5)}</span> : <span>{exact(sum)} Token</span>}
+        <h2><DatabaseOutlined />累计 Token</h2>
+        <strong>{exact(sum)}</strong>
+        <span>{data.cost == null ? "累计费用未报告" : `累计费用（已报告） ${dollars(data.cost)}`}</span>
       </div>
       <div>
-        <h2><ArrowDownOutlined className="ink-in" />输入 Token</h2>
+        <h2><ArrowDownOutlined className="ink-in" />累计输入（含缓存）</h2>
         <div className="usage-value">
-          <strong title={exact(data.input_tokens)}>{fmtTokens(data.input_tokens)}</strong>
+          <strong>{exact(data.input_tokens)}</strong>
           <Sparkline values={points.map(p => p.input_tokens)} color="in" />
         </div>
         <span>占总量 {fmtRate(sum ? data.input_tokens / sum * 100 : null)}</span>
       </div>
       <div>
-        <h2><ArrowUpOutlined className="ink-out" />输出 Token</h2>
+        <h2><ArrowUpOutlined className="ink-out" />累计输出</h2>
         <div className="usage-value">
-          <strong title={exact(data.output_tokens)}>{fmtTokens(data.output_tokens)}</strong>
+          <strong>{exact(data.output_tokens)}</strong>
           <Sparkline values={points.map(p => p.output_tokens)} color="out" />
         </div>
         {data.reasoning_tokens != null ? <span title={exact(data.reasoning_tokens)}>含推理 {fmtTokens(data.reasoning_tokens)}</span>
@@ -65,9 +66,9 @@ function Overview({ data, points }: {
       </div>
       <div>
         <h2 title="缓存读取 ÷ 全部输入，未报告缓存按 0 计算">缓存命中率 <InfoCircleOutlined /></h2>
-        <div><span>缓存读取</span><b title={exact(read)}>{fmtTokens(read)}</b></div>
-        <div><span>未命中输入</span><b title={miss == null ? undefined : exact(miss)}>{fmtTokens(miss)}</b></div>
-        <div><span>缓存写入</span><b title={exact(write)}>{fmtTokens(write)}</b></div>
+        <div><span>缓存读取</span><b>{metric(read)}</b></div>
+        <div><span>未命中输入</span><b>{miss == null ? "—" : exact(miss)}</b></div>
+        <div><span>缓存写入</span><b>{metric(write)}</b></div>
       </div>
     </section>
   </div>;
@@ -104,9 +105,9 @@ function UsageRows({ title, column, rows, onOpen }: {
       return <button key={row.key} className="usage-row" onClick={() => onOpen(i)} title={breakdown(row)}>
         <span className="usage-clip" title={row.name}>{row.name}</span>
         {[row.input_tokens, row.output_tokens, read, write].map((n, j) =>
-          <span key={columns[j]} data-label={columns[j]}>{fmtTokens(n)}</span>)}
+          <span key={columns[j]} data-label={columns[j]}>{n == null ? "—" : exact(n)}</span>)}
         <b data-label="命中率" className="ink-rate">{fmtRate(rate)}</b>
-        <b data-label="总量">{fmtTokens(total(row))}</b><RightOutlined />
+        <b data-label="总量">{exact(total(row))}</b><RightOutlined />
       </button>;
     })}
     {!rows.length && <div className="usage-empty">暂无记录</div>}
@@ -115,15 +116,22 @@ function UsageRows({ title, column, rows, onOpen }: {
 
 function SessionUsage({ turns, status, target, onGlobal, onReturn, onOpen }: Props) {
   const stats = useMemo(() => sessionStats(turns), [turns]);
+  const calls = useMemo(() => callPoints(turns), [turns]);
+  const [byCall, setByCall] = useState(false);
+  const showCalls = byCall && calls.length > 0;
   if (!target) return null;
-  const openTurn = (i: number) => onOpen(target.player, target.conversation, turns[i].request_id);
-  const points = turns.map((turn, i) => ({
-    input_tokens: turn.input_tokens, output_tokens: turn.output_tokens,
-    ...turnStats(turn).cache,
-    key: turn.request_id,
-    name: "#" + (i + 1) + "　" + (turn.steps.find(step => step.kind === "user")?.text ?? ""),
-    label: "#" + (i + 1), detail: "第 " + (i + 1) + " 轮",
-  }));
+  const openTurn = (id: string) => onOpen(target.player, target.conversation, id);
+  const points = turns.map((turn, i) => {
+    const { cache, modelCalls, cost, trajectoryMissing } = turnStats(turn);
+    const count = trajectoryMissing ? "明细不可用" : `${modelCalls} 次调用`;
+    const label = `#${i + 1}`;
+    const question = turn.steps.find(step => step.kind === "user")?.text ?? "";
+    return {
+      input_tokens: turn.input_tokens, output_tokens: turn.output_tokens, ...cache,
+      key: turn.request_id, cost, label, name: `${label} · ${count}　${question}`,
+      detail: `第 ${i + 1} 轮 · ${count}`,
+    };
+  });
   return <>
     <header>
       <h1>{target.player} / {target.conversation} · 用量统计</h1>
@@ -131,10 +139,20 @@ function SessionUsage({ turns, status, target, onGlobal, onReturn, onOpen }: Pro
       <button className="audit-btn" onClick={onReturn}>返回会话</button>
     </header>
     {status !== "ready" ? <div className="usage-empty">{status === "error" ? "轨迹载入失败" : "正在载入轨迹…"}</div> : <>
+      <div className="usage-context">
+        <span>{stats.turnCount} 轮对话 · {stats.trajectoryMissing && "已记录 "}{stats.modelCalls} 次模型调用</span>
+        {stats.trajectoryMissing && <span>明细不全，累计输入和输出仍包含缺失轮次</span>}
+        <ModelInput turns={turns} calls={calls} />
+      </div>
       <Overview points={points} data={{ input_tokens: stats.inputTokens, output_tokens: stats.outputTokens,
         ...stats.cache, reasoning_tokens: stats.reasoningTokens, cost: stats.cost }} />
-      <UsageTrend points={points} onTurn={openTurn} />
-      <UsageRows title="轮次明细" column="轮次 / 提问" rows={points} onOpen={openTurn} />
+      <UsageTrend key={showCalls ? "calls" : "turns"} title={showCalls ? "单次调用用量" : "每轮合计用量"}
+        points={showCalls ? calls : points} onTurn={i => openTurn(showCalls ? calls[i].requestId : points[i].key)}
+        controls={calls.length > 0 && <div className="usage-switch" role="group" aria-label="统计粒度">
+          <button aria-pressed={!showCalls} onClick={() => setByCall(false)}>按轮次</button>
+          <button aria-pressed={showCalls} onClick={() => setByCall(true)}>按调用</button>
+        </div>} />
+      <UsageRows title="每轮合计" column="轮次 / 提问" rows={points} onOpen={i => openTurn(points[i].key)} />
     </>}
   </>;
 }

@@ -409,7 +409,7 @@ function ResponseTab({ step, turn }: { step: TrajectoryStep; turn: TrajectoryTur
   const state = outputState(step, turn, output == null || (Array.isArray(output) && !output.length) ? "未记录输出" : undefined);
   const usage = step.tokens
     ? {
-        input_tokens: step.tokens.in,
+        input_tokens: step.input_reported === false ? null : step.tokens.in,
         output_tokens: step.tokens.out,
         reasoning_tokens: step.tokens.reasoning,
         cache_read_tokens: step.tokens.cache_read_tokens,
