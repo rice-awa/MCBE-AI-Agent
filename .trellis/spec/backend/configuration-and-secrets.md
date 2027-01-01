@@ -140,7 +140,7 @@
 - `agent.dynamic_js.enabled` 默认 `false`。关闭时 `execute_js` / `subscribe_js` /
   `unsubscribe_js` / `list_js_subscriptions` 由 `ToolManager.from_settings` 强制并入
   disabled，优先于 `enabled_tools`。
-- 数值范围：`max_code_bytes` 1–16384（默认 16384，与 Addon 的 `MAX_CODE_BYTES` 一致）、
+- 数值范围：`max_code_bytes` 1–49152（默认 32768，最大值与 Addon 的 `MAX_CODE_BYTES` 一致）、
   `timeout_ms` 100–3000（默认 3000）、`max_subscriptions` 1–256（默认 32）。
 - `guards_file` 与 `audit_file` 是部署资产：网关构造时无条件读取规则文件并检查审计父目录，
   与 `enabled` 无关；缺失或格式错误会让 `serve` 在监听前退出。

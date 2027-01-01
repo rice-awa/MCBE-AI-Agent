@@ -92,7 +92,7 @@
     },
     "dynamic_js": {
       "enabled": false,
-      "max_code_bytes": 16384,
+      "max_code_bytes": 32768,
       "timeout_ms": 3000,
       "max_subscriptions": 32,
       "guards_file": "MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/guards.rules.json",

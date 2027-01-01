@@ -6,7 +6,8 @@ import { currentHostEpoch, isCurrentGeneration } from "./lifecycle";
 import { mapStack } from "./stack";
 import type { SystemLike, TimerOwner } from "./timers";
 
-export const MAX_CODE_BYTES = 16384;
+// 与 Host 的 MAX_DYNAMIC_JS_CODE_BYTES 一致；实际额度由 Host 配置。
+export const MAX_CODE_BYTES = 48 * 1024;
 export const MAX_VALUE_PREVIEW_BYTES = 2048;
 export const MAX_RESULT_BYTES = 4096;
 export const MAX_LOGS = 20;

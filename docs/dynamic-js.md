@@ -166,7 +166,7 @@ ctx.every("dance", 2, () => {
 
 - 宿主检查开关、管理员和代码规则，经 MCBEWS/2 发送到 Addon。一次执行可以读取当前玩家和维度；订阅使用事件对象 `__ev`，接受 `world.beforeEvents.*`、`world.afterEvents.*` 或 `system.afterEvents.*`（不支持 `system.beforeEvents.*`）。`beforeEvents` 可同步设置 `__ev.cancel = true` 取消事件，改世界需经 `system.run` 延后到可写阶段。个人订阅按触发玩家过滤，世界部署需要自行限定影响范围。
 - `world.beforeEvents.itemUse` 从 `__ev.source` 取玩家；临时订阅和持久事件回调不注入 `@minecraft/server-ui`。订阅默认上限 32 个，满额时拒绝新键，同键仍可替换。
-- 默认单段代码上限 16 KiB。入口默认限时 3 秒，网关最多等 15 秒接收桥接回执。同步代码阻塞时无法保证强制停止。
+- 单段代码默认上限 32 KiB，工作区按编译后 JavaScript 的 UTF-8 字节数计算。`agent.dynamic_js.max_code_bytes` 最多可设为 48 KiB（49152 字节）。已有配置仍按原值生效；超过 16 KiB 需同步更新 Addon。入口默认限时 3 秒，网关最多等 15 秒接收桥接回执。同步代码阻塞时无法保证强制停止。
 - **升级前先备份世界，分片版仅在副本试验，未实机验证。** 单属性版预算为 24 KiB；分片版逻辑预算为 256 KiB（262,144 字节），每片最多 24 KiB。实际以上限回执为准。按序列化后的 UTF-8 计量，替换只算新版本，发布时为每条启用记录预留停用和时间戳增长空间。停用仍保留记录。
 - 读取旧世界不会迁移。首次成功写入时切换为分片索引；写入期间新旧快照可能共同占用约 512 KiB，另有索引和键名开销。`STORAGE_STATE_UNKNOWN` 时停止写入，重载后核对。旧版无法读取索引；回退前先停写并另存当前世界，再恢复迁移前备份及配套版本，备份后的进度不会自动合并。
 - **旧存档报空间不足时，停用失败的部署仍在运行。** 先确认哪些部署不再需要，删除它们释放空间，再重试停用。系统不会自动删除部署，也不会覆盖损坏或版本未知的记录。详见[配置参考](configuration.md)和[部署实现](../MCBE-AI-Agent-addon/scripts/bridge/capabilities/eval/deployments.ts)。

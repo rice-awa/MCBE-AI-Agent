@@ -332,7 +332,9 @@ describe("eval_execute", () => {
   });
 
   it("rejects oversized code and guarded code before execution", async () => {
-    const oversized = await handleEvalExecute({ code: " ".repeat(16385) }, makeContext());
+    const atLimit = "return 1;".padEnd(49_152);
+    expect(await handleEvalExecute({ code: atLimit }, makeContext())).toMatchObject({ ok: true });
+    const oversized = await handleEvalExecute({ code: atLimit + " " }, makeContext());
     expect(oversized).toMatchObject({ ok: false, reason: "CODE_TOO_LARGE" });
     expect(activeExecutions.size).toBe(0);
 

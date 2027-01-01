@@ -151,11 +151,21 @@ async def test_real_snapshot_through_both_guards(
 
 
 @pytest.mark.asyncio
+async def test_default_accepts_bundle_over_16_kib(tmp_path: Path, binary: Path) -> None:
+    root = tmp_path / "ws"
+    ctx = _context(root, str(binary))
+    (root / "nested/src/main.ts").write_text("console.log('" + "x" * 20000 + "');", encoding="utf-8")
+    checked = await run_workspace(ctx, check_only=True)
+    assert checked["status"] == "checked"
+    assert 16384 < checked["code_bytes"] <= 32768
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("source", "reason"), [
     ("globalThis.value = 1;", "GUARD_REJECTED"),
     ("for(let i=0;i<257;i++){console.log(i)}", "GUARD_REJECTED"),
     ("const broken: = ;", "COMPILE_FAILED"),
-    ("console.log('" + "x" * 16384 + "');", "SIZE_EXCEEDED"),
+    ("console.log('" + "x" * 32768 + "');", "SIZE_EXCEEDED"),
 ])
 async def test_rejected_snapshot_never_sent(
     tmp_path: Path, binary: Path, source: str, reason: str,

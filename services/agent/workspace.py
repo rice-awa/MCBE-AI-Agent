@@ -20,7 +20,7 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FileSystem
 
-from config.settings import Settings
+from config.settings import DEFAULT_DYNAMIC_JS_CODE_BYTES, Settings
 from services.agent.dynamic_js.guards import GuardRules, load_guard_rules
 from services.agent.export.compiler import (
     CompileError,
@@ -209,7 +209,7 @@ class WorkspaceRuntime:
     esbuild_path: str = "esbuild"
     compile_timeout_seconds: float = 60.0
     typecheck_timeout_seconds: float = 15.0
-    max_execution_bytes: int = 16384
+    max_execution_bytes: int = DEFAULT_DYNAMIC_JS_CODE_BYTES
 
     def new_draft(self) -> WorkspaceDraft:
         return WorkspaceDraft(self.files)

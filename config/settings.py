@@ -430,6 +430,11 @@ class FaultFeedbackConfig(BaseModel):
         return value
 
 
+DEFAULT_DYNAMIC_JS_CODE_BYTES = 32 * 1024
+# 与 Addon MAX_CODE_BYTES 一致，为 MCBEWS/2 的 64 KiB 消息留出封装空间。
+MAX_DYNAMIC_JS_CODE_BYTES = 48 * 1024
+
+
 class DynamicJsConfig(BaseModel):
     """管理员动态 JS 执行器（``script_eval``）的开关与上限。
 
@@ -441,7 +446,9 @@ class DynamicJsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = False
-    max_code_bytes: int = Field(default=16384, ge=1, le=16384)
+    max_code_bytes: int = Field(
+        default=DEFAULT_DYNAMIC_JS_CODE_BYTES, ge=1, le=MAX_DYNAMIC_JS_CODE_BYTES,
+    )
     timeout_ms: int = Field(default=3000, ge=100, le=3000)
     max_subscriptions: int = Field(default=32, ge=1, le=256)
     guards_file: Path = Path(

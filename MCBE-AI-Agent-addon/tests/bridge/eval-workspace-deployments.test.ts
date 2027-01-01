@@ -963,7 +963,7 @@ describe("workspace world deployments", () => {
   });
 
   it("keeps the single script limit distinct from shared capacity", async () => {
-    const result = await deployWorkspaceDeployment({ deployment_id: "huge", code: "a".repeat(16_385) });
+    const result = await deployWorkspaceDeployment({ deployment_id: "huge", code: "a".repeat(49_153) });
     expect(result).toMatchObject({ reason: "CODE_TOO_LARGE", phase: "not_started", persisted: false });
     expect(result).not.toHaveProperty("storage_shortfall_bytes");
     expect(values.size).toBe(0);

@@ -38,7 +38,8 @@ def test_defaults_are_disabled_and_bounded() -> None:
     dynamic_js = settings.agent.dynamic_js
     assert isinstance(dynamic_js, DynamicJsConfig)
     assert dynamic_js.enabled is False
-    assert dynamic_js.max_code_bytes == 16384
+    assert dynamic_js.max_code_bytes == 32768
+    assert DynamicJsConfig(max_code_bytes=49152).max_code_bytes == 49152
     assert dynamic_js.timeout_ms == 3000
     assert dynamic_js.max_subscriptions == 32
     assert dynamic_js.guards_file == Path(
@@ -53,7 +54,7 @@ def test_defaults_are_disabled_and_bounded() -> None:
     "overrides",
     [
         {"max_code_bytes": 0},
-        {"max_code_bytes": 16385},
+        {"max_code_bytes": 49153},
         {"timeout_ms": 0},
         {"timeout_ms": 99},
         {"timeout_ms": 3001},
@@ -207,7 +208,7 @@ def test_example_config_declares_dynamic_js() -> None:
 
     assert data["agent"]["dynamic_js"] == {
         "enabled": False,
-        "max_code_bytes": 16384,
+        "max_code_bytes": 32768,
         "timeout_ms": 3000,
         "max_subscriptions": 32,
         "guards_file": (
@@ -265,7 +266,7 @@ def test_info_shows_disabled_status_limits_and_tools(
 
     assert result.exit_code == 0
     assert "动态 JS 执行: 未启用" in result.output
-    assert "代码=16384 字节" in result.output
+    assert "代码=32768 字节" in result.output
     assert "超时=3000 ms" in result.output
     assert "动态 JS 工具: 未启用" in result.output
 
