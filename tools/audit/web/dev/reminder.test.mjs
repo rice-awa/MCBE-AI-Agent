@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { injectionSummary, reminderBody } from "../src/reminder.ts";
+import { injectionSummary, instructionPreview, reminderBody } from "../src/reminder.ts";
 import { locatedInjection, stepSearchText } from "../src/format.ts";
 import {
-  completeRange, focusGroup, groupChanges, groupParts, inspectorParts, partLabel, position,
+  completeRange, focusGroup, focusInstruction, groupChanges, groupParts, inspectorParts, partLabel, position,
 } from "../src/context.ts";
 
 const text = content => ({ type: "text", content });
@@ -87,4 +87,24 @@ test("同文的框架说明、摘要和重试只按实录标注的位置显示",
   assert.deepEqual(groups.map(g => partLabel(g)), [...labels, "玩家"]);
   assert.equal(partLabel(inspectorParts(parts, "user", 6, { semantics })[0]), "玩家");
   assert.deepEqual(groupParts(groups.flatMap(g => g.parts)).map(g => partLabel(g)), [...labels, "玩家"]);
+});
+
+test("系统指令注入按原下标定位，不和同文消息混淆", () => {
+  const injection = { instruction_index: 1, label: "技能目录" };
+  const step = { kind: "remind", span_id: "chat", injection, text: "指南" };
+  const items = [{ value: text("指南") }, { value: text("指南"), instruction: { label: "技能目录" } }];
+  assert.equal(locatedInjection(step), injection);
+  assert.equal(position(injection), "系统指令 2");
+  assert.match(stepSearchText(step), /上下文注入 技能目录/);
+  assert.equal(focusInstruction(items, step), items[1]);
+  assert.equal(focusInstruction(items.reverse(), step), undefined);
+  assert.equal(focusGroup(groupParts(rows), step), undefined);
+  assert.equal(locatedInjection({ ...step, injection: { instruction_index: -1 } }), undefined);
+});
+
+test("指令预览突出技能名和路径，其他指令保留原文", () => {
+  assert.equal(instructionPreview("技能目录", "可用 Skill：\n- a：说明\n- b：说明"), "a、b");
+  const path = 'The working directory is "/tmp/demo".';
+  assert.equal(instructionPreview("工作目录", path), "/tmp/demo");
+  assert.equal(instructionPreview("其他", path), path);
 });

@@ -32,20 +32,28 @@ export interface TokenUsage extends CacheUsage {
   reasoning: number | null;
 }
 
-/** 一个可见注入占用同一条消息中的连续片段，原始下标从 0 起，含尾。 */
-export interface Injection {
-  message: number;
-  part: number;
-  end_part?: number;
+interface InjectionInfo {
   label: string;
   source?: string;
   nature?: "指令" | "数据";
   scope?: string;
 }
 
+/** 消息注入占用同一条消息中的连续片段，原始下标从 0 起，含尾。 */
+export interface Injection extends InjectionInfo {
+  message: number;
+  part: number;
+  end_part?: number;
+}
+
+export interface InstructionInjection extends InjectionInfo {
+  instruction_index: number;
+}
+
 export type PartSemantic = "压缩摘要" | "重试提示" | "框架说明";
 
 export interface InstructionMeta {
+  label?: string;
   source?: { kind: string; id?: string } | null;
   name?: string | null;
   dynamic?: boolean;
@@ -75,7 +83,7 @@ export interface TrajectoryStep extends ToolFeedback {
   /** user / remind / answer / think 正文。 */
   text?: string | null;
 
-  injection?: Injection;
+  injection?: Injection | InstructionInjection;
 
   // ── model ──────────────────────────────────────────────────────────
   model?: string | null;

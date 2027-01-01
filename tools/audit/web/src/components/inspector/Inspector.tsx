@@ -3,7 +3,7 @@ import { useRef, useState, type ReactNode } from "react";
 import { nextRequest, requestInput, truncated } from "../../diagnostics";
 import { fmtClock, fmtSeconds, locatedInjection, missingModelResult, prettyJson, scriptDelivery, stepStatus, TURN_STATUS_LABEL } from "../../format";
 import { injectionSummary } from "../../reminder";
-import { focusGroup, groupParts, inspectorParts, outputState, position } from "../../context";
+import { focusGroup, focusInstruction, groupParts, inspectorParts, outputState, position } from "../../context";
 import { useModelRecord } from "../../hooks/useModelRecord";
 import { Definition, Fold, Part } from "../ContextParts";
 import { toolSummary } from "../../summary";
@@ -302,7 +302,7 @@ function Overview({
   if (step.kind === "remind") {
     return (
       <>
-        <div className="audit-prose audit-insp-lead">{injection ? injectionSummary(injection.label, [step.text ?? ""]) : step.text}</div>
+        <div className="audit-prose audit-insp-lead">{injection && "message" in injection ? injectionSummary(injection.label, [step.text ?? ""]) : step.text}</div>
         {body}
       </>
     );
@@ -444,6 +444,11 @@ function InjectionRecord({ step, turn }: { step: TrajectoryStep; turn: Trajector
   const { data, failed } = useModelRecord(api.context, turn, step);
   if (failed) return <p>原始片段读取失败</p>;
   if (!data) return <p>正在读取原始片段…</p>;
+  if (step.injection && "instruction_index" in step.injection) {
+    const row = focusInstruction(data.values.instructions, step);
+    if (!row) return <p>{data.missing.instructions ?? "未定位到对应的系统指令"}</p>;
+    return <Section title="原始指令"><JsonBlock value={row} maxHeight={BLOCK_MAX_HEIGHT} /></Section>;
+  }
   const group = focusGroup(groupParts(data.values.messages ?? []), { injection: step.injection });
   if (!group) return <p>{data.missing.messages ?? "未定位到对应的原始片段"}</p>;
   return <Section title="原始片段"><JsonBlock value={group.parts} maxHeight={BLOCK_MAX_HEIGHT} /></Section>;

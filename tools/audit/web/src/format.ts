@@ -84,8 +84,11 @@ export const STEP_LABEL: Record<StepKind, string> = {
 
 export function locatedInjection(step: TrajectoryStep) {
   const meta = step.injection;
-  if (step.kind === "remind" && step.span_id && meta && Number.isInteger(meta.message) && meta.message >= 0 &&
-      Number.isInteger(meta.part) && meta.part >= 0) return meta;
+  if (step.kind !== "remind" || !step.span_id || !meta) return;
+  if ("instruction_index" in meta) {
+    if (Number.isInteger(meta.instruction_index) && meta.instruction_index >= 0) return meta;
+  } else if (Number.isInteger(meta.message) && meta.message >= 0 &&
+             Number.isInteger(meta.part) && meta.part >= 0) return meta;
 }
 
 export const TURN_STATUS_LABEL: Record<TurnStatus, string> = {
