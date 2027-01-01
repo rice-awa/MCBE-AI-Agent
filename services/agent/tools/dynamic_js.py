@@ -239,6 +239,7 @@ async def list_js_deployments(ctx: RunContext[AgentDeps]) -> dict[str, object]:
     记录用 kind 区分事件部署（event）和工作区持久工程（workspace）。对比同一版本操作前后的
     hits、successes、failures、last_error，以及工作区的运行实例、listeners、active_tasks 和
     last_success_tick。缺失的计数表示未知。
+    部署余量看 storage_remaining_bytes，缺失时不能用 storage_bytes 推算。
     hits 统计事件派发，回调提前返回也可能计入 successes；目标效果需单独验证。
     """
 
@@ -258,7 +259,8 @@ async def list_js_runtime(
 ) -> dict[str, object]:
     """查询世界持久部署和本人调度、订阅。默认同时查两类，已知作用域时只查对应目标。
 
-    world 返回事件和工作区的入口、版本、容量及运行状态。schedule 返回本人的订阅、
+    world 返回事件和工作区的入口、版本、容量及运行状态。部署余量看 storage_remaining_bytes，
+    缺失时不能用 storage_bytes 推算。schedule 返回本人的订阅、
     调度和可见实例。仅监听时看 waiting_event 和 listeners，周期任务看 last_success_tick。
     hits 计派发次数，不能证明目标效果。列表截断或查询失败时不能据此推断已停止。
     """

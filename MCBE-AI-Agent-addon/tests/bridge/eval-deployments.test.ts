@@ -1,3 +1,4 @@
+import { activeBody, activeParts, paddedRows, seedSnapshot } from "./deployment-store";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -83,7 +84,10 @@ describe("world-level eval deployments", () => {
       signal: "world.afterEvents.itemUse",
       code: oversized,
     });
-    expect(result).toMatchObject({ ok: false, reason: "STORAGE_BUDGET_EXCEEDED" });
+    expect(result).toMatchObject({ ok: false, reason: "STORAGE_BUDGET_EXCEEDED",
+      deployment_storage_bytes: Buffer.byteLength(activeBody(values)), storage_limit_bytes: 262_144,
+      storage_required_bytes: expect.any(Number), storage_shortfall_bytes: expect.any(Number) });
+    expect(encodeResult(result)).not.toContain("xxxxxxxx");
     expect(values.get(WORLD_DEPLOYMENTS_PROPERTY)).toBe(oldValue);
   });
 
@@ -134,7 +138,7 @@ describe("world-level eval deployments", () => {
     });
     values.set(WORLD_DEPLOYMENTS_PROPERTY, before);
     await restoreWorldDeployments();
-    const afterFailure = JSON.parse(String(values.get(WORLD_DEPLOYMENTS_PROPERTY))) as {
+    const afterFailure = JSON.parse(activeBody(values)) as {
       deployments: Array<{ status: string }>;
     };
     expect(afterFailure.deployments[0].status).toBe("failed");
@@ -163,7 +167,7 @@ describe("world-level eval deployments", () => {
     });
 
     const result = await listWorldDeployments();
-    const raw = String(values.get(WORLD_DEPLOYMENTS_PROPERTY));
+    const raw = activeBody(values);
     const wire = encodeResult(result);
     expect(wire).not.toContain("SOURCE_MARKER");
     expect(wire).not.toContain('"code"');
@@ -250,7 +254,7 @@ describe("world-level eval deployments", () => {
   it("keeps disabled and failed records queryable through the codec", async () => {
     await deployWorldScript({ deployment_id: "daily", signal: "world.afterEvents.itemUse", code: "return;" });
     await setWorldDeploymentEnabled("daily", false);
-    const stored = JSON.parse(String(values.get(WORLD_DEPLOYMENTS_PROPERTY))) as { deployments: unknown[] };
+    const stored = JSON.parse(activeBody(values)) as { deployments: unknown[] };
     values.set(
       WORLD_DEPLOYMENTS_PROPERTY,
       JSON.stringify({
@@ -328,7 +332,7 @@ describe("world-level eval deployments", () => {
       code: 'if (__ev.player && __ev.player.name === "alex") __ev.cancel = true;',
     });
     worldRecord.setDynamicProperty = originalSet;
-    expect(result).toMatchObject({ ok: false, reason: "STORAGE_WRITE_FAILED" });
+    expect(result).toMatchObject({ ok: false, reason: "STORAGE_WRITE_FAILED", previous_verified: true });
     expect(values.get(WORLD_DEPLOYMENTS_PROPERTY)).toBe(stored);
     expect(handleEvalRegistry().size).toBe(1);
     expect(__listenerCount("world.beforeEvents.playerBreakBlock")).toBe(1);
@@ -419,7 +423,7 @@ describe("world-level eval deployments", () => {
       })
     );
     await restoreWorldDeployments();
-    const stored = JSON.parse(String(values.get(WORLD_DEPLOYMENTS_PROPERTY))) as {
+    const stored = JSON.parse(activeBody(values)) as {
       deployments: Array<{ status: string; error?: string }>;
     };
     expect(stored.deployments[0]).toMatchObject({ status: "failed", error: "UNKNOWN_SIGNAL" });
@@ -462,5 +466,152 @@ describe("world-level eval deployments", () => {
         code: "return;",
       })
     ).toBeNull();
+  });
+
+  const event = { deployment_id: "live", signal: "world.afterEvents.itemUse", code: "return;" };
+  const previous = { ...event, schema: 1, version: 3, enabled: true, status: "ready", updated_at: 1 };
+
+  it.each(["first", "middle", "last", "switch", "readback", "cleanup"])(
+    "recovers only a complete active snapshot after %s failure", async stage => {
+      seedSnapshot(values, paddedRows([previous], 253_000));
+      const baseline = activeBody(values);
+      await restoreWorldDeployments();
+      const root = WORLD_DEPLOYMENTS_PROPERTY;
+      const oldKeys = activeParts(values);
+      expect(oldKeys).toHaveLength(11);
+      let failed = false;
+      let changed = false;
+      const n = new Map([["first", 0], ["middle", 5], ["last", 10]]).get(stage);
+      const fail = () => { failed = true; throw new Error("private-player-fault"); };
+      worldRecord.setDynamicProperty = (key: string, value: unknown) => {
+        if (stage === "cleanup" && value === undefined) fail();
+        if (stage === "switch" && key === root) fail();
+        if (key === root) changed = true;
+        values.set(key, value);
+        if (n !== undefined && key === `${root}_B_${n}`) fail();
+      };
+      worldRecord.getDynamicProperty = (key: string) => {
+        if (!failed && stage === "readback" && key === root && changed) fail();
+        return values.get(key);
+      };
+      const reply = await deployWorldScript({ ...event, code: "/* replacement */" });
+      expect(failed).toBe(true);
+      expect(encodeResult(reply)).not.toContain("private-player-fault");
+      if (stage === "cleanup") {
+        expect(reply).toMatchObject({ ok: true, version: 4 });
+        expect(values.has(oldKeys[0])).toBe(true);
+      } else {
+        expect(reply).toMatchObject({ ok: false, reason: "STORAGE_WRITE_FAILED", previous_verified: true });
+        expect(activeBody(values)).toBe(baseline);
+      }
+      expect(__listenerCount(event.signal)).toBe(1);
+      worldRecord.getDynamicProperty = (key: string) => values.get(key);
+      worldRecord.setDynamicProperty = (key: string, value: unknown) => {
+        if (value === undefined) values.delete(key);
+        else values.set(key, value);
+      };
+      markWorldReady();
+      await restoreWorldDeployments();
+      await restoreWorldDeployments();
+      const version = stage === "cleanup" ? 4 : 3;
+      expect(await listWorldDeployments()).toMatchObject({ deployments: expect.arrayContaining([
+        expect.objectContaining({ deployment_id: "live", runtime_status: "ready", version }),
+      ]) });
+      expect(__listenerCount(event.signal)).toBe(1);
+      expect(await deployWorldScript(event)).toMatchObject({ ok: true, version: version + 1 });
+      expect(__listenerCount(event.signal)).toBe(1);
+      expect(values.size).toBe(12);
+    });
+
+  it.each(["missing root", "missing part", "wrong order", "same length", "format", "group", "count", "bytes"])(
+    "refuses to repair %s from stale data", async fault => {
+      seedSnapshot(values, paddedRows([previous], 80_000));
+      const root = WORLD_DEPLOYMENTS_PROPERTY;
+      const [first, second, third] = activeParts(values);
+      const index = JSON.parse(String(values.get(root)));
+      if (fault === "missing root") values.delete(root);
+      else if (fault === "missing part") values.delete(first);
+      else if (fault === "wrong order") {
+        const part = values.get(second);
+        values.set(second, values.get(third));
+        values.set(third, part);
+      } else if (fault === "same length") values.set(first, String(values.get(first)).replace("live", "evil"));
+      else values.set(root, JSON.stringify({ ...index, [fault]: 99 }));
+      const original = new Map(values);
+      markWorldReady();
+      await restoreWorldDeployments();
+      expect(__listenerCount(event.signal)).toBe(0);
+      expect(await listWorldDeployments()).toMatchObject({ reason: "STORAGE_INVALID" });
+      expect(await deployWorldScript(event)).toMatchObject({ reason: "STORAGE_INVALID" });
+      expect(values).toEqual(original);
+    });
+
+  it.each(["legacy", "sharded"])("refuses ambiguous IDs in a %s store", async kind => {
+    const rows = [previous, { ...previous, version: 4 }];
+    if (kind === "legacy") values.set(WORLD_DEPLOYMENTS_PROPERTY, JSON.stringify({ schema: 1, deployments: rows }));
+    else seedSnapshot(values, rows);
+    const original = new Map(values);
+    await restoreWorldDeployments();
+    expect(__listenerCount(event.signal)).toBe(0);
+    expect(await deployWorldScript(event)).toMatchObject({ reason: "STORAGE_INVALID" });
+    expect(values).toEqual(original);
+  });
+
+  it.each(["empty", "legacy"])("retains a verified %s baseline on interrupted migration", async kind => {
+    const root = WORLD_DEPLOYMENTS_PROPERTY;
+    const baseline = kind === "empty" ? JSON.stringify({schema: 2, deployments: []})
+      : JSON.stringify({ schema: 1, deployments: [previous] }, null, 2);
+    if (kind === "legacy") values.set(root, baseline);
+    expect(await listWorldDeployments()).toMatchObject({ deployment_storage_bytes: kind === "empty" ? 0 : Buffer.byteLength(baseline) });
+    expect(values.size).toBe(kind === "empty" ? 0 : 1);
+    const set = worldRecord.setDynamicProperty;
+    worldRecord.setDynamicProperty = (key: string, value: string) => {
+      values.set(key, value);
+      if (key !== root) throw new Error("interrupted");
+    };
+    expect(await deployWorldScript(event)).toMatchObject({ reason: "STORAGE_WRITE_FAILED", previous_verified: true });
+    expect(values.get(root)).toBe(baseline);
+    worldRecord.setDynamicProperty = set;
+    markWorldReady();
+    await restoreWorldDeployments();
+    expect(__listenerCount(event.signal)).toBe(kind === "empty" ? 0 : 1);
+    expect(await deployWorldScript(event)).toMatchObject({ ok: true, version: kind === "empty" ? 1 : 4 });
+  });
+
+  it("blocks further writes if the old index is restored but its data is damaged", async () => {
+    expect(await deployWorldScript(event)).toMatchObject({ ok: true });
+    const root = WORLD_DEPLOYMENTS_PROPERTY;
+    const oldRoot = values.get(root);
+    const [oldPart] = activeParts(values);
+    const set = worldRecord.setDynamicProperty;
+    worldRecord.setDynamicProperty = (key: string, value: string) => {
+      values.set(key, value);
+      if (key === root && value !== oldRoot) {
+        values.set(oldPart, String(values.get(oldPart)).replace("live", "evil"));
+        throw new Error("switch interrupted");
+      }
+    };
+    expect(await deployWorldScript(event)).toMatchObject({ reason: "STORAGE_STATE_UNKNOWN" });
+    expect(values.get(root)).toBe(oldRoot);
+    expect(values.size).toBe(3);
+    expect(__listenerCount(event.signal)).toBe(1);
+    worldRecord.setDynamicProperty = set;
+    const before = new Map(values);
+    expect(await removeWorldDeployment("live")).toMatchObject({ reason: "STORAGE_STATE_UNKNOWN" });
+    markWorldReady();
+    await restoreWorldDeployments();
+    expect(__listenerCount(event.signal)).toBe(0);
+    expect(await deployWorldScript(event)).toMatchObject({ reason: "STORAGE_INVALID" });
+    expect(values).toEqual(before);
+  });
+
+  it("can disable a full 24 KiB legacy snapshot without deleting other records", async () => {
+    const rows = paddedRows([previous], 24_576);
+    const raw = JSON.stringify({ schema: 1, deployments: rows });
+    values.set(WORLD_DEPLOYMENTS_PROPERTY, raw);
+    await restoreWorldDeployments();
+    expect(await setWorldDeploymentEnabled("live", false)).toMatchObject({ ok: true });
+    expect(await listWorldDeployments()).toMatchObject({ schema: 2, deployment_storage_bytes: 24_592 });
+    expect(JSON.parse(activeBody(values)).deployments.slice(1)).toEqual(rows.slice(1));
   });
 });

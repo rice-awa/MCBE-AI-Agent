@@ -46,6 +46,7 @@ from services.agent.dynamic_js.public import (
     ENTRY_FIELDS,
     OWNED_RUNTIME_FIELDS,
     SCHEDULE_FIELDS,
+    WORLD_RUNTIME_FIELDS,
     public,
     public_deployments,
 )
@@ -144,7 +145,9 @@ class V2DynamicCodeGateway:
             on_cancel=audit_cancel, report=report,
         )
         workspace = kind == "deployment_put" and params.get("kind") == "workspace"
-        result, outcome = interpret(observed, kind, workspace=workspace)
+        # 停用和删除共用桥方法，个人调度不使用世界部署存储。
+        receipt_kind = "schedule" if params.get("target") == "schedule" else kind
+        result, outcome = interpret(observed, receipt_kind, workspace=workspace)
         if publication is not None:
             failure = self.scripts.settle(
                 connection_id, publication, result, workspace=workspace,
@@ -226,6 +229,17 @@ class V2DynamicCodeGateway:
             execution_id=execution if target in ("temporary", "schedule") else "",
             publication=record, method=method, kind=kind, audit=kind != "execute", report=report,
         )
+
+        if target == "world" and result is not None:
+            runtime = result.get("runtime")
+            result = public(result, (
+                "ok", "kind", "deployment_id", "version", "status", "persistent", "restore_on_reload",
+            ))
+            # 只有已确认属于本次发布的实例才能带回关联 ID。
+            if isinstance(runtime, dict) and record.instance and record.instance == runtime.get("instance_id"):
+                result["runtime"] = public(runtime, WORLD_RUNTIME_FIELDS + (
+                    "deployment_id", "version", "instance_id", "execution_id",
+                ))
 
         # 工作区由 run_workspace 合并预检报告。短脚本的 truncated 留给游戏回执。
         if source_map is None:
@@ -944,7 +958,11 @@ class V2DynamicCodeGateway:
                 execution_phase="completed",
                 side_effects="schedule_cleanup",
             )
-        return self._deployment_outcome(result, method.removeprefix("eval_"))
+        result = public(result, ("kind", "deployment_id", "enabled", "removed", "version", "target"))
+        outcome = self._deployment_outcome(result, method.removeprefix("eval_"))
+        if method == "eval_deployment_disable":
+            return replace(outcome, message="已停用，部署记录仍占用世界持久部署空间。")
+        return outcome
 
     @staticmethod
     def _deployment_outcome(

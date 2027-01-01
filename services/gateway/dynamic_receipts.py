@@ -20,6 +20,7 @@ from services.agent.contracts import (
     DynamicCodeOutcome,
     DynamicCodeStatus,
 )
+from services.agent.dynamic_js.public import deployment_capacity, public
 from services.gateway.agent_gateway import addon_error_code, addon_error_message
 from services.gateway.dynamic_transport import Receipt
 
@@ -117,6 +118,14 @@ def _request_failure(report: Receipt, error: Exception) -> DynamicCodeOutcome:
     return _failure(DynamicCodeStatus.UNKNOWN, "REQUEST_FAILED", "动态 JS 请求失败。")
 
 
+_DEPLOYMENT_ERRORS = {
+    "STORAGE_BUDGET_EXCEEDED": "世界持久部署空间不足。",
+    "STORAGE_STATE_UNKNOWN": "持久化状态未知（STORAGE_STATE_UNKNOWN），请先核查世界部署，勿盲目重试。",
+    "STORAGE_WRITE_FAILED": "世界部署存储写入失败。",
+    "STORAGE_INVALID": "世界部署存储无法读取，请检查存档。",
+}
+
+
 def interpret(
     report: Receipt, kind: str, *, workspace: bool,
 ) -> tuple[dict[str, Any] | None, DynamicCodeOutcome]:
@@ -166,15 +175,30 @@ def interpret(
         status = DynamicCodeStatus.UNKNOWN
         phase = "unknown"
         side_effects = "possible"
+    reason = reason or envelope_code
     if workspace and phase in {"running", "completed"}:
         status = (DynamicCodeStatus.UNKNOWN if reason in {"ENTRY_TIMEOUT", "STORAGE_STATE_UNKNOWN"}
                   else DynamicCodeStatus.FAILED)
         side_effects = "possible"
-    if workspace and reason == "STORAGE_STATE_UNKNOWN":
-        status = DynamicCodeStatus.UNKNOWN
+    if kind.startswith("deployment_"):
+        # 共享存储的异常、运行实例和嵌套 details 不属于请求者的公开回执。
+        data = public(result, (
+            "deployment_id", "version", "phase", "side_effects", "previous_verified", "persisted",
+        ))
+        if reason in _DEPLOYMENT_ERRORS:
+            message = _DEPLOYMENT_ERRORS[reason]
+            if reason == "STORAGE_BUDGET_EXCEEDED":
+                data.update(deployment_capacity(result))
+                if not workspace:
+                    message += "请先查看世界部署列表。"
+        elif workspace and result.get("persisted") is True and phase == "completed":
+            message = "新版本激活失败。"
+        logs = frames = ()
+    else:
+        data = {key: value for key, value in result.items() if key not in {"logs", "frames", "error"}}
     if not message:
         message = {
-            DynamicCodeStatus.UNKNOWN: reason or envelope_code,
+            DynamicCodeStatus.UNKNOWN: reason,
             DynamicCodeStatus.FAILED: "工作区入口执行失败。" if workspace else "脚本执行失败。",
             DynamicCodeStatus.UNAVAILABLE: "动态 JS 能力当前不可用。",
             DynamicCodeStatus.CANCELLED: "脚本执行已取消。",
@@ -184,10 +208,9 @@ def interpret(
         status=status,
         logs=logs,
         frames=frames,
-        reason=reason or envelope_code,
+        reason=reason,
         message=message,
         execution_phase=phase,
         side_effects=side_effects,
-        data={**{key: value for key, value in result.items() if key not in {"logs", "frames", "error"}},
-              "remote_receipt": True},
+        data={**data, "remote_receipt": True},
     )

@@ -7,24 +7,35 @@ interface RequestTableProps {
   requests: RequestRecord[];
   total: number;
   status: LoadStatus;
+  error: string | null;
+  onRetry: () => void;
   onOpen: (row: RequestRecord) => void;
 }
 
 /** 次级视图「全部请求」：无 player 的请求不会进会话聚合，只能在这里看到。 */
-export function RequestTable({ requests, total, status, onOpen }: RequestTableProps) {
+export function RequestTable({ requests, total, status, error, onRetry, onOpen }: RequestTableProps) {
+  const loading = status === "loading" || status === "idle";
   return (
     <div className="audit-table-wrap">
       <div className="audit-sess-head">
         <div className="audit-sess-head__main">
           <h2>全部请求</h2>
           <div className="audit-chips">
-            <span className="audit-chip mono">{total} 条</span>
+            {status === "ready" || requests.length > 0 ? <span className="audit-chip mono">{total} 条</span> : null}
+            {loading && requests.length > 0 ? <span role="status">正在更新…</span> : null}
           </div>
         </div>
       </div>
-      {requests.length === 0 ? (
-        <div className="audit-empty">{status === "loading" ? "正在载入请求…" : "没有匹配的请求"}</div>
-      ) : (
+      {status === "error" ? (
+        <div className="audit-empty" role="alert">
+          <span title={error ?? undefined}>{requests.length ? "更新失败，当前显示上次结果" : "请求列表加载失败"}</span>{" "}
+          <button type="button" className="audit-btn" onClick={onRetry}>重试</button>
+        </div>
+      ) : null}
+      {requests.length === 0 && status !== "error" ? (
+        <div className="audit-empty" role="status">{loading ? "正在载入请求…" : "没有匹配的请求"}</div>
+      ) : null}
+      {requests.length > 0 ? (
         <table className="audit-table">
           <thead>
             <tr>
@@ -58,7 +69,7 @@ export function RequestTable({ requests, total, status, onOpen }: RequestTablePr
             ))}
           </tbody>
         </table>
-      )}
+      ) : null}
     </div>
   );
 }

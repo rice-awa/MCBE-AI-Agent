@@ -42,6 +42,15 @@ text framing；不要把 persistence `2` 写成已接入官方 DDUI API。
 - DynamicProperty 读写失败是游戏运行时可能出现的外部边界，应返回
   `{ ok: false, error }` 或保持当前 UI，不让一次保存失败杀掉 response handler。
 
+## 世界部署快照
+
+`eval/deploymentStorage.ts` 管理物理快照，`deployments.ts` 管理业务记录、存储锁和实例。仅在世界副本试验分片版，发布前须实机验证双份快照的空间和耗时、双玩家重载触发及备份恢复。
+
+- `mcbeai:eval_deployments_v1` 是唯一提交入口。旧 `schema=1/2` 最多 24 KiB，只读不迁移。`format="deployment-parts-v1"` 的索引含 `group`（A/B）、`count`（1–11）、`bytes` 和 `checksum`。下标从 0 开始，分片键为入口加 `_<group>_<i>`；每片按码点切分，最多 24 KiB。拼接正文仍是 `schema=2`，逻辑预算 256 KiB。索引不是 MCBEWS/2 的协议版本。
+- 入口和分片都不存在才能按空世界处理，首次写分片前先确认空基线。缺片、错序、等长损坏、未知格式或遗留孤片均返回 `STORAGE_INVALID`，禁止猜测另一组或覆盖为空。旧格式首次成功写入才切换索引，旧版回退须恢复迁移前备份。
+- 在锁内校验当前版本和世界代次。工作区执行入口期间放锁，提交前重新准入。先写非活动组并读回完整正文，最后写索引并读回，确认后才释放旧实例。清理失败不撤销提交；下次复用非活动组时重试。写失败仅在旧入口和正文均确认时返回 `previous_verified=true`，否则返回 `STORAGE_STATE_UNKNOWN`，阻止继续写入直到重载校验。
+- `eval-deployments.test.ts` 与 `eval-workspace-deployments.test.ts` 覆盖旧存档、跨片 Unicode、同 ID 替换、并发抢占、写片和切换中断、回滚与清理失败。含停用预留 262,144 字节允许，262,145 字节拒绝并报告缺口 1；详见[容量回执](../backend/runtime-architecture.md#工作区持久版本与容量)。
+
 ## 流式与终止事件
 
 - `hostSync.ts` 以 `(playerName, conversationId, responseId)` 为键缓冲 `text.delta`。

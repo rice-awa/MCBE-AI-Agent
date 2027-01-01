@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { failureTargets, nextTarget } from "../diagnostics";
+import { ModelInput } from "./ModelInput";
 import { sessionStats } from "../stats";
 import type { SessionSummary, TrajectoryTurn } from "../types";
 
@@ -73,6 +74,7 @@ export function SessionHeader({
             <span className="audit-chip mono run">{stats.runningCount} 运行中</span>
           ) : null}
         </div>
+        {turns.length > 0 && <ModelInput turns={turns} />}
       </div>
       <div className="audit-head-actions">
         <button type="button" className="audit-btn" onClick={onUsage} disabled={!player || !conversation}>

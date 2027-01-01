@@ -15,7 +15,19 @@ function addCache(sum: CacheUsage, usage?: CacheUsage | null) {
   }
 }
 
+// 同一步骤的终态替换运行中快照，不改变它在调用序列中的位置。
+export function uniqueSteps(turn: TrajectoryTurn) {
+  return [...new Map(turn.steps.map(step => [step.id ?? step, step])).values()];
+}
+
+// 一些旧库只有请求行：HTTP 读取成功也可能没有任何 chat 明细。
+export function missingTrajectory(turn: TrajectoryTurn) {
+  return !!turn.trajectoryMissing || (turn.status !== "running" &&
+    (turn.input_tokens > 0 || turn.output_tokens > 0) && !turn.steps.some(step => step.kind === "model"));
+}
+
 export interface TurnStats {
+  trajectoryMissing: boolean;
   cache: CacheUsage;
   stepCount: number;
   toolCalls: number;
@@ -43,7 +55,8 @@ export function turnStats(turn: TrajectoryTurn): TurnStats {
   let cost = 0;
   let hasCost = false;
 
-  for (const step of turn.steps) {
+  const steps = uniqueSteps(turn);
+  for (const step of steps) {
     if (step.kind === "tool") {
       toolCalls += 1;
     } else if (step.kind === "model") {
@@ -59,7 +72,8 @@ export function turnStats(turn: TrajectoryTurn): TurnStats {
 
   return {
     cache,
-    stepCount: turn.steps.length,
+    stepCount: steps.length,
+    trajectoryMissing: missingTrajectory(turn),
     toolCalls,
     modelCalls,
     inputTokens: turn.input_tokens,
@@ -73,6 +87,7 @@ export function sessionStats(turns: TrajectoryTurn[]): SessionStats {
   const stats: SessionStats = {
     cache: { cache_read_tokens: null, cache_write_tokens: null },
     turnCount: turns.length,
+    trajectoryMissing: false,
     okCount: 0,
     errorCount: 0,
     runningCount: 0,
@@ -89,6 +104,7 @@ export function sessionStats(turns: TrajectoryTurn[]): SessionStats {
   for (const turn of turns) {
     const one = turnStats(turn);
     addCache(stats.cache, one.cache);
+    stats.trajectoryMissing ||= one.trajectoryMissing;
     stats.stepCount += one.stepCount;
     stats.toolCalls += one.toolCalls;
     stats.modelCalls += one.modelCalls;

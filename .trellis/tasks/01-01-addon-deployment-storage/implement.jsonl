@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/agent-tools.md", "reason": "世界部署工具、副作用与权限边界"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "区分拒绝、运行失败和结果未知"}
+{"file": ".trellis/spec/addon/bridge-protocol.md", "reason": "MCBEWS/2 回执和错误语义"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "核对 Addon、Gateway、工具与审计展示之间的字段语义"}
+{"file": ".trellis/spec/addon/state-testing-and-build.md", "reason": "动态属性状态、Vitest 测试及构建检查"}

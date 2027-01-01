@@ -58,5 +58,7 @@ function finish() {
 
 - `list_js_runtime(target="world")` 中找 `kind="workspace"` 的原 ID。要核对版本，给 `workspace_status` 传实际部署入口，例如独立玩法用 `workspace_status(entry="players/Alex/pong.ts")`，整包用主入口路径。按原 ID 看 `source_changed`，它比较 `compile_hash`，`false` 表示产物一致，`null` 表示未知。不能凭 `version` 或文件时间推断。
 - `persistent=true` 只证明已保存，`restore_on_reload` 只表示安排恢复。看 `runtime_status`、`runtime.instance_id`、`listeners`、`active_tasks` 和 `last_success_tick`。本人试玩查 `list_js_runtime(target="schedule")`，只监听时看 `instances` 的 `waiting_event`，周期任务看 `schedules`。需要玩家触发时给出一个动作和可观察的预期效果。
-- 预检失败按诊断修源码，检查器不可用时看 `typecheck_recovery`。`SIZE_EXCEEDED` 对照产物 `code_bytes` 与 `max_code_bytes`。世界存储不足看 `storage_remaining_bytes` 和各部署的 `storage_bytes`。持久化受 `put_js_deployment` 配置控制。权限不足、容量不足或预检失败时说明限制，不擅自清理、拆包或改用个人调度、内联脚本和命令。
+- 预检失败按诊断修源码，检查器不可用时看 `typecheck_recovery`。`SIZE_EXCEEDED` 对照单个产物的 `code_bytes` 与 `max_code_bytes`。持久化受 `put_js_deployment` 配置控制。权限不足、容量不足或预检失败时不擅自清理、拆包或改用个人调度、内联脚本和命令。
+- `STORAGE_BUDGET_EXCEEDED` 是世界部署共用空间不足。查 `list_js_runtime(target="world")`，按回执说明当前占用、`storage_remaining_bytes`、含停用预留的整表 `storage_required_bytes` 和缺口 `storage_shortfall_bytes`；没有读数不估算，顶层 `storage_bytes` 是引擎总占用。停用不释放记录，停用因容量不足失败时原任务仍在运行。删除须单独授权。
+- 分开说明 `source_published`（源码已保存）、`execution_phase` 和 `persistent`。`not_started` 表示未启动；`completed` 后保存失败仍可能改过世界。已保存但激活失败先查版本；`STORAGE_STATE_UNKNOWN` 时停止写入，重载世界后核对，不盲目重试。
 - 候选入口失败也可能已改动世界。超时、取消、`unknown`、`side_effects="possible"` 或 `script.runtime_error` 时按原 ID、版本和实例核对。查询工具不可用或列表截断且未找到目标时，说明无法核实，不换 ID、不盲目重放。

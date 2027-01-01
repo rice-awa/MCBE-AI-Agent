@@ -9,6 +9,7 @@
 改动前按职责阅读对应规范：
 
 - Python：[后端索引](.trellis/spec/backend/index.md)、[上下文与轮次](.trellis/spec/backend/context.md)、[工具与权限](.trellis/spec/backend/agent-tools.md)。
+- Agent：修改 Agent 相关代码前，优先参考本地 `.agents/skills/` 下与改动相关的 Pydantic AI 技能。工具、模型输出和测试看 `building-pydantic-ai-agents/SKILL.md`；涉及 Harness 扩展时看 `pydantic-ai-harness/SKILL.md`。
 - Addon：[游戏端索引](.trellis/spec/addon/index.md)、[基岩版方块 ID](.trellis/spec/addon/block-ids.md)。
 - 配置：[配置规范](.trellis/spec/backend/configuration-and-secrets.md)。新增字段同步更新 `config.example.json`、[配置表](docs/configuration.md)和测试。密钥只写变量名。
 

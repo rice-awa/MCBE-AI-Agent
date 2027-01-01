@@ -10,11 +10,13 @@ if TYPE_CHECKING:
 
 RUNTIME_LISTS = {"world": "list_js_deployments", "schedule": "list_js_subscriptions"}
 LIST_TOOLS = (*RUNTIME_LISTS.values(), "list_js_runtime")
-RUNTIME_FIELDS = (
+WORLD_RUNTIME_FIELDS = (
     "target", "state", "listeners", "active_tasks", "completed", "last_success_tick",
     "task_failures", "event_failures", "errors_truncated",
 )
-OWNED_RUNTIME_FIELDS = (*RUNTIME_FIELDS, "execution_id", "instance_id", "key", "deployment_id", "version", "turn_id")
+OWNED_RUNTIME_FIELDS = (
+    *WORLD_RUNTIME_FIELDS, "execution_id", "instance_id", "key", "deployment_id", "version", "turn_id",
+)
 ENTRY_FIELDS = ("key", "signal", "owner", "owner_only", "hits", "filtered", "successes", "failures",
                 "async_tasks", "version", "last_trigger_tick")
 SCHEDULE_FIELDS = ("deployment_id", "owner", "key", "kind", "status", "last_success_tick",
@@ -162,11 +164,21 @@ def model_result(tool: str, receipt: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def deployment_capacity(result: dict[str, Any]) -> dict[str, int]:
+    """只传递 Addon 实测的逻辑字节数；动态属性总量和单项大小不参与推算。"""
+    return {
+        key: value for key in (
+            "deployment_storage_bytes", "storage_limit_bytes", "storage_remaining_bytes",
+            "storage_required_bytes", "storage_shortfall_bytes",
+        ) if type(value := result.get(key)) is int and value >= 0
+    }
+
+
 def public_deployments(result: dict[str, Any], owned: tuple[Publication, ...] = ()) -> dict[str, Any]:
-    summary = public(result, (
-        "schema", "storage_bytes", "deployment_storage_bytes", "storage_limit_bytes",
-        "storage_remaining_bytes", "size",
-    ))
+    summary = public(result, ("schema", "size"))
+    summary.update(deployment_capacity(result))
+    if type(total := result.get("storage_bytes")) is int and total >= 0:
+        summary["storage_bytes"] = total
     fields = ("deployment_id", "schema", "kind", "version", "signal", "enabled", "status",
               "updated_at", "runtime_status", "hits", "successes", "failures", "async_tasks",
               "last_trigger_tick", "listeners", "active_tasks", "completed", "last_success_tick",
@@ -176,6 +188,9 @@ def public_deployments(result: dict[str, Any], owned: tuple[Publication, ...] = 
         if not isinstance(raw, dict):
             continue
         row = public(raw, fields)
+        # 重载失败的后缀可能来自其他玩家的异常正文。
+        if str(row.get("runtime_status", "")).startswith("failed:"):
+            row["runtime_status"] = "failed"
         for key in ("error", "last_error"):
             # A raw error message does not become public merely by being uppercase.
             if isinstance(value := raw.get(key), str) and value in {
@@ -185,7 +200,7 @@ def public_deployments(result: dict[str, Any], owned: tuple[Publication, ...] = 
             }:
                 row[key] = value
         if isinstance(runtime := raw.get("runtime"), dict):
-            row["runtime"] = public(runtime, RUNTIME_FIELDS)
+            row["runtime"] = public(runtime, WORLD_RUNTIME_FIELDS)
             for pub in owned:
                 # Shared Addon summaries omit private IDs. Join only a verified
                 # publication, never another revision that happens to share its name.

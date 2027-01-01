@@ -29,11 +29,13 @@ from services.agent.contracts import (
     DynamicCodeStatus,
 )
 from services.agent.dynamic_js.guards import GuardRulesError
+from services.agent.dynamic_js.public import list_history, model_result
 from services.agent.progress import ProgressStore
 from services.agent.progress.guard import ProgressGuard
 from services.agent.tools.dynamic_js import (
     disable_js_deployment,
     execute_js,
+    list_js_runtime,
     list_js_subscriptions,
     put_js_deployment,
     unsubscribe_js,
@@ -641,6 +643,56 @@ async def test_unsupported_before_events_deployment_is_rejected_without_a_reques
     assert bridge.calls == []
 
 
+@pytest.mark.parametrize("capacity", [{}, {
+    "deployment_storage_bytes": 21_000, "storage_limit_bytes": 24_576,
+    "storage_remaining_bytes": 3_576,
+}])
+async def test_world_capacity_from_bridge_to_model(tmp_path, capacity):
+    raw = {"ok": True, "storage_bytes": 23_508, **capacity, "deployments": [
+        {"deployment_id": kind, "kind": kind, "storage_bytes": 250, "code": "PRIVATE",
+         "runtime_status": "failed:PRIVATE", "runtime": {"instance_id": "PRIVATE"}}
+        for kind in ("event", "workspace")
+    ]}
+    bridge = FakeBridge()
+    bridge.handler = lambda *_: asyncio.sleep(0, result={"result": raw})
+    gateway = _world_gateway(bridge, tmp_path)
+    ctx = SimpleNamespace(deps=SimpleNamespace(
+        allows=lambda *nodes: True, tool_enabled=lambda name: True,
+        connection_id=uuid4(), player_name="Admin", conversation_id="a", dynamic_js=gateway,
+    ))
+    result = await list_js_runtime(ctx, target="world")
+    assert [call[1] for call in bridge.calls] == ["eval_deployment_list"]
+    for view in (result, model_result("list_js_runtime", result), list_history("list_js_runtime", result)):
+        world = view["data"]["world"]["data"]
+        assert {k: v for k, v in world.items() if k.endswith("_bytes")} == {"storage_bytes": 23_508, **capacity}
+        assert [row["storage_bytes"] for row in world["deployments"]] == [250, 250]
+        assert "PRIVATE" not in str(view) and "1068" not in str(view)
+
+
+@pytest.mark.parametrize("action", ["put", "disable"])
+async def test_world_storage_failure_exposes_only_capacity(tmp_path, action):
+    capacity = {"deployment_storage_bytes": 20_000, "storage_limit_bytes": 24_576,
+                "storage_remaining_bytes": 4_576, "storage_required_bytes": 24_577,
+                "storage_shortfall_bytes": 1}
+    raw = {"ok": False, "reason": "STORAGE_BUDGET_EXCEEDED", **capacity,
+           "error": {"message": "PRIVATE"}, "details": {"code": "PRIVATE"},
+           "runtime": {"instance_id": "PRIVATE"}, "logs": ["PRIVATE"], "errors": ["PRIVATE"]}
+    bridge = FakeBridge()
+    bridge.handler = lambda *_: asyncio.sleep(0, result={"result": raw})
+    ctx = SimpleNamespace(deps=SimpleNamespace(
+        allows=lambda *nodes: True, tool_enabled=lambda name: True,
+        connection_id=uuid4(), player_name="Admin", dynamic_js=_world_gateway(bridge, tmp_path), request_id="req",
+    ))
+    if action == "put":
+        result = await put_js_deployment(ctx, "game", "world.afterEvents.itemUse", "return;", "gameplay")
+    else:
+        result = await disable_js_deployment(ctx, "game")
+    view = model_result(f"{action}_js_deployment", result)
+    assert capacity.items() <= view["data"].items()
+    assert view["message"].count("空间不足") == 1 and "PRIVATE" not in str(view)
+    assert ("仍在运行" in view["message"]) == (action == "disable")
+
+
 @pytest.mark.parametrize(("action", "reason", "status"), [
     ("world", "STORAGE_BUDGET_EXCEEDED", "rejected"),
     ("put", "STORAGE_BUDGET_EXCEEDED", "rejected"),
@@ -676,6 +728,8 @@ async def test_only_full_world_disable_explains_running_tasks(
     assert result["reason"] == reason and result["remote_receipt"] is True
     assert len(bridge.calls) == 1 and old is not None and not old.superseded
     assert receipt["error"] not in str(result)
+    if action == "schedule":
+        assert "世界持久部署" not in result["message"]
     if action == "world" and reason == "STORAGE_BUDGET_EXCEEDED":
         assert result["message"] == "存储空间不足，停用状态未保存，原任务仍在运行。"
     else:
@@ -1605,6 +1659,7 @@ async def test_deployment_capabilities_use_addon_contract_and_admin_gate(tmp_pat
         assert stopped.side_effects == "schedule_cleanup"
     assert listed.execution_phase == "persisted"
     assert disabled.side_effects == "deployment_state"
+    assert "仍占用" in disabled.message
     assert deleted.status is DynamicCodeStatus.EXECUTED
 
     denied = await gateway.list_deployments(connection_id, "Guest")
@@ -1670,6 +1725,7 @@ async def test_workspace_deployment_uses_world_kind_payload_and_reports_persiste
                 "runtime": {
                     "target": "world", "deployment_id": params["deployment_id"],
                     "version": 3, "instance_id": "i-workspace", "state": "registered",
+                    "errors": ["PRIVATE_BODY"],
                     "execution_id": params["execution_id"],
                     "listeners": 1, "active_tasks": 2, "completed": 0,
                     "last_success_tick": None,
@@ -1719,6 +1775,7 @@ async def test_workspace_deployment_uses_world_kind_payload_and_reports_persiste
     assert outcome.data["target"] == "world"
     assert outcome.data["version"] == 3
     assert outcome.data["runtime"]["instance_id"] == "i-workspace"
+    assert "PRIVATE_BODY" not in str(outcome.data)
     assert outcome.execution_phase == "persisted"
     assert outcome.side_effects == "deployment_state"
     assert not outcome.message and outcome.data["effect_verified"] is False
@@ -1726,13 +1783,15 @@ async def test_workspace_deployment_uses_world_kind_payload_and_reports_persiste
     # Event deployments keep their existing payload shape without a kind field.
     bridge.calls.clear()
     bridge.handler = lambda method, params: asyncio.sleep(0, result={
-        "result": {"ok": True, "deployment_id": params["deployment_id"], "version": 1, "status": "ready"}
+        "result": {"ok": True, "deployment_id": params["deployment_id"], "version": 1, "status": "ready",
+                   "code": "PRIVATE_BODY", "runtime": {"instance_id": "PRIVATE_BODY"}}
     })
     event = await gateway.put_deployment(
         connection_id, "Admin", deployment_id="event", signal="world.afterEvents.itemUse",
         code="ctx.log(__ev)",
     )
     assert event.status is DynamicCodeStatus.EXECUTED
+    assert "PRIVATE_BODY" not in str(event.data)
     assert set(bridge.calls[0][2]) == {"deployment_id", "signal", "code", "player", "execution_id"}
     assert "kind" not in bridge.calls[0][2]
 
