@@ -19,6 +19,7 @@ from opentelemetry.sdk.trace.export import (
     SpanExportResult,
 )
 
+from tools.audit.ledger import load_ledger
 from tools.audit.span_mapping import map_span, span_delta
 from tools.audit.store import DEFAULT_DB_PATH, AuditStore
 
@@ -55,6 +56,7 @@ class AuditSpanExporter(SpanExporter):
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         try:
+            changed: set[str] = set()
             for span in spans:
                 mapped = map_span(span)
                 if mapped is None:
@@ -85,6 +87,10 @@ class AuditSpanExporter(SpanExporter):
                     "call_id": _tool_call_id(span_row),
                 }
                 self._store.record_event(request_id, event_type, payload)
+                changed.add(request_id)
+            # 同批子 span 到齐再拼一次，避免在 Host 的聊天线程里构建轨迹。
+            for request_id in changed:
+                load_ledger(self._store, request_id, finished_only=True)
         except Exception:  # noqa: BLE001 - 遥测失败不影响 Agent 运行
             return SpanExportResult.FAILURE
         return SpanExportResult.SUCCESS

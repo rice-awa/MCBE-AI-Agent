@@ -63,20 +63,22 @@ python tools/audit_viewer.py \
 **隐私说明**
 
 - 审计需要消息正文，因此开启审计时会自动启用 `include_content=True`。
-  SQLite 写入和历史读取时会屏蔽登录口令、密钥字段和 Bearer 凭据（显示 `[REDACTED]`），保留作者和 token 用量。脚本、聊天和工具参数仍可能包含其他隐私，请限制数据库访问。
+  写入 SQLite 前会屏蔽登录口令、密钥字段和 Bearer 凭据（显示 `[REDACTED]`），保留作者和 token 用量。脚本、聊天和工具参数仍可能包含其他隐私，请限制数据库访问。
+- **旧库升级**：先停止使用同一审计库的旧版 Host 和查看器，备份数据库，再启动新版。首次打开时在一个事务内清理旧记录并写入版本号，大库启动会慢一些。后续读取直接使用已脱敏的数据。
 - 如果同时配置了 `LOGFIRE_TOKEN`，同一份 trace（含正文）也会上传到 Logfire。
   需要纯本地时设置 `logfire.send_to_logfire: "never"` 或移除 token。
 - API 只监听 `127.0.0.1`（可用 `--host` 修改），没有远程鉴权，不要直接暴露到公网。
 
 ## 数据模型
 
-SQLite 三张表（`tools/audit/store.py`）：
+SQLite 四张表（`tools/audit/store.py`）：
 
 | 表 | 主键 | 内容 |
 |----|------|------|
 | `requests` | `id`（= `gen_ai.agent.call.id` / 宿主 `response_id`） | 玩家、会话、provider 实例、模型、状态、开始/结束时间、耗时、输入/输出 token、错误、输入预览、最终输出、完整消息 JSON、根 span 属性 |
 | `spans` | `(trace_id, span_id)` | trace 树：parent、名称、kind、scope、operation、状态、纳秒起止、属性 JSON、事件 JSON |
 | `events` | 自增 `seq` | 请求变更流；SSE 用它做增量推送与断线续传 |
+| `ledgers` | `request_id` | 已结束轮次的精简轨迹和修订号 |
 
 请求状态：
 
@@ -97,7 +99,7 @@ SQLite 三张表（`tools/audit/store.py`）：
 ## 会话聚合
 
 审计仍以「一轮 Agent run = 一条 `requests` 行 = 一个 trace」为粒度；会话视图只是在
-查询层按 `(player, conversation)` 聚合同一玩家的多轮请求，不新增表，也不改变写入路径。
+查询层按 `(player, conversation)` 聚合同一玩家的多轮请求。
 
 - 归并键为请求行的 `player` + `conversation`；`conversation` 为空或 `NULL` 时归入
   `(default)` 分组。没有 `player` 的请求（如异常数据）不参与会话聚合。
@@ -147,8 +149,9 @@ SQLite 三张表（`tools/audit/store.py`）：
 
 ## 轨迹（Step）
 
-`tools/audit/trajectory.py` 是纯函数，把「一条请求 + 它的 span + 它的消息」拼成有序步骤
-列表，前端的账本、概览条与 inspector 都只读这一份：
+导出器在每批 span 写完后保存已结束轮次的精简轨迹。切换会话时直接读取，完整模型输入在打开详情时按需读取。旧轮次首次查看时补建轨迹；迟到的记录或脚本反馈只让相关轮次重新生成。运行中的轮次按当前记录展示。
+
+`tools/audit/trajectory.py` 从请求、span、消息和事件生成有序步骤：
 
 | kind | 来源 | 说明 |
 |------|------|------|
@@ -266,7 +269,7 @@ pnpm harness --   # 只构建 dev/*.html 组件脚手架到 /tmp，不碰 static
 一条主轴：**会话 → 轮次 → 步骤**。三栏布局。
 
 - **顶栏**：会话 / 全部请求 / 用量统计切换、SSE 连接状态与运行中数量、主题切换。会话与请求页按 `/` 聚焦搜索。
-- **左栏**：会话卡片（状态点、玩家、会话 id、相对时间、标题）。搜索走后端 `/api/sessions?q=`。≤860px 收进 Drawer。
+- **左栏**：会话卡片（状态点、玩家、会话 id、相对时间、标题）。切换会话后先显示各轮问答预览，轨迹载入后自动展开详细步骤。搜索走后端 `/api/sessions?q=`。≤860px 收进 Drawer。
 - **中栏**：会话头（轮数、失败或运行状态、本会话用量、跟随尾部、折叠全部、刷新）→ 时间概览条 → 账本。
   - **视图切换**：对话轨迹 / 模型上下文 / 内部事件。
   - **账本**：轮次头固定显示提问、耗时和状态。工具行从实际参数与回执生成摘要。点击模型或工具行的子步骤数可折叠；仅按明确的调用 ID 或 span 关联分组。思考行点击展开正文。
@@ -336,6 +339,7 @@ pnpm build
 | `tools/audit/store.py` | SQLite schema 与读写、会话聚合 |
 | `tools/audit/span_mapping.py` | `ReadableSpan` -> 请求/span 记录 |
 | `tools/audit/exporter.py` | `SpanExporter` + `BatchSpanProcessor` 工厂 |
+| `tools/audit/ledger.py` | 生成和读取已保存的精简轨迹 |
 | `tools/audit/trajectory.py` | 纯函数：请求 + span + 消息 → 有序步骤 |
 | `tools/audit/server.py` | stdlib HTTP API + SSE |
 | `tools/audit/static/index.html` | 构建后的单文件前端（提交，勿手改） |

@@ -207,6 +207,22 @@ const detail = turns => ({ turns, session: { player: "甲", conversation: "1" },
 const trajectory = (...steps) => ({ steps, server_time: 12 });
 const running = { ...alice, id: "a2" };
 
+test("切换后先读到问答预览，旧轨迹晚到不能替换新对话", async t => {
+  const s = await mount(t, "?p=甲&c=1");
+  const first = { ...alice, input_preview: "甲的问题", output_preview: "甲的回答" };
+  await act(async () => s.session[0].resolve(detail([first])));
+  assert.deepEqual(s.state.previews, [first]);
+  assert.equal(s.state.turnsStatus, "loading");
+  await act(async () => s.actions.selectSession("乙", "1"));
+  assert.deepEqual(s.state.previews, []);
+  await act(async () => s.session[1].resolve({ ...detail([bob]), session: bob }));
+  await act(async () => s.trajectory[0].resolve(trajectory()));
+  assert.deepEqual(s.state.previews, [bob]);
+  await act(async () => s.trajectory[1].resolve(trajectory()));
+  assert.deepEqual(s.state.previews, []);
+  assert.deepEqual(s.state.turns.map(turn => turn.request_id), [bob.id]);
+});
+
 test("重连立即补齐断线终态，保留同一会话运行轮次的实时步骤，旧响应不能再触发补拉", async t => {
   const s = await mount(t, "?view=requests&p=甲&c=1");
   await act(async () => s.session[0].resolve(detail([alice, running])));

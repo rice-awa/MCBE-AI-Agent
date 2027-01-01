@@ -29,7 +29,7 @@ def scrub(value: Any) -> Any:
         }
     if isinstance(value, (list, tuple)):
         return [scrub(item) for item in value]
-    if not isinstance(value, str) or not _CREDENTIAL.search(value):
+    if not isinstance(value, str):
         return value
     # OTel 将 messages、arguments 和 result 以 JSON 字符串嵌套在 attributes 中。
     if value.lstrip().startswith(("[", "{")):
@@ -42,6 +42,8 @@ def scrub(value: Any) -> Any:
             if clean == decoded:
                 return value
             return json.dumps(clean, ensure_ascii=False)
+    if not _CREDENTIAL.search(value):
+        return value
     text = _ASSIGNMENT.sub(r"\1[REDACTED]", redact_login(value))
     text = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [REDACTED]", text)
     return _SECRET.sub("[REDACTED]", text)

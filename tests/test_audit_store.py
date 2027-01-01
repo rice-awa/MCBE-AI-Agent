@@ -710,3 +710,43 @@ def test_audit_scrubs_nested_credentials_without_losing_usage(tmp_path: Path) ->
         }
     finally:
         store.close()
+
+
+def test_legacy_audit_is_cleaned_once_before_reads(tmp_path: Path, monkeypatch) -> None:
+    db = tmp_path / "audit.sqlite3"
+    AuditStore(db).close()
+    with sqlite3.connect(db) as conn:
+        conn.execute("PRAGMA user_version=0")
+        conn.execute(
+            "INSERT INTO requests(id, player, input_preview, created_at, updated_at) "
+            "VALUES ('r', 'Alex', '#login EXAMPLE', 1, 2)"
+        )
+        conn.execute(
+            "INSERT INTO spans(trace_id, span_id, name, start_ns, attributes_json) "
+            "VALUES ('t', 's', 'chat', 1, ?)",
+            (json.dumps({"messages": json.dumps(["#登录 EXAMPLE"]), "input_tokens": 42}),),
+        )
+        conn.execute(
+            "INSERT INTO events(request_id, type, payload_json, created_at) "
+            "VALUES ('r', 'step.tool_finished', ?, 3)", (json.dumps({"api_key": "EXAMPLE"}),),
+        )
+    conn.close()
+    AuditStore(db).close()
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("打开已升级的库或读取记录时不应脱敏")
+
+    monkeypatch.setattr("tools.audit.store.scrub", unexpected)
+    store = AuditStore(db)
+    try:
+        assert store.list_sessions()["items"][0]["title"] == "[REDACTED]"
+        assert store.get_session_turns("Alex", None)[0]["input_preview"] == "[REDACTED]"
+        assert store.list_requests()["items"][0]["updated_at"] == 2
+        event = store.get_events("r")[0]
+        assert store.events_after(0) == [{**event, "request_id": "r"}]
+        assert event["payload"] == {"api_key": "[REDACTED]"}
+        attrs = store.get_spans("t")[0]["attributes"]
+        assert json.loads(attrs["messages"]) == ["[REDACTED]"]
+        assert attrs["input_tokens"] == 42
+    finally:
+        store.close()

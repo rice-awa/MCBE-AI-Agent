@@ -715,6 +715,7 @@ def limit_field(
 
 def model_payload(
     attributes: dict[str, Any], preview: Any = None, projection: Projection | None = None,
+    *, ledger: bool = False,
 ) -> dict[str, Any]:
     """model 行的真实请求 / 响应属性；属性缺失的字段直接省略。"""
 
@@ -723,18 +724,22 @@ def model_payload(
         if attribute not in attributes:
             continue
         value = attributes[attribute]
-        if isinstance(value, str):
-            # 属性里是 JSON 文本；解析失败就按原始字符串给。
-            parsed = parse_json_value(value)
-            value = parsed
-        payload[field] = limit_field(value)
-        if field == "input_messages" and isinstance(payload[field], list):
+        if ledger and field not in ("input_messages", "output_messages"):
+            continue
+        value = parse_json_value(value)
+        if not ledger or field == "output_messages":
+            payload[field] = limit_field(value)
+        if field == "input_messages" and isinstance(value, list):
+            # 旧中断标记按实录的截断边界定位，账本无需为此复制全部历史。
             markers = {
-                str(i): marker for i, message in enumerate(payload[field])
+                str(i): marker for i, message in enumerate(value[:MODEL_FIELD_ARRAY_LIMIT])
                 if (marker := _legacy_abort_index(message, preview)) is not None
+                and marker + 1 < MODEL_FIELD_ARRAY_LIMIT and len(preview) <= MODEL_FIELD_STRING_LIMIT
             }
             if markers:
                 payload["legacy_abort_parts"] = markers
+    if ledger:
+        return payload
     if projection and projection.injections:
         payload["injections"] = projection.injections
     if projection and projection.semantics:
@@ -769,6 +774,7 @@ def build_trajectory(
     spans: list[dict[str, Any]],
     messages: Any,
     events: list[dict[str, Any]] | None = None,
+    *, ledger: bool = False,
 ) -> list[dict[str, Any]]:
     """拼装一次请求的有序步骤；纯函数，不访问数据库。
 
@@ -1130,6 +1136,7 @@ def build_trajectory(
                 **({"auxiliary": True} if position >= len(chat_spans) else {}),
                 **model_payload(
                     attributes, preview, projections[position] if position < len(projections) else None,
+                    ledger=ledger,
                 ),
             )
         )
@@ -1367,12 +1374,13 @@ def build_trajectory_response(
     spans: list[dict[str, Any]],
     messages: Any,
     events: list[dict[str, Any]] | None = None,
+    *, ledger: bool = False,
 ) -> dict[str, Any]:
     """``GET /api/requests/{id}/trajectory`` 的响应体。"""
 
     span_rows = [span for span in (spans or []) if isinstance(span, dict)]
     return {
-        "steps": build_trajectory(request, span_rows, messages, events),
+        "steps": build_trajectory(request, span_rows, messages, events, ledger=ledger),
         "turn_count": TURN,
         "has_new_message_index": new_message_index(span_rows) is not None,
     }

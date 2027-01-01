@@ -3,8 +3,7 @@
 设计要点：
 
 - 单文件 SQLite（默认 ``data/audit.sqlite3``），WAL 模式，服务进程写、查看器进程读。
-- 三张表：``requests``（一次 Agent run = 一行）、``spans``（trace 树）、
-  ``events``（自增变更流，供 SSE 断线续传）。
+- requests / spans / events 保存脱敏记录，ledgers 保存已结束轮次的轨迹。
 - 所有写入用一个进程内 ``RLock`` 串行化；连接 ``check_same_thread=False``，
   方便 Logfire 的批处理线程和测试线程共用。
 - 超长文本按字符截断，避免单条消息把数据库撑爆。
@@ -120,6 +119,17 @@ CREATE TABLE IF NOT EXISTS events (
     payload_json TEXT,
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ledgers (
+    request_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT
+);
+CREATE TRIGGER IF NOT EXISTS ledger_request_insert AFTER INSERT ON requests BEGIN
+    INSERT OR REPLACE INTO ledgers(request_id) VALUES (NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS ledger_request_update AFTER UPDATE ON requests BEGIN
+    UPDATE ledgers SET revision=revision+1, payload_json=NULL WHERE request_id=NEW.id;
+END;
 CREATE INDEX IF NOT EXISTS idx_events_request ON events(request_id);
 CREATE INDEX IF NOT EXISTS idx_script_origin ON events(json_extract(payload_json, '$.origin_request_id'))
     WHERE type = 'step.script_feedback' AND json_valid(payload_json);
@@ -255,6 +265,31 @@ def parse_json(value: Any, default: Any = None) -> Any:
         return default
 
 
+def _upgrade_audit_db(conn: sqlite3.Connection) -> None:
+    """旧库只在首次打开时清理一次。清理和版本号在同一事务提交。"""
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
+        return
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
+            return
+        for table, fields in (
+            ("requests", REQUEST_FIELDS),
+            ("spans", (
+                "name", "kind", "scope", "operation", "status", "attributes_json", "events_json",
+            )),
+            ("events", ("payload_json",)),
+        ):
+            rows = conn.execute(f"SELECT rowid, {', '.join(fields)} FROM {table} ORDER BY rowid")
+            for row in rows:
+                cleaned = [scrub(value) for value in row[1:]]
+                if tuple(cleaned) != row[1:]:
+                    assignments = ", ".join(f"{key}=?" for key in fields)
+                    conn.execute(f"UPDATE {table} SET {assignments} WHERE rowid=?", [*cleaned, row[0]])
+        conn.execute("INSERT OR IGNORE INTO ledgers(request_id) SELECT id FROM requests")
+        conn.execute("PRAGMA user_version=1")
+
+
 class AuditStore:
     """线程安全、进程间共享的审计存储。"""
 
@@ -263,15 +298,15 @@ class AuditStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(
-            str(self.path), check_same_thread=False, timeout=30
+            str(self.path), check_same_thread=False, timeout=120
         )
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
-            self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(_SCHEMA + CHAT_USAGE_INDEX)
-            self._conn.commit()
+            _upgrade_audit_db(self._conn)
+            self._conn.execute("PRAGMA busy_timeout=5000")
 
     # -- 生命周期 ---------------------------------------------------------
     def close(self) -> None:
@@ -388,6 +423,7 @@ class AuditStore:
             )
 
     def upsert_span(self, span: Mapping[str, Any]) -> None:
+        clean = scrub(dict(span))
         with self._write() as conn:
             conn.execute(
                 """
@@ -413,18 +449,28 @@ class AuditStore:
                     attributes_json=excluded.attributes_json,
                     events_json=excluded.events_json
                 """,
-                scrub(dict(span)),
+                clean,
             )
+            self._invalidate_trace(conn, clean["trace_id"])
+
+    @staticmethod
+    def _invalidate_trace(conn: sqlite3.Connection, trace_id: str) -> None:
+        conn.execute(
+            "UPDATE ledgers SET revision=revision+1, payload_json=NULL "
+            "WHERE request_id IN (SELECT id FROM requests WHERE trace_id=?)", (trace_id,),
+        )
 
     def attach_spans(self, request_id: str, trace_id: str) -> None:
         """把同一 trace 中先到、尚未归属的 span 挂到请求上。"""
 
         with self._write() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 "UPDATE spans SET request_id=? WHERE trace_id=? AND "
                 "(request_id IS NULL OR request_id='')",
                 (request_id, trace_id),
             )
+            if cursor.rowcount:
+                self._invalidate_trace(conn, trace_id)
 
     def refresh_counts(self, request_id: str, trace_id: str) -> dict[str, int]:
         """按 trace 统计 span / 工具调用数，并写回 requests。"""
@@ -464,7 +510,33 @@ class AuditStore:
                 "UPDATE requests SET updated_seq=?, updated_at=? WHERE id=?",
                 (seq, now, request_id),
             )
+            if event_type == "step.script_feedback" and payload:
+                origin = payload.get("origin_request_id")
+                if isinstance(origin, str):
+                    conn.execute(
+                        "UPDATE ledgers SET revision=revision+1, payload_json=NULL WHERE request_id=?",
+                        (origin,),
+                    )
         return seq
+
+    def get_ledger(self, request_id: str) -> tuple[int | None, dict[str, Any] | None]:
+        """运行中的请求不保存快照。版本号用于防止旧结果覆盖迟到的事件。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT revision, payload_json FROM ledgers JOIN requests ON id=request_id "
+                "WHERE request_id=? AND status!='running'", (request_id,),
+            ).fetchone()
+        if row is None:
+            return None, None
+        return row[0], json.loads(row[1]) if row[1] else None
+
+    def save_ledger(self, request_id: str, revision: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE ledgers SET payload_json=? WHERE request_id=? AND revision=?",
+                (body, request_id, revision),
+            )
 
     # -- 读取 -------------------------------------------------------------
     def latest_seq(self) -> int:
@@ -484,16 +556,20 @@ class AuditStore:
                 "seq": row["seq"],
                 "request_id": row["request_id"],
                 "type": row["type"],
-                "payload": scrub(parse_json(row["payload_json"], {}) or {}),
+                "payload": parse_json(row["payload_json"], {}) or {},
                 "created_at": row["created_at"],
             }
             for row in rows
         ]
 
-    def get_request(self, request_id: str) -> dict[str, Any] | None:
+    def get_request(self, request_id: str, *, ledger: bool = False) -> dict[str, Any] | None:
+        columns = (
+            "id, trace_id, status, started_at, ended_at, error_code, error_message, "
+            "input_preview, output_text, input_messages_json" if ledger else "*"
+        )
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM requests WHERE id = ?", (request_id,)
+                f"SELECT {columns} FROM requests WHERE id = ?", (request_id,)
             ).fetchone()
         return _request_row(row) if row is not None else None
 
@@ -505,13 +581,13 @@ class AuditStore:
             ).fetchone()
         return _request_row(row) if row is not None else None
 
-    def get_spans(self, trace_id: str) -> list[dict[str, Any]]:
+    def get_spans(self, trace_id: str, *, ledger: bool = False) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM spans WHERE trace_id = ? ORDER BY start_ns ASC",
                 (trace_id,),
             ).fetchall()
-        return [_span_row(row) for row in rows]
+        return [_span_row(row, ledger=ledger) for row in rows]
 
     def get_span(self, trace_id: str, span_id: str) -> dict[str, Any] | None:
         """单条 span；SSE 回放旧事件（payload 里没有完整增量）时补齐用。"""
@@ -536,7 +612,7 @@ class AuditStore:
             {
                 "seq": row["seq"],
                 "type": row["type"],
-                "payload": scrub(parse_json(row["payload_json"], {}) or {}),
+                "payload": parse_json(row["payload_json"], {}) or {},
                 "created_at": row["created_at"],
             }
             for row in rows
@@ -917,7 +993,7 @@ def _session_row(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "player": row["player"],
         "conversation": conversation,
-        "title": scrub(title),
+        "title": title,
         "turn_count": int(row["turn_count"] or 0),
         "first_activity_at": row["first_activity_at"],
         "last_activity_at": row["last_activity_at"],
@@ -938,8 +1014,8 @@ def _turn_row(row: sqlite3.Row) -> dict[str, Any]:
         "player": row["player"],
         "conversation": normalize_conversation(row["conversation"]),
         "status": row["status"] or "unknown",
-        "input_preview": scrub(row["input_preview"]),
-        "output_preview": _compact_preview(scrub(row["output_text"])),
+        "input_preview": row["input_preview"],
+        "output_preview": _compact_preview(row["output_text"]),
         "started_at": row["started_at"],
         "ended_at": row["ended_at"],
         "duration_ms": row["duration_ms"],
@@ -947,7 +1023,7 @@ def _turn_row(row: sqlite3.Row) -> dict[str, Any]:
         "output_tokens": output_tokens,
         "total_tokens": input_tokens + output_tokens,
         "error_code": row["error_code"],
-        "error_message": scrub(row["error_message"]),
+        "error_message": row["error_message"],
         "trace_id": row["trace_id"] or "",
         "created_at": row["created_at"],
     }
@@ -958,17 +1034,30 @@ def _request_row(row: sqlite3.Row) -> dict[str, Any]:
     for key in ("input_messages_json", "attributes_json"):
         if key in item:
             item[key] = parse_json(item[key])
-    return {key: scrub(value) for key, value in item.items()}
+    return item
 
 
-def _span_row(row: sqlite3.Row) -> dict[str, Any]:
+def _span_row(
+    row: sqlite3.Row, *, ledger: bool = False,
+) -> dict[str, Any]:
     item = dict(row)
     raw = item.pop("attributes_json", None)
     item["attributes"] = parse_json(raw, {}) or {}
     if isinstance(raw, str) and raw.endswith("…[truncated]"):
         item["attributes"] = {"__truncated__": True}
+    if ledger and isinstance(item["attributes"], dict):
+        attrs = item["attributes"]
+        for field in (
+            "pydantic_ai.all_messages", "model_request_parameters", "gen_ai.tool.definitions",
+            "gen_ai.system_instructions", "pydantic_ai.instructions",
+        ):
+            attrs.pop(field, None)
+        # 注入归属、工具回执和中断标记共用解析后的输入，不重复解析整段历史。
+        messages = parse_json(attrs.get("gen_ai.input.messages"))
+        if isinstance(messages, list):
+            attrs["gen_ai.input.messages"] = messages
     item["events"] = parse_json(item.pop("events_json", None), []) or []
-    return {key: scrub(value) for key, value in item.items()}
+    return item
 
 
 def iter_request_items(items: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:

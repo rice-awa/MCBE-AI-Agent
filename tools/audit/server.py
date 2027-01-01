@@ -34,6 +34,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from tools.audit.context_semantics import TurnEvidence
+from tools.audit.ledger import load_ledger, request_spans
 from tools.audit.model_context import input_projection, model_context
 from tools.audit.span_mapping import parse_json_value, span_delta
 from tools.audit.store import AuditStore
@@ -271,14 +272,6 @@ def event_frame(store: AuditStore, event: dict[str, Any]) -> dict[str, Any]:
     return frame
 
 
-def request_spans(store: AuditStore, request: dict[str, Any]) -> list[dict[str, Any]]:
-    trace_id = request.get("trace_id")
-    if not trace_id:
-        return []
-    return [span for span in store.get_spans(trace_id)
-            if span.get("request_id") in (None, request["id"])]
-
-
 def build_context(
     store: AuditStore, request_id: str, span_id: str, *, inspector: bool = False,
 ) -> dict[str, Any] | None:
@@ -307,15 +300,21 @@ def build_context(
     return model_context(chats, span_id, proof)
 
 
-def build_trajectory(store: AuditStore, request_id: str) -> dict[str, Any] | None:
-    request = store.get_request(request_id)
-    if request is None:
-        return None
-    spans = request_spans(store, request)
-    events = store.trajectory_events(request_id)
-    payload = build_trajectory_response(
-        request, spans, request.get("input_messages_json"), events
-    )
+def build_trajectory(
+    store: AuditStore, request_id: str, *, ledger: bool = False,
+) -> dict[str, Any] | None:
+    if ledger:
+        payload = load_ledger(store, request_id)
+        if payload is None:
+            return None
+    else:
+        request = store.get_request(request_id)
+        if request is None:
+            return None
+        payload = build_trajectory_response(
+            request, request_spans(store, request), request.get("input_messages_json"),
+            store.trajectory_events(request_id),
+        )
     # 概览条的 actual 投影要用服务端时间画运行中步骤的右边界；浏览器的
     # Date.now() 与服务端 t0 / t1 不可比。
     payload["server_time"] = time.time()
@@ -523,18 +522,12 @@ def _handler_factory(store: AuditStore) -> type[BaseHTTPRequestHandler]:
                             self._json(context)
                         return
                     if len(segments) == 4 and segments[3] == "trajectory":
-                        trajectory = build_trajectory(store, request_id)
+                        trajectory = build_trajectory(
+                            store, request_id, ledger=_first(query, "format") == "ledger",
+                        )
                         if trajectory is None:
                             self._error(404, "request not found")
                         else:
-                            if _first(query, "format") == "ledger":
-                                for step in trajectory["steps"]:
-                                    if step["kind"] == "model":
-                                        for field in (
-                                            "input_messages", "tools", "system_instructions",
-                                            "request_params", "injections", "instruction_meta", "semantics",
-                                        ):
-                                            step.pop(field, None)
                             self._json(trajectory)
                         return
                     if len(segments) == 4 and segments[3] == "spans":

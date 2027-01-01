@@ -52,6 +52,7 @@ export interface AuditState {
   target: { player: string; conversation: string } | null;
   session: SessionSummary | null;
   turns: TrajectoryTurn[];
+  previews: SessionTurnRecord[];
   turnsStatus: LoadStatus;
   turnsError: string | null;
   selectedStepId: string | null;
@@ -87,6 +88,7 @@ type Action =
   | { type: "requests/loading" }
   | { type: "requests/loaded"; items: RequestRecord[]; total: number }
   | { type: "turns/loading" }
+  | { type: "turns/preview"; session: SessionSummary; turns: SessionTurnRecord[] }
   | { type: "turns/loaded"; baseline: TrajectoryTurn[]; refreshed: ReadonlySet<string>; session: SessionSummary; turns: TrajectoryTurn[]; serverTime: number }
   | { type: "turns/error"; message: string }
   | { type: "turn/missing"; requestId: string }
@@ -446,6 +448,7 @@ function createInitial(): AuditState {
     target: url.player ? { player: url.player, conversation: url.conversation ?? "(default)" } : null,
     session: null,
     turns: [],
+    previews: [],
     turnsStatus: "idle",
     turnsError: null,
     selectedStepId: url.stepId,
@@ -497,6 +500,7 @@ function reducer(state: AuditState, action: Action): AuditState {
         target: { player: action.player, conversation: action.conversation },
         session: null,
         turns: [],
+        previews: [],
         turnsStatus: "loading",
         turnsError: null,
         selectedStepId: null,
@@ -531,6 +535,8 @@ function reducer(state: AuditState, action: Action): AuditState {
       return { ...state, requests: action.items, requestsTotal: action.total, requestsStatus: "ready", requestsError: null };
     case "turns/loading":
       return { ...state, turnsStatus: "loading", turnsError: null };
+    case "turns/preview":
+      return state.turns.length ? state : { ...state, session: action.session, previews: action.turns };
     case "turns/loaded": {
       // 刷新 / 断线重连时不能整份替换：已经消费掉的 step.* 事件不会重放，
       // 整份替换会把运行中轮次的本地行全丢掉。按轮次合并。
@@ -559,6 +565,7 @@ function reducer(state: AuditState, action: Action): AuditState {
       return {
         ...state,
         session: action.session,
+        previews: [],
         turns: renumber(sortTurns(turns)),
         turnsStatus: "ready",
         serverTime: laterServerTime(state.serverTime, action.serverTime),
@@ -736,6 +743,7 @@ export function useAuditStore(): { state: AuditState; actions: AuditActions } {
     try {
       const detail = await api.session(player, conversation, signal);
       if (signal.aborted) return;
+      dispatch({ type: "turns/preview", session: detail.session, turns: detail.turns });
       const turns = await mapPool(detail.turns, 6, async (record) => {
         try {
           const traj = await api.trajectory(record.id, signal);
