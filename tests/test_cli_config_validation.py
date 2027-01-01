@@ -769,6 +769,8 @@ def test_permission_file_checked_before_start(tmp_path, monkeypatch, command):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("SECRET_KEY", "test-secret")
     monkeypatch.setenv("WEBSOCKET_PASSWORD", "test-password")
+    monkeypatch.setattr("cli.setup_logging", lambda **kwargs: None)
+    monkeypatch.setattr("config.observability.setup_logfire", lambda settings: None)
     get_settings.cache_clear()
     _example(tmp_path)
     path = tmp_path / "configs/permissions.json"

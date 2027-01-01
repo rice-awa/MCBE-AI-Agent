@@ -227,7 +227,13 @@ async def test_local_writes_finish_before_returning(name: str, tmp_path: Path) -
             yield "完成"
 
     deps = _deps()
-    deps.capabilities = lambda: frozenset({"mcai.workspace"})
+    if name == "todo":
+        deps.progress = await ProgressStore(tmp_path / "progress.sqlite").bind(
+            world_id="world", player_name=deps.player_name, conversation_id="abc",
+            capabilities=deps.capabilities, prompt="测试",
+        )
+    else:
+        deps.capabilities = lambda: frozenset({"mcai.workspace"})
     result = await run_agent(
         Agent(deps_type=AgentDeps, tools=[Tool(local_write, name=name)]),
         model=FunctionModel(stream_function=stream), model_settings=None,

@@ -90,6 +90,7 @@ async def test_receipt_replay(compact):
     deps = AgentDeps(
         connection_id=uuid4(),
         player_name="Alex",
+        capabilities=lambda: frozenset({"mcai.command", "mcai.script"}),
         snapshots=SnapshotBinding(),
         world=WorldBinding(),
         wiki=UnavailableWikiGateway(),

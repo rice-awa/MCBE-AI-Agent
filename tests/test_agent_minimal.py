@@ -164,6 +164,11 @@ def _settings(tmp_path: Path, **agent_overrides: Any) -> Settings:
         },
         "storage": {"conversations_dir": str(tmp_path / "conversations")},
     }
+    if "dynamic_js" in agent_overrides:
+        agent_overrides["dynamic_js"] = {
+            "audit_file": tmp_path / "dynamic_js_audit.jsonl",
+            **agent_overrides["dynamic_js"],
+        }
     if agent_overrides:
         data["agent"] = agent_overrides
     return Settings.model_validate(data)
