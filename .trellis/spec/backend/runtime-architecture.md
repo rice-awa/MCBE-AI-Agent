@@ -264,13 +264,13 @@ IIFE，导出为 ESM；导出不依赖运行开关或 SAPI 语义检查结果。
 
 **接口**  `eval_deployment_put(kind="workspace", entry?, compile_hash?, …)` 保存当前编译入口和产物标识。`eval_deployment_list` 报告这些字段与当前版本。模型用 `list_js_runtime(target="all" | "world" | "schedule")` 查看相应作用域的独立回执。
 
-**数据契约**  `entry` 为工作区相对路径。`compile_hash` 沿用 `artifact_version`。列表中的 `deployment_storage_bytes` 是部署属性 UTF-8 字节数，`storage_limit_bytes` 为 24576，`storage_remaining_bytes` 为两者之差。每条 `storage_bytes` 按记录 JSON 计量。顶层可选 `storage_bytes` 仍是引擎报告的全部动态属性用量。
+**数据契约**  `entry` 为工作区相对路径，`compile_hash` 沿用 `artifact_version`。`deployment_storage_bytes` 按活动快照正文的 UTF-8 字节计量，无存档时为 0；`storage_limit_bytes` 由 Addon 报告，`storage_remaining_bytes` 为两者之差，未扣停用预留。发布和启用时，`storage_required_bytes` 是替换同 ID 后整表含预留的大小，`storage_shortfall_bytes` 是超出上限的字节数（最小为 0）。停用与删除按实际写入量计算。单项 `storage_bytes` 是记录 JSON 大小；顶层是全部动态属性占用，不能代替部署占用。仅见 `storage_bytes=23508` 时余量未知。
 
-**校验和错误**  无效发布元数据返回 `INVALID_PARAMS`。发布预算包含停用预留，超出时返回 `STORAGE_BUDGET_EXCEEDED`。列表部分失败保留另一作用域的实际回执。无法核对版本时 `source_changed=null`。
+**校验和错误**  无效发布元数据返回 `INVALID_PARAMS`。`STORAGE_BUDGET_EXCEEDED` 回执在 Gateway 和模型 `data` 中保留已报告的五项非负整数字节数。预检拒绝为 `not_started`、`persistent=false`，源码可已提交；提交拒绝为 `completed`、`side_effects=possible`。`STORAGE_STATE_UNKNOWN` 不得映射为未保存；切换成功后激活失败仍是 `persistent=true`。世界停用因超限失败时原任务仍在运行。列表部分失败保留另一作用域的实际回执。无法核对版本时 `source_changed=null`。
 
 **使用场景**  `workspace_status()` 只查本地环境。指定 `entry` 时用当前草稿预检并对照获准查询的世界记录。单个匹配返回顶层比较结果，多条匹配按 ID 分别判断，旧记录缺元数据时不按名称猜测。
 
-**验证**  `test_workspace_tools.py` 覆盖草稿版本和禁用世界查询。`test_script_model_view.py` 核对部分失败与历史脱敏。`eval-workspace-deployments.test.ts` 核对保存、替换、恢复和计量。
+**验证**  `test_workspace_tools.py` 覆盖草稿版本和禁用世界查询。`test_dynamic_js_gateway.py` 对照原回执、列表与历史，`test_workspace_execution.py` 核对发布阶段和模型视图，`test_script_model_view.py` 核对部分失败与历史脱敏。分片读写与故障注入见 [Addon 存储规范](../addon/state-testing-and-build.md#世界部署快照)。
 
 **易错点**  不要把版本号相同当成内容相同。只比较相同入口的编译产物，注释变化可能不改变产物。保留 `persistent` 和 `effect_verified` 的区分。
 

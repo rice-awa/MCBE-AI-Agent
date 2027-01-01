@@ -1,6 +1,7 @@
 import type { CapabilityContext } from "../../sdk";
 import { utf8ByteLength } from "../../sdk";
 
+import { failureFrom } from "./deploymentStorage";
 import { Health, wireText } from "./health";
 import { resetWorkspaceDeploymentsForTests } from "./workspaceDeployments";
 import { checkCode } from "./guards";
@@ -474,11 +475,7 @@ export function registerSubscription(
     commit?.();
   } catch (error) {
     entry.unsub();
-    const reason = (error as { reason?: unknown } | null)?.reason;
-    if (typeof reason === "string" && reason.startsWith("STORAGE_")) {
-      return { ok: false, reason, error: errorSummary(error) };
-    }
-    return { ok: false, reason: "STORAGE_WRITE_FAILED", error: errorSummary(error) };
+    return failureFrom(error);
   }
   removeEntry(composite, "replaced");
   registry.set(composite, entry);

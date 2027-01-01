@@ -14,6 +14,7 @@ import pytest
 
 from config.settings import Settings
 from services.agent.contracts import DynamicCodeOutcome, DynamicCodeStatus
+from services.agent.dynamic_js.public import model_result
 from services.agent.progress import ProgressStore
 from services.agent.progress.guard import ProgressGuard
 from services.agent.tools.run_workspace import run_workspace
@@ -166,7 +167,10 @@ async def test_rejected_snapshot_never_sent(
     (src / "lib.ts").write_text(source, encoding="utf-8")
     result = await run_workspace(ctx)
     assert result["reason"] == reason
-    if reason != "SIZE_EXCEEDED":
+    if reason == "SIZE_EXCEEDED":
+        view = model_result("run_workspace", result)
+        assert "执行上限" in str(view["diagnostics"]) and "空间不足" not in str(view)
+    else:
         assert "nested/src/lib.ts" in str(result["diagnostics"])
     if reason == "GUARD_REJECTED":
         diagnostic = cast(list[dict[str, object]], result["diagnostics"])[0]
@@ -589,9 +593,20 @@ async def test_schedule_id_compatibility(tmp_path, binary, lifecycle, key, valid
         ctx.deps.dynamic_js.execute.assert_not_awaited()
 
 
+_CAPACITY = {
+    "deployment_storage_bytes": 20_000, "storage_limit_bytes": 24_576, "storage_remaining_bytes": 4_576,
+    "storage_required_bytes": 24_577, "storage_shortfall_bytes": 1,
+}
+
+
 @pytest.mark.parametrize(("lifecycle", "receipt", "status", "state", "saved"), [
     ("temporary", {"ok":False,"reason":"INVALID_PARAMS"}, "rejected", "failed", False),
     ("temporary", {"ok":False,"reason":"EXECUTION_TIMEOUT","phase":"running"}, "unknown", "unknown", False),
+    ("persistent", {"ok": False, "reason": "STORAGE_BUDGET_EXCEEDED", **_CAPACITY,
+                    "phase": "not_started", "persisted": False}, "rejected", "failed", False),
+    ("persistent", {"ok": False, "reason": "STORAGE_BUDGET_EXCEEDED", **_CAPACITY,
+                    "phase": "completed", "persisted": False, "error": {"message": "PRIVATE"},
+                    "code": "PRIVATE", "runtime": {"instance_id": "PRIVATE"}}, "failed", "partial", False),
     ("persistent", {"ok":False,"reason":"GUARD_REJECTED","phase":"not_started"}, "rejected", "failed",False),
     ("persistent", {"ok":False,"reason":"ENTRY_FAILED","phase":"running","persisted":False}, "failed","partial",False),
     ("persistent", {"ok":False,"reason":"ENTRY_TIMEOUT","phase":"running","persisted":False}, "unknown","unknown",False),
@@ -608,6 +623,10 @@ async def test_guard_binding_and_wire_receipt(tmp_path, binary, lifecycle, recei
 
     ctx = _context(tmp_path / "ws", str(binary))
     (tmp_path / "ws/nested/src/main.ts").write_text("console.log(1);")
+    if receipt and receipt.get("reason") == "STORAGE_BUDGET_EXCEEDED":
+        draft = ctx.deps.workspace_draft = ctx.deps.workspace_runtime.new_draft()
+        await draft.read_bytes("nested/src/main.ts")
+        await draft.write_bytes("nested/src/main.ts", b"console.log(2);")
     calls = []
     class Bridge:
         async def request(self, connection, method, params):
@@ -647,6 +666,23 @@ async def test_guard_binding_and_wire_receipt(tmp_path, binary, lifecycle, recei
         line = json.loads(gateway._config.audit_file.read_text(encoding="utf-8").splitlines()[-1])
         assert (line["execution_id"], line["status"], line["ok"]) == (
             op["execution_id"], status, status == "executed")
+    view = model_result("run_workspace", result)
+    if receipt and "reason" in receipt:
+        assert view["reason"] == receipt["reason"]
+    if view.get("reason") == "STORAGE_BUDGET_EXCEEDED":
+        assert view["source_published"] and view["persistent"] is False
+        assert view["execution_phase"] == receipt["phase"]
+        assert _CAPACITY.items() <= view["data"].items() and "PRIVATE" not in str(view)
+        assert view["message"].count("空间不足") == 1 and "源码已保存" in view["message"]
+        if receipt["phase"] == "completed":
+            assert view["side_effects"] == "possible" and "入口已执行" in view["message"]
+            assert "可能已修改世界" in view["message"] and "未启动" not in view["message"]
+        else:
+            assert view["side_effects"] == "none" and "未启动、未保存" in view["message"]
+    elif view.get("reason") == "STORAGE_STATE_UNKNOWN":
+        assert "持久化状态未知" in view["message"] and "未保存" not in view["message"]
+    elif view.get("reason") == "REQUEST_CLOSED":
+        assert "新版本已保存" in view["message"] and "激活失败" in view["message"]
     if receipt is None:
         record, = gateway.scripts.records_for(ctx.deps.connection_id, "Alice", "origin")
         assert (record.execution, record.version, record.instance) == (op["execution_id"], 3, "i3")
