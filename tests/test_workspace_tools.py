@@ -54,6 +54,7 @@ BASE_TOOL_NAMES = [
     "run_command",
     "wiki_search",
     "wiki_get_page",
+    "read_skill",
     "todo",
 ]
 
@@ -221,7 +222,7 @@ async def test_admin_sees_harness_file_tools_and_status(tmp_path: Path) -> None:
 
     offered = set(driver.offered[0])
     assert offered == (
-        set(BASE_TOOL_NAMES) | FILE_TOOL_NAMES | STATUS_TOOL_NAMES | {"read_skill"}
+        set(BASE_TOOL_NAMES) | FILE_TOOL_NAMES | STATUS_TOOL_NAMES
     )
     assert str(tmp_path / "ws" / WORLD_ID) in driver.instructions[0]
     assert (tmp_path / "ws").is_dir()

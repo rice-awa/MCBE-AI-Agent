@@ -255,10 +255,10 @@ async def test_chat_tools_follow_player_and_revocation(
     settings.agent.disabled_tools = disabled
     base = {
         "get_player_snapshot", "get_look_block", "get_inventory_snapshot", "find_entities",
-        "run_command", "wiki_search", "wiki_get_page", "todo",
+        "run_command", "wiki_search", "wiki_get_page", "read_skill", "todo",
     }
     extra = {
-        "read_skill", "execute_js", "put_js_deployment", "disable_js_deployment",
+        "execute_js", "put_js_deployment", "disable_js_deployment",
         "delete_js_deployment",
     }
     if listing:
@@ -294,6 +294,96 @@ async def test_chat_tools_follow_player_and_revocation(
             has_js = admin and dynamic_js
             assert sorted(tools) == sorted(base | extra if has_js else base)
             assert ("- dynamic-js：" in prompt) == has_js
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("enabled", "disabled", "read_enabled"),
+    [
+        (None, [], True),
+        (["read_skill"], [], True),
+        (None, ["read_skill"], False),
+        (["wiki_search"], [], False),
+    ],
+)
+async def test_non_admin_reads_custom_skill_without_unlocking_admin_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    enabled: list[str] | None, disabled: list[str], read_enabled: bool,
+) -> None:
+    shutil.copytree(ROOT / "skills", tmp_path / "skills")
+    public_skill = tmp_path / "skills" / "general"
+    public_skill.mkdir()
+    (public_skill / "SKILL.md").write_text(
+        "---\nname: general\ndescription: 通用指南\n---\n公开正文\n", encoding="utf-8",
+    )
+    monkeypatch.setattr("services.agent.skills.REPO_ROOT", tmp_path)
+    settings = _settings(tmp_path)
+    settings.auth.admins = ["Alice"]
+    settings.agent.mcp.enabled = False
+    settings.agent.dynamic_js.enabled = True
+    settings.agent.workspace.enabled = True
+    settings.agent.workspace.root_dir = tmp_path / "ws"
+    settings.agent.workspace.export.enabled = True
+    settings.agent.enabled_tools = enabled
+    settings.agent.disabled_tools = disabled
+    calls: list[str] = []
+    replies: list[dict[str, Any]] = []
+    seen: list[set[str]] = []
+    admin_tools = {
+        "execute_js", "subscribe_js", "unsubscribe_js", "put_js_deployment",
+        "list_js_runtime", "list_js_deployments", "list_js_subscriptions",
+        "disable_js_deployment", "delete_js_deployment", "run_workspace",
+        "workspace_status", "export_workspace", "read_file", "write_file",
+    }
+
+    async def stream(messages: Any, info: Any) -> Any:
+        offered = {tool.name for tool in info.function_tools}
+        seen.append(offered)
+        assert offered.isdisjoint(admin_tools)
+        assert ("read_skill" in offered) == read_enabled
+        instructions = info.instructions or ""
+        assert ("- general：通用指南" in instructions) == read_enabled
+        assert "公开正文" not in instructions
+        for name in ("dynamic-js", "script-workspace", "addon-export"):
+            assert f"- {name}：" not in instructions
+        if read_enabled:
+            if not calls:
+                calls.append("general")
+                yield {0: DeltaToolCall(name="read_skill", json_args='{"name":"general"}')}
+                return
+            replies.append(next(
+                part.content for message in reversed(messages) for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_name == "read_skill"
+            ))
+            if len(calls) == 1:
+                calls.append("dynamic-js")
+                yield {0: DeltaToolCall(name="read_skill", json_args='{"name":"dynamic-js"}')}
+                return
+        yield "完成"
+
+    app = AgentApplication(
+        settings, _Snapshots(), model_factory=lambda _: FunctionModel(stream_function=stream)
+    )
+    await app.start()
+    try:
+        collector = _Collector()
+        app.submit(
+            connection_id=uuid4(), player_name="Bob", conversation_id=None,
+            text="查阅指南", sink=collector,
+        )
+        await asyncio.wait_for(collector.done.wait(), timeout=5)
+        assert isinstance(collector.events[-1], RunCompleted)
+        assert seen
+        if read_enabled:
+            assert calls == ["general", "dynamic-js"]
+            assert replies[0]["status"] == "loaded"
+            assert "公开正文" in replies[0]["instructions"]
+            assert replies[1]["status"] == "rejected"
+            assert replies[1]["available"] == ["general"]
+            assert seen[0] == seen[1] == seen[2]
+        else:
+            assert calls == replies == []
     finally:
         await app.shutdown()
 
@@ -451,8 +541,15 @@ async def _check_skill_access(
                     assert term in summary
             else:
                 assert "可用 Skill（" not in prompt
-                assert "read_skill" not in offered
                 assert "用 read_skill" not in prompt
+                read_enabled = "read_skill" in enabled if enabled is not None else (
+                    "read_skill" not in disabled
+                )
+                assert ("read_skill" in offered) == read_enabled
+                if read_enabled:
+                    assert after_read == offered
+                    assert isinstance(result, dict) and result.get("status") == "rejected"
+                    assert result.get("available") == []
             if not admin:
                 assert "execute_js" not in offered
             if not admin and skill:

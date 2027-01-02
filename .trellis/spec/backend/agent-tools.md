@@ -60,7 +60,7 @@
   一眼可分；前缀让「MCP 与本地工具重名」结构上不可能，两个 server 之间重名仍在启动期报错。
 - Agent Skill 随仓库发布在 `skills/dynamic-js/SKILL.md`，由
   `pydantic_ai_harness.skills.Skills` 在启动期解析，模型通过 `read_skill` 工具按需读取正文：
-  系统提示只列名称与描述，正文不常驻上下文。不使用框架的 deferred capability——`load_capability`
+  系统提示只列本轮可读的名称与描述，正文不常驻上下文。配置启用 `read_skill` 时不按身份隐藏工具；通用及自定义 Skill 对普通玩家可读，`dynamic-js` / `script-workspace` / `addon-export` 仍按管理员身份及对应工具过滤。设置 `disable-model-invocation: true` 的 Skill 不进入模型目录，不在公开 Skill 中存放秘密。读取指南不授予任何执行权限。不使用框架的 deferred capability——`load_capability`
   是 pydantic-ai 保留工具名，框架强制注入且无法改名。Skill 解析失败（缺 `description`、
   YAML 非法、目录缺失）在 `serve` 监听前失败；`python cli.py info` 显示已加载的 Skill。
 - `agent.enabled_tools` / `agent.disabled_tools` 是配置期开关（改 `config.json` 后重启）：

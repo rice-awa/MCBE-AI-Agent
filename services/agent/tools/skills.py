@@ -20,7 +20,7 @@ async def read_skill(
     Args:
         name: Skill 名称，取系统提示里「可用 Skill」列表中的名字，例如 ``dynamic-js``。
 
-    只有随宿主发布的 Skill 可读；未知名称返回 ``ok=false`` 与 ``available`` 列表。
+    只读取宿主启动时加载、本轮目录列出的 Skill；未知名称返回 ``ok=false`` 与 ``available`` 列表。
     正文可能包含代码示例与准入规则，读到后按它执行，不要凭记忆补全。
     """
 
