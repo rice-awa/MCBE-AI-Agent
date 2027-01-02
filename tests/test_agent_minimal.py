@@ -426,6 +426,7 @@ DEFAULT_TOOL_ORDER = [
     "run_command",
     "wiki_search",
     "wiki_get_page",
+    "read_skill",
     "todo",
 ]
 
