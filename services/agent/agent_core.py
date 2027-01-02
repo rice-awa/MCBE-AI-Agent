@@ -309,11 +309,9 @@ async def _visible_tools(
         hidden.update(("subscribe_js", "unsubscribe_js"))
         if ctx.deps.workspace_runtime is not None:
             hidden.add("put_js_deployment")
-    return [
-        tool for tool in tools
-        if tool.name not in hidden
-        and (tool.name != "read_skill" or (ctx.deps.is_admin and ctx.deps.skills))
-    ]
+    # read_skill 是只读查询工具，是否注册由 ToolManager 的配置决定；
+    # 具体可读正文由本轮 Skill 目录和 read_skill 自身校验。
+    return [tool for tool in tools if tool.name not in hidden]
 
 
 def build_agent(

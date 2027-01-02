@@ -313,6 +313,35 @@ async def test_skill_selection_follows_admin_and_current_tool_set() -> None:
     )) == {"script-workspace", "addon-export"}
 
 
+@pytest.mark.asyncio
+async def test_custom_skills_are_public_without_admin_tools(tmp_path: Path) -> None:
+    for name, extra in (
+        ("general", ""),
+        ("not-model-invocable", "disable-model-invocation: true\n"),
+        ("dynamic-js", ""),
+    ):
+        directory = tmp_path / "skills" / name
+        directory.mkdir(parents=True)
+        (directory / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: test guide\n{extra}---\n正文\n",
+            encoding="utf-8",
+        )
+    catalog = await load_skill_catalog(build_skills(root=tmp_path))
+
+    assert set(available_model_skills(
+        catalog, available_tools={"read_skill", "execute_js"}, is_admin=False,
+    )) == {"general"}
+    assert set(available_model_skills(
+        catalog, available_tools={"read_skill"}, is_admin=True,
+    )) == {"general"}
+    assert set(available_model_skills(
+        catalog, available_tools={"read_skill", "execute_js"}, is_admin=True,
+    )) == {"general", "dynamic-js"}
+    assert available_model_skills(
+        catalog, available_tools={"execute_js"}, is_admin=True,
+    ) == {}
+
+
 def _tool_ctx(
     skills: dict[str, str], *, is_admin: bool = True, workspace: WorkspaceRuntime | None = None,
 ) -> RunContext[AgentDeps]:
@@ -374,8 +403,16 @@ async def test_read_skill_enforces_player_permission_and_feature_availability(
         "addon-export": "导出",
     }
 
-    non_admin = await read_skill(_tool_ctx(skills, is_admin=False), "dynamic-js")
-    assert non_admin["ok"] is False
+    skills["general"] = "通用指南"
+    non_admin_ctx = _tool_ctx(skills, is_admin=False)
+    for name in ("dynamic-js", "script-workspace", "addon-export"):
+        non_admin = await read_skill(non_admin_ctx, name)
+        assert non_admin["ok"] is False
+        assert non_admin["available"] == ["general"]
+    assert not non_admin_ctx.deps.dynamic_js_guide_read
+    public = await read_skill(non_admin_ctx, "general")
+    assert public["ok"] is True
+    assert public["instructions"] == "通用指南"
     no_workspace = await read_skill(_tool_ctx(skills), "script-workspace")
     assert no_workspace["ok"] is False
     settings = Settings()

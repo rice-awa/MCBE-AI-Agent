@@ -74,7 +74,7 @@ def model_skills(catalog: SkillCatalog) -> dict[str, str]:
     }
 
 
-_SKILL_ENTRY_POINTS = {
+_ADMIN_SKILL_ENTRY_POINTS = {
     "dynamic-js": DYNAMIC_JS_TOOL_NAMES,
     "script-workspace": {"workspace_status", "run_workspace"},
     "addon-export": {"export_workspace"},
@@ -89,13 +89,21 @@ def available_model_skills(
 ) -> dict[str, str]:
     """返回本轮可见且可读取的 Skill 正文。"""
 
-    if not is_admin or "read_skill" not in available_tools:
+    if "read_skill" not in available_tools:
         return {}
+    # 内置执行指南仍受管理员及对应工具权限限制；其他已加载、允许模型调用的
+    # Skill 是通用指南，不要求与内置工具绑定。
     return {
         skill.name: skill.render()
         for skill in catalog.skills
         if skill.model_invocable
-        and not available_tools.isdisjoint(_SKILL_ENTRY_POINTS.get(skill.name, ()))
+        and (
+            skill.name not in _ADMIN_SKILL_ENTRY_POINTS
+            or (
+                is_admin
+                and not available_tools.isdisjoint(_ADMIN_SKILL_ENTRY_POINTS[skill.name])
+            )
+        )
     }
 
 
